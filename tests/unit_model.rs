@@ -5,7 +5,7 @@ use super::TestVerdict;
 use super::Value;
 
 #[test]
-fn key_encodeDecodeRoundTrip_preservesAllVariants() {
+fn key_encode_decode_round_trip_preserves_all_variants() {
     // Arrange: representative keys covering every variant.
     let keys = vec![
         Key::SourceFile {
@@ -48,7 +48,7 @@ fn key_encodeDecodeRoundTrip_preservesAllVariants() {
 }
 
 #[test]
-fn semanticEq_differentRunMetadata_returnsTrue() {
+fn semantic_eq_different_run_metadata_returns_true() {
     // Arrange: two identical test verdicts originating from different runs and durations.
     let first = Value::MapItem(TestVerdict {
         id: "tst1".to_string(),
@@ -79,7 +79,7 @@ fn semanticEq_differentRunMetadata_returnsTrue() {
 }
 
 #[test]
-fn semanticEq_differentIsolationOnly_returnsTrue() {
+fn semantic_eq_different_isolation_only_returns_true() {
     // Arrange: two target builds differing only in isolation label.
     let first = Value::TargetBuild(TargetBuildValue {
         label: "//:app".to_string(),

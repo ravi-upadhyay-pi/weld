@@ -232,6 +232,5 @@ pub fn validate_target_name(name: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_label.rs"]
 mod tests;

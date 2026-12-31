@@ -12,18 +12,12 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
+use clap::Parser;
 use model::CommandOutput;
 use model::TestOutcome;
 
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
-    let parsed = match cli::parse_args(&raw_args) {
-        Ok(args) => args,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(2);
-        }
-    };
+    let parsed = cli::CliArgs::parse();
     let cwd = match env::current_dir() {
         Ok(dir) => dir,
         Err(err) => {
@@ -91,9 +85,19 @@ fn print_human_output(output: &CommandOutput) {
             if !case.diagnostics.is_empty() {
                 println!("    {}", case.diagnostics);
             }
+            if matches!(case.outcome, TestOutcome::Fail) {
+                for log in [&case.stdout, &case.stderr] {
+                    if !log.is_empty() {
+                        eprintln!("{}", log.trim_end());
+                    }
+                }
+            }
         }
     }
     if output.command == "build" && output.ok {
+        for path in &output.materialized {
+            println!("{path}");
+        }
         println!(
             "Built {} target(s) (actions executed: {}, targets skipped clean: {}, early cutoff: {})",
             output.targets.len(),

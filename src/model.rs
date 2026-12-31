@@ -386,8 +386,6 @@ pub struct Stats {
     pub targets_skipped_clean: u64,
     pub targets_early_cutoff: u64,
     pub actions_executed: u64,
-    pub actions_reused: u64,
-    pub action_cache_lookups: u64,
     pub map_items_executed: u64,
     pub map_items_reused: u64,
     pub map_items_failed: u64,
@@ -438,6 +436,5 @@ pub struct TargetTestReport {
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_model.rs"]
 mod tests;

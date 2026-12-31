@@ -1,69 +1,58 @@
-use super::Command;
-use super::parse_args;
+use super::*;
 
 #[test]
-fn parseArgs_testWithCaseAndRerun_extractsFlags() {
-    // Arrange: CLI arguments for targeted test rerun with JSON output.
-    let args = vec![
-        "test".to_string(),
-        "//:fl3".to_string(),
-        "--case".to_string(),
-        "tst1".to_string(),
-        "--rerun".to_string(),
-        "--json".to_string(),
+fn test_exact_case_preserves_rerun_and_json() {
+    // Arrange: mix a global flag with test options.
+    let args = [
+        "weld", "test", "//:fl3", "--case", "tst1", "--rerun", "--json",
     ];
 
-    // Act: parse CLI arguments.
-    let parsed = parse_args(&args).unwrap();
+    // Act: parse the command without opening a repository.
+    let cli = CliArgs::try_parse_from(args).unwrap();
 
-    // Assert: flags and target are extracted accurately.
-    assert!(parsed.json);
-    match parsed.command {
-        Command::Test {
-            targets,
-            case_filter,
-            rerun,
-        } => {
-            assert_eq!(targets, vec!["//:fl3"]);
-            assert_eq!(case_filter.as_deref(), Some("tst1"));
-            assert!(rerun);
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
+    // Assert: only the requested case should bypass verdict reuse.
+    assert!(cli.json);
+    let Command::Test {
+        targets,
+        case_filter,
+        rerun,
+    } = cli.command
+    else {
+        panic!()
+    };
+    assert_eq!(targets, ["//:fl3"]);
+    assert_eq!(case_filter.as_deref(), Some("tst1"));
+    assert!(rerun);
 }
 
 #[test]
-fn parseArgs_runWithPassthroughArgs_preservesTrailingArgs() {
-    // Arrange: run invocation with separator before program arguments.
-    let args = vec![
-        "run".to_string(),
-        "//:app".to_string(),
-        "--".to_string(),
-        "--flag".to_string(),
-        "val".to_string(),
-    ];
+fn run_after_separator_passes_flags_verbatim() {
+    // Arrange: the program accepts a flag that Weld also recognizes.
+    let args = ["weld", "run", "//:app", "--", "--json", "value"];
 
-    // Act: parse CLI arguments.
-    let parsed = parse_args(&args).unwrap();
+    // Act: parse the separator and program arguments.
+    let cli = CliArgs::try_parse_from(args).unwrap();
 
-    // Assert: passthrough arguments are preserved verbatim.
-    match parsed.command {
-        Command::Run { target, args } => {
-            assert_eq!(target, "//:app");
-            assert_eq!(args, vec!["--flag", "val"]);
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
+    // Assert: the program owns every token after the separator.
+    assert!(!cli.json);
+    let Command::Run { target, args } = cli.command else {
+        panic!()
+    };
+    assert_eq!(target, "//:app");
+    assert_eq!(args, ["--json", "value"]);
 }
 
 #[test]
-fn parseArgs_unknownSubcommand_returnsError() {
-    // Arrange: unsupported subcommand name.
-    let args = vec!["uquery".to_string(), "//...".to_string()];
+fn build_without_target_returns_usage_error() {
+    // Arrange: no implicit whole-repository build.
+    let args = ["weld", "build"];
 
-    // Act: parse CLI arguments.
-    let result = parse_args(&args);
+    // Act: parse the incomplete command.
+    let error = CliArgs::try_parse_from(args).unwrap_err();
 
-    // Assert: deferred commands are rejected cleanly.
-    assert!(result.is_err());
+    // Assert: the user needs to specify a target.
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
 }

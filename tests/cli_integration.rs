@@ -1,25 +1,44 @@
-#![allow(non_snake_case)]
-
+use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
 
 use serde_json::Value;
+use tempfile::TempDir;
 use tempfile::tempdir;
 
-fn weld_bin() -> String {
-    std::env::var("WELD_BIN")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_weld"))
-        .expect("set WELD_BIN or run via cargo test")
+fn abs_env_bin(var_name: &str) -> PathBuf {
+    let raw = env::var(var_name).unwrap_or_else(|_| panic!("{var_name} must be set"));
+    fs::canonicalize(&raw).unwrap_or_else(|err| panic!("canonicalize {var_name}={raw}: {err}"))
+}
+
+fn weld_bin() -> PathBuf {
+    abs_env_bin("WELD_BIN")
+}
+
+fn fixture_bin() -> PathBuf {
+    abs_env_bin("WELD_FIXTURE")
+}
+
+fn fixture_arg() -> String {
+    let path = fixture_bin();
+    let text = path.to_str().expect("WELD_FIXTURE must be valid UTF-8");
+    serde_json::to_string(text).expect("quote fixture path for Starlark")
 }
 
 fn run_weld(repo: &Path, args: &[&str]) -> (Output, Value) {
-    let mut cmd = Command::new(weld_bin());
-    let (sub, rest) = args.split_first().expect("non-empty weld args");
-    cmd.arg(sub).arg("--repo").arg(repo).arg("--json").args(rest);
-    let output = cmd.output().expect("spawn weld");
+    let (subcommand, rest) = args.split_first().expect("non-empty weld args");
+    let output = Command::new(weld_bin())
+        .arg(subcommand)
+        .arg("--repo")
+        .arg(repo)
+        .arg("--json")
+        .args(rest)
+        .output()
+        .expect("spawn weld");
     let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
         panic!(
             "invalid json stdout ({err}):\nstdout: {}\nstderr: {}",
@@ -30,63 +49,84 @@ fn run_weld(repo: &Path, args: &[&str]) -> (Output, Value) {
     (output, json)
 }
 
+fn git_cmd(repo: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .status()
+        .expect("spawn git");
+    assert!(status.success(), "git {args:?} failed with {status}");
+}
+
 fn init_git_repo(repo: &Path) {
-    assert!(Command::new("git").arg("-C").arg(repo).args(["init", "-q"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(repo).args(["config", "user.email", "test@example.com"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(repo).args(["config", "user.name", "Test User"]).status().unwrap().success());
+    git_cmd(repo, &["init", "-q"]);
+    git_cmd(repo, &["config", "user.email", "test@example.com"]);
+    git_cmd(repo, &["config", "user.name", "Test User"]);
 }
 
-fn git_commit_all(repo: &Path, msg: &str) {
-    assert!(Command::new("git").arg("-C").arg(repo).args(["add", "-A"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(repo).args(["commit", "-q", "-m", msg]).status().unwrap().success());
+fn git_commit_all(repo: &Path, message: &str) {
+    git_cmd(repo, &["add", "-A"]);
+    git_cmd(repo, &["commit", "-q", "-m", message]);
 }
 
-fn write_exec(path: &Path, content: &str) {
+fn write_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, content).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn create_weld_repo() -> TempDir {
+    let dir = tempdir().unwrap();
+    write_file(&dir.path().join("REPO.toml"), "");
+    dir
+}
+
+fn create_git_weld_repo() -> TempDir {
+    let dir = create_weld_repo();
+    init_git_repo(dir.path());
+    write_file(&dir.path().join(".gitignore"), "weld-out/\n");
+    dir
+}
+
+fn install_repo_fixture(repo: &Path) -> &'static str {
+    let rel = "tools/fixture_tool";
+    let dest = repo.join(rel);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::copy(fixture_bin(), &dest).unwrap();
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
+    rel
 }
 
 #[test]
-fn build_freshSecondProcessNoop_skipsStarlarkAndActions() {
+fn build_fresh_second_process_noop_skips_starlark_and_actions() {
     // Arrange: a committed git repo with a .bzl macro and genrule action.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    fs::write(repo.join("in.txt"), "hello\n").unwrap();
-    write_exec(
-        &repo.join("tools/transform.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-data = pathlib.Path(sys.argv[1]).read_text().upper()
-pathlib.Path(sys.argv[2]).write_text(data)
-"#,
-    );
-    fs::write(
-        repo.join("defs.bzl"),
-        r#"
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "hello\n");
+    write_file(
+        &repo.join("defs.bzl"),
+        &format!(
+            r#"
 def upper(name, src, out):
     genrule(
         name = name,
-        srcs = [src, "tools/transform.py"],
+        srcs = [src],
         outs = [out],
-        cmd = ["tools/transform.py", "$(location " + src + ")", "$(OUT " + out + ")"],
+        cmd = [{fixture}, "upper", "$(location " + src + ")", "$(OUT " + out + ")"],
     )
-"#,
-    )
-    .unwrap();
-    fs::write(
-        repo.join("BUILD"),
+"#
+        ),
+    );
+    write_file(
+        &repo.join("BUILD"),
         r#"
 load(":defs.bzl", "upper")
 upper(name = "app", src = "in.txt", out = "app.txt")
 "#,
-    )
-    .unwrap();
+    );
     git_commit_all(repo, "initial");
 
     // Act: cold build in process 1, then clean no-op rebuild in process 2.
@@ -114,49 +154,39 @@ upper(name = "app", src = "in.txt", out = "app.txt")
 }
 
 #[test]
-fn build_changedEdgeWithEqualValue_cutsOffDownstreamThenFollowsNewEdge() {
+fn build_changed_edge_with_equal_value_cuts_off_downstream_then_follows_new_edge() {
     // Arrange: `:mid` aliases `//pkg_a:data`; both packages export `data.txt` with identical bytes.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    fs::create_dir_all(repo.join("pkg_a")).unwrap();
-    fs::create_dir_all(repo.join("pkg_b")).unwrap();
-    fs::write(repo.join("pkg_a/data.txt"), "same\n").unwrap();
-    fs::write(repo.join("pkg_b/data.txt"), "same\n").unwrap();
-    fs::write(repo.join("pkg_a/BUILD"), r#"export_file(name = "data", src = "data.txt")"#).unwrap();
-    fs::write(repo.join("pkg_b/BUILD"), r#"export_file(name = "data", src = "data.txt")"#).unwrap();
-    write_exec(
-        &repo.join("tools/copy.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-pathlib.Path(sys.argv[2]).write_text("TOP:" + pathlib.Path(sys.argv[1]).read_text())
-"#,
-    );
+    let fixture = fixture_arg();
+    for pkg in ["pkg_a", "pkg_b"] {
+        write_file(&repo.join(pkg).join("data.txt"), "same\n");
+        write_file(
+            &repo.join(pkg).join("BUILD"),
+            r#"export_file(name = "data", src = "data.txt")"#,
+        );
+    }
     let build_template = |actual: &str| {
         format!(
             r#"
 alias(name = "mid", actual = "{actual}")
 genrule(
     name = "top",
-    srcs = ["tools/copy.py"],
     deps = [":mid"],
     outs = ["top.txt"],
-    cmd = ["tools/copy.py", "$(location :mid)", "$(OUT top.txt)"],
+    cmd = [{fixture}, "copy", "--prefix", "TOP:", "$(location :mid)", "$(OUT top.txt)"],
 )
 "#
         )
     };
-    fs::write(repo.join("BUILD"), build_template("//pkg_a:data")).unwrap();
+    write_file(&repo.join("BUILD"), &build_template("//pkg_a:data"));
     git_commit_all(repo, "initial");
-    let (out1, _) = run_weld(repo, &["build", "//:top"]);
-    assert!(out1.status.success());
+    assert!(run_weld(repo, &["build", "//:top"]).0.status.success());
 
     // Act: rewire `:mid` from `//pkg_a:data` to `//pkg_b:data` (equal value), then edit `pkg_b/data.txt`.
-    fs::write(repo.join("BUILD"), build_template("//pkg_b:data")).unwrap();
+    write_file(&repo.join("BUILD"), &build_template("//pkg_b:data"));
     let (out2, json2) = run_weld(repo, &["build", "//:top"]);
-    fs::write(repo.join("pkg_b/data.txt"), "changed\n").unwrap();
+    write_file(&repo.join("pkg_b/data.txt"), "changed\n");
     let (out3, json3) = run_weld(repo, &["build", "//:top"]);
 
     // Assert: rewiring cuts off `:top`, and later editing `pkg_b/data.txt` propagates through the new edge.
@@ -171,47 +201,44 @@ genrule(
 }
 
 #[test]
-fn build_partialBuildAndDirtyRevert_persistsSuspectMarksAndRechecks() {
+fn build_partial_build_and_dirty_revert_persists_suspect_marks_and_rechecks() {
     // Arrange: shared source feeding `:left` and `:right`.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    fs::write(repo.join("shared.txt"), "v1\n").unwrap();
-    write_exec(
-        &repo.join("tools/tag.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-pathlib.Path(sys.argv[3]).write_text(sys.argv[1] + ":" + pathlib.Path(sys.argv[2]).read_text())
-"#,
-    );
-    fs::write(
-        repo.join("BUILD"),
-        r#"
+    let fixture = fixture_arg();
+    write_file(&repo.join("shared.txt"), "v1\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
 genrule(
     name = "left",
-    srcs = ["shared.txt", "tools/tag.py"],
+    srcs = ["shared.txt"],
     outs = ["left.txt"],
-    cmd = ["tools/tag.py", "L", "$(location shared.txt)", "$(OUT left.txt)"],
+    cmd = [{fixture}, "copy", "--prefix", "L:", "$(location shared.txt)", "$(OUT left.txt)"],
 )
 genrule(
     name = "right",
-    srcs = ["shared.txt", "tools/tag.py"],
+    srcs = ["shared.txt"],
     outs = ["right.txt"],
-    cmd = ["tools/tag.py", "R", "$(location shared.txt)", "$(OUT right.txt)"],
+    cmd = [{fixture}, "copy", "--prefix", "R:", "$(location shared.txt)", "$(OUT right.txt)"],
 )
-"#,
-    )
-    .unwrap();
+"#
+        ),
+    );
     git_commit_all(repo, "initial");
-    assert!(run_weld(repo, &["build", "//:left", "//:right"]).0.status.success());
+    assert!(
+        run_weld(repo, &["build", "//:left", "//:right"])
+            .0
+            .status
+            .success()
+    );
 
     // Act: edit shared.txt, build only `:left`, then build `:right`, then revert shared.txt and rebuild `:left`.
-    fs::write(repo.join("shared.txt"), "v2\n").unwrap();
+    write_file(&repo.join("shared.txt"), "v2\n");
     let (out_left, json_left) = run_weld(repo, &["build", "//:left"]);
     let (out_right, json_right) = run_weld(repo, &["build", "//:right"]);
-    fs::write(repo.join("shared.txt"), "v1\n").unwrap();
+    write_file(&repo.join("shared.txt"), "v1\n");
     let (out_revert, json_revert) = run_weld(repo, &["build", "//:left"]);
 
     // Assert: `:right` picks up persisted suspect invalidation and revert is detected via previous dirty paths.
@@ -224,7 +251,12 @@ genrule(
         "R:v2\n"
     );
     assert!(out_revert.status.success(), "{json_revert}");
-    assert!(json_revert["stats"]["dirty_rechecked_paths"].as_u64().unwrap() >= 1);
+    assert!(
+        json_revert["stats"]["dirty_rechecked_paths"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
     assert_eq!(
         fs::read_to_string(repo.join("weld-out/out/root/left/left.txt")).unwrap(),
         "L:v1\n"
@@ -232,33 +264,25 @@ genrule(
 }
 
 #[test]
-fn build_deletedOutputAndEvictedCasBlob_rematerializesAndRecovers() {
+fn build_deleted_output_and_evicted_cas_blob_rematerializes_and_recovers() {
     // Arrange: build a target once so output and CAS blob exist.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    fs::write(repo.join("in.txt"), "payload\n").unwrap();
-    write_exec(
-        &repo.join("tools/cp.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-pathlib.Path(sys.argv[2]).write_text("OUT:" + pathlib.Path(sys.argv[1]).read_text())
-"#,
-    );
-    fs::write(
-        repo.join("BUILD"),
-        r#"
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "payload\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
 genrule(
     name = "app",
-    srcs = ["in.txt", "tools/cp.py"],
+    srcs = ["in.txt"],
     outs = ["app.txt"],
-    cmd = ["tools/cp.py", "$(location in.txt)", "$(OUT app.txt)"],
+    cmd = [{fixture}, "copy", "--prefix", "OUT:", "$(location in.txt)", "$(OUT app.txt)"],
 )
-"#,
-    )
-    .unwrap();
+"#
+        ),
+    );
     git_commit_all(repo, "initial");
     assert!(run_weld(repo, &["build", "//:app"]).0.status.success());
     let out_file = repo.join("weld-out/out/root/app/app.txt");
@@ -280,82 +304,47 @@ genrule(
 }
 
 #[test]
-fn test_mappedBatchRule_reusesUnaffectedRetainsMixedPassesAndHandlesRemoval() {
+fn test_mapped_batch_rule_reuses_unaffected_retains_mixed_passes_and_handles_removal() {
     // Arrange: a mapped_test_rule with discovery and batched runner reading a source JSON file.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    write_exec(
-        &repo.join("tools/discover.py"),
-        r#"#!/usr/bin/env python3
-import json, os, pathlib
-data = json.loads(pathlib.Path(os.environ["SRC"]).read_text())
-cases = [{"id": k, "fingerprint": v["fp"], "inputs": []} for k, v in sorted(data.items())]
-pathlib.Path(os.environ["WELD_MANIFEST"]).write_text(json.dumps({"cases": cases}))
-"#,
-    );
-    write_exec(
-        &repo.join("tools/runner.py"),
-        r#"#!/usr/bin/env python3
-import json, os, pathlib, sys
-req = json.loads(pathlib.Path(os.environ["WELD_REQUEST"]).read_text())
-data = json.loads(pathlib.Path(os.environ["SRC"]).read_text())
-results = []
-any_fail = False
-for item in req["cases"]:
-    ok = data[item["id"]]["pass"]
-    if not ok:
-        any_fail = True
-    results.append({
-        "id": item["id"],
-        "outcome": "pass" if ok else "fail",
-        "diagnostics": "" if ok else f"failed {item['id']}",
-        "stdout": "",
-        "stderr": "",
-        "duration_ms": 1,
-    })
-pathlib.Path(os.environ["WELD_REPORT"]).write_text(json.dumps({"results": results}))
-sys.exit(1 if any_fail else 0)
-"#,
-    );
-    fs::write(
-        repo.join("cases.json"),
+    let fixture = fixture_arg();
+    write_file(
+        &repo.join("cases.json"),
         r#"{"tst1": {"fp": "A", "pass": true}, "tst2": {"fp": "B", "pass": true}}"#,
-    )
-    .unwrap();
-    fs::write(
-        repo.join("BUILD"),
-        r#"
+    );
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
 mapped_test_rule(
     name = "suite",
-    discover_tool = "tools/discover.py",
-    run_tool = "tools/runner.py",
-    srcs = ["cases.json", "tools/discover.py", "tools/runner.py"],
-    env = {"SRC": "in/cases.json"},
+    discover_tool = {fixture},
+    discover_args = ["discover-json"],
+    run_tool = {fixture},
+    run_args = ["run-cases"],
+    srcs = ["cases.json"],
+    env = {{"SRC": "in/cases.json"}},
     batch = True,
 )
-"#,
-    )
-    .unwrap();
+"#
+        ),
+    );
     git_commit_all(repo, "initial");
 
-    // Act 1: initial run executes both cases in one batch.
+    // Act: initial batch run, mixed failure, retry without edits, forced rerun, then case removal.
     let (r1, j1) = run_weld(repo, &["test", "//:suite"]);
-    // Act 2: change only tst1 to fail with new fingerprint.
-    fs::write(
-        repo.join("cases.json"),
+    write_file(
+        &repo.join("cases.json"),
         r#"{"tst1": {"fp": "A2", "pass": false}, "tst2": {"fp": "B", "pass": true}}"#,
-    )
-    .unwrap();
+    );
     let (r2, j2) = run_weld(repo, &["test", "//:suite"]);
-    // Act 3: retry without editing — only tst1 retries, tst2 stays cached.
     let (r3, j3) = run_weld(repo, &["test", "//:suite"]);
-    // Act 4: forced rerun of single case tst2.
     let (r4, j4) = run_weld(repo, &["test", "//:suite", "--case", "tst2", "--rerun"]);
-    // Act 5: remove tst1 and make tst2 pass.
-    fs::write(repo.join("cases.json"), r#"{"tst2": {"fp": "B", "pass": true}}"#).unwrap();
+    write_file(
+        &repo.join("cases.json"),
+        r#"{"tst2": {"fp": "B", "pass": true}}"#,
+    );
     let (r5, j5) = run_weld(repo, &["test", "//:suite"]);
 
     // Assert: batching, partial reuse, mixed failure retry, forced rerun, and removal all match spec.
@@ -379,35 +368,29 @@ mapped_test_rule(
 }
 
 #[test]
-fn build_nonGitRepo_fallsBackToRehashAndDetectsEdits() {
+fn build_non_git_repo_falls_back_to_rehash_and_detects_edits() {
     // Arrange: a directory with REPO.toml and no .git folder.
-    let dir = tempdir().unwrap();
+    let dir = create_weld_repo();
     let repo = dir.path();
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join("in.txt"), "one").unwrap();
-    write_exec(
-        &repo.join("tools/cp.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-pathlib.Path(sys.argv[2]).write_text(pathlib.Path(sys.argv[1]).read_text())
-"#,
-    );
-    fs::write(
-        repo.join("BUILD"),
-        r#"
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "one");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
 genrule(
     name = "app",
-    srcs = ["in.txt", "tools/cp.py"],
+    srcs = ["in.txt"],
     outs = ["out.txt"],
-    cmd = ["tools/cp.py", "$(location in.txt)", "$(OUT out.txt)"],
+    cmd = [{fixture}, "copy", "$(location in.txt)", "$(OUT out.txt)"],
 )
-"#,
-    )
-    .unwrap();
+"#
+        ),
+    );
 
     // Act: build cold, edit input, rebuild.
     let (r1, _) = run_weld(repo, &["build", "//:app"]);
-    fs::write(repo.join("in.txt"), "two").unwrap();
+    write_file(&repo.join("in.txt"), "two");
     let (r2, j2) = run_weld(repo, &["build", "//:app"]);
 
     // Assert: rehash fallback detects the edit and rebuilds accurately.
@@ -422,42 +405,27 @@ genrule(
 }
 
 #[test]
-fn build_neighborTargetEdit_cutsOffUnchangedTarget() {
+fn build_neighbor_target_edit_cuts_off_unchanged_target() {
     // Arrange: two independent targets in one BUILD file.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    fs::write(repo.join("a.txt"), "alpha").unwrap();
-    fs::write(repo.join("b.txt"), "beta").unwrap();
-    write_exec(
-        &repo.join("tools/cp.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-pathlib.Path(sys.argv[2]).write_text(pathlib.Path(sys.argv[1]).read_text())
-"#,
-    );
-    fs::write(
-        repo.join("BUILD"),
-        r#"
-genrule(name = "first", srcs = ["a.txt", "tools/cp.py"], outs = ["a.out"], cmd = ["tools/cp.py", "$(location a.txt)", "$(OUT a.out)"])
-genrule(name = "second", srcs = ["b.txt", "tools/cp.py"], outs = ["b.out"], cmd = ["tools/cp.py", "$(location b.txt)", "$(OUT b.out)"])
-"#,
-    )
-    .unwrap();
+    let fixture = fixture_arg();
+    write_file(&repo.join("a.txt"), "alpha");
+    write_file(&repo.join("b.txt"), "beta");
+    let build_file = |second_out: &str| {
+        format!(
+            r#"
+genrule(name = "first", srcs = ["a.txt"], outs = ["a.out"], cmd = [{fixture}, "copy", "$(location a.txt)", "$(OUT a.out)"])
+genrule(name = "second", srcs = ["b.txt"], outs = ["{second_out}"], cmd = [{fixture}, "copy", "$(location b.txt)", "$(OUT {second_out})"])
+"#
+        )
+    };
+    write_file(&repo.join("BUILD"), &build_file("b.out"));
     git_commit_all(repo, "initial");
     assert!(run_weld(repo, &["build", "//:first"]).0.status.success());
 
     // Act: modify only `:second` in BUILD and rebuild `:first`.
-    fs::write(
-        repo.join("BUILD"),
-        r#"
-genrule(name = "first", srcs = ["a.txt", "tools/cp.py"], outs = ["a.out"], cmd = ["tools/cp.py", "$(location a.txt)", "$(OUT a.out)"])
-genrule(name = "second", srcs = ["b.txt", "tools/cp.py"], outs = ["b2.out"], cmd = ["tools/cp.py", "$(location b.txt)", "$(OUT b2.out)"])
-"#,
-    )
-    .unwrap();
+    write_file(&repo.join("BUILD"), &build_file("b2.out"));
     let (res, json) = run_weld(repo, &["build", "//:first"]);
 
     // Assert: `:first` hits early cutoff without re-running its action.
@@ -467,13 +435,17 @@ genrule(name = "second", srcs = ["b.txt", "tools/cp.py"], outs = ["b2.out"], cmd
 }
 
 #[test]
-fn build_dependencyCycle_reportsCyclePath() {
+fn build_dependency_cycle_reports_cycle_path() {
     // Arrange: two aliases referencing each other in a cycle.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join("BUILD"), "alias(name = \"a\", actual = \":b\")\nalias(name = \"b\", actual = \":a\")\n").unwrap();
+    write_file(
+        &repo.join("BUILD"),
+        r#"
+alias(name = "a", actual = ":b")
+alias(name = "b", actual = ":a")
+"#,
+    );
     git_commit_all(repo, "initial");
 
     // Act: build one target in the cycle.
@@ -488,14 +460,25 @@ fn build_dependencyCycle_reportsCyclePath() {
 }
 
 #[test]
-fn build_brokenBzlModule_failsWithoutPartialExports() {
+fn build_broken_bzl_module_fails_without_partial_exports() {
     // Arrange: a BUILD file loading a `.bzl` module that fails validation.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join("broken.bzl"), "def good():\n    return 1\nFAIL = 1 / 0\n").unwrap();
-    fs::write(repo.join("BUILD"), "load(\":broken.bzl\", \"good\")\nfilegroup(name = \"ok\", srcs = [])\n").unwrap();
+    write_file(
+        &repo.join("broken.bzl"),
+        r#"
+def good():
+    return 1
+FAIL = 1 / 0
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"
+load(":broken.bzl", "good")
+filegroup(name = "ok", srcs = [])
+"#,
+    );
     git_commit_all(repo, "initial");
 
     // Act: build a target in the package.
@@ -507,42 +490,26 @@ fn build_brokenBzlModule_failsWithoutPartialExports() {
 }
 
 #[test]
-fn test_mappedBatchRuleMalformedReport_commitsZeroPartialPasses() {
+fn test_mapped_batch_rule_malformed_report_commits_zero_partial_passes() {
     // Arrange: runner reports only `tst1` pass and omits `tst2`.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    write_exec(
-        &repo.join("tools/discover.py"),
-        r#"#!/usr/bin/env python3
-import json, os, pathlib
-cases = [{"id": "tst1", "fingerprint": "A", "inputs": []}, {"id": "tst2", "fingerprint": "B", "inputs": []}]
-pathlib.Path(os.environ["WELD_MANIFEST"]).write_text(json.dumps({"cases": cases}))
-"#,
-    );
-    write_exec(
-        &repo.join("tools/runner.py"),
-        r#"#!/usr/bin/env python3
-import json, os, pathlib
-marker = pathlib.Path(os.environ["WELD_REPORT"])
-marker.write_text(json.dumps({"results": [{"id": "tst1", "outcome": "pass"}]}))
-"#,
-    );
-    fs::write(
-        repo.join("BUILD"),
-        r#"
+    let fixture = fixture_arg();
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
 mapped_test_rule(
     name = "suite",
-    discover_tool = "tools/discover.py",
-    run_tool = "tools/runner.py",
-    srcs = ["tools/discover.py", "tools/runner.py"],
+    discover_tool = {fixture},
+    discover_args = ["discover-static", "tst1:A", "tst2:B"],
+    run_tool = {fixture},
+    run_args = ["run-malformed"],
     batch = True,
 )
-"#,
-    )
-    .unwrap();
+"#
+        ),
+    );
     git_commit_all(repo, "initial");
 
     // Act: run malformed suite twice.
@@ -557,26 +524,20 @@ mapped_test_rule(
 }
 
 #[test]
-fn run_builtExecutable_forwardsArgsAndExitStatus() {
-    // Arrange: an executable rule that exits with the integer passed in argv[1].
-    let dir = tempdir().unwrap();
+fn run_built_executable_forwards_args_and_exit_status() {
+    // Arrange: an exported fixture executable invoked with forwarded subcommand arguments.
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    write_exec(
-        &repo.join("tools/exit_with.py"),
-        r#"#!/usr/bin/env python3
-import sys
-sys.exit(int(sys.argv[1]))
-"#,
+    let fixture_rel = install_repo_fixture(repo);
+    write_file(
+        &repo.join("BUILD"),
+        &format!(r#"export_file(name = "app", src = "{fixture_rel}", executable = True)"#),
     );
-    fs::write(repo.join("BUILD"), r#"export_file(name = "app", src = "tools/exit_with.py", executable = True)"#).unwrap();
     git_commit_all(repo, "initial");
 
     // Act: run with exit code 0 then exit code 7.
-    let (r_ok, j_ok) = run_weld(repo, &["run", "//:app", "--", "0"]);
-    let (r_fail, j_fail) = run_weld(repo, &["run", "//:app", "--", "7"]);
+    let (r_ok, j_ok) = run_weld(repo, &["run", "//:app", "--", "exit-with", "0"]);
+    let (r_fail, j_fail) = run_weld(repo, &["run", "//:app", "--", "exit-with", "7"]);
 
     // Assert: exit statuses are forwarded faithfully.
     assert!(r_ok.status.success(), "{j_ok}");
@@ -586,25 +547,29 @@ sys.exit(int(sys.argv[1]))
 }
 
 #[test]
-fn test_recursivePattern_discoversAddedPackage() {
+fn test_recursive_pattern_discovers_added_package() {
     // Arrange: repo with one test package initially.
-    let dir = tempdir().unwrap();
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    write_exec(&repo.join("tools/ok.py"), "#!/usr/bin/env python3\n");
-    fs::create_dir_all(repo.join("pkg1")).unwrap();
-    fs::write(repo.join("pkg1/BUILD"), r#"test_rule(name = "t1", tool = "//:ok")"#).unwrap();
-    fs::write(repo.join("BUILD"), r#"export_file(name = "ok", src = "tools/ok.py", executable = True)"#).unwrap();
+    let fixture_rel = install_repo_fixture(repo);
+    write_file(
+        &repo.join("BUILD"),
+        &format!(r#"export_file(name = "ok", src = "{fixture_rel}", executable = True)"#),
+    );
+    write_file(
+        &repo.join("pkg1/BUILD"),
+        r#"test_rule(name = "t1", tool = "//:ok", args = ["exit-with", "0"])"#,
+    );
     git_commit_all(repo, "initial");
     let (r1, j1) = run_weld(repo, &["test", "//..."]);
     assert!(r1.status.success(), "{j1}");
     assert_eq!(j1["targets"].as_array().unwrap().len(), 1);
 
     // Act: add a second package with a test target and run `weld test //...`.
-    fs::create_dir_all(repo.join("pkg2")).unwrap();
-    fs::write(repo.join("pkg2/BUILD"), r#"test_rule(name = "t2", tool = "//:ok")"#).unwrap();
+    write_file(
+        &repo.join("pkg2/BUILD"),
+        r#"test_rule(name = "t2", tool = "//:ok", args = ["exit-with", "0"])"#,
+    );
     let (r2, j2) = run_weld(repo, &["test", "//..."]);
 
     // Assert: newly added package is discovered and both test targets run.
@@ -613,57 +578,40 @@ fn test_recursivePattern_discoversAddedPackage() {
 }
 
 #[test]
-fn test_brokenSharedBinary_blocksCachedPassVerdicts() {
-    // Arrange: mapped test depending on a generated tool target that initially builds and passes.
-    let dir = tempdir().unwrap();
+fn test_broken_shared_binary_blocks_cached_pass_verdicts() {
+    // Arrange: mapped test depending on a generated runner binary that initially builds and passes.
+    let dir = create_git_weld_repo();
     let repo = dir.path();
-    init_git_repo(repo);
-    fs::write(repo.join("REPO.toml"), "").unwrap();
-    fs::write(repo.join(".gitignore"), "weld-out/\n").unwrap();
-    write_exec(
-        &repo.join("tools/make_tool.py"),
-        r##"#!/usr/bin/env python3
-import pathlib, sys
-src = pathlib.Path(sys.argv[1]).read_text()
-if "BROKEN" in src:
-    sys.exit(1)
-pathlib.Path(sys.argv[2]).write_text("#!/usr/bin/env python3\nimport json, os, pathlib\nreq = json.loads(pathlib.Path(os.environ['WELD_REQUEST']).read_text())\npathlib.Path(os.environ['WELD_REPORT']).write_text(json.dumps({'results': [{'id': c['id'], 'outcome': 'pass'} for c in req['cases']]}))\n")
-"##,
-    );
-    write_exec(
-        &repo.join("tools/discover.py"),
-        r#"#!/usr/bin/env python3
-import json, os, pathlib
-pathlib.Path(os.environ["WELD_MANIFEST"]).write_text(json.dumps({"cases": [{"id": "tst1", "fingerprint": "A"}]}))
-"#,
-    );
-    fs::write(repo.join("flag.txt"), "OK").unwrap();
-    fs::write(
-        repo.join("BUILD"),
-        r#"
+    let fixture = fixture_arg();
+    write_file(&repo.join("flag.txt"), "OK");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
 genrule(
     name = "shared_runner",
-    srcs = ["flag.txt", "tools/make_tool.py"],
-    outs = ["runner.py"],
-    cmd = ["tools/make_tool.py", "$(location flag.txt)", "$(OUT runner.py)"],
+    srcs = ["flag.txt"],
+    outs = ["runner"],
+    cmd = [{fixture}, "make-runner", "$(location flag.txt)", "$(OUT runner)"],
     executable = True,
 )
 mapped_test_rule(
     name = "suite",
-    discover_tool = "tools/discover.py",
+    discover_tool = {fixture},
+    discover_args = ["discover-static", "tst1:A"],
     run_tool = ":shared_runner",
-    srcs = ["tools/discover.py"],
+    run_args = ["run-pass"],
     batch = True,
 )
-"#,
-    )
-    .unwrap();
+"#
+        ),
+    );
     git_commit_all(repo, "initial");
     let (init_res, init_json) = run_weld(repo, &["test", "//:suite"]);
     assert!(init_res.status.success(), "{init_json}");
 
     // Act: break the shared runner build while keeping discovery fingerprint identical.
-    fs::write(repo.join("flag.txt"), "BROKEN").unwrap();
+    write_file(&repo.join("flag.txt"), "BROKEN");
     let (res, json) = run_weld(repo, &["test", "//:suite"]);
 
     // Assert: test fails instead of serving the cached pass verdict.
@@ -672,28 +620,20 @@ mapped_test_rule(
 }
 
 #[test]
-fn build_copiedSnapshotAtNewPath_revalidatesAndReusesUnchangedOutputs() {
+fn build_copied_snapshot_at_new_path_revalidates_and_reuses_unchanged_outputs() {
     // Arrange: build repo A, then copy repo A (including weld-out/state) to repo B.
-    let dir_a = tempdir().unwrap();
+    let dir_a = create_git_weld_repo();
     let dir_b = tempdir().unwrap();
     let repo_a = dir_a.path();
     let repo_b = dir_b.path();
-    init_git_repo(repo_a);
-    fs::write(repo_a.join("REPO.toml"), "").unwrap();
-    fs::write(repo_a.join(".gitignore"), "weld-out/\n").unwrap();
-    fs::write(repo_a.join("in.txt"), "hello").unwrap();
-    write_exec(
-        &repo_a.join("tools/cp.py"),
-        r#"#!/usr/bin/env python3
-import pathlib, sys
-pathlib.Path(sys.argv[2]).write_text("C:" + pathlib.Path(sys.argv[1]).read_text())
-"#,
+    let fixture = fixture_arg();
+    write_file(&repo_a.join("in.txt"), "hello");
+    write_file(
+        &repo_a.join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", srcs = ["in.txt"], outs = ["out.txt"], cmd = [{fixture}, "copy", "--prefix", "C:", "$(location in.txt)", "$(OUT out.txt)"])"#
+        ),
     );
-    fs::write(
-        repo_a.join("BUILD"),
-        r#"genrule(name = "app", srcs = ["in.txt", "tools/cp.py"], outs = ["out.txt"], cmd = ["tools/cp.py", "$(location in.txt)", "$(OUT out.txt)"])"#,
-    )
-    .unwrap();
     git_commit_all(repo_a, "initial");
     assert!(run_weld(repo_a, &["build", "//:app"]).0.status.success());
     assert!(

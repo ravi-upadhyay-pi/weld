@@ -9,7 +9,7 @@ use super::glob_matches;
 use super::parse_module;
 
 #[test]
-fn evalBuildFile_macroFromBzlAndGlob_registersTargetsAndExcludesSubpackage() {
+fn eval_build_file_macro_from_bzl_and_glob_excludes_subpackage() {
     // Arrange: a repo with a .bzl macro, matching files, and a nested subpackage.
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("a.txt"), "a").unwrap();
@@ -43,7 +43,7 @@ make_group(name = "all", srcs = glob(["**/*.txt"]))
 }
 
 #[test]
-fn evalBuildFile_defStatementInBuild_returnsError() {
+fn eval_build_file_def_statement_in_build_returns_error() {
     // Arrange: BUILD source attempting to define a function.
     let build_src = "def bad():\n    pass\n";
 
@@ -55,7 +55,7 @@ fn evalBuildFile_defStatementInBuild_returnsError() {
 }
 
 #[test]
-fn evalBuildFile_duplicateTarget_returnsError() {
+fn eval_build_file_duplicate_target_returns_error() {
     // Arrange: BUILD file declaring the same target name twice.
     let dir = tempdir().unwrap();
     let build_src = r#"
@@ -72,7 +72,7 @@ filegroup(name = "dup", srcs = [])
 }
 
 #[test]
-fn globMatches_recursiveAndWildcardPatterns_matchesExpectedPaths() {
+fn glob_matches_recursive_and_wildcard_patterns_obeys_boundaries() {
     // Arrange: recursive and single-segment patterns.
     let recursive = "**/*.txt";
     let single = "src/*.rs";

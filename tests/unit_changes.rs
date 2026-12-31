@@ -6,7 +6,7 @@ use super::find_repo_root;
 use super::parse_porcelain_z;
 
 #[test]
-fn findRepoRoot_nestedPackageWithRepoToml_selectsRepoRootNotPackage() {
+fn find_repo_root_nested_package_with_repo_toml_selects_root() {
     // Arrange: repo root has REPO.toml while nested package only has BUILD.
     let dir = tempdir().unwrap();
     let pkg = dir.path().join("pkg");
@@ -22,7 +22,7 @@ fn findRepoRoot_nestedPackageWithRepoToml_selectsRepoRootNotPackage() {
 }
 
 #[test]
-fn parsePorcelainZ_modifiedRenameAndUntracked_capturesAllPaths() {
+fn parse_porcelain_z_modified_rename_and_untracked_captures_all_paths() {
     // Arrange: NUL-separated porcelain v1 status with modified, renamed, and untracked entries.
     let raw = " M src/a.txt\0R  new.txt\0old.txt\0?? extra.txt\0";
 
@@ -37,7 +37,7 @@ fn parsePorcelainZ_modifiedRenameAndUntracked_capturesAllPaths() {
 }
 
 #[test]
-fn parsePorcelainZ_parentTraversalPath_returnsNone() {
+fn parse_porcelain_z_parent_traversal_path_returns_none() {
     // Arrange: malformed status entry with escaping path.
     let raw = " M ../outside.txt\0";
 

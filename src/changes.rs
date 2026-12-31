@@ -540,6 +540,5 @@ fn parse_porcelain_z(raw: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> 
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_changes.rs"]
 mod tests;

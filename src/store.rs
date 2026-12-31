@@ -92,19 +92,28 @@ impl GraphStore {
     /// Loads a node record directly from the active transaction, counting reads.
     pub fn get_node(&self, key: &str, stats: &mut Stats) -> Result<Option<NodeRecord>> {
         stats.nodes_read += 1;
-        let row: Option<(String, String, i64, Option<String>, Option<String>, i64)> = self
+        let row = self
             .conn
             .query_row(
                 "SELECT kind, state, value_rev, value_json, error_text, updated_run_id FROM nodes WHERE node_key = ?1",
                 params![key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok(StoredNodeRow {
+                        kind: r.get(0)?,
+                        state: r.get(1)?,
+                        value_rev: r.get(2)?,
+                        value_json: r.get(3)?,
+                        error: r.get(4)?,
+                        updated_run_id: r.get(5)?,
+                    })
+                },
             )
             .optional()?;
-        let Some((kind, state_str, value_rev, value_json, error, updated_run_id)) = row else {
+        let Some(row) = row else {
             return Ok(None);
         };
-        let state = NodeState::from_str(&state_str).unwrap_or(NodeState::Suspect);
-        let value = match value_json {
+        let state = NodeState::from_str(&row.state).unwrap_or(NodeState::Suspect);
+        let value = match row.value_json {
             Some(raw) => Some(
                 serde_json::from_str::<Value>(&raw)
                     .with_context(|| format!("decode node value for {key}"))?,
@@ -113,12 +122,12 @@ impl GraphStore {
         };
         Ok(Some(NodeRecord {
             key: key.to_string(),
-            kind,
+            kind: row.kind,
             state,
-            value_rev: value_rev as u64,
+            value_rev: row.value_rev as u64,
             value,
-            error,
-            updated_run_id: updated_run_id as u64,
+            error: row.error,
+            updated_run_id: row.updated_run_id as u64,
         }))
     }
 
@@ -422,7 +431,15 @@ fn sql_placeholders(count: usize) -> String {
     out
 }
 
+struct StoredNodeRow {
+    kind: String,
+    state: String,
+    value_rev: i64,
+    value_json: Option<String>,
+    error: Option<String>,
+    updated_run_id: i64,
+}
+
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_store.rs"]
 mod tests;

@@ -5,7 +5,7 @@ use super::normalize_rel_path;
 use super::resolve_bzl_load;
 
 #[test]
-fn parse_shorthandPackageLabel_expandsDefaultTargetName() {
+fn parse_shorthand_package_label_expands_default_target_name() {
     // Arrange: a package path with no explicit target suffix.
     let raw = "//foo/bar";
 
@@ -19,7 +19,7 @@ fn parse_shorthandPackageLabel_expandsDefaultTargetName() {
 }
 
 #[test]
-fn parse_relativeLabel_usesCurrentPackage() {
+fn parse_relative_label_uses_current_package() {
     // Arrange: a relative label evaluated inside a nested package.
     let raw = ":helper";
 
@@ -31,7 +31,7 @@ fn parse_relativeLabel_usesCurrentPackage() {
 }
 
 #[test]
-fn parse_recursivePatterns_returnsSubtree() {
+fn parse_recursive_patterns_returns_subtree() {
     // Arrange: root and package recursive patterns.
     let root_raw = "//...";
     let pkg_raw = "//pkg/sub/...";
@@ -46,7 +46,7 @@ fn parse_recursivePatterns_returnsSubtree() {
 }
 
 #[test]
-fn parse_subtargetRef_extractsSubtargetName() {
+fn parse_subtarget_ref_extracts_subtarget_name() {
     // Arrange: label reference with bracketed subtarget.
     let raw = "//:app[manifest]";
 
@@ -59,7 +59,7 @@ fn parse_subtargetRef_extractsSubtargetName() {
 }
 
 #[test]
-fn normalizeRelPath_parentTraversal_returnsError() {
+fn normalize_rel_path_parent_traversal_returns_error() {
     // Arrange: a path attempting to escape repository root.
     let raw = "pkg/../../secret";
 
@@ -71,7 +71,7 @@ fn normalizeRelPath_parentTraversal_returnsError() {
 }
 
 #[test]
-fn resolveBzlLoad_relativeAndCanonical_returnsRepoRelativePath() {
+fn resolve_bzl_load_relative_and_canonical_returns_repo_relative_path() {
     // Arrange: relative and canonical load specifications.
     let rel = ":defs.bzl";
     let abs = "//tools/build:macros.bzl";

@@ -8,12 +8,12 @@ use super::sha256_hex;
 use crate::model::Stats;
 
 #[test]
-fn putAndMaterialize_verifiedBlob_copiesWithRequestedMode() {
+fn put_and_materialize_verified_blob_copies_with_requested_mode() {
     // Arrange: a fresh CAS and executable payload bytes.
     let dir = tempdir().unwrap();
     let cas = Cas::open(dir.path()).unwrap();
     let mut stats = Stats::default();
-    let payload = b"#!/bin/sh\necho hi\n";
+    let payload = b"sample-executable-bytes";
     let dest = dir.path().join("out/tool");
 
     // Act: store bytes and materialize as executable.
@@ -30,7 +30,7 @@ fn putAndMaterialize_verifiedBlob_copiesWithRequestedMode() {
 }
 
 #[test]
-fn getVerifiedBytes_corruptedBlob_returnsNone() {
+fn get_verified_bytes_corrupted_blob_returns_none() {
     // Arrange: store a blob then corrupt its contents on disk.
     let dir = tempdir().unwrap();
     let cas = Cas::open(dir.path()).unwrap();
@@ -50,7 +50,7 @@ fn getVerifiedBytes_corruptedBlob_returnsNone() {
 }
 
 #[test]
-fn sha256Hex_knownEmptyInput_matchesStandardDigest() {
+fn sha256_hex_known_empty_input_matches_standard_digest() {
     // Arrange: empty byte slice.
     let input = b"";
 

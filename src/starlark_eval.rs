@@ -345,6 +345,8 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
         })
     }
 
+    // Mirrors BUILD genrule attributes directly; starlark_module emits the wrapper fn.
+    #[allow(clippy::too_many_arguments)]
     fn genrule(
         #[starlark(require = named)] name: String,
         #[starlark(require = named)] outs: UnpackList<String>,
@@ -444,6 +446,8 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
         })
     }
 
+    // Mirrors BUILD mapped_test_rule attributes directly; starlark_module emits the wrapper fn.
+    #[allow(clippy::too_many_arguments)]
     fn mapped_test_rule(
         #[starlark(require = named)] name: String,
         #[starlark(require = named)] discover_tool: String,
@@ -554,6 +558,5 @@ fn wildcard_match(pat: &str, text: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_starlark_eval.rs"]
 mod tests;

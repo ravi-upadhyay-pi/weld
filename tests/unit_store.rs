@@ -9,7 +9,7 @@ use crate::model::Stats;
 use crate::model::Value;
 
 #[test]
-fn markDownstreamSuspect_deepChain_marksTransitivelyAndPersists() {
+fn mark_downstream_suspect_deep_chain_marks_transitively_and_persists() {
     // Arrange: a 10-node chain persisted across store reopen.
     let dir = tempdir().unwrap();
     let db = dir.path().join("graph.db");
@@ -64,7 +64,7 @@ fn markDownstreamSuspect_deepChain_marksTransitivelyAndPersists() {
 }
 
 #[test]
-fn open_incompleteCheckpoint_startsCold() {
+fn open_incomplete_checkpoint_starts_cold() {
     // Arrange: create a database with incomplete checkpoint marker.
     let dir = tempdir().unwrap();
     let db = dir.path().join("graph.db");

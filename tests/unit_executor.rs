@@ -10,7 +10,7 @@ use crate::model::TestCaseSpec;
 use crate::model::TestOutcome;
 
 #[test]
-fn validateBatchReport_missingOrUnexpectedCase_returnsError() {
+fn validate_batch_report_missing_or_unexpected_case_returns_error() {
     // Arrange: expected two cases, report drops one and adds an unexpected ID.
     let expected: BTreeSet<String> = ["tst1", "tst2"].iter().map(|s| s.to_string()).collect();
     let report = BatchReport {
@@ -42,7 +42,7 @@ fn validateBatchReport_missingOrUnexpectedCase_returnsError() {
 }
 
 #[test]
-fn validateManifest_undeclaredInputOrDuplicateId_returnsError() {
+fn validate_manifest_undeclared_input_returns_error() {
     // Arrange: manifest referencing an input not declared on the target.
     let srcs = vec![StagedInput {
         ref_keys: vec!["a.txt".to_string()],
@@ -67,7 +67,7 @@ fn validateManifest_undeclaredInputOrDuplicateId_returnsError() {
 }
 
 #[test]
-fn validateBatchReport_mixedPassAndFailExactIds_succeeds() {
+fn validate_batch_report_mixed_pass_and_fail_exact_ids_succeeds() {
     // Arrange: complete report containing one pass and one failure.
     let expected: BTreeSet<String> = ["tst1", "tst2"].iter().map(|s| s.to_string()).collect();
     let report = BatchReport {

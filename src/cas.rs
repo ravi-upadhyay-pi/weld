@@ -133,6 +133,5 @@ pub fn hash_file(path: &Path) -> Result<(String, bool)> {
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_cas.rs"]
 mod tests;

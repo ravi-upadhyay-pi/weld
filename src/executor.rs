@@ -701,6 +701,5 @@ fn summarize_inputs(inputs: &[StagedInput]) -> Vec<(&str, &str, bool)> {
 }
 
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_executor.rs"]
 mod tests;

@@ -1,124 +1,54 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
-use anyhow::bail;
+use clap::Parser;
+use clap::Subcommand;
 
-/// Parsed CLI invocation for Weld.
-#[derive(Debug, Clone)]
+/// Build and test Starlark targets using a persistent local graph.
+#[derive(Debug, Parser)]
+#[command(
+    name = "weld",
+    after_help = "Targets: //:app, //pkg:name, :local, //pkg/..., //..."
+)]
 pub struct CliArgs {
+    #[command(subcommand)]
     pub command: Command,
+    /// Use this repository instead of searching from the working directory.
+    #[arg(long = "repo", global = true, value_name = "DIR")]
     pub repo_override: Option<PathBuf>,
+    /// Print a machine-readable result on stdout.
+    #[arg(long, global = true)]
     pub json: bool,
+    /// Write incremental build counters to a separate file.
+    #[arg(long, global = true, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,
 }
 
-/// Supported Weld subcommands.
-#[derive(Debug, Clone)]
+#[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Materialize the requested outputs without running tests.
     Build {
+        #[arg(required = true, value_name = "TARGET")]
         targets: Vec<String>,
     },
+    /// Run the selected tests and report cached and fresh results.
     Test {
+        #[arg(required = true, value_name = "TARGET")]
         targets: Vec<String>,
+        /// Select an exact case ID in a mapped test target.
+        #[arg(long = "case", value_name = "ID")]
         case_filter: Option<String>,
+        /// Ignore previously passing test results.
+        #[arg(long)]
         rerun: bool,
     },
+    /// Build and run an executable. Pass arguments after `--`.
     Run {
         target: String,
+        #[arg(last = true)]
         args: Vec<String>,
     },
 }
 
-/// Parses raw process arguments (excluding argv[0]).
-pub fn parse_args(raw_args: &[String]) -> Result<CliArgs> {
-    if raw_args.is_empty() {
-        bail!("missing subcommand (expected build, test, or run)");
-    }
-    let subcommand = raw_args[0].as_str();
-    let mut index = 1usize;
-    let mut repo_override = None;
-    let mut json = false;
-    let mut stats_json = None;
-    let mut positionals = Vec::new();
-    let mut passthrough = Vec::new();
-    let mut case_filter = None;
-    let mut rerun = false;
-    while index < raw_args.len() {
-        let arg = &raw_args[index];
-        if arg == "--" {
-            passthrough.extend(raw_args[index + 1..].iter().cloned());
-            break;
-        }
-        match arg.as_str() {
-            "--repo" => {
-                repo_override = Some(PathBuf::from(next_value(raw_args, &mut index, "--repo")?));
-            }
-            "--json" => json = true,
-            "--stats-json" => {
-                stats_json = Some(PathBuf::from(next_value(
-                    raw_args,
-                    &mut index,
-                    "--stats-json",
-                )?));
-            }
-            "--case" if subcommand == "test" => {
-                case_filter = Some(next_value(raw_args, &mut index, "--case")?);
-            }
-            "--rerun" if subcommand == "test" => rerun = true,
-            other if other.starts_with('-') => {
-                bail!("unknown flag '{other}' for command '{subcommand}'");
-            }
-            other => positionals.push(other.to_string()),
-        }
-        index += 1;
-    }
-    let command = match subcommand {
-        "build" => {
-            if positionals.is_empty() {
-                bail!("build requires at least one target");
-            }
-            Command::Build {
-                targets: positionals,
-            }
-        }
-        "test" => {
-            if positionals.is_empty() {
-                bail!("test requires at least one target");
-            }
-            Command::Test {
-                targets: positionals,
-                case_filter,
-                rerun,
-            }
-        }
-        "run" => {
-            if positionals.len() != 1 {
-                bail!("run requires exactly one target");
-            }
-            Command::Run {
-                target: positionals.remove(0),
-                args: passthrough,
-            }
-        }
-        other => bail!("unknown subcommand '{other}' (expected build, test, or run)"),
-    };
-    Ok(CliArgs {
-        command,
-        repo_override,
-        json,
-        stats_json,
-    })
-}
-
-fn next_value(raw_args: &[String], index: &mut usize, flag: &str) -> Result<String> {
-    *index += 1;
-    raw_args
-        .get(*index)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))
-}
-
 #[cfg(test)]
-#[allow(non_snake_case)]
 #[path = "../tests/unit_cli.rs"]
 mod tests;

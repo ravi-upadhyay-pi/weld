@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io;
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Stdio;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -98,10 +101,39 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
             .store
             .mark_downstream_suspect(&reconciled.changed_keys, &mut engine.stats)?;
     }
+    if let CliCommand::Run { target, args } = &cli.command {
+        let prepared = engine.prepare_run(target, &current_package);
+        let commit_res = if prepared.is_ok() {
+            engine.store.commit(&mut engine.stats)
+        } else {
+            Ok(false)
+        };
+        let mut stats = std::mem::take(&mut engine.stats);
+        // Release the SQLite write lock and connection before running the user program.
+        drop(engine);
+        let output = match (prepared, commit_res) {
+            (Ok((label, materialized, exe_path)), Ok(_)) => {
+                run_prepared_executable(&label, materialized, &exe_path, args, cli.json)?
+            }
+            (Err(err), _) => CommandOutput {
+                command: "run".to_string(),
+                ok: false,
+                error: Some(format!("{err:#}")),
+                targets: Vec::new(),
+                materialized: Vec::new(),
+                test_reports: Vec::new(),
+                run_exit_code: None,
+                stats: Stats::default(),
+            },
+            (Ok(_), Err(commit_err)) => return Err(commit_err),
+        };
+        stats.duration_ms = start.elapsed().as_millis() as u64;
+        return Ok(CommandOutput { stats, ..output });
+    }
     let command_name = match &cli.command {
         CliCommand::Build { .. } => "build",
         CliCommand::Test { .. } => "test",
-        CliCommand::Run { .. } => "run",
+        CliCommand::Run { .. } => unreachable!(),
     };
     let outcome = match &cli.command {
         CliCommand::Build { targets } => engine.cmd_build(targets, &current_package),
@@ -110,7 +142,7 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
             case_filter,
             rerun,
         } => engine.cmd_test(targets, &current_package, case_filter.as_deref(), *rerun),
-        CliCommand::Run { target, args } => engine.cmd_run(target, &current_package, args),
+        CliCommand::Run { .. } => unreachable!(),
     };
     let commit_res = if should_commit(&outcome) {
         engine.store.commit(&mut engine.stats)
@@ -135,6 +167,42 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
         }),
         (Ok(_), Err(commit_err)) => Err(commit_err),
     }
+}
+
+fn run_prepared_executable(
+    label: &str,
+    materialized: Vec<String>,
+    exe_path: &Path,
+    args: &[String],
+    json_mode: bool,
+) -> Result<CommandOutput> {
+    let stdout = if json_mode {
+        Stdio::from(io::stderr().as_fd().try_clone_to_owned()?)
+    } else {
+        Stdio::inherit()
+    };
+    let status = Command::new(exe_path)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(stdout)
+        .stderr(Stdio::inherit())
+        .status()
+        .with_context(|| format!("execute '{}'", exe_path.display()))?;
+    let code = status.code().unwrap_or(1);
+    Ok(CommandOutput {
+        command: "run".to_string(),
+        ok: status.success(),
+        error: if status.success() {
+            None
+        } else {
+            Some(format!("executable exited with status {status}"))
+        },
+        targets: vec![label.to_string()],
+        materialized,
+        test_reports: Vec::new(),
+        run_exit_code: Some(code),
+        stats: Stats::default(),
+    })
 }
 
 fn should_commit(outcome: &Result<CommandOutput>) -> bool {
@@ -230,12 +298,11 @@ impl Engine {
         })
     }
 
-    fn cmd_run(
+    fn prepare_run(
         &mut self,
         target: &str,
         current_package: &str,
-        args: &[String],
-    ) -> Result<CommandOutput> {
+    ) -> Result<(String, Vec<String>, PathBuf)> {
         let label = TargetLabel::parse(target, current_package)?.canonical();
         let build = self.demand_target_build(&label)?;
         let materialized = self.materialize_target_outputs(&build, &label)?;
@@ -244,28 +311,7 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("target '{label}' has no runnable executable"))?;
         let exe_path = self.artifact_out_path(&label, exe_art)?;
-        let status = Command::new(&exe_path)
-            .args(args)
-            .stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::inherit())
-            .status()
-            .with_context(|| format!("execute '{}'", exe_path.display()))?;
-        let code = status.code().unwrap_or(1);
-        Ok(CommandOutput {
-            command: "run".to_string(),
-            ok: status.success(),
-            error: if status.success() {
-                None
-            } else {
-                Some(format!("executable exited with status {status}"))
-            },
-            targets: vec![label],
-            materialized,
-            test_reports: Vec::new(),
-            run_exit_code: Some(code),
-            stats: Stats::default(),
-        })
+        Ok((label, materialized, exe_path))
     }
 
     fn expand_patterns(
@@ -717,7 +763,6 @@ impl Engine {
                 );
                 let staged_deps =
                     self.collect_dep_inputs(&dep_refs, &parsed.package, &mut edges)?;
-                self.stats.action_cache_lookups += 1;
                 let action_digest = compute_action_digest(
                     label,
                     &cmd,
