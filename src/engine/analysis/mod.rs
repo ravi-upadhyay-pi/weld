@@ -16,7 +16,7 @@ use starlark::environment::FrozenModule;
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::config::select::resolve_attr_value;
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO as VIRTUAL_REPO;
 use crate::engine::analysis::config_eval::collect_compat_labels;
 use crate::engine::analysis::config_eval::config_setting_from_analysis;
@@ -54,7 +54,7 @@ use crate::starlark::eval_rule_impl;
 pub use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO;
 pub use crate::engine::analysis::config_eval::virtual_weld_target;
 
-impl Session {
+impl CommandSession<'_> {
     /// Returns the cached `ConfigId` for target-configured analysis.
     pub fn target_config_id(&self) -> ConfigId {
         self.target_config_id.clone()
@@ -974,7 +974,7 @@ fn make_stack(active_order: &[Vec<u8>], active_set: &BTreeSet<Vec<u8>>) -> CallS
 }
 
 fn push_missing_targets(
-    session: &Session,
+    session: &CommandSession<'_>,
     work: &mut Vec<AnalysisFrame>,
     active_order: &[Vec<u8>],
     active_set: &BTreeSet<Vec<u8>>,

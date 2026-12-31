@@ -7,6 +7,9 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 
+/// Semantic version string shared by CLI `--version` and daemon binary checks.
+pub const WELD_VERSION: &str = "0.2.0";
+
 /// Controls how live build progress is rendered on stderr.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum ProgressMode {
@@ -20,7 +23,7 @@ pub enum ProgressMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "weld",
-    version = "0.2.0",
+    version = WELD_VERSION,
     after_help = "Targets: //:app, //pkg:name, :local, //pkg/..., //..., @repo//..."
 )]
 pub struct CliArgs {
@@ -55,6 +58,9 @@ pub struct CliArgs {
     /// Disable network access for Git fetches and remote cache requests.
     #[arg(long, global = true)]
     pub offline: bool,
+    /// Run directly in the current process instead of using a resident workspace daemon.
+    #[arg(long = "no-daemon", global = true)]
+    pub no_daemon: bool,
     /// Print a machine-readable result on stdout.
     #[arg(long, global = true)]
     pub json: bool,
@@ -111,6 +117,22 @@ pub enum Command {
     /// Transfer a graph checkpoint separately from artifact storage.
     #[command(subcommand)]
     State(StateCommand),
+    /// Manage the resident local workspace daemon.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Start the resident workspace daemon in the background if not already running.
+    Start,
+    /// Stop the running workspace daemon if present.
+    Stop,
+    /// Print status information for the workspace daemon.
+    Status,
+    /// Internal server loop executed by spawned daemon processes.
+    #[command(hide = true)]
+    Serve,
 }
 
 #[derive(Debug, Subcommand)]

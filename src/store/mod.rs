@@ -156,8 +156,9 @@ pub struct GraphSession {
     db_path: PathBuf,
     state_dir: PathBuf,
     repo_root: String,
-    run_id: u64,
-    cold_start: bool,
+    run_id: AtomicU64,
+    cold_start: AtomicBool,
+    has_run: AtomicBool,
     rehomed: bool,
     next_rev: AtomicU64,
     dirty: AtomicBool,
@@ -204,8 +205,9 @@ impl GraphSession {
             db_path: db_path.to_path_buf(),
             state_dir,
             repo_root: repo_root.to_string(),
-            run_id: opened.run_id,
-            cold_start: opened.cold_start,
+            run_id: AtomicU64::new(opened.run_id),
+            cold_start: AtomicBool::new(opened.cold_start),
+            has_run: AtomicBool::new(false),
             rehomed: opened.rehomed,
             next_rev: AtomicU64::new(opened.next_rev),
             dirty: AtomicBool::new(opened.cold_start),
@@ -226,6 +228,26 @@ impl GraphSession {
             dirty_baselines: DashMap::new(),
             counters: StoreCounters::default(),
         })
+    }
+
+    /// Starts a new logical run against the warm in-memory overlay, resetting per-run counters.
+    pub fn begin_run(&self) -> Result<u64> {
+        let _guard = self.commit_lock.write();
+        self.counters.nodes_read.store(0, Ordering::Relaxed);
+        self.counters.nodes_written.store(0, Ordering::Relaxed);
+        self.counters
+            .nodes_marked_suspect
+            .store(0, Ordering::Relaxed);
+        self.counters.forward_edges_read.store(0, Ordering::Relaxed);
+        self.counters.reverse_edges_read.store(0, Ordering::Relaxed);
+        self.counters
+            .checkpoint_written
+            .store(false, Ordering::Relaxed);
+        if !self.has_run.swap(true, Ordering::AcqRel) {
+            return Ok(self.run_id.load(Ordering::Acquire));
+        }
+        self.cold_start.store(false, Ordering::Release);
+        Ok(self.run_id.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     fn get_node_unlocked(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
@@ -515,7 +537,7 @@ impl GraphSession {
         let next_rev = db_next_rev.max(self.next_rev.load(Ordering::Acquire));
         self.next_rev.fetch_max(next_rev, Ordering::AcqRel);
         let db_next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
-        let next_run_id = db_next_run_id.max(self.run_id + 1);
+        let next_run_id = db_next_run_id.max(self.run_id.load(Ordering::Acquire) + 1);
         write_meta(conn, "repo_root", &self.repo_root)?;
         write_meta(conn, "next_rev", &next_rev.to_string())?;
         write_meta(conn, "next_run_id", &next_run_id.to_string())?;
@@ -537,11 +559,11 @@ impl GraphSession {
 
 impl GraphStore for GraphSession {
     fn run_id(&self) -> u64 {
-        self.run_id
+        self.run_id.load(Ordering::Acquire)
     }
 
     fn is_cold_start(&self) -> bool {
-        self.cold_start
+        self.cold_start.load(Ordering::Acquire)
     }
 
     fn is_rehomed(&self) -> bool {
@@ -774,6 +796,7 @@ impl GraphStore for GraphSession {
         let _guard = self.commit_lock.read();
         let encoded = key.encode();
         self.counters.nodes_read.fetch_add(1, Ordering::Relaxed);
+        let current_run_id = self.run_id.load(Ordering::Acquire);
         if let Some(existing) = self.get_node_unlocked(&encoded)?
             && existing
                 .value
@@ -781,7 +804,7 @@ impl GraphStore for GraphSession {
                 .is_some_and(|prev| prev.semantic_eq(&new_value))
         {
             if existing.state != NodeState::Valid {
-                self.promote_node_valid_unlocked(&encoded, self.run_id);
+                self.promote_node_valid_unlocked(&encoded, current_run_id);
             }
             return Ok(None);
         }
@@ -792,7 +815,7 @@ impl GraphStore for GraphSession {
             value_rev: self.alloc_rev_unlocked(),
             value: Some(Arc::new(new_value)),
             error: None,
-            updated_run_id: self.run_id,
+            updated_run_id: current_run_id,
         };
         self.put_node_unlocked(record.clone(), Some(Arc::from([])));
         Ok(Some(record))

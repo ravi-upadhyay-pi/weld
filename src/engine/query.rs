@@ -9,7 +9,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 
 use crate::config::select::DEFAULT_SELECT_KEY;
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::analysis::WELD_VIRTUAL_REPO;
 use crate::engine::scheduler::CallStack;
 use crate::exec::builtin_ops::glob_matches;
@@ -22,7 +22,7 @@ use crate::model::label::scan_embedded_locations;
 
 /// Evaluates a `weld uquery` expression over declared targets (including all `select()` branches).
 pub fn eval_uquery(
-    session: &Session,
+    session: &CommandSession<'_>,
     expr_str: &str,
     current_repo: &RepoId,
     current_pkg: &str,
@@ -192,7 +192,7 @@ impl Parser<'_> {
 }
 
 fn eval_expr(
-    session: &Session,
+    session: &CommandSession<'_>,
     expr: &QueryExpr,
     current_repo: &RepoId,
     current_pkg: &str,
@@ -268,7 +268,7 @@ fn eval_expr(
 }
 
 fn collect_deps(
-    session: &Session,
+    session: &CommandSession<'_>,
     roots: &BTreeSet<String>,
     max_depth: Option<usize>,
     current_repo: &RepoId,
@@ -300,7 +300,7 @@ fn collect_deps(
 }
 
 fn collect_rdeps(
-    session: &Session,
+    session: &CommandSession<'_>,
     universe: &BTreeSet<String>,
     targets: &BTreeSet<String>,
     max_depth: Option<usize>,
@@ -345,7 +345,7 @@ fn collect_rdeps(
     Ok(matched)
 }
 
-fn direct_declared_deps(session: &Session, decl: &TargetDecl) -> BTreeSet<String> {
+fn direct_declared_deps(session: &CommandSession<'_>, decl: &TargetDecl) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     for raw in decl.attrs.values() {
         collect_label_strings(session, &decl.label, raw, &mut deps);
@@ -360,7 +360,7 @@ fn direct_declared_deps(session: &Session, decl: &TargetDecl) -> BTreeSet<String
 }
 
 fn collect_label_strings(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: &RawAttrValue,
     out: &mut BTreeSet<String>,
@@ -391,7 +391,7 @@ fn collect_label_strings(
 }
 
 fn record_if_label(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     text: &str,
     out: &mut BTreeSet<String>,

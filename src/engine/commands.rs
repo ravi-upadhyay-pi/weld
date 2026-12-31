@@ -12,13 +12,10 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
-use crate::cache::LayeredCache;
-use crate::cache::local::LocalCache;
-use crate::cache::reapi::ReapiClient;
 use crate::cli::CliArgs;
 use crate::cli::Command;
+use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
-use crate::engine::Session;
 use crate::engine::materialize::collect_default_artifacts;
 use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
@@ -40,7 +37,6 @@ use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
 use crate::model::Value;
 use crate::repo::DefaultRepoResolver;
-use crate::repo::RepoGraph;
 use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
@@ -51,7 +47,7 @@ use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs;
 
-impl Session {
+impl CommandSession<'_> {
     pub(super) fn run_build(
         &self,
         raw_targets: &[String],
@@ -209,6 +205,23 @@ impl Session {
         run_args: &[String],
         caller_cwd: &Path,
     ) -> Result<CommandOutput> {
+        let (prog_path, fixed_args, mut output) =
+            self.prepare_executable(raw_target, current_pkg)?;
+        let mut cmd = ProcessCommand::new(&prog_path);
+        cmd.args(&fixed_args).args(run_args).current_dir(caller_cwd);
+        let status = cmd.status()?;
+        let code = status.code().unwrap_or(1);
+        output.ok = code == 0;
+        output.run_exit_code = Some(code);
+        Ok(output)
+    }
+
+    /// Builds and materializes a runnable target, returning `(program, fixed_args, output)`.
+    pub fn prepare_executable(
+        &self,
+        raw_target: &str,
+        current_pkg: &str,
+    ) -> Result<(PathBuf, Vec<String>, CommandOutput)> {
         let stack = CallStack::default();
         let expanded = self.expand_patterns(
             slice::from_ref(&raw_target.to_string()),
@@ -261,7 +274,7 @@ impl Session {
             Ok((built, false))
         })?;
         let resolved_cmd = self.rewrite_external_sources(cmd_spec)?.with_absolute();
-        let argv = render_cmd_args(&resolved_cmd, &self.root_repo_dir)?;
+        let argv = render_cmd_args(&resolved_cmd, &self.runtime.root_repo_dir)?;
         let (program, fixed_args) = argv.split_first().ok_or_else(|| {
             anyhow!(
                 "executable '{}' expanded to empty command",
@@ -271,22 +284,22 @@ impl Session {
         let prog_path = if Path::new(program).is_absolute() {
             PathBuf::from(program)
         } else {
-            self.root_repo_dir.join(program)
+            self.runtime.root_repo_dir.join(program)
         };
-        let mut cmd = ProcessCommand::new(&prog_path);
-        cmd.args(fixed_args).args(run_args).current_dir(caller_cwd);
-        let status = cmd.status()?;
-        let code = status.code().unwrap_or(1);
-        Ok(CommandOutput {
-            command: "run".to_string(),
-            ok: code == 0,
-            error: None,
-            targets: vec![label.canonical()],
-            materialized,
-            test_reports: Vec::new(),
-            run_exit_code: Some(code),
-            stats: Stats::default(),
-        })
+        Ok((
+            prog_path,
+            fixed_args.to_vec(),
+            CommandOutput {
+                command: "run".to_string(),
+                ok: true,
+                error: None,
+                targets: vec![label.canonical()],
+                materialized,
+                test_reports: Vec::new(),
+                run_exit_code: None,
+                stats: Stats::default(),
+            },
+        ))
     }
 
     pub(super) fn run_uquery(&self, expr: &str, current_pkg: &str) -> Result<CommandOutput> {
@@ -346,7 +359,7 @@ impl Session {
         Ok(changed)
     }
 
-    pub(super) fn finalize_stats(&self, stats: &mut Stats, start: Instant) {
+    pub(crate) fn finalize_stats(&self, stats: &mut Stats, start: Instant) {
         stats.schema_version = SCHEMA_VERSION;
         stats.semantics_version = SEMANTICS_VERSION;
         stats.run_id = self.store.run_id();
@@ -469,30 +482,6 @@ impl Session {
     }
 }
 
-pub(super) fn build_layered_cache(
-    local: LocalCache,
-    repo_graph: &RepoGraph,
-    args: &CliArgs,
-) -> Result<LayeredCache> {
-    if args.offline {
-        return Ok(LayeredCache::local_only(local));
-    }
-    let repo_remote = repo_graph
-        .get(&repo_graph.root)
-        .and_then(|entry| entry.manifest.remote_cache.as_ref());
-    let address = args
-        .remote_cache
-        .as_deref()
-        .or_else(|| repo_remote.map(|cfg| cfg.address.as_str()));
-    let Some(addr) = address else {
-        return Ok(LayeredCache::local_only(local));
-    };
-    let upload = args.remote_cache_upload || repo_remote.is_some_and(|cfg| cfg.upload);
-    let tls = repo_remote.is_some_and(|cfg| cfg.tls);
-    let client = ReapiClient::connect(addr, "", tls)?;
-    Ok(LayeredCache::with_remote(local, client, upload))
-}
-
 pub(super) fn parse_repo_overrides(raw: &[String]) -> Result<BTreeMap<String, PathBuf>> {
     let mut overrides = BTreeMap::new();
     for entry in raw {
@@ -506,6 +495,7 @@ pub(super) fn parse_repo_overrides(raw: &[String]) -> Result<BTreeMap<String, Pa
 }
 
 pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutput> {
+    crate::daemon::stop_if_running(repo_root)?;
     let out_dir = repo_root.join("weld-out");
     if out_dir.is_symlink() {
         bail!(
@@ -586,7 +576,7 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
     })
 }
 
-pub(super) fn command_name(cmd: &Command) -> &'static str {
+pub(crate) fn command_name(cmd: &Command) -> &'static str {
     match cmd {
         Command::Build { .. } => "build",
         Command::Test { .. } => "test",
@@ -597,10 +587,11 @@ pub(super) fn command_name(cmd: &Command) -> &'static str {
         Command::Repo(_) => "repo",
         Command::Workspace(_) => "workspace",
         Command::State(_) => "state",
+        Command::Daemon(_) => "daemon",
     }
 }
 
-pub(super) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
+pub(crate) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
     match cmd {
         Command::Build { .. } | Command::Run { .. } | Command::Test { .. } => true,
         Command::Uquery { .. }
@@ -608,11 +599,12 @@ pub(super) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
         | Command::Lock
         | Command::Repo(_)
         | Command::Workspace(_)
-        | Command::State(_) => false,
+        | Command::State(_)
+        | Command::Daemon(_) => false,
     }
 }
 
-pub(super) fn failed_output(command: &str, error: String) -> CommandOutput {
+pub(crate) fn failed_output(command: &str, error: String) -> CommandOutput {
     CommandOutput {
         command: command.to_string(),
         ok: false,

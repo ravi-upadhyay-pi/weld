@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::config::ConfigId;
 use crate::config::PlatformSpec;
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::make_edge;
 use crate::exec::local::render_cmd_args;
@@ -49,7 +49,7 @@ pub struct TestOptions {
     pub rerun: bool,
 }
 
-impl Session {
+impl CommandSession<'_> {
     /// Expands `test_suite` targets recursively into concrete test targets, rejecting cycles.
     pub fn expand_test_targets(
         &self,
@@ -220,7 +220,7 @@ impl Session {
                 vec![case_report_from_verdict(verdict.clone(), true)],
             ));
         }
-        let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
+        let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
         let argv = render_cmd_args(cmd_spec, sandbox.root())?;
         let env_map = render_env_map(&env_specs, sandbox.root())?;

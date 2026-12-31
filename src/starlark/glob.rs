@@ -5,6 +5,7 @@ use anyhow::Result;
 
 use crate::changes::observe_dirs_batch_with_ignore;
 use crate::exec::builtin_ops::glob_matches;
+use crate::model::DirObservation;
 use crate::model::label::join_repo_rel;
 
 /// Output of a package-boundary-aware glob evaluation.
@@ -21,6 +22,19 @@ pub fn run_glob(
     include: &[String],
     exclude: &[String],
     ignore: &[String],
+) -> Result<GlobResult> {
+    run_glob_with_observer(repo_root, package, include, exclude, &|root, dirs| {
+        observe_dirs_batch_with_ignore(root, dirs, ignore)
+    })
+}
+
+/// Evaluates `include` and `exclude` patterns using a caller-supplied batched directory observer.
+pub fn run_glob_with_observer(
+    repo_root: &Path,
+    package: &str,
+    include: &[String],
+    exclude: &[String],
+    observe_batch: &dyn Fn(&Path, &[String]) -> Result<Vec<DirObservation>>,
 ) -> Result<GlobResult> {
     let mut files = BTreeSet::new();
     let mut observed_dirs = BTreeSet::new();
@@ -44,7 +58,7 @@ pub fn run_glob(
         if batch_repo.is_empty() {
             break;
         }
-        let observations = observe_dirs_batch_with_ignore(repo_root, &batch_repo, ignore)?;
+        let observations = observe_batch(repo_root, &batch_repo)?;
         let mut next_level = Vec::new();
         for ((rel_dir, repo_dir), observation) in
             batch_rel.into_iter().zip(batch_repo).zip(observations)

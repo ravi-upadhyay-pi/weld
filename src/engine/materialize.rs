@@ -12,9 +12,9 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::cache::CasStore;
+use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::RecoverySlot;
-use crate::engine::Session;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::SlotError;
 use crate::exec::staging::check_no_redirected_ancestors;
@@ -40,7 +40,7 @@ use crate::model::label::normalize_rel_path;
 
 type GroupedActionOutputs = BTreeMap<(ConfiguredLabel, u32), BTreeMap<String, ArtifactValue>>;
 
-impl Session {
+impl CommandSession<'_> {
     /// Ensures all transitive `ValidationInfo` actions succeed and materializes selected outputs.
     pub fn build_and_materialize_target(
         &self,
@@ -68,16 +68,20 @@ impl Session {
             .collect();
         let mut locked_dirs: BTreeSet<PathBuf> = all_dirs
             .iter()
-            .map(|rel_dir| self.root_repo_dir.join(rel_dir))
+            .map(|rel_dir| self.runtime.root_repo_dir.join(rel_dir))
             .collect();
         for (owner, _) in action_groups.keys() {
-            locked_dirs.insert(self.root_repo_dir.join(canonical_output_prefix(owner)));
+            locked_dirs.insert(
+                self.runtime
+                    .root_repo_dir
+                    .join(canonical_output_prefix(owner)),
+            );
         }
         let lock_arcs = self.lock_output_dirs(&locked_dirs);
         let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
         for rel_dir in all_dirs {
-            let target_dir = self.root_repo_dir.join(&rel_dir);
-            check_no_redirected_ancestors(&target_dir, &self.root_repo_dir)?;
+            let target_dir = self.runtime.root_repo_dir.join(&rel_dir);
+            check_no_redirected_ancestors(&target_dir, &self.runtime.root_repo_dir)?;
             let empty = BTreeSet::new();
             let files = expected_files_by_dir.get(&rel_dir).unwrap_or(&empty);
             let dirs = expected_dirs_by_dir.get(&rel_dir).unwrap_or(&empty);
@@ -87,7 +91,7 @@ impl Session {
         let mut stats_delta = Stats::default();
         for ((owner, action_idx), outputs) in action_groups {
             let mut built = materialize_outputs(
-                &self.root_repo_dir,
+                &self.runtime.root_repo_dir,
                 &owner,
                 action_idx,
                 &outputs,
@@ -130,14 +134,18 @@ impl Session {
             self.resolve_and_group_artifacts(display_label, &expanded, stack)?;
         let locked_dirs: BTreeSet<PathBuf> = action_groups
             .keys()
-            .map(|(owner, _)| self.root_repo_dir.join(canonical_output_prefix(owner)))
+            .map(|(owner, _)| {
+                self.runtime
+                    .root_repo_dir
+                    .join(canonical_output_prefix(owner))
+            })
             .collect();
         let lock_arcs = self.lock_output_dirs(&locked_dirs);
         let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
         let mut stats_delta = Stats::default();
         for ((owner, action_idx), outputs) in action_groups {
             let mut built = materialize_outputs(
-                &self.root_repo_dir,
+                &self.runtime.root_repo_dir,
                 &owner,
                 action_idx,
                 &outputs,
@@ -155,7 +163,8 @@ impl Session {
     fn lock_output_dirs(&self, dirs: &BTreeSet<PathBuf>) -> Vec<Arc<Mutex<()>>> {
         dirs.iter()
             .map(|dir| {
-                self.materialize_locks
+                self.runtime
+                    .materialize_locks
                     .entry(dir.clone())
                     .or_insert_with(|| Arc::new(Mutex::new(())))
                     .clone()
@@ -484,14 +493,14 @@ fn collect_expected_outputs(
     (files_by_dir, dirs_by_dir)
 }
 
-struct RecoveryGuard<'a> {
-    session: &'a Session,
+struct RecoveryGuard<'a, 'rt> {
+    session: &'a CommandSession<'rt>,
     encoded: Vec<u8>,
     slot: RecoverySlot,
     completed: bool,
 }
 
-impl RecoveryGuard<'_> {
+impl RecoveryGuard<'_, '_> {
     fn complete(mut self, outcome: Result<Arc<Value>, SlotError>, remove_slot: bool) {
         self.completed = true;
         {
@@ -505,7 +514,7 @@ impl RecoveryGuard<'_> {
     }
 }
 
-impl Drop for RecoveryGuard<'_> {
+impl Drop for RecoveryGuard<'_, '_> {
     fn drop(&mut self) {
         if self.completed {
             return;

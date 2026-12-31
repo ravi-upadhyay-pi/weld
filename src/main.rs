@@ -2,6 +2,7 @@ pub mod cache;
 pub mod changes;
 pub mod cli;
 pub mod config;
+pub mod daemon;
 pub mod engine;
 pub mod exec;
 pub mod fs_util;
@@ -13,6 +14,7 @@ pub mod store;
 use std::env;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -102,7 +104,76 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Daemon(command) = &parsed.command {
+        ensure!(
+            parsed.stats_json.is_none(),
+            "--stats-json requires build, test, run, or uquery"
+        );
+        let repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
+        let code = daemon::handle_daemon_command(command, &repo, parsed.json)?;
+        return Ok(ExitCode::from(code));
+    }
     let progress = ProgressReporter::new(parsed.progress, parsed.json);
+    if daemon::is_daemon_eligible(parsed) {
+        let repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
+        let raw_args: Vec<String> = env::args().collect();
+        let resp = daemon::run_command_via_daemon(&repo, &raw_args, &cwd, &progress)?;
+        progress.finish();
+        let decoded_output = resp.decode_output()?;
+        if let Some((prog, fixed_args, user_args)) = resp.run_exec {
+            if let Some(output) = &decoded_output
+                && let Some(stats_path) = &parsed.stats_json
+            {
+                write_stats_json(stats_path, output)?;
+            }
+            let status = ProcessCommand::new(prog)
+                .args(fixed_args)
+                .args(user_args)
+                .current_dir(&cwd)
+                .status()?;
+            let code = status.code().unwrap_or(1);
+            if parsed.json
+                && let Some(mut output) = decoded_output
+            {
+                output.ok = code == 0;
+                output.run_exit_code = Some(code);
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            }
+            return Ok(if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(code.clamp(1, 255) as u8)
+            });
+        }
+        if let Some(output) = decoded_output {
+            if let Some(stats_path) = &parsed.stats_json {
+                write_stats_json(stats_path, &output)?;
+            }
+            if parsed.json {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else {
+                let show_outputs = matches!(
+                    parsed.command,
+                    Command::Build {
+                        show_outputs: true,
+                        ..
+                    }
+                );
+                print_human_output(&output, show_outputs, progress.error_reported());
+            }
+        } else if let Some(err) = resp.error {
+            if parsed.json {
+                println!("{}", json!({"ok": false, "error": err}));
+            } else if !progress.error_reported() {
+                eprintln!("error: {err}");
+            }
+        }
+        return Ok(if resp.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(resp.exit_code.max(1))
+        });
+    }
     let output = engine::execute_with_progress(parsed, &cwd, &progress)?;
     progress.finish();
     if let Some(stats_path) = &parsed.stats_json {

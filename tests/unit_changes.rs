@@ -9,6 +9,7 @@ use std::process::Command;
 
 use tempfile::tempdir;
 
+use super::ChangeSource;
 use super::discover_repo_packages;
 use super::find_repo_root;
 use super::observe_dir;
@@ -722,4 +723,55 @@ fn is_ignored_repo_path_uses_configured_patterns_and_always_ignores_git_and_weld
     assert!(scratch_ignored);
     assert!(nested_ignored);
     assert!(!src_kept);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_reports_clean_delta_and_new_subdir_file() {
+    // Arrange: git repo tracked by WatchChangeSource with one observed source file.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "v1").unwrap();
+    commit_all(&repo, "init");
+    let db_path = repo.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let first = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    let a_key = record_source_file(&repo, &store, "a.txt");
+    let root_dir_key = record_package_dir(&repo, &store, "");
+    store.commit().unwrap();
+
+    // Act: reconcile clean, edit a.txt, create sub/b.txt, then reconcile each.
+    let clean = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    fs::write(repo.join("a.txt"), "v2").unwrap();
+    let edited = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/b.txt"), "new").unwrap();
+    let created = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    let sub_b_key = record_source_file(&repo, &store, "sub/b.txt");
+    fs::write(repo.join("sub/b.txt"), "new-v2").unwrap();
+    let edited_sub = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+
+    // Assert: clean reports watcher_clean, edits and new subdir files report watcher_delta.
+    assert_eq!(first.mode, "cold");
+    assert_eq!(clean.mode, "watcher_clean");
+    assert!(clean.changed_keys.is_empty());
+    assert_eq!(edited.mode, "watcher_delta");
+    assert!(edited.changed_keys.contains(&a_key));
+    assert_eq!(created.mode, "watcher_delta");
+    assert!(created.changed_keys.contains(&root_dir_key));
+    assert_eq!(edited_sub.mode, "watcher_delta");
+    assert!(edited_sub.changed_keys.contains(&sub_b_key));
 }

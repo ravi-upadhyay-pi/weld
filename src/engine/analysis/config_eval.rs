@@ -12,7 +12,7 @@ use crate::config::select::resolve_attr_value;
 use crate::config::toolchain::ToolchainRegistry;
 use crate::config::toolchain::ToolchainSpec;
 use crate::config::toolchain::is_compatible;
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::make_edge;
 use crate::model::AnalysisResult;
@@ -133,7 +133,7 @@ pub fn virtual_weld_target(label: &CanonicalLabel) -> Option<AnalysisResult> {
 
 /// Collects all `select()` condition targets referenced by `decl`'s attrs and compatibility fields.
 pub fn gather_config_prereqs(
-    session: &Session,
+    session: &CommandSession<'_>,
     decl: &TargetDecl,
     _rule: &RuleValue,
 ) -> Result<Vec<(String, CanonicalLabel)>> {
@@ -182,7 +182,7 @@ pub fn collect_select_conditions(raw: &RawAttrValue, out: &mut BTreeSet<String>)
 
 /// Resolves a resolved `target_compatible_with` / `exec_compatible_with` value into constraint labels.
 pub fn collect_compat_labels(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: Option<&RawAttrValue>,
 ) -> Result<Vec<CanonicalLabel>> {
@@ -264,7 +264,7 @@ pub fn config_setting_from_fields(
 /// Resolves omitted `AttrKind::ToolchainDep` attributes from the session's `ToolchainRegistry`,
 /// recording `TargetDecl` and probed `TargetAnalysis` edges for every candidate inspected.
 pub fn resolve_missing_toolchain_deps(
-    session: &Session,
+    session: &CommandSession<'_>,
     decl: &TargetDecl,
     rule: &RuleValue,
     resolved_attrs: &mut BTreeMap<String, RawAttrValue>,
@@ -329,8 +329,8 @@ fn normalize_constraint_label(label: CanonicalLabel) -> CanonicalLabel {
     label
 }
 
-fn ensure_toolchain_registry<'a>(
-    session: &'a Session,
+fn ensure_toolchain_registry<'a, 'rt>(
+    session: &'a CommandSession<'rt>,
     stack: &CallStack,
 ) -> Result<&'a ToolchainRegistry> {
     if let Some(existing) = session.toolchain_registry.get() {
@@ -379,7 +379,7 @@ fn ensure_toolchain_registry<'a>(
 }
 
 fn resolve_compat_labels_with_select(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: Option<&RawAttrValue>,
     config: &ConfigContext,
@@ -414,7 +414,7 @@ fn resolve_compat_labels_with_select(
 }
 
 fn find_matching_toolchain_by_type(
-    session: &Session,
+    session: &CommandSession<'_>,
     registry: &ToolchainRegistry,
     toolchain_type: &CanonicalLabel,
     edges: &mut Vec<Edge>,
@@ -431,7 +431,7 @@ fn find_matching_toolchain_by_type(
 }
 
 fn find_matching_toolchain_by_providers(
-    session: &Session,
+    session: &CommandSession<'_>,
     registry: &ToolchainRegistry,
     required_providers: &[ProviderRef],
     exec_cfg: &ConfigId,

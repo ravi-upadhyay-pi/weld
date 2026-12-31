@@ -10,7 +10,7 @@ use anyhow::bail;
 use serde_json::json;
 
 use crate::cache::CasStore;
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::loading::SessionEvalHost;
 use crate::engine::materialize::project_tree_subpath;
 use crate::engine::scheduler::CallStack;
@@ -41,7 +41,7 @@ use crate::starlark::conv_cmd_json::collect_cmd_inputs;
 use crate::starlark::eval_dynamic_callback;
 use crate::starlark::lookup_bzl_callable;
 
-impl Session {
+impl CommandSession<'_> {
     /// Computes `Key::ActionExec` for `(owner, action_idx)`, resolving static or dynamic actions.
     pub(super) fn compute_action_exec(
         &self,
@@ -126,16 +126,16 @@ impl Session {
             hit
         } else {
             let sandbox = if action.kind.needs_sandbox() {
-                Some(ExecSandbox::new_in(&self.exec_tmp_root)?)
+                Some(ExecSandbox::new_in(&self.runtime.exec_tmp_root)?)
             } else {
                 None
             };
             let exec_root = sandbox
                 .as_ref()
-                .map_or(self.exec_tmp_root.as_path(), ExecSandbox::root);
+                .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::root);
             let tmp_dir = sandbox
                 .as_ref()
-                .map_or(self.exec_tmp_root.as_path(), ExecSandbox::tmp_dir);
+                .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::tmp_dir);
             let executed = LocalExecutor.execute_uncached(
                 &ActionContext {
                     owner,
@@ -191,11 +191,7 @@ impl Session {
             stack,
         )?;
         edges.push(make_edge(edges.len(), &bzl_rec));
-        let bzl_key = (spec.repo.clone(), spec.bzl_path.clone());
-        let frozen = match self.bzl_cache.get(&bzl_key) {
-            Some(entry) => entry.module.clone(),
-            None => self.load_bzl_into_memory(&spec.repo, &spec.bzl_path, &mut Vec::new())?,
-        };
+        let frozen = self.load_bzl_for_record(&spec.repo, &spec.bzl_path, &bzl_rec)?;
         let callback = lookup_bzl_callable(&frozen, &spec.callback_id).ok_or_else(|| {
             anyhow!(
                 "dynamic_output callback '{}' not found in '{}'",

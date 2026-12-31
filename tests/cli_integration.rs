@@ -37,6 +37,7 @@ fn run_weld(repo: &Path, args: &[&str]) -> (Output, Value) {
         .arg("--repo")
         .arg(repo)
         .arg("--json")
+        .env("WELD_NO_DAEMON", "1")
         .args(rest)
         .output()
         .expect("spawn weld");
@@ -1719,6 +1720,7 @@ fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
         .args(["run", "--repo"])
         .arg(root.path())
         .args(["--json", "@ext//:tool", "--", "exit-with", "0"])
+        .env("WELD_NO_DAEMON", "1")
         .current_dir(&sub)
         .output()
         .unwrap();
@@ -1736,4 +1738,188 @@ fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
             .contains("expects exactly 1 target"),
         "{multi_json}"
     );
+}
+
+struct DaemonGuard(PathBuf);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(weld_bin())
+            .args(["daemon", "stop", "--repo"])
+            .arg(&self.0)
+            .env_remove("WELD_NO_DAEMON")
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .output();
+    }
+}
+
+fn run_weld_daemon(repo: &Path, args: &[&str]) -> (Output, Value) {
+    let output = Command::new(weld_bin())
+        .arg("--repo")
+        .arg(repo)
+        .arg("--json")
+        .args(args)
+        .env_remove("WELD_NO_DAEMON")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env("WELD_DAEMON_IDLE_SECS", "30")
+        .output()
+        .expect("spawn weld daemon client");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid json stdout ({err}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output, json)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_warm_noop_single_edit_and_new_subdir_file_use_watcher() {
+    // Arrange: git repo with a globbed filegroup and a DaemonGuard to guarantee teardown.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    write_file(&repo.join("a.txt"), "v1");
+    write_file(
+        &repo.join("BUILD"),
+        "filegroup(name = \"all\", srcs = glob([\"**/*.txt\"]))\n",
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: cold build, warm noop, single edit, new subdir file, edit subdir file, status, stop.
+    let (c1, j1) = run_weld_daemon(repo, &["build", "//:all"]);
+    let (c2, j2) = run_weld_daemon(repo, &["build", "//:all"]);
+    write_file(&repo.join("a.txt"), "v2");
+    let (c3, j3) = run_weld_daemon(repo, &["build", "//:all"]);
+    write_file(&repo.join("sub/new.txt"), "hello");
+    let (c4, j4) = run_weld_daemon(repo, &["build", "//:all"]);
+    write_file(&repo.join("sub/new.txt"), "hello-v2");
+    let (c5, j5) = run_weld_daemon(repo, &["build", "//:all"]);
+    let (_, status_up) = run_weld_daemon(repo, &["daemon", "status"]);
+    let (_, stop_res) = run_weld_daemon(repo, &["daemon", "stop"]);
+    let (_, status_down) = run_weld_daemon(repo, &["daemon", "status"]);
+
+    // Assert: watcher_clean skips work, watcher_delta rebuilds edits and new subdir files, stop cleans up.
+    assert!(c1.status.success(), "{j1}");
+    assert!(c2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["baseline_mode"], "watcher_clean");
+    assert_eq!(j2["stats"]["actions_executed"], 0);
+    assert_eq!(j2["stats"]["starlark_build_evals"], 0);
+    assert!(c3.status.success(), "{j3}");
+    assert_eq!(j3["stats"]["baseline_mode"], "watcher_delta");
+    assert_eq!(
+        fs::read_to_string(first_materialized_path(&j3)).unwrap(),
+        "v2"
+    );
+    assert!(c4.status.success(), "{j4}");
+    assert_eq!(j4["stats"]["baseline_mode"], "watcher_delta");
+    assert_eq!(j4["materialized"].as_array().unwrap().len(), 2);
+    assert!(c5.status.success(), "{j5}");
+    assert_eq!(j5["stats"]["baseline_mode"], "watcher_delta");
+    let new_mat = j5["materialized"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"].as_str().unwrap().ends_with("new.txt"))
+        .unwrap()["path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(fs::read_to_string(new_mat).unwrap(), "hello-v2");
+    assert_eq!(status_up["running"], true);
+    assert_eq!(stop_res["stopped"], true);
+    assert_eq!(status_down["running"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_clean_stops_running_daemon_and_no_daemon_bypasses_it() {
+    // Arrange: two temp repos, one tested with --no-daemon and one cleaned while daemon is running.
+    let bypass_dir = create_weld_repo();
+    write_file(&bypass_dir.path().join("a.txt"), "ok");
+    write_file(
+        &bypass_dir.path().join("BUILD"),
+        "export_file(name = \"a\", src = \"a.txt\")\n",
+    );
+    init_git_repo(bypass_dir.path());
+    git_commit_all(bypass_dir.path(), "init");
+    let clean_dir = create_weld_repo();
+    let _guard = DaemonGuard(clean_dir.path().to_path_buf());
+    write_file(&clean_dir.path().join("a.txt"), "ok");
+    write_file(
+        &clean_dir.path().join("BUILD"),
+        "export_file(name = \"a\", src = \"a.txt\")\n",
+    );
+    init_git_repo(clean_dir.path());
+    git_commit_all(clean_dir.path(), "init");
+
+    // Act: build with --no-daemon on first repo; build via daemon then clean second repo.
+    let (b_out, b_json) = run_weld_daemon(bypass_dir.path(), &["--no-daemon", "build", "//:a"]);
+    let (_, bypass_status) = run_weld_daemon(bypass_dir.path(), &["daemon", "status"]);
+    let (d_out, d_json) = run_weld_daemon(clean_dir.path(), &["build", "//:a"]);
+    let (_, up_status) = run_weld_daemon(clean_dir.path(), &["daemon", "status"]);
+    let (c_out, c_json) = run_weld_daemon(clean_dir.path(), &["clean"]);
+    let (_, down_status) = run_weld_daemon(clean_dir.path(), &["daemon", "status"]);
+
+    // Assert: --no-daemon never starts a daemon; weld clean stops the daemon and removes weld-out/.
+    assert!(b_out.status.success(), "{b_json}");
+    assert_eq!(bypass_status["running"], false);
+    assert!(d_out.status.success(), "{d_json}");
+    assert_eq!(up_status["running"], true);
+    assert!(c_out.status.success(), "{c_json}");
+    assert_eq!(down_status["running"], false);
+    assert!(!clean_dir.path().join("weld-out").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_bzl_edit_invalidates_content_addressed_cache() {
+    // Arrange: repo with a custom rule in defs.bzl emitting v1 under a live daemon.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "v1")
+    return [DefaultInfo(default_output = out)]
+
+emit = rule(impl = _impl, attrs = {})
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"emit\")\nemit(name = \"app\")\n",
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: build v1, edit defs.bzl to v2, and rebuild via the same daemon process.
+    let (o1, j1) = run_weld_daemon(repo, &["build", "//:app"]);
+    let c1 = fs::read_to_string(first_materialized_path(&j1)).unwrap();
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "v2")
+    return [DefaultInfo(default_output = out)]
+
+emit = rule(impl = _impl, attrs = {})
+"#,
+    );
+    let (o2, j2) = run_weld_daemon(repo, &["build", "//:app"]);
+    let c2 = fs::read_to_string(first_materialized_path(&j2)).unwrap();
+
+    // Assert: content-addressed bzl_cache serves v2 cleanly across daemon commands.
+    assert!(o1.status.success(), "{j1}");
+    assert!(o2.status.success(), "{j2}");
+    assert_eq!(c1, "v1");
+    assert_eq!(c2, "v2");
 }

@@ -8,7 +8,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 use serde_json::json;
 
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::make_edge;
@@ -46,7 +46,7 @@ use crate::model::Value;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs;
 
-impl Session {
+impl CommandSession<'_> {
     /// Computes `Key::MapDiscover` by executing the discovery command over staged inputs.
     pub(super) fn compute_map_discover(
         &self,
@@ -73,7 +73,7 @@ impl Session {
             let rec = self.demand_node(&Key::HostFile { path }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
-        let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
+        let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
         let argv = render_cmd_args(&spec.discover_cmd, sandbox.root())?;
         let env_map = render_env_map(&spec.env, sandbox.root())?;
@@ -201,7 +201,7 @@ impl Session {
             spec.max_batch_size
         };
         for chunk in misses.chunks(chunk_size) {
-            let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
+            let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
             stage_inputs(sandbox.root(), &inputs, &self.cache)?;
             let argv = render_cmd_args(&spec.run_cmd, sandbox.root())?;
             let env_map = render_env_map(&spec.env, sandbox.root())?;

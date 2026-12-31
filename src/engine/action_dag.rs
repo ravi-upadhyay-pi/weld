@@ -17,7 +17,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::cli::progress::ProgressReporter;
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::engine::exec_action::dynamic_action_matches;
 use crate::engine::exec_action::dynamic_next_action_idx;
 use crate::engine::materialize::collect_default_artifacts;
@@ -146,7 +146,7 @@ impl Drop for ActiveNodeGuard<'_> {
     }
 }
 
-impl Session {
+impl CommandSession<'_> {
     /// Pre-executes the dirty action DAG for `targets` in topological parallel waves.
     pub(super) fn prefetch_actions_for_targets(
         &self,

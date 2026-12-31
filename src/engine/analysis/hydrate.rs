@@ -8,7 +8,7 @@ use starlark::values::Value;
 use starlark::values::dict::Dict;
 use starlark::values::structs::AllocStruct;
 
-use crate::engine::Session;
+use crate::engine::CommandSession;
 use crate::exec::local::is_abs_host_path;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
@@ -32,7 +32,7 @@ pub type ResolvedDepMap = BTreeMap<String, ResolvedDepEntry>;
 
 /// Collects every dependency label referenced by `attr_name` (including `cmd[0]` and tool attrs).
 pub fn collect_dep_refs_for_attr(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     attr_name: &str,
     raw: &RawAttrValue,
@@ -107,7 +107,7 @@ pub fn build_attrs_struct<'v>(
 }
 
 fn collect_dep_refs(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: &RawAttrValue,
     kind: Option<&AttrKind>,
@@ -219,7 +219,7 @@ fn collect_dep_refs(
 }
 
 fn collect_embedded_locations(
-    session: &Session,
+    session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     text: &str,
     out: &mut BTreeMap<String, (LabelRef, bool)>,

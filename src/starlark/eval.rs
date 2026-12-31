@@ -26,12 +26,14 @@ use starlark::values::dict::Dict;
 use starlark::values::list::ListRef;
 use starlark::values::structs::AllocStruct;
 
+use crate::changes::observe_dirs_batch_with_ignore;
 use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
+use crate::model::DirObservation;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
@@ -50,7 +52,7 @@ use crate::starlark::attr_schema::AttrKind;
 use crate::starlark::conv_attr::provider_value_to_starlark;
 use crate::starlark::conv_attr::starlark_to_raw_attr;
 use crate::starlark::conv_cmd_json::json_to_starlark;
-use crate::starlark::glob::run_glob;
+use crate::starlark::glob::run_glob_with_observer;
 use crate::starlark::globals::build_dialect;
 use crate::starlark::globals::build_globals;
 use crate::starlark::globals::bzl_dialect;
@@ -99,6 +101,14 @@ pub trait EvalHost {
     }
     fn repo_ignore(&self, _repo: &RepoId) -> &[String] {
         &[]
+    }
+    fn observe_dirs_batch(
+        &self,
+        repo_root: &Path,
+        packages: &[String],
+        ignore: &[String],
+    ) -> Result<Vec<DirObservation>> {
+        observe_dirs_batch_with_ignore(repo_root, packages, ignore)
     }
     fn root_repo_name(&self) -> &str {
         ""
@@ -251,13 +261,10 @@ impl<'a> EvalExtra<'a> {
             .repo_root
             .as_deref()
             .ok_or_else(|| anyhow!("glob() is only available inside BUILD files"))?;
-        let res = run_glob(
-            root,
-            &self.package,
-            include,
-            exclude,
-            self.host.repo_ignore(&self.repo),
-        )?;
+        let ignore = self.host.repo_ignore(&self.repo);
+        let res = run_glob_with_observer(root, &self.package, include, exclude, &|dir, pkgs| {
+            self.host.observe_dirs_batch(dir, pkgs, ignore)
+        })?;
         self.observed_dirs.borrow_mut().extend(res.observed_dirs);
         Ok(res.files)
     }

@@ -186,3 +186,23 @@ fn progress_flag_parses_auto_plain_and_none() {
     assert_eq!(plain_cli.progress, ProgressMode::Plain);
     assert_eq!(none_cli.progress, ProgressMode::None);
 }
+
+#[test]
+fn daemon_subcommands_and_no_daemon_flag_parse() {
+    // Arrange: command lines for --no-daemon and daemon start/stop/status.
+    let no_daemon_cli = CliArgs::try_parse_from(["weld", "--no-daemon", "build", "//:a"]).unwrap();
+    let start_cli = CliArgs::try_parse_from(["weld", "daemon", "start"]).unwrap();
+    let stop_cli = CliArgs::try_parse_from(["weld", "daemon", "stop"]).unwrap();
+    let status_cli = CliArgs::try_parse_from(["weld", "daemon", "status"]).unwrap();
+
+    // Act: inspect parsed variants and flags.
+    let start_ok = matches!(start_cli.command, Command::Daemon(DaemonCommand::Start));
+    let stop_ok = matches!(stop_cli.command, Command::Daemon(DaemonCommand::Stop));
+    let status_ok = matches!(status_cli.command, Command::Daemon(DaemonCommand::Status));
+
+    // Assert: --no-daemon and all daemon subcommands parse cleanly.
+    assert!(no_daemon_cli.no_daemon);
+    assert!(start_ok);
+    assert!(stop_ok);
+    assert!(status_ok);
+}

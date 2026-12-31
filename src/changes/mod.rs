@@ -1,5 +1,6 @@
 mod git;
 mod observe;
+pub mod watch;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -36,6 +37,7 @@ pub use crate::changes::observe::observe_dirs_batch;
 pub use crate::changes::observe::observe_dirs_batch_with_ignore;
 pub use crate::changes::observe::observe_file;
 pub use crate::changes::observe::observe_host_file;
+pub use crate::changes::watch::WatchChangeSource;
 
 /// Result of reconciling one repository's persisted baseline against live disk state.
 pub struct ReconcileOutcome {
@@ -67,6 +69,17 @@ pub trait ChangeSource: Send + Sync {
         package: &str,
         ignore: &[String],
     ) -> Result<DirObservation>;
+    fn observe_dirs_batch(
+        &self,
+        repo_root: &Path,
+        packages: &[String],
+        ignore: &[String],
+    ) -> Result<Vec<DirObservation>> {
+        packages
+            .iter()
+            .map(|pkg| self.observe_dir(repo_root, pkg, ignore))
+            .collect()
+    }
     fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>>;
 }
 
@@ -213,6 +226,15 @@ impl ChangeSource for DefaultChangeSource {
         observe::observe_dir_with_ignore(repo_root, package, ignore)
     }
 
+    fn observe_dirs_batch(
+        &self,
+        repo_root: &Path,
+        packages: &[String],
+        ignore: &[String],
+    ) -> Result<Vec<DirObservation>> {
+        observe::observe_dirs_batch_with_ignore(repo_root, packages, ignore)
+    }
+
     fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>> {
         observe::discover_repo_packages_with_ignore(repo_root, ignore)
     }
@@ -297,7 +319,7 @@ fn reconcile_rehash_fallback(
     ))
 }
 
-fn recheck_candidate_paths(
+pub(crate) fn recheck_candidate_paths(
     repo_id: &RepoId,
     repo_root: &Path,
     ignore: &[String],
@@ -384,7 +406,7 @@ fn rehash_all_observations(
     Ok((changed, observed_files))
 }
 
-fn recheck_dirs_and_packages(
+pub(crate) fn recheck_dirs_and_packages(
     repo_id: &RepoId,
     repo_root: &Path,
     ignore: &[String],
@@ -466,7 +488,7 @@ fn affects_repo_packages(path: &str) -> bool {
             .is_some_and(|(_, name)| name == REPO_MANIFEST_FILE)
 }
 
-fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {
+pub(crate) fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {
     let mut current = parent_rel_dir(path);
     while dirs.insert(current.clone()) && !current.is_empty() {
         current = parent_rel_dir(&current);

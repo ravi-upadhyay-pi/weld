@@ -67,6 +67,19 @@ impl LayeredCache {
         }
     }
 
+    /// Creates a layered cache sharing an already-opened `LocalCache` and optional `ReapiClient`.
+    pub fn from_shared_local(
+        local: Arc<LocalCache>,
+        remote: Option<Arc<ReapiClient>>,
+        allow_upload: bool,
+    ) -> Self {
+        Self {
+            local,
+            remote,
+            allow_upload,
+        }
+    }
+
     /// Returns a handle to the underlying local cache (used by `TreeCache` materialization).
     pub fn local(&self) -> &LocalCache {
         &self.local

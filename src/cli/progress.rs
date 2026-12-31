@@ -16,6 +16,7 @@ use crate::cli::ProgressMode;
 const THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
 
 type ProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
+type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveStyle {
@@ -41,6 +42,7 @@ pub struct ProgressReporter {
     style: ActiveStyle,
     immediate_errors: bool,
     callback: Option<ProgressCallback>,
+    error_callback: Option<ErrorCallback>,
     state: Arc<Mutex<ProgressState>>,
     error_reported: Arc<AtomicBool>,
 }
@@ -61,6 +63,7 @@ impl ProgressReporter {
             style,
             immediate_errors: !json && mode != ProgressMode::None,
             callback: None,
+            error_callback: None,
             state: Arc::new(Mutex::new(ProgressState::default())),
             error_reported: Arc::new(AtomicBool::new(false)),
         }
@@ -77,9 +80,61 @@ impl ProgressReporter {
             style: ActiveStyle::Interactive,
             immediate_errors: false,
             callback: Some(callback),
+            error_callback: None,
             state: Arc::new(Mutex::new(ProgressState::default())),
             error_reported: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Creates a reporter streaming progress and immediate error text to callbacks (used by daemon).
+    pub fn with_stream(
+        mode: ProgressMode,
+        json: bool,
+        callback: ProgressCallback,
+        error_callback: ErrorCallback,
+    ) -> Self {
+        let style = if json || mode == ProgressMode::None {
+            ActiveStyle::Silent
+        } else if mode == ProgressMode::Plain {
+            ActiveStyle::Plain
+        } else {
+            ActiveStyle::Interactive
+        };
+        Self {
+            style,
+            immediate_errors: !json && mode != ProgressMode::None,
+            callback: Some(callback),
+            error_callback: Some(error_callback),
+            state: Arc::new(Mutex::new(ProgressState::default())),
+            error_reported: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Renders a pre-formatted status line received from a daemon stream.
+    pub fn emit_external_line(&self, line: &str) {
+        if self.style == ActiveStyle::Silent {
+            return;
+        }
+        let mut guard = self.state.lock();
+        if self.style == ActiveStyle::Plain {
+            let _ = writeln!(stderr(), "{line}");
+            return;
+        }
+        let mut out = stderr().lock();
+        let _ = write!(out, "\r\x1b[2K{line}");
+        let _ = out.flush();
+        guard.line_visible = true;
+    }
+
+    /// Prints an immediate error string received from a daemon stream and suppresses duplicates.
+    pub fn emit_external_error(&self, message: &str) {
+        if !self.immediate_errors || self.error_reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut guard = self.state.lock();
+        self.clear_interactive_line(&mut guard);
+        let _ = writeln!(stderr(), "error: {message}");
+        let _ = stderr().flush();
     }
 
     /// Returns true when interactive carriage-return updates benefit from a periodic clock tick.
@@ -105,7 +160,12 @@ impl ProgressReporter {
         if self.style == ActiveStyle::Plain {
             if guard.last_phase_printed != phase {
                 guard.last_phase_printed = phase.to_string();
-                let _ = writeln!(stderr(), "{phase}...");
+                let line = format!("{phase}...");
+                if let Some(callback) = &self.callback {
+                    callback(&line);
+                } else {
+                    let _ = writeln!(stderr(), "{line}");
+                }
             }
             return;
         }
@@ -123,7 +183,12 @@ impl ProgressReporter {
         guard.total = total;
         guard.active.clear();
         if self.style == ActiveStyle::Plain {
-            let _ = writeln!(stderr(), "Building [0/{total}]...");
+            let line = format!("Building [0/{total}]...");
+            if let Some(callback) = &self.callback {
+                callback(&line);
+            } else {
+                let _ = writeln!(stderr(), "{line}");
+            }
             return;
         }
         self.draw_interactive(&mut guard, true);
@@ -163,12 +228,15 @@ impl ProgressReporter {
         }
         if self.style == ActiveStyle::Plain {
             let status = if failed { "FAIL" } else { "OK" };
-            let _ = writeln!(
-                stderr(),
+            let line = format!(
                 "[{}/{}] {status} {category} {identifier}",
-                guard.done,
-                guard.total
+                guard.done, guard.total
             );
+            if let Some(callback) = &self.callback {
+                callback(&line);
+            } else {
+                let _ = writeln!(stderr(), "{line}");
+            }
             return;
         }
         self.draw_interactive(&mut guard, false);
@@ -188,9 +256,14 @@ impl ProgressReporter {
         if !self.immediate_errors || self.error_reported.swap(true, Ordering::AcqRel) {
             return;
         }
+        let message = format!("{err:#}");
+        if let Some(callback) = &self.error_callback {
+            callback(&message);
+            return;
+        }
         let mut guard = self.state.lock();
         self.clear_interactive_line(&mut guard);
-        let _ = writeln!(stderr(), "error: {err:#}");
+        let _ = writeln!(stderr(), "error: {message}");
         let _ = stderr().flush();
     }
 

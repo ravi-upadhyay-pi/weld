@@ -1292,7 +1292,10 @@ use_arm = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers =
     let args =
         CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
             .unwrap();
-    let mut session = Session::open(repo, &args).unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let mut session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
     let arm_platform = HostInfo {
         os: Os::Linux,
         arch: Arch::Aarch64,
@@ -1454,7 +1457,12 @@ wrap(name = "b", dep = ":boom")
         "//:b",
     ])
     .unwrap();
-    let session = Arc::new(Session::open(repo, &args).unwrap());
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = Arc::new(
+        runtime
+            .begin_command(&args, ProgressReporter::disabled())
+            .unwrap(),
+    );
     let cfg = session.target_config_id();
     let barrier = Arc::new(Barrier::new(2));
 
@@ -1648,7 +1656,10 @@ alias(name = "top", actual = ":leaf")
         "//:top",
     ])
     .unwrap();
-    let session = Session::open(repo, &args).unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
     let configured = ConfiguredLabel {
         target: CanonicalLabel::new(RepoId::root(), "", "top").unwrap(),
         config: session.target_config_id(),
@@ -1732,7 +1743,10 @@ dyn_par = rule(impl = _impl, attrs = {"trigger": attrs.source(), "sync_dir": att
         "//:d",
     ])
     .unwrap();
-    let session = Session::open(repo, &args).unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
     let configured = ConfiguredLabel {
         target: CanonicalLabel::new(RepoId::root(), "", "d").unwrap(),
         config: session.target_config_id(),
@@ -1992,7 +2006,10 @@ chain(name = "n4", dep = ":n3")
     let args =
         CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:n4"])
             .unwrap();
-    let session = Session::open(repo, &args).unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
     let cfg = session.target_config_id();
 
     // Act: build //:n4, commit graph, and inspect normalized tset_nodes and m2.txt action_idx.
