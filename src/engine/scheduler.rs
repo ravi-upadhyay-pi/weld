@@ -179,6 +179,11 @@ impl Scheduler {
         self.pool.current_num_threads()
     }
 
+    /// Returns true when called from a thread already executing inside this scheduler's pool.
+    pub fn in_worker_pool(&self) -> bool {
+        self.pool.current_thread_index().is_some()
+    }
+
     /// Runs `worker_count` concurrent worker invocations inside the bounded worker pool.
     pub fn scope_workers(&self, worker_count: usize, worker: impl Fn() + Sync) {
         self.pool.scope(|scope| {

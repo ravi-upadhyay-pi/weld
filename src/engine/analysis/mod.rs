@@ -466,11 +466,32 @@ impl Session {
             collect_dep_refs_for_attr(self, &decl.label, attr_name, val, attr_kind, &mut dep_refs)?;
         }
         let exec_cfg = self.exec_config_id();
+        let dep_entries: Vec<(String, LabelRef, bool)> = dep_refs
+            .into_iter()
+            .map(|(raw, (label_ref, is_exec))| (raw, label_ref, is_exec))
+            .collect();
+        let decl_targets: Vec<CanonicalLabel> = dep_entries
+            .iter()
+            .map(|(_, label_ref, _)| label_ref.target.clone())
+            .collect();
+        let resolved_decls = if decl_targets.len() > 1 && !self.scheduler.in_worker_pool() {
+            self.scheduler
+                .map_parallel(decl_targets, |target| {
+                    self.demand_target_decl(&target, &step_stack)
+                })
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            decl_targets
+                .into_iter()
+                .map(|target| self.demand_target_decl(&target, &step_stack))
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut needed = Vec::new();
-        let mut dep_checks = Vec::new();
-        for (raw, (label_ref, is_exec)) in &dep_refs {
-            let (dep_decl, dep_decl_rec) =
-                self.demand_target_decl(&label_ref.target, &step_stack)?;
+        let mut dep_checks = Vec::with_capacity(dep_entries.len());
+        for ((raw, label_ref, is_exec), (dep_decl, dep_decl_rec)) in
+            dep_entries.into_iter().zip(resolved_decls)
+        {
             if !dep_decl
                 .visibility
                 .is_visible_to(&decl.label, &label_ref.target)
@@ -481,19 +502,14 @@ impl Session {
                     label_ref.target.canonical()
                 );
             }
-            let dep_cfg = if *is_exec {
+            let dep_cfg = if is_exec {
                 exec_cfg.clone()
             } else {
                 configured.config.clone()
             };
-            dep_checks.push((
-                raw.clone(),
-                label_ref.clone(),
-                dep_cfg.clone(),
-                dep_decl_rec,
-            ));
+            dep_checks.push((raw, label_ref.clone(), dep_cfg.clone(), dep_decl_rec));
             needed.push(ConfiguredLabel {
-                target: label_ref.target.clone(),
+                target: label_ref.target,
                 config: dep_cfg,
             });
         }
@@ -587,6 +603,7 @@ impl Session {
                 .providers
                 .contains(&CanonicalProviderId::validation_info());
         normalize_declared_action_indices(&mut analysis, &mut tset_nodes, &configured);
+        analysis.actions.sort_by_key(|action| action.idx);
         for (node_id, node) in tset_nodes {
             self.store
                 .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
@@ -946,7 +963,8 @@ fn push_missing_targets(
     needed: Vec<ConfiguredLabel>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
-    for label in needed.into_iter().rev() {
+    let mut missing = Vec::new();
+    for label in needed {
         let encoded = Key::TargetAnalysis {
             label: label.clone(),
         }
@@ -963,6 +981,19 @@ fn push_missing_targets(
                 format_encoded_cycle(active_order, &encoded)
             );
         }
+        missing.push(label);
+    }
+    if missing.len() > 1 && !session.scheduler.in_worker_pool() {
+        let step_stack = make_stack(active_order, active_set);
+        let outcomes = session.scheduler.map_parallel(missing, |label| {
+            session.demand_target_analysis_iterative(&label, &step_stack)
+        });
+        for outcome in outcomes {
+            outcome?;
+        }
+        return Ok(());
+    }
+    for label in missing.into_iter().rev() {
         work.push(AnalysisFrame::inspect(label));
     }
     Ok(())

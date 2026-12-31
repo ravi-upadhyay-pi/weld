@@ -408,6 +408,7 @@ impl LocalCache {
     #[cfg(unix)]
     fn ensure_exec_blob(&self, sha256: &str, ro_blob: &Path) -> Result<PathBuf> {
         let exec_path = self.exec_blob_path(sha256)?;
+        // Cache hits return without taking EXEC_FILE_LOCK; only slow-path creation opens a writable fd.
         if let Some(existing) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
             return Ok(existing);
         }
@@ -415,6 +416,7 @@ impl LocalCache {
             .parent()
             .ok_or_else(|| anyhow!("exec CAS blob has no parent: {}", exec_path.display()))?;
         fs::create_dir_all(parent)?;
+        // Linux fork() inherits open writable fds before execve, so sibling spawns can hit ETXTBSY until close.
         let _exec_guard = lock_exec_write();
         if let Some(existing) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
             return Ok(existing);
@@ -552,29 +554,62 @@ impl LocalCache {
             let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
             let (sha256, size_bytes) = copy_and_hash(&mut reader, tmp.as_file_mut())
                 .with_context(|| format!("hash and copy {}", src_path.display()))?;
-            if self.verified_blob_path(&sha256)?.is_some() {
-                return Ok(Digest { sha256, size_bytes });
-            }
-            let dest = self.blob_path(&sha256)?;
-            let parent = dest
-                .parent()
-                .ok_or_else(|| anyhow!("CAS blob has no parent: {}", dest.display()))?;
-            fs::create_dir_all(parent)?;
-            if self.install_or_verify_blob(
-                tmp,
-                &dest,
-                &sha256,
-                false,
-                #[cfg(unix)]
-                false,
-            )? {
+            if self.finalize_tmp_blob(tmp, &sha256)? {
                 return Ok(Digest { sha256, size_bytes });
             }
             if attempt == 1 {
-                bail!("failed to install verified CAS blob {}", dest.display());
+                bail!(
+                    "failed to install verified CAS blob {}",
+                    self.blob_path(&sha256)?.display()
+                );
             }
         }
         unreachable!()
+    }
+
+    /// Streams arbitrary bytes from `reader` directly into a read-only CAS blob in a single pass.
+    pub fn put_reader(&self, reader: &mut impl Read) -> Result<Digest> {
+        let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
+        let (sha256, size_bytes) =
+            copy_and_hash(reader, tmp.as_file_mut()).context("stream reader into CAS")?;
+        if !self.finalize_tmp_blob(tmp, &sha256)? {
+            bail!(
+                "failed to install verified CAS blob {}",
+                self.blob_path(&sha256)?.display()
+            );
+        }
+        Ok(Digest { sha256, size_bytes })
+    }
+
+    /// Opens a streaming temp-file writer in `cas/tmp` that hashes incrementally and installs atomically.
+    pub fn begin_blob_stream(&self, digest: &Digest) -> Result<BlobStreamWriter<'_>> {
+        validate_sha256(&digest.sha256)?;
+        Ok(BlobStreamWriter {
+            cache: self,
+            expected: digest.clone(),
+            tmp: NamedTempFile::new_in(&self.tmp_dir)?,
+            hasher: Sha256::new(),
+            size_bytes: 0,
+        })
+    }
+
+    fn finalize_tmp_blob(&self, tmp: NamedTempFile, sha256: &str) -> Result<bool> {
+        if self.verified_blob_path(sha256)?.is_some() {
+            return Ok(true);
+        }
+        let dest = self.blob_path(sha256)?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| anyhow!("CAS blob has no parent: {}", dest.display()))?;
+        fs::create_dir_all(parent)?;
+        self.install_or_verify_blob(
+            tmp,
+            &dest,
+            sha256,
+            false,
+            #[cfg(unix)]
+            false,
+        )
     }
 
     /// Reads and verifies a CAS blob into memory in a single pass.
@@ -874,6 +909,53 @@ impl LocalCache {
             .ac_root
             .join(&sha256[..2])
             .join(format!("{sha256}.bin")))
+    }
+}
+
+/// Streaming CAS writer hashing incoming chunks into `cas/tmp` before atomic installation.
+pub struct BlobStreamWriter<'a> {
+    cache: &'a LocalCache,
+    expected: Digest,
+    tmp: NamedTempFile,
+    hasher: Sha256,
+    size_bytes: u64,
+}
+
+impl BlobStreamWriter<'_> {
+    /// Truncates the temp file and resets incremental hash state for an RPC retry.
+    pub fn reset(&mut self) -> Result<()> {
+        self.tmp = NamedTempFile::new_in(&self.cache.tmp_dir)?;
+        self.hasher = Sha256::new();
+        self.size_bytes = 0;
+        Ok(())
+    }
+
+    /// Appends `chunk` to the staged temp file and updates the incremental SHA-256 digest.
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        self.hasher.update(chunk);
+        self.tmp.write_all(chunk)?;
+        self.size_bytes = self.size_bytes.saturating_add(chunk.len() as u64);
+        Ok(())
+    }
+
+    /// Verifies expected size and digest before atomically installing into read-only CAS storage.
+    pub fn finish(self) -> Result<()> {
+        let actual_sha = hex_encode(&self.hasher.finalize());
+        if self.size_bytes != self.expected.size_bytes || actual_sha != self.expected.sha256 {
+            bail!(
+                "REAPI blob integrity mismatch for '{}' (expected {} bytes, got {} bytes)",
+                self.expected.sha256,
+                self.expected.size_bytes,
+                self.size_bytes
+            );
+        }
+        if !self.cache.finalize_tmp_blob(self.tmp, &actual_sha)? {
+            bail!(
+                "failed to install verified CAS blob {}",
+                self.cache.blob_path(&actual_sha)?.display()
+            );
+        }
+        Ok(())
     }
 }
 

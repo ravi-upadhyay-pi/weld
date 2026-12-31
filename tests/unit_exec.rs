@@ -1188,9 +1188,7 @@ fn extract_archive_to_manifest_multi_member_gzip_extracts_all_entries() {
     fs::write(&archive_path, multi_gz).unwrap();
 
     // Act: extract the multi-member gzip archive.
-    let manifest =
-        extract_archive_to_manifest(&archive_path, "", None, &tmp.path().join("exec"), &cache)
-            .unwrap();
+    let manifest = extract_archive_to_manifest(&archive_path, "", None, &cache).unwrap();
 
     // Assert: both entries from across the member boundary are captured.
     let paths: Vec<&str> = manifest
@@ -1199,6 +1197,101 @@ fn extract_archive_to_manifest_multi_member_gzip_extracts_all_entries() {
         .map(|entry| entry.rel_path.as_str())
         .collect();
     assert_eq!(paths, vec!["first.txt", "second.txt"]);
+}
+
+#[test]
+fn extract_archive_to_manifest_tar_streams_hardlinks_symlinks_nested_dirs_and_strip_prefix() {
+    // Arrange: build a plain .tar with strip_prefix, nested dirs, executable, hardlink, and relative symlink.
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let archive_path = tmp.path().join("pkg.tar");
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarBuilder::new(&mut tar_bytes);
+        let body = b"#!/bin/sh\necho hi\n";
+        let mut file_header = TarHeader::new_gnu();
+        file_header.set_size(body.len() as u64);
+        file_header.set_mode(0o755);
+        file_header.set_cksum();
+        builder
+            .append_data(&mut file_header, "top-1.0/bin/tool.sh", body.as_slice())
+            .unwrap();
+        let mut link_header = TarHeader::new_gnu();
+        link_header.set_entry_type(EntryType::Link);
+        link_header.set_size(0);
+        link_header.set_mode(0o755);
+        link_header.set_cksum();
+        builder
+            .append_link(
+                &mut link_header,
+                "top-1.0/bin/tool-hard",
+                "top-1.0/bin/tool.sh",
+            )
+            .unwrap();
+        let mut sym_header = TarHeader::new_gnu();
+        sym_header.set_entry_type(EntryType::Symlink);
+        sym_header.set_size(0);
+        sym_header.set_mode(0o777);
+        sym_header.set_cksum();
+        builder
+            .append_link(&mut sym_header, "top-1.0/sub/link", "../bin/tool.sh")
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    fs::write(&archive_path, tar_bytes).unwrap();
+
+    // Act: stream the plain tar archive directly into CAS with strip_prefix.
+    let manifest = extract_archive_to_manifest(&archive_path, "top-1.0", None, &cache).unwrap();
+
+    // Assert: nested paths are stripped, hardlink shares digest/exec bit, symlink is preserved, and no exec temp dir was created.
+    assert!(!tmp.path().join("exec").exists());
+    let tool = manifest
+        .entries
+        .iter()
+        .find(|e| e.rel_path == "bin/tool.sh")
+        .unwrap();
+    let hard = manifest
+        .entries
+        .iter()
+        .find(|e| e.rel_path == "bin/tool-hard")
+        .unwrap();
+    let sym = manifest
+        .entries
+        .iter()
+        .find(|e| e.rel_path == "sub/link")
+        .unwrap();
+    assert!(tool.executable);
+    assert_eq!(hard.digest, tool.digest);
+    assert_eq!(hard.executable, tool.executable);
+    assert_eq!(sym.symlink_target.as_deref(), Some("../bin/tool.sh"));
+    assert!(cache.local().contains_blob(&tool.digest).unwrap());
+}
+
+#[test]
+fn extract_archive_to_manifest_tar_path_traversal_is_rejected() {
+    // Arrange: build a tar archive containing a parent-directory escape entry.
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let archive_path = tmp.path().join("evil.tar");
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarBuilder::new(&mut tar_bytes);
+        let mut header = TarHeader::new_gnu();
+        let name = b"safe/../escape.txt";
+        header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, b"oops".as_slice()).unwrap();
+        builder.finish().unwrap();
+    }
+    fs::write(&archive_path, tar_bytes).unwrap();
+
+    // Act: attempt to extract the malicious archive.
+    let result = extract_archive_to_manifest(&archive_path, "", Some("tar"), &cache);
+
+    // Assert: traversal path is rejected.
+    assert!(result.is_err());
 }
 
 #[test]

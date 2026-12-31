@@ -1,14 +1,10 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs;
 use std::fs::File;
-use std::io;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
-use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 use std::str;
@@ -22,17 +18,15 @@ use flate2::read::DeflateDecoder;
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
 use tar::EntryType;
-use tempfile::tempdir_in;
 
 use crate::cache::LayeredCache;
 use crate::cache::local::validate_symlink_map;
 use crate::cache::local::validate_tree_symlink;
-use crate::exec::staging::capture_directory;
 use crate::fs_util::GZIP_MAGIC;
-use crate::fs_util::check_no_symlinks;
-use crate::fs_util::create_symlink;
 use crate::fs_util::lock_exec_spawn;
-use crate::fs_util::set_file_mode;
+use crate::fs_util::sha256_bytes;
+use crate::model::Digest;
+use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
 
@@ -40,6 +34,8 @@ const ZIP_MAGIC: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 const ZIP_EMPTY_MAGIC: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const XZ_MAGIC: [u8; 6] = [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+const TAR_USTAR_OFFSET: usize = 257;
+const TAR_USTAR_MAGIC: [u8; 5] = *b"ustar";
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_CD_SIG: u32 = 0x0201_4b50;
 const ZIP_LFH_SIG: u32 = 0x0403_4b50;
@@ -49,6 +45,7 @@ const ZIP_UNIX_OS: u16 = 3;
 const MAX_SYMLINK_BYTES: u64 = 4096;
 
 enum ArchiveFormat {
+    Tar,
     TarGz,
     Zip,
     TarXz,
@@ -60,19 +57,20 @@ struct ExtractTracker {
     dirs: BTreeSet<String>,
     entries: BTreeSet<String>,
     symlinks: BTreeMap<String, String>,
+    regular_files: BTreeMap<String, (Digest, bool)>,
+    tree_entries: Vec<TreeEntry>,
 }
 
 impl ExtractTracker {
-    fn record_dir(&mut self, dest: &Path, rel: &str) -> Result<PathBuf> {
+    fn record_dir(&mut self, rel: &str) -> Result<()> {
         if self.entries.contains(rel) {
             bail!("archive directory '{rel}' conflicts with existing file or symlink");
         }
-        let target = check_no_symlinks(dest, rel)?;
         self.dirs.insert(rel.to_string());
-        Ok(target)
+        Ok(())
     }
 
-    fn record_entry(&mut self, dest: &Path, rel: &str) -> Result<PathBuf> {
+    fn record_entry(&mut self, rel: &str) -> Result<()> {
         if self.dirs.contains(rel) || !self.entries.insert(rel.to_string()) {
             bail!("duplicate or conflicting archive entry '{rel}'");
         }
@@ -84,35 +82,58 @@ impl ExtractTracker {
             self.dirs.insert(parent.to_string());
             cursor = parent;
         }
-        check_no_symlinks(dest, rel)
-    }
-
-    fn record_symlink(&mut self, dest: &Path, rel: &str, target: &str) -> Result<()> {
-        let link_path = self.record_entry(dest, rel)?;
-        validate_tree_symlink(rel, target)?;
-        if let Some(parent) = link_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        create_symlink(target, &link_path)?;
-        self.symlinks.insert(rel.to_string(), target.to_string());
         Ok(())
     }
 
-    fn finish(&self) -> Result<()> {
-        validate_symlink_map(&self.symlinks)
+    fn record_file(&mut self, rel: &str, digest: Digest, executable: bool) -> Result<()> {
+        self.record_entry(rel)?;
+        self.regular_files
+            .insert(rel.to_string(), (digest.clone(), executable));
+        self.tree_entries.push(TreeEntry {
+            rel_path: rel.to_string(),
+            digest,
+            executable,
+            symlink_target: None,
+        });
+        Ok(())
+    }
+
+    fn record_hardlink(&mut self, rel: &str, src_rel: &str) -> Result<()> {
+        let Some((digest, executable)) = self.regular_files.get(src_rel).cloned() else {
+            bail!("tar hardlink '{rel}' target '{src_rel}' is not an extracted regular file");
+        };
+        self.record_file(rel, digest, executable)
+    }
+
+    fn record_symlink(&mut self, rel: &str, target: &str) -> Result<()> {
+        self.record_entry(rel)?;
+        validate_tree_symlink(rel, target)?;
+        self.symlinks.insert(rel.to_string(), target.to_string());
+        self.tree_entries.push(TreeEntry {
+            rel_path: rel.to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(target.as_bytes()),
+                size_bytes: target.len() as u64,
+            },
+            executable: false,
+            symlink_target: Some(target.to_string()),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<TreeManifest> {
+        validate_symlink_map(&self.symlinks)?;
+        TreeManifest::from_entries(self.tree_entries)
     }
 }
 
-/// Extracts `archive_path` into a temp directory under `exec_root` and captures it into CAS.
+/// Streams archive entries directly into local CAS without extracting into a temporary directory.
 pub(crate) fn extract_archive_to_manifest(
     archive_path: &Path,
     strip_prefix: &str,
     format_hint: Option<&str>,
-    exec_root: &Path,
     cache: &LayeredCache,
 ) -> Result<TreeManifest> {
-    fs::create_dir_all(exec_root)?;
-    let temp_dir = tempdir_in(exec_root)?;
     let kind = detect_archive_format(archive_path, format_hint)?;
     let norm_strip = if strip_prefix.is_empty() {
         String::new()
@@ -120,21 +141,20 @@ pub(crate) fn extract_archive_to_manifest(
         normalize_rel_path(strip_prefix)?
     };
     match kind {
-        ArchiveFormat::TarGz => {
-            let reader = MultiGzDecoder::new(File::open(archive_path)?);
-            unpack_tar(reader, temp_dir.path(), &norm_strip)?;
-        }
-        ArchiveFormat::Zip => extract_zip(archive_path, temp_dir.path(), &norm_strip)?,
-        ArchiveFormat::TarXz => unpack_piped_tar("xz", archive_path, temp_dir.path(), &norm_strip)?,
-        ArchiveFormat::TarZst => {
-            unpack_piped_tar("zstd", archive_path, temp_dir.path(), &norm_strip)?
-        }
+        ArchiveFormat::Tar => unpack_tar(File::open(archive_path)?, &norm_strip, cache),
+        ArchiveFormat::TarGz => unpack_tar(
+            MultiGzDecoder::new(File::open(archive_path)?),
+            &norm_strip,
+            cache,
+        ),
+        ArchiveFormat::Zip => extract_zip(archive_path, &norm_strip, cache),
+        ArchiveFormat::TarXz => unpack_piped_tar("xz", archive_path, &norm_strip, cache),
+        ArchiveFormat::TarZst => unpack_piped_tar("zstd", archive_path, &norm_strip, cache),
     }
-    capture_directory(temp_dir.path(), cache)
 }
 
 fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveFormat> {
-    let mut header = [0u8; 6];
+    let mut header = [0u8; TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()];
     let mut file = File::open(path)?;
     let count = file.read(&mut header)?;
     let slice = &header[..count];
@@ -150,7 +170,13 @@ fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveForma
     if slice.starts_with(&ZSTD_MAGIC) {
         return Ok(ArchiveFormat::TarZst);
     }
+    if slice.len() >= TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()
+        && slice[TAR_USTAR_OFFSET..TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()] == TAR_USTAR_MAGIC
+    {
+        return Ok(ArchiveFormat::Tar);
+    }
     match hint {
+        Some("tar") => Ok(ArchiveFormat::Tar),
         Some("tar.gz" | "tgz") => Ok(ArchiveFormat::TarGz),
         Some("zip") => Ok(ArchiveFormat::Zip),
         Some("tar.xz" | "txz") => Ok(ArchiveFormat::TarXz),
@@ -159,7 +185,12 @@ fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveForma
     }
 }
 
-fn unpack_piped_tar(tool: &str, archive_path: &Path, dest: &Path, strip: &str) -> Result<()> {
+fn unpack_piped_tar(
+    tool: &str,
+    archive_path: &Path,
+    strip: &str,
+    cache: &LayeredCache,
+) -> Result<TreeManifest> {
     let mut cmd = Command::new(tool);
     cmd.args(["-dc"])
         .arg(archive_path)
@@ -185,12 +216,12 @@ fn unpack_piped_tar(tool: &str, archive_path: &Path, dest: &Path, strip: &str) -
             let _ = stderr.read_to_end(&mut buf);
             buf
         });
-        let unpacked = unpack_tar(stdout, dest, strip);
+        let unpacked = unpack_tar(stdout, strip, cache);
         let collected = stderr_handle.join().unwrap_or_default();
         (unpacked, collected)
     });
     let status = child.wait()?;
-    unpack_result?;
+    let manifest = unpack_result?;
     if !status.success() {
         bail!(
             "{tool} decompression failed ({}): {}",
@@ -198,10 +229,10 @@ fn unpack_piped_tar(tool: &str, archive_path: &Path, dest: &Path, strip: &str) -
             String::from_utf8_lossy(&stderr_bytes).trim()
         );
     }
-    Ok(())
+    Ok(manifest)
 }
 
-fn unpack_tar<R: Read>(reader: R, dest: &Path, strip: &str) -> Result<()> {
+fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<TreeManifest> {
     let mut archive = Archive::new(reader);
     let mut tracker = ExtractTracker::default();
     for entry in archive.entries()? {
@@ -213,16 +244,14 @@ fn unpack_tar<R: Read>(reader: R, dest: &Path, strip: &str) -> Result<()> {
         let entry_type = entry.header().entry_type();
         let mode = entry.header().mode().unwrap_or(0o644);
         if entry_type == EntryType::Directory {
-            let target_path = tracker.record_dir(dest, &rel)?;
-            fs::create_dir_all(&target_path)?;
+            tracker.record_dir(&rel)?;
             continue;
         }
         if entry_type == EntryType::Symlink {
             let link_name = entry
                 .link_name()?
                 .ok_or_else(|| anyhow!("tar symlink '{rel}' missing target"))?;
-            let link_str = link_name.to_string_lossy().to_string();
-            tracker.record_symlink(dest, &rel, &link_str)?;
+            tracker.record_symlink(&rel, &link_name.to_string_lossy())?;
             continue;
         }
         if entry_type == EntryType::Link {
@@ -233,31 +262,18 @@ fn unpack_tar<R: Read>(reader: R, dest: &Path, strip: &str) -> Result<()> {
             let Some(src_rel) = strip_archive_path(&link_raw, strip)? else {
                 bail!("tar hardlink '{rel}' points outside strip_prefix");
             };
-            let src_path = check_no_symlinks(dest, &src_rel)?;
-            if !fs::symlink_metadata(&src_path).is_ok_and(|meta| meta.is_file()) {
-                bail!("tar hardlink '{rel}' target '{src_rel}' is not an extracted regular file");
-            }
-            let target_path = tracker.record_entry(dest, &rel)?;
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::hard_link(&src_path, &target_path)?;
+            tracker.record_hardlink(&rel, &src_rel)?;
             continue;
         }
         if entry_type == EntryType::Regular || entry_type == EntryType::Continuous {
-            let target_path = tracker.record_entry(dest, &rel)?;
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = File::create(&target_path)?;
-            io::copy(&mut entry, &mut out)?;
-            set_file_mode(&target_path, (mode & 0o111) != 0)?;
+            let digest = cache.local().put_reader(&mut entry)?;
+            tracker.record_file(&rel, digest, (mode & 0o111) != 0)?;
         }
     }
     tracker.finish()
 }
 
-fn extract_zip(archive_path: &Path, dest: &Path, strip: &str) -> Result<()> {
+fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result<TreeManifest> {
     let mut file = File::open(archive_path)?;
     let len = file.metadata()?.len();
     if len < 22 {
@@ -335,8 +351,7 @@ fn extract_zip(archive_path: &Path, dest: &Path, strip: &str) -> Result<()> {
             continue;
         };
         if is_dir {
-            let target_path = tracker.record_dir(dest, &rel)?;
-            fs::create_dir_all(&target_path)?;
+            tracker.record_dir(&rel)?;
             continue;
         }
         let data_offset = seek_zip_entry_data(&mut file, len, local_offset, comp_size)?;
@@ -351,16 +366,11 @@ fn extract_zip(archive_path: &Path, dest: &Path, strip: &str) -> Result<()> {
                 &mut payload,
             )?;
             let link_target = String::from_utf8(payload).context("non-UTF-8 zip symlink target")?;
-            tracker.record_symlink(dest, &rel, &link_target)?;
+            tracker.record_symlink(&rel, &link_target)?;
             continue;
         }
-        let target_path = tracker.record_entry(dest, &rel)?;
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out = File::create(&target_path)?;
-        stream_zip_to_writer(&mut file, comp_size, method, &mut out)?;
-        set_file_mode(&target_path, is_unix && (unix_mode & 0o111) != 0)?;
+        let digest = store_zip_entry(&mut file, comp_size, method, cache)?;
+        tracker.record_file(&rel, digest, is_unix && (unix_mode & 0o111) != 0)?;
     }
     tracker.finish()
 }
@@ -399,24 +409,21 @@ fn seek_zip_entry_data(
     Ok(data_offset)
 }
 
-fn stream_zip_to_writer(
+fn store_zip_entry(
     file: &mut File,
     comp_size: u64,
     method: u16,
-    writer: &mut impl Write,
-) -> Result<()> {
+    cache: &LayeredCache,
+) -> Result<Digest> {
     let mut limited = Read::by_ref(file).take(comp_size);
     match method {
-        ZIP_METHOD_STORE => {
-            io::copy(&mut limited, writer)?;
-        }
+        ZIP_METHOD_STORE => cache.local().put_reader(&mut limited),
         ZIP_METHOD_DEFLATE => {
             let mut decoder = DeflateDecoder::new(limited);
-            io::copy(&mut decoder, writer)?;
+            cache.local().put_reader(&mut decoder)
         }
         other => bail!("unsupported zip compression method {other}"),
     }
-    Ok(())
 }
 
 fn read_zip_stream(

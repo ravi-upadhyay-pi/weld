@@ -81,6 +81,7 @@ struct MockReapiState {
     bytestream_read_chunks: usize,
     batch_read_calls: usize,
     batch_update_calls: usize,
+    find_missing_calls: usize,
     saw_dangling_action_upload: bool,
     saw_rst_stream: bool,
     saw_output_dir_field_3: bool,
@@ -450,7 +451,8 @@ fn dispatch_rpc(
             resp_msgs.push(resp);
         }
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs" => {
-            let guard = state.lock();
+            let mut guard = state.lock();
+            guard.find_missing_calls += 1;
             let mut reader = ProtoReader::new(&msgs[0]);
             let mut resp = Vec::new();
             while let Ok(Some((field, val))) = reader.next_field() {
@@ -1183,4 +1185,52 @@ fn reapi_get_action_result_nonzero_exit_code_returns_none() {
 
     // Assert: non-zero exit_code ActionResult is rejected as a cache miss.
     assert!(fetched.is_none());
+}
+
+#[test]
+fn reapi_find_missing_blobs_chunks_above_2000_digests() {
+    // Arrange: 2,501 missing digests against mock server tracking FindMissingBlobs RPC count.
+    let server = MockServer::start();
+    let client = ReapiClient::connect(&server.addr, "", false).unwrap();
+    let digests: Vec<Digest> = (0..2_501u64)
+        .map(|idx| Digest {
+            sha256: format!("{idx:064x}"),
+            size_bytes: 16,
+        })
+        .collect();
+
+    // Act: query missing digests.
+    let missing = client.find_missing_blobs(&digests).unwrap();
+
+    // Assert: request is split into 2 chunks and all 2,501 missing digests are returned.
+    assert_eq!(server.state.lock().find_missing_calls, 2);
+    assert_eq!(missing.len(), 2_501);
+}
+
+#[test]
+fn reapi_get_blob_to_local_streams_large_blob_directly_to_cas() {
+    // Arrange: seed mock server with a multi-chunk blob exceeding the batch cap.
+    let server = MockServer::start();
+    server.state.lock().max_batch_cap = 128 * 1024;
+    let payload = vec![0x5au8; 600 * 1024];
+    let digest = Digest {
+        sha256: sha256_bytes(&payload),
+        size_bytes: payload.len() as u64,
+    };
+    server
+        .state
+        .lock()
+        .blobs
+        .insert(digest.sha256.clone(), payload.clone());
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let client = ReapiClient::connect(&server.addr, "", false).unwrap();
+
+    // Act: stream the blob straight into local CAS via ByteStream/Read.
+    let found = client.get_blob_to_local(&digest, &local).unwrap();
+
+    // Assert: blob streamed in multiple chunks and matches expected bytes in local CAS.
+    assert!(found);
+    assert!(server.state.lock().bytestream_read_chunks > 1);
+    assert_eq!(local.get_bytes(&digest).unwrap(), Some(payload));
 }

@@ -5,15 +5,23 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::mem;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process;
 use std::slice;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::thread;
 
 use anyhow::Context;
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::bail;
+use parking_lot::Mutex;
 
 use crate::cache::h2c::H2cPool;
 use crate::cache::local::LocalCache;
@@ -45,6 +53,8 @@ pub use crate::cache::reapi_codec::ServerCapabilities;
 const BYTESTREAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const BYTESTREAM_CHUNK_BYTES: usize = 256 * 1024;
 const BATCH_ENTRY_OVERHEAD_BYTES: u64 = 128;
+const FIND_MISSING_CHUNK_SIZE: usize = 2_000;
+const MAX_CONCURRENT_TRANSFERS: usize = 6;
 
 const PATH_GET_CAPABILITIES: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
 const PATH_GET_ACTION_RESULT: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
@@ -66,6 +76,22 @@ pub struct ReapiClient {
     pool: H2cPool,
     instance_name: String,
     max_batch_bytes: AtomicU64,
+    capabilities_loaded: OnceLock<()>,
+}
+
+enum UploadTask {
+    Batch(Vec<(Digest, UploadSource)>),
+    Stream(Digest, UploadSource),
+}
+
+enum UploadSource {
+    Memory(Vec<u8>),
+    File(PathBuf),
+}
+
+enum DownloadTask {
+    Batch(Vec<Digest>),
+    Stream(Digest),
 }
 
 impl ReapiClient {
@@ -79,6 +105,7 @@ impl ReapiClient {
             pool: H2cPool::new(authority.clone(), authority),
             instance_name: instance_name.trim_matches('/').to_string(),
             max_batch_bytes: AtomicU64::new(DEFAULT_MAX_BATCH_BYTES),
+            capabilities_loaded: OnceLock::new(),
         })
     }
 
@@ -93,7 +120,16 @@ impl ReapiClient {
             self.max_batch_bytes
                 .store(caps.max_batch_total_size_bytes, Ordering::Relaxed);
         }
+        let _ = self.capabilities_loaded.set(());
         Ok(caps)
+    }
+
+    fn ensure_capabilities(&self) -> Result<()> {
+        if self.capabilities_loaded.get().is_some() {
+            return Ok(());
+        }
+        self.get_capabilities()?;
+        Ok(())
     }
 
     /// Fetches an `ActionResult` from the remote cache, returning `Ok(None)` on `NOT_FOUND`.
@@ -128,7 +164,7 @@ impl ReapiClient {
         }))
     }
 
-    /// Uploads all missing file blobs and serialized REAPI `Tree` blobs before calling
+    /// Uploads all missing file blobs and serialized REAPI `Tree` blobs concurrently before calling
     /// `UpdateActionResult` so `package-cache` never stores dangling references.
     pub fn upload_action_result(
         &self,
@@ -136,41 +172,61 @@ impl ReapiClient {
         result: &ActionResultValue,
         local: &LocalCache,
     ) -> Result<()> {
+        self.ensure_capabilities()?;
         let candidates = collect_upload_candidates(result)?;
         let missing = self.find_missing_blobs(&candidates.all_digests)?;
         let threshold = self.stream_threshold();
-        let mut small_batch: Vec<(Digest, Vec<u8>)> = Vec::new();
+        let max_batch = self.max_batch_limit();
+        let mut tasks = Vec::new();
+        let mut small_batch: Vec<(Digest, UploadSource)> = Vec::new();
         let mut batch_bytes = 0u64;
-        for digest in &missing {
-            let entry_cost = batch_entry_cost(digest);
-            if let Some(bytes) = candidates.tree_by_hash.get(&digest.sha256) {
-                if digest.size_bytes >= threshold || entry_cost > self.max_batch_limit() {
-                    self.put_blob_stream(digest, bytes)?;
-                    continue;
+        for digest in missing {
+            let entry_cost = batch_entry_cost(&digest);
+            let source = match candidates.tree_by_hash.get(&digest.sha256) {
+                Some(bytes) => UploadSource::Memory(bytes.clone()),
+                None => {
+                    let Some(blob_path) = local.verified_blob_path(&digest.sha256)? else {
+                        bail!(
+                            "missing local CAS blob '{}' while uploading action result",
+                            digest.sha256
+                        );
+                    };
+                    UploadSource::File(blob_path)
                 }
-                self.flush_batch_if_full(entry_cost, &mut small_batch, &mut batch_bytes)?;
-                batch_bytes = batch_bytes.saturating_add(entry_cost);
-                small_batch.push((digest.clone(), bytes.clone()));
-                continue;
-            }
-            let Some(blob_path) = local.verified_blob_path(&digest.sha256)? else {
-                bail!(
-                    "missing local CAS blob '{}' while uploading action result",
-                    digest.sha256
-                );
             };
-            if digest.size_bytes >= threshold || entry_cost > self.max_batch_limit() {
-                self.put_blob_from_file(digest, &blob_path)?;
+            if digest.size_bytes >= threshold || entry_cost > max_batch {
+                tasks.push(UploadTask::Stream(digest, source));
                 continue;
             }
-            let bytes = fs::read(&blob_path)?;
-            self.flush_batch_if_full(entry_cost, &mut small_batch, &mut batch_bytes)?;
+            if !small_batch.is_empty() && batch_bytes.saturating_add(entry_cost) > max_batch {
+                tasks.push(UploadTask::Batch(mem::take(&mut small_batch)));
+                batch_bytes = 0;
+            }
             batch_bytes = batch_bytes.saturating_add(entry_cost);
-            small_batch.push((digest.clone(), bytes));
+            small_batch.push((digest, source));
         }
         if !small_batch.is_empty() {
-            self.batch_update_blobs(&small_batch)?;
+            tasks.push(UploadTask::Batch(small_batch));
         }
+        run_bounded_parallel(&tasks, |task| match task {
+            UploadTask::Stream(digest, UploadSource::Memory(bytes)) => {
+                self.put_blob_stream(digest, bytes)
+            }
+            UploadTask::Stream(digest, UploadSource::File(path)) => {
+                self.put_blob_from_file(digest, path)
+            }
+            UploadTask::Batch(items) => {
+                let mut payload = Vec::with_capacity(items.len());
+                for (digest, source) in items {
+                    let bytes = match source {
+                        UploadSource::Memory(raw) => raw.clone(),
+                        UploadSource::File(path) => fs::read(path)?,
+                    };
+                    payload.push((digest.clone(), bytes));
+                }
+                self.batch_update_blobs(&payload)
+            }
+        })?;
         self.update_action_result(action_digest, result, &candidates.tree_digests)
     }
 
@@ -190,19 +246,23 @@ impl ReapiClient {
         ensure_grpc_ok(resp.status, &resp.message, "UpdateActionResult")
     }
 
-    /// Queries `ContentAddressableStorage/FindMissingBlobs`.
+    /// Queries `ContentAddressableStorage/FindMissingBlobs` in chunks to stay below gRPC message caps.
     pub fn find_missing_blobs(&self, digests: &[Digest]) -> Result<Vec<Digest>> {
         if digests.is_empty() {
             return Ok(Vec::new());
         }
-        let mut req = Vec::new();
-        encode_string_field(&mut req, 1, &self.instance_name);
-        for digest in digests {
-            encode_digest_field(&mut req, 2, digest);
+        let mut missing = Vec::new();
+        for chunk in digests.chunks(FIND_MISSING_CHUNK_SIZE) {
+            let mut req = Vec::new();
+            encode_string_field(&mut req, 1, &self.instance_name);
+            for digest in chunk {
+                encode_digest_field(&mut req, 2, digest);
+            }
+            let resp = self.pool.unary(PATH_FIND_MISSING_BLOBS, &req)?;
+            ensure_grpc_ok(resp.status, &resp.message, "FindMissingBlobs")?;
+            missing.extend(decode_find_missing_response(&resp.body)?);
         }
-        let resp = self.pool.unary(PATH_FIND_MISSING_BLOBS, &req)?;
-        ensure_grpc_ok(resp.status, &resp.message, "FindMissingBlobs")?;
-        decode_find_missing_response(&resp.body)
+        Ok(missing)
     }
 
     /// Uploads a batch of small blobs via `ContentAddressableStorage/BatchUpdateBlobs`.
@@ -223,37 +283,82 @@ impl ReapiClient {
         verify_batch_update_response(&resp.body)
     }
 
-    /// Fetches blobs using `BatchReadBlobs` for small blobs and `ByteStream/Read` for large ones.
+    /// Fetches blobs concurrently via `BatchReadBlobs` and `ByteStream/Read`.
     pub fn batch_get_blobs(&self, digests: &[Digest]) -> Result<BTreeMap<String, Vec<u8>>> {
-        let mut out = BTreeMap::new();
-        let mut small = Vec::new();
-        let mut small_bytes = 0u64;
-        let threshold = self.stream_threshold();
-        let max_batch = self.max_batch_limit();
-        for digest in digests {
-            let entry_cost = batch_entry_cost(digest);
-            if digest.size_bytes >= threshold || entry_cost > max_batch {
+        if digests.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.ensure_capabilities()?;
+        let tasks = self.plan_download_tasks(digests);
+        let results = Mutex::new(BTreeMap::new());
+        run_bounded_parallel(&tasks, |task| match task {
+            DownloadTask::Stream(digest) => {
                 if let Some(bytes) = self.get_blob_stream(digest)? {
-                    out.insert(digest.sha256.clone(), bytes);
+                    results.lock().insert(digest.sha256.clone(), bytes);
                 }
-                continue;
+                Ok(())
             }
-            if !small.is_empty() && small_bytes.saturating_add(entry_cost) > max_batch {
-                self.read_small_batch(&small, &mut out)?;
-                small.clear();
-                small_bytes = 0;
+            DownloadTask::Batch(batch) => {
+                let mut local_map = BTreeMap::new();
+                self.read_small_batch(batch, &mut local_map)?;
+                results.lock().extend(local_map);
+                Ok(())
             }
-            small_bytes = small_bytes.saturating_add(entry_cost);
-            small.push(digest.clone());
+        })?;
+        Ok(results.into_inner())
+    }
+
+    /// Downloads missing blobs concurrently into `local`, streaming large blobs directly to disk.
+    pub fn batch_download_to_local(&self, digests: &[Digest], local: &LocalCache) -> Result<bool> {
+        if digests.is_empty() {
+            return Ok(true);
         }
-        if !small.is_empty() {
-            self.read_small_batch(&small, &mut out)?;
+        self.ensure_capabilities()?;
+        let tasks = self.plan_download_tasks(digests);
+        let all_found = AtomicBool::new(true);
+        run_bounded_parallel(&tasks, |task| match task {
+            DownloadTask::Stream(digest) => {
+                if !self.get_blob_stream_to_local(digest, local)? {
+                    all_found.store(false, Ordering::Release);
+                }
+                Ok(())
+            }
+            DownloadTask::Batch(batch) => {
+                let mut local_map = BTreeMap::new();
+                self.read_small_batch(batch, &mut local_map)?;
+                for digest in batch {
+                    let Some(bytes) = local_map.get(&digest.sha256) else {
+                        all_found.store(false, Ordering::Release);
+                        continue;
+                    };
+                    local.put_bytes(bytes)?;
+                }
+                Ok(())
+            }
+        })?;
+        Ok(all_found.load(Ordering::Acquire))
+    }
+
+    /// Fetches a single blob directly into `local`, streaming large blobs without full-RAM buffering.
+    pub fn get_blob_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool> {
+        self.ensure_capabilities()?;
+        if digest.size_bytes >= self.stream_threshold()
+            || batch_entry_cost(digest) > self.max_batch_limit()
+        {
+            return self.get_blob_stream_to_local(digest, local);
         }
-        Ok(out)
+        let mut map = BTreeMap::new();
+        self.read_small_batch(slice::from_ref(digest), &mut map)?;
+        let Some(bytes) = map.get(&digest.sha256) else {
+            return Ok(false);
+        };
+        local.put_bytes(bytes)?;
+        Ok(true)
     }
 
     /// Reads a single blob, automatically choosing `ByteStream/Read` when exceeding batch limits.
     pub fn get_blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        self.ensure_capabilities()?;
         if digest.size_bytes >= self.stream_threshold()
             || batch_entry_cost(digest) > self.max_batch_limit()
         {
@@ -266,6 +371,7 @@ impl ReapiClient {
 
     /// Uploads a single in-memory blob via `BatchUpdateBlobs` or chunked `ByteStream/Write`.
     pub fn put_blob(&self, digest: &Digest, data: &[u8]) -> Result<()> {
+        self.ensure_capabilities()?;
         if digest.size_bytes >= self.stream_threshold()
             || batch_entry_cost(digest) > self.max_batch_limit()
         {
@@ -276,6 +382,7 @@ impl ReapiClient {
 
     /// Streams a file via `ByteStream/Write` in 256 KiB chunks when exceeding batch limits.
     pub fn put_blob_from_file(&self, digest: &Digest, path: &Path) -> Result<()> {
+        self.ensure_capabilities()?;
         if digest.size_bytes < self.stream_threshold()
             && batch_entry_cost(digest) <= self.max_batch_limit()
         {
@@ -332,18 +439,51 @@ impl ReapiClient {
         BYTESTREAM_THRESHOLD_BYTES.min(self.max_batch_limit())
     }
 
-    fn flush_batch_if_full(
-        &self,
-        next_cost: u64,
-        batch: &mut Vec<(Digest, Vec<u8>)>,
-        batch_bytes: &mut u64,
-    ) -> Result<()> {
-        if !batch.is_empty() && batch_bytes.saturating_add(next_cost) > self.max_batch_limit() {
-            self.batch_update_blobs(batch)?;
-            batch.clear();
-            *batch_bytes = 0;
+    fn plan_download_tasks(&self, digests: &[Digest]) -> Vec<DownloadTask> {
+        let threshold = self.stream_threshold();
+        let max_batch = self.max_batch_limit();
+        let mut tasks = Vec::new();
+        let mut small = Vec::new();
+        let mut small_bytes = 0u64;
+        for digest in digests {
+            let entry_cost = batch_entry_cost(digest);
+            if digest.size_bytes >= threshold || entry_cost > max_batch {
+                tasks.push(DownloadTask::Stream(digest.clone()));
+                continue;
+            }
+            if !small.is_empty() && small_bytes.saturating_add(entry_cost) > max_batch {
+                tasks.push(DownloadTask::Batch(mem::take(&mut small)));
+                small_bytes = 0;
+            }
+            small_bytes = small_bytes.saturating_add(entry_cost);
+            small.push(digest.clone());
         }
-        Ok(())
+        if !small.is_empty() {
+            tasks.push(DownloadTask::Batch(small));
+        }
+        tasks
+    }
+
+    fn get_blob_stream_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool> {
+        let resource = self.read_resource_name(digest);
+        let mut req = Vec::new();
+        encode_string_field(&mut req, 1, &resource);
+        let writer = RefCell::new(local.begin_blob_stream(digest)?);
+        let status = self.pool.server_stream_fn(
+            PATH_BYTESTREAM_READ,
+            &req,
+            || writer.borrow_mut().reset(),
+            |chunk| {
+                let slice = decode_bytestream_read_response(chunk)?;
+                writer.borrow_mut().write_chunk(&slice)
+            },
+        )?;
+        if status.code == GRPC_NOT_FOUND {
+            return Ok(false);
+        }
+        ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;
+        writer.into_inner().finish()?;
+        Ok(true)
     }
 
     fn read_small_batch(
@@ -517,6 +657,46 @@ fn verify_blob_integrity(digest: &Digest, data: &[u8]) -> Result<()> {
             digest.size_bytes,
             data.len()
         );
+    }
+    Ok(())
+}
+
+fn run_bounded_parallel<T: Sync>(
+    tasks: &[T],
+    worker: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    if tasks.len() <= 1 {
+        for task in tasks {
+            worker(task)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    let worker_count = MAX_CONCURRENT_TRANSFERS.min(tasks.len());
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                while !failed.load(Ordering::Acquire) {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = worker(task) {
+                        failed.store(true, Ordering::Release);
+                        let mut guard = first_err.lock();
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
     }
     Ok(())
 }

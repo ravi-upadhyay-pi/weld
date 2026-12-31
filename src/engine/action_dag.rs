@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
@@ -144,19 +145,26 @@ impl Session {
         targets: &[(ConfiguredLabel, Option<String>)],
         stack: &CallStack,
     ) -> Result<()> {
+        let analyzed = self
+            .scheduler
+            .map_parallel(targets.to_vec(), |(configured, subtarget)| {
+                let (analysis, _) = self.demand_target_analysis(&configured, stack)?;
+                if analysis.incompatible {
+                    return Ok(Vec::new());
+                }
+                let mut local_roots = Vec::new();
+                self.collect_transitive_validation_artifacts(&configured, &mut local_roots)?;
+                let providers = self.select_subtarget_providers(
+                    &configured.target,
+                    subtarget.as_deref(),
+                    &analysis,
+                )?;
+                collect_default_artifacts(&providers, &mut local_roots);
+                Ok(local_roots)
+            });
         let mut roots = Vec::new();
-        for (configured, subtarget) in targets {
-            let (analysis, _) = self.demand_target_analysis(configured, stack)?;
-            if analysis.incompatible {
-                continue;
-            }
-            self.collect_transitive_validation_artifacts(configured, &mut roots)?;
-            let providers = self.select_subtarget_providers(
-                &configured.target,
-                subtarget.as_deref(),
-                &analysis,
-            )?;
-            collect_default_artifacts(&providers, &mut roots);
+        for item in analyzed {
+            roots.extend(item?);
         }
         self.prefetch_actions_for_artifacts(&roots, stack)
     }
@@ -431,15 +439,18 @@ impl Session {
         Ok(())
     }
 
-    fn lookup_planned_action(
+    fn lookup_planned_action<'a>(
         &self,
-        analysis: &AnalysisResult,
+        analysis: &'a AnalysisResult,
         owner: &ConfiguredLabel,
         action_idx: u32,
         stack: &CallStack,
-    ) -> Result<Option<ActionSpec>> {
-        if let Some(found) = analysis.actions.iter().find(|item| item.idx == action_idx) {
-            return Ok(Some(found.clone()));
+    ) -> Result<Option<Cow<'a, ActionSpec>>> {
+        if let Ok(pos) = analysis
+            .actions
+            .binary_search_by_key(&action_idx, |item| item.idx)
+        {
+            return Ok(Some(Cow::Borrowed(&analysis.actions[pos])));
         }
         if let Some(dyn_spec) = find_dynamic_spec(analysis, action_idx) {
             if !self.dyn_inputs_ready(dyn_spec)? {
@@ -458,7 +469,8 @@ impl Session {
             return Ok(actions
                 .iter()
                 .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
-                .cloned());
+                .cloned()
+                .map(Cow::Owned));
         }
         if action_idx < dynamic_next_action_idx(analysis) {
             return Ok(None);
@@ -479,7 +491,7 @@ impl Session {
                     .iter()
                     .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
             {
-                return Ok(Some(found.clone()));
+                return Ok(Some(Cow::Owned(found.clone())));
             }
         }
         Ok(None)

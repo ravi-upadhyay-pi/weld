@@ -99,10 +99,9 @@ impl LayeredCache {
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
-        let Some(bytes) = remote.get_blob(digest)? else {
+        if !remote.get_blob_to_local(digest, &self.local)? {
             return Ok(None);
-        };
-        self.local.put_bytes(&bytes)?;
+        }
         self.local.verified_blob_path(&digest.sha256)
     }
 
@@ -147,8 +146,8 @@ impl LayeredCache {
                 sha256: sha256.to_string(),
                 size_bytes: size,
             };
-            if let Some(bytes) = remote.get_blob(&digest)? {
-                return Ok(Some(self.local.put_bytes(&bytes)?));
+            if remote.get_blob_to_local(&digest, &self.local)? {
+                return Ok(Some(digest));
             }
         }
         self.local.ingest_from_download_cache(sha256, size_bytes)
@@ -207,14 +206,7 @@ impl LayeredCache {
         let Some(remote) = &self.remote else {
             return Ok(false);
         };
-        let blobs = remote.batch_get_blobs(digests)?;
-        for digest in digests {
-            let Some(bytes) = blobs.get(&digest.sha256) else {
-                return Ok(false);
-            };
-            self.local.put_bytes(bytes)?;
-        }
-        Ok(true)
+        remote.batch_download_to_local(digests, &self.local)
     }
 
     fn ensure_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
@@ -281,10 +273,9 @@ impl CasStore for LayeredCache {
         let Some(remote) = &self.remote else {
             return Ok(false);
         };
-        let Some(bytes) = remote.get_blob(digest)? else {
+        if !remote.get_blob_to_local(digest, &self.local)? {
             return Ok(false);
-        };
-        self.local.put_bytes(&bytes)?;
+        }
         self.local.get_to_file(digest, dest, executable)
     }
 

@@ -153,13 +153,8 @@ pub fn execute_builtin_action(
             let archive_path = cache
                 .ensure_local_blob(digest)?
                 .ok_or_else(|| anyhow!("missing archive blob '{}'", digest.sha256))?;
-            let manifest = extract_archive_to_manifest(
-                &archive_path,
-                strip_prefix,
-                format.as_deref(),
-                exec_root,
-                cache,
-            )?;
+            let manifest =
+                extract_archive_to_manifest(&archive_path, strip_prefix, format.as_deref(), cache)?;
             Ok(single_output(output, ArtifactValue::Directory { manifest }))
         }
         ActionKind::Run { .. } => bail!("ActionKind::Run must be executed via LocalExecutor"),

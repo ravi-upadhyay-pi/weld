@@ -51,18 +51,20 @@ impl Session {
     ) -> Result<ComputedNode> {
         let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
         let mut edges = vec![make_edge(0, &analysis_rec)];
-        let action =
-            if let Some(found) = analysis.actions.iter().find(|item| item.idx == action_idx) {
-                found.clone()
-            } else {
-                self.find_dynamic_action(&analysis, owner, action_idx, stack, &mut edges)?
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "action #{action_idx} not found on '{}'",
-                            owner.target.canonical()
-                        )
-                    })?
-            };
+        let action = if let Ok(pos) = analysis
+            .actions
+            .binary_search_by_key(&action_idx, |item| item.idx)
+        {
+            analysis.actions[pos].clone()
+        } else {
+            self.find_dynamic_action(&analysis, owner, action_idx, stack, &mut edges)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "action #{action_idx} not found on '{}'",
+                        owner.target.canonical()
+                    )
+                })?
+        };
         let (inputs, host_paths) = self.collect_action_inputs(&action.kind, stack, &mut edges)?;
         let mut host_obs = BTreeMap::new();
         for host_path in host_paths {
@@ -442,9 +444,12 @@ impl Session {
             return Ok(());
         }
         let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
-        let action = match analysis.actions.iter().find(|item| item.idx == *action_idx) {
-            Some(found) => found.clone(),
-            None => {
+        let action = match analysis
+            .actions
+            .binary_search_by_key(action_idx, |item| item.idx)
+        {
+            Ok(pos) => analysis.actions[pos].clone(),
+            Err(_) => {
                 let Some(found) =
                     self.find_dynamic_action(&analysis, owner, *action_idx, stack, edges)?
                 else {
