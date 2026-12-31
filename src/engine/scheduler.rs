@@ -164,6 +164,11 @@ impl Scheduler {
         })
     }
 
+    /// Returns the configured maximum worker concurrency for this scheduler.
+    pub fn jobs(&self) -> usize {
+        self.pool.current_num_threads()
+    }
+
     /// Evaluates independent `items` in parallel inside the bounded worker pool.
     /// Waiters only ever block on actively running slot owners, never on queued tasks.
     pub fn map_parallel<T, R, F>(&self, items: Vec<T>, func: F) -> Vec<Result<R>>

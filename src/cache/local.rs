@@ -4,20 +4,26 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::fs::File;
+use std::fs::Metadata;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use dashmap::DashMap;
 use sha2::Digest as Sha2Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
+use tempfile::PathPersistError;
 use tempfile::tempdir_in;
 
 use crate::fs_util::check_no_symlinks;
@@ -25,6 +31,7 @@ use crate::fs_util::create_symlink;
 use crate::fs_util::hex_encode;
 use crate::fs_util::is_executable;
 use crate::fs_util::link_or_copy_file;
+use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_readonly_mode;
 use crate::fs_util::sha256_bytes;
@@ -38,32 +45,60 @@ use crate::model::label::normalize_rel_path;
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlobStamp {
+    size: u64,
+    mtime: Option<SystemTime>,
+    dev_ino: (u64, u64),
+    executable: bool,
+}
+
+impl BlobStamp {
+    fn from_meta(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        let dev_ino = (meta.dev(), meta.ino());
+        #[cfg(not(unix))]
+        let dev_ino = (0, 0);
+        Self {
+            size: meta.len(),
+            mtime: meta.modified().ok(),
+            dev_ino,
+            executable: is_executable(meta),
+        }
+    }
+}
+
 /// Local content-addressed blob store, immutable `TreeCache`, action cache, and download cache.
 pub struct LocalCache {
     cas_root: PathBuf,
+    exec_cas_root: PathBuf,
     tmp_dir: PathBuf,
     trees_root: PathBuf,
     ac_root: PathBuf,
     download_cache_dir: Option<PathBuf>,
+    verified_blobs: DashMap<PathBuf, BlobStamp>,
 }
 
 impl LocalCache {
     /// Opens or creates the local cache hierarchy under `state_dir`.
     pub fn open(state_dir: &Path) -> Result<Self> {
         let cas_root = state_dir.join("cas").join("sha256");
+        let exec_cas_root = state_dir.join("cas").join("exec");
         let tmp_dir = state_dir.join("cas").join("tmp");
         let trees_root = state_dir.join("trees");
         let ac_root = state_dir.join("ac").join("sha256");
-        for dir in [&cas_root, &tmp_dir, &trees_root, &ac_root] {
+        for dir in [&cas_root, &exec_cas_root, &tmp_dir, &trees_root, &ac_root] {
             fs::create_dir_all(dir)
                 .with_context(|| format!("create cache dir {}", dir.display()))?;
         }
         Ok(Self {
             cas_root,
+            exec_cas_root,
             tmp_dir,
             trees_root,
             ac_root,
             download_cache_dir: default_download_cache_dir(),
+            verified_blobs: DashMap::new(),
         })
     }
 
@@ -76,24 +111,85 @@ impl LocalCache {
     /// Returns the canonical path of an existing verified CAS blob, if present.
     pub fn verified_blob_path(&self, sha256: &str) -> Result<Option<PathBuf>> {
         let path = self.blob_path(sha256)?;
+        self.verify_blob_at(path, sha256, false)
+    }
+
+    fn verify_blob_at(
+        &self,
+        path: PathBuf,
+        sha256: &str,
+        require_exec: bool,
+    ) -> Result<Option<PathBuf>> {
         let Ok(meta) = fs::symlink_metadata(&path) else {
+            self.verified_blobs.remove(&path);
             return Ok(None);
         };
         if !meta.is_file() {
+            self.verified_blobs.remove(&path);
             if meta.file_type().is_symlink() {
                 remove_if_exists(&path)?;
             }
             return Ok(None);
         }
+        let stamp = BlobStamp::from_meta(&meta);
+        if require_exec && !stamp.executable {
+            self.verified_blobs.remove(&path);
+            remove_if_exists(&path)?;
+            return Ok(None);
+        }
+        if self.verified_blobs.get(&path).is_some_and(|s| *s == stamp) {
+            return Ok(Some(path));
+        }
         let Ok((actual_hash, _)) = sha256_file(&path) else {
+            self.verified_blobs.remove(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         };
         if actual_hash != sha256 {
+            self.verified_blobs.remove(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         }
+        self.verified_blobs.insert(path.clone(), stamp);
         Ok(Some(path))
+    }
+
+    fn record_verified_blob(&self, path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+        {
+            self.verified_blobs
+                .insert(path.to_path_buf(), BlobStamp::from_meta(&meta));
+        }
+    }
+
+    fn exec_blob_path(&self, sha256: &str) -> Result<PathBuf> {
+        validate_sha256(sha256)?;
+        Ok(self.exec_cas_root.join(&sha256[..2]).join(sha256))
+    }
+
+    fn ensure_exec_blob(&self, sha256: &str, ro_blob: &Path) -> Result<PathBuf> {
+        let exec_path = self.exec_blob_path(sha256)?;
+        if let Some(existing) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
+            return Ok(existing);
+        }
+        let parent = exec_path
+            .parent()
+            .ok_or_else(|| anyhow!("exec CAS blob has no parent: {}", exec_path.display()))?;
+        fs::create_dir_all(parent)?;
+        let _exec_guard = lock_exec_write();
+        if let Some(existing) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
+            return Ok(existing);
+        }
+        let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
+        let mut reader = File::open(ro_blob)
+            .with_context(|| format!("open {} for exec CAS materialization", ro_blob.display()))?;
+        io::copy(&mut reader, tmp.as_file_mut())
+            .with_context(|| format!("copy {} to exec CAS", ro_blob.display()))?;
+        set_readonly_mode(tmp.path(), true)?;
+        persist_cas_blob(tmp, &exec_path)?;
+        self.record_verified_blob(&exec_path);
+        Ok(exec_path)
     }
 
     /// Returns the expected on-disk path for `sha256` without verifying contents.
@@ -125,8 +221,8 @@ impl LocalCache {
         let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
         tmp.write_all(bytes)?;
         set_readonly_mode(tmp.path(), false)?;
-        tmp.persist(&dest)
-            .map_err(|err| anyhow!("persist CAS blob {}: {}", dest.display(), err.error))?;
+        persist_cas_blob(tmp, &dest)?;
+        self.record_verified_blob(&dest);
         Ok(Digest { sha256, size_bytes })
     }
 
@@ -146,8 +242,8 @@ impl LocalCache {
             .ok_or_else(|| anyhow!("CAS blob has no parent: {}", dest.display()))?;
         fs::create_dir_all(parent)?;
         set_readonly_mode(tmp.path(), false)?;
-        tmp.persist(&dest)
-            .map_err(|err| anyhow!("persist CAS blob {}: {}", dest.display(), err.error))?;
+        persist_cas_blob(tmp, &dest)?;
+        self.record_verified_blob(&dest);
         Ok(Digest { sha256, size_bytes })
     }
 
@@ -174,7 +270,7 @@ impl LocalCache {
         Ok(Some(bytes))
     }
 
-    /// Materializes a verified CAS blob to `dest` via hardlink (or copy when modes differ).
+    /// Materializes a verified CAS blob to `dest` via hardlink (using `cas/exec` for executables).
     pub fn get_to_file(&self, digest: &Digest, dest: &Path, executable: bool) -> Result<bool> {
         let Some(blob_path) = self.verified_blob_path(&digest.sha256)? else {
             return Ok(false);
@@ -183,21 +279,32 @@ impl LocalCache {
             remove_if_exists(&blob_path)?;
             return Ok(false);
         }
-        link_or_copy_file(&blob_path, dest, executable)?;
+        let source_path = if executable {
+            self.ensure_exec_blob(&digest.sha256, &blob_path)?
+        } else {
+            blob_path
+        };
+        link_or_copy_file(&source_path, dest, executable)?;
         Ok(true)
+    }
+
+    /// Returns the already-materialized immutable tree directory when present on disk.
+    pub fn existing_tree_dir(&self, tree_sha256: &str) -> Result<Option<PathBuf>> {
+        validate_sha256(tree_sha256)?;
+        let target_dir = self.trees_root.join(tree_sha256);
+        Ok(target_dir.is_dir().then_some(target_dir))
     }
 
     /// Materializes `manifest` once into an immutable directory under `state_dir/trees/<digest>`.
     pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
-        validate_sha256(&manifest.tree_digest.sha256)?;
-        validate_manifest_symlinks(&manifest.entries)?;
-        let target_dir = self.trees_root.join(&manifest.tree_digest.sha256);
-        if target_dir.is_dir() {
+        if let Some(target_dir) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
             return Ok(target_dir);
         }
+        let target_dir = self.trees_root.join(&manifest.tree_digest.sha256);
+        validate_manifest_symlinks(&manifest.entries)?;
         let staging = tempdir_in(&self.trees_root)?;
         let mut seen = BTreeSet::new();
-        for entry in &manifest.entries {
+        for entry in manifest.entries.iter() {
             let rel = normalize_rel_path(&entry.rel_path)?;
             if !seen.insert(rel.clone()) {
                 bail!("duplicate entry '{rel}' in tree manifest");
@@ -482,6 +589,21 @@ fn set_tree_dirs_readonly(dir: &Path) -> Result<()> {
         }
     }
     set_readonly_mode(dir, true)
+}
+
+fn persist_cas_blob(tmp: NamedTempFile, dest: &Path) -> Result<()> {
+    // Close the writable descriptor before linking into CAS so execve never observes ETXTBSY.
+    match tmp.into_temp_path().persist_noclobber(dest) {
+        Ok(()) => Ok(()),
+        Err(PathPersistError { error, .. }) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(())
+        }
+        Err(err) => Err(anyhow!(
+            "persist CAS blob {}: {}",
+            dest.display(),
+            err.error
+        )),
+    }
 }
 
 fn default_download_cache_dir() -> Option<PathBuf> {

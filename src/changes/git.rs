@@ -331,11 +331,33 @@ fn has_git_context(repo_root: &Path) -> bool {
     let mut cursor = Some(repo_root);
     while let Some(dir) = cursor {
         if dir.join(".git").exists() {
-            return true;
+            if dir == repo_root {
+                return true;
+            }
+            return !is_repo_root_ignored_by_ancestor(dir, repo_root);
         }
         cursor = dir.parent();
     }
     false
+}
+
+fn is_repo_root_ignored_by_ancestor(git_dir: &Path, repo_root: &Path) -> bool {
+    let Ok(rel) = repo_root.strip_prefix(git_dir) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() {
+        return false;
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(git_dir)
+        .args(["check-ignore", "-q", "--", &rel_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 fn insert_mapped_path(

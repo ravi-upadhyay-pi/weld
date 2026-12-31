@@ -92,8 +92,11 @@ impl LayeredCache {
     /// Materializes an immutable directory manifest into `state_dir/trees/<digest>`,
     /// pulling any missing file blobs from the remote CAS first.
     pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
+        if let Some(existing) = self.local.existing_tree_dir(&manifest.tree_digest.sha256)? {
+            return Ok(existing);
+        }
         let mut needed = Vec::new();
-        for entry in &manifest.entries {
+        for entry in manifest.entries.iter() {
             if entry.symlink_target.is_none() && !self.local.contains_blob(&entry.digest)? {
                 needed.push(entry.digest.clone());
             }

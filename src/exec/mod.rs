@@ -157,9 +157,9 @@ pub fn compute_action_digest(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     platform: &PlatformSpec,
 ) -> Result<String> {
-    let input_summaries: BTreeMap<String, &ArtifactValue> = inputs
+    let input_summaries: BTreeMap<String, JsonValue> = inputs
         .iter()
-        .map(|(id, value)| (id.canonical_rel_path(), value))
+        .map(|(id, value)| (id.canonical_rel_path(), value.digest_summary()))
         .collect();
     let payload = json!({
         "kind": canonical_action_kind(&action.kind),

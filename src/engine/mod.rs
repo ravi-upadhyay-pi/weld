@@ -1,3 +1,4 @@
+pub mod action_dag;
 pub mod analysis;
 pub mod commands;
 pub mod exec_action;

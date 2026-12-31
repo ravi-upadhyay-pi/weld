@@ -2,11 +2,16 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::sync::Arc;
 
 use anyhow::Result;
 use anyhow::bail;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
+use serde_json::Value as JsonValue;
+use serde_json::json;
 
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::short_hash;
@@ -148,10 +153,18 @@ pub struct TreeEntry {
 }
 
 /// Deterministic, path-sorted manifest describing a directory artifact.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TreeManifest {
-    pub entries: Vec<TreeEntry>,
+    #[serde(with = "arc_entries")]
+    pub entries: Arc<Vec<TreeEntry>>,
     pub tree_digest: Digest,
+}
+
+impl PartialEq for TreeManifest {
+    fn eq(&self, other: &Self) -> bool {
+        self.tree_digest == other.tree_digest
+            && (Arc::ptr_eq(&self.entries, &other.entries) || self.entries == other.entries)
+    }
 }
 
 /// Materialized content identity produced by an action output.
@@ -160,6 +173,45 @@ pub struct TreeManifest {
 pub enum ArtifactValue {
     File { digest: Digest, executable: bool },
     Directory { manifest: TreeManifest },
+}
+
+impl ArtifactValue {
+    /// Returns a compact content-addressed summary suitable for action and test digests.
+    pub fn digest_summary(&self) -> JsonValue {
+        match self {
+            Self::File { digest, executable } => json!({
+                "kind": "file",
+                "digest": digest,
+                "executable": executable,
+            }),
+            Self::Directory { manifest } => json!({
+                "kind": "directory",
+                "tree_digest": &manifest.tree_digest,
+            }),
+        }
+    }
+}
+
+mod arc_entries {
+    use super::Arc;
+    use super::Deserialize;
+    use super::Deserializer;
+    use super::Serialize;
+    use super::Serializer;
+    use super::TreeEntry;
+
+    pub fn serialize<S: Serializer>(
+        entries: &Arc<Vec<TreeEntry>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        entries.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<TreeEntry>>, D::Error> {
+        Vec::<TreeEntry>::deserialize(deserializer).map(Arc::new)
+    }
 }
 
 /// Returns the canonical `weld-out/gen/<cfg>/<owner>` prefix for a target's declared outputs.
@@ -217,7 +269,7 @@ impl TreeManifest {
             size_bytes,
         };
         Ok(Self {
-            entries,
+            entries: Arc::new(entries),
             tree_digest,
         })
     }

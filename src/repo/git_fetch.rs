@@ -69,7 +69,13 @@ pub fn default_cache_dir() -> Result<PathBuf> {
     if let Some(user_profile) = non_empty_env("USERPROFILE") {
         return Ok(PathBuf::from(user_profile).join(".cache").join("weld"));
     }
-    bail!("cannot determine cache directory: set WELD_CACHE_DIR or HOME")
+    if let Some(scratch) = non_empty_env("WELD_SCRATCH_PATH") {
+        return Ok(PathBuf::from(scratch).join("weld-cache"));
+    }
+    if let Some(tmp_dir) = non_empty_env("TMPDIR") {
+        return Ok(PathBuf::from(tmp_dir).join("weld-cache"));
+    }
+    Ok(env::temp_dir().join("weld-cache"))
 }
 
 /// Returns the current checked-out branch name for `repo_root`, or `None` when detached.

@@ -364,7 +364,7 @@ impl Session {
         match value {
             ArtifactValue::File { digest, .. } => self.cache.contains(digest),
             ArtifactValue::Directory { manifest } => {
-                for entry in &manifest.entries {
+                for entry in manifest.entries.iter() {
                     if entry.symlink_target.is_none() && !self.cache.contains(&entry.digest)? {
                         return Ok(false);
                     }
@@ -389,7 +389,7 @@ pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Res
     }
     let prefix = format!("{norm}/");
     let mut entries = Vec::new();
-    for entry in &manifest.entries {
+    for entry in manifest.entries.iter() {
         if let Some(tail) = entry.rel_path.strip_prefix(&prefix) {
             entries.push(TreeEntry {
                 rel_path: tail.to_string(),
@@ -498,7 +498,7 @@ impl Drop for RecoveryGuard<'_> {
     }
 }
 
-fn collect_default_artifacts(providers: &ProviderMap, out: &mut Vec<ArtifactId>) {
+pub(super) fn collect_default_artifacts(providers: &ProviderMap, out: &mut Vec<ArtifactId>) {
     let Some(default_info) = providers.get(&CanonicalProviderId::default_info()) else {
         return;
     };

@@ -247,9 +247,9 @@ pub fn compute_map_item_digest(
                 case.id
             );
         };
-        case_inputs.push((rel.as_str(), *val));
+        case_inputs.push((rel.as_str(), val.digest_summary()));
     }
-    let mut uncovered: BTreeMap<String, &ArtifactValue> = BTreeMap::new();
+    let mut uncovered: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     for id in &spec.inputs {
         if covered.contains(id) {
             continue;
@@ -260,7 +260,7 @@ pub fn compute_map_item_digest(
                 id.canonical_rel_path()
             );
         };
-        uncovered.insert(id.canonical_rel_path(), val);
+        uncovered.insert(id.canonical_rel_path(), val.digest_summary());
     }
     let payload = json!({
         "map_name": spec.map_name,

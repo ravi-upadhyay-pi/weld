@@ -49,7 +49,7 @@ pub(crate) struct BatchReadItem {
 /// Serializes a `TreeManifest` into a REAPI v2 `Tree` protobuf blob and returns its digest.
 pub(crate) fn encode_reapi_tree(manifest: &TreeManifest) -> Result<(Vec<u8>, Digest)> {
     let mut root = FolderNode::default();
-    for entry in &manifest.entries {
+    for entry in manifest.entries.iter() {
         let rel = normalize_rel_path(&entry.rel_path)?;
         let parts: Vec<&str> = rel.split('/').collect();
         root.insert(&parts, entry);

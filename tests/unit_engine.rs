@@ -1509,3 +1509,86 @@ root_env_test = rule(impl = _impl, attrs = {"src": attrs.source()}, is_test = Tr
     // Assert: test passes because DATA_FILE was absolutized into the exec root.
     assert!(out.ok, "{:?}", out.test_reports);
 }
+
+#[test]
+fn build_with_inputs_leaf_actions_execute_concurrently_in_action_dag() {
+    // Arrange: two independent leaf actions referenced via a write(with_inputs=True) spec that rendezvous via marker files.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let sync_dir = dir.path().join("sync");
+    fs::create_dir_all(&sync_dir).unwrap();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"dagpar\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _leaf_impl(ctx):
+    out = ctx.actions.declare_output(ctx.label.name + ".txt")
+    script = "touch \"$SYNC_DIR/$SELF\"; i=0; while [ ! -f \"$SYNC_DIR/$PEER\" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; test -f \"$SYNC_DIR/$PEER\" && echo ok > \"$1\""
+    ctx.actions.run(
+        ["/bin/sh", "-c", script, "sh", out.as_output()],
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "SYNC_DIR": ctx.attrs.sync_dir,
+            "SELF": ctx.attrs.self_name,
+            "PEER": ctx.attrs.peer_name,
+        },
+        local_only = True,
+        allow_cache_upload = False,
+    )
+    return [DefaultInfo(default_output = out)]
+
+leaf = rule(
+    impl = _leaf_impl,
+    attrs = {
+        "sync_dir": attrs.string(),
+        "self_name": attrs.string(),
+        "peer_name": attrs.string(),
+    },
+)
+
+def _join_impl(ctx):
+    spec = ctx.actions.write(
+        "spec.txt",
+        [cmd_args(d[DefaultInfo].default_output) for d in ctx.attrs.deps],
+        with_inputs = True,
+    )
+    out = ctx.actions.declare_output("joined.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cat \"$1\" > \"$2\"", "sh", spec, out.as_output()],
+        env = {"PATH": "/usr/bin:/bin"},
+    )
+    return [DefaultInfo(default_output = out)]
+
+join = rule(
+    impl = _join_impl,
+    attrs = {"deps": attrs.list(attrs.dep(providers = [DefaultInfo]))},
+)
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        &format!(
+            "load(\":defs.bzl\", \"leaf\", \"join\")\nleaf(name = \"a\", sync_dir = \"{}\", self_name = \"a\", peer_name = \"b\")\nleaf(name = \"b\", sync_dir = \"{}\", self_name = \"b\", peer_name = \"a\")\njoin(name = \"top\", deps = [\":a\", \":b\"])\n",
+            sync_dir.display(),
+            sync_dir.display()
+        ),
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-j",
+        "2",
+        "build",
+        "//:top",
+    ])
+    .unwrap();
+
+    // Act: build //:top with -j 2; sequential execution would time out waiting for the peer marker.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: both leaf actions ran concurrently and //:top succeeded.
+    assert!(out.ok);
+    assert!(sync_dir.join("a").is_file());
+    assert!(sync_dir.join("b").is_file());
+}

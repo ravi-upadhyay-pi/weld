@@ -223,7 +223,7 @@ fn build_dir_manifest(
                 });
             }
             ArtifactValue::Directory { manifest } => {
-                for sub in &manifest.entries {
+                for sub in manifest.entries.iter() {
                     out.push(TreeEntry {
                         rel_path: format!("{rel}/{}", sub.rel_path),
                         digest: sub.digest.clone(),
@@ -250,7 +250,7 @@ fn filter_manifest(
         format!("{}/", normalize_rel_path(subdir)?)
     };
     let mut out = Vec::new();
-    for entry in &src.entries {
+    for entry in src.entries.iter() {
         let rel = if prefix.is_empty() {
             entry.rel_path.as_str()
         } else {
@@ -285,7 +285,7 @@ fn merge_manifests(
     let mut merged: BTreeMap<String, TreeEntry> = BTreeMap::new();
     for id in dirs {
         let manifest = require_dir_input(inputs, id)?;
-        for entry in &manifest.entries {
+        for entry in manifest.entries.iter() {
             if exclude.iter().any(|pat| glob_matches(pat, &entry.rel_path)) {
                 continue;
             }

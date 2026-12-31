@@ -151,7 +151,7 @@ impl ActionResultValue {
             match value {
                 ArtifactValue::File { digest, .. } => digests.push(digest.clone()),
                 ArtifactValue::Directory { manifest } => {
-                    for entry in &manifest.entries {
+                    for entry in manifest.entries.iter() {
                         if entry.symlink_target.is_none() {
                             digests.push(entry.digest.clone());
                         }

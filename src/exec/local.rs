@@ -18,6 +18,7 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -26,6 +27,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 
 use crate::fs_util::is_executable;
+use crate::fs_util::lock_exec_spawn;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::label::normalize_rel_path;
@@ -113,9 +115,7 @@ pub fn run_subprocess(
     }
     configure_process_group(&mut cmd);
     let start = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn '{}'", program.display()))?;
+    let mut child = spawn_retrying_busy(&mut cmd, &program)?;
     #[cfg(unix)]
     let mut pg_guard = ProcessGroupGuard::new(child.id());
     let mut stdout_pipe = child.stdout.take();
@@ -334,3 +334,35 @@ fn configure_process_group(cmd: &mut Command) {
 
 #[cfg(not(unix))]
 fn configure_process_group(_cmd: &mut Command) {}
+
+/// Retries `Command::spawn` on transient Linux `ETXTBSY` races between concurrent `fork` and file writes.
+fn spawn_retrying_busy(cmd: &mut Command, program: &Path) -> Result<Child> {
+    let mut delay_ms = 1u64;
+    for attempt in 0..10 {
+        let spawned = {
+            let _spawn_guard = lock_exec_spawn();
+            cmd.spawn()
+        };
+        match spawned {
+            Ok(child) => return Ok(child),
+            Err(err) if is_text_file_busy(&err) && attempt < 9 => {
+                thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(50);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("spawn '{}'", program.display()));
+            }
+        }
+    }
+    unreachable!("loop always returns on last attempt")
+}
+
+#[cfg(unix)]
+fn is_text_file_busy(err: &io::Error) -> bool {
+    err.kind() == ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_text_file_busy(_err: &std::io::Error) -> bool {
+    false
+}

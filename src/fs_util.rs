@@ -26,9 +26,25 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
+use parking_lot::RwLockWriteGuard;
 use sha2::Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
+use tempfile::PathPersistError;
+
+static EXEC_FILE_LOCK: RwLock<()> = RwLock::new(());
+
+/// Guards `Command::spawn` so forks never inherit an open writable executable file descriptor.
+pub fn lock_exec_spawn() -> RwLockReadGuard<'static, ()> {
+    EXEC_FILE_LOCK.read()
+}
+
+/// Guards executable file creation until the writable file descriptor is closed.
+pub fn lock_exec_write() -> RwLockWriteGuard<'static, ()> {
+    EXEC_FILE_LOCK.write()
+}
 
 pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -253,6 +269,7 @@ fn atomic_write_from(
 ) -> Result<()> {
     let parent = require_parent(dest)?;
     fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+    let _exec_guard = executable.then(lock_exec_write);
     let mut tmp = NamedTempFile::new_in(parent)?;
     write_fn(&mut tmp)?;
     set_open_file_mode(tmp.as_file(), executable)?;
@@ -287,8 +304,10 @@ fn remove_if_dest_dir(dest: &Path) -> Result<()> {
 
 #[cfg(not(windows))]
 fn persist_atomic(tmp: NamedTempFile, dest: &Path) -> Result<()> {
-    tmp.persist(dest)
-        .map_err(|err| anyhow!("persist {}: {}", dest.display(), err.error))?;
+    // Close the writable descriptor before renaming so concurrent execve cannot observe ETXTBSY.
+    tmp.into_temp_path()
+        .persist(dest)
+        .map_err(|err: PathPersistError| anyhow!("persist {}: {}", dest.display(), err.error))?;
     Ok(())
 }
 

@@ -374,7 +374,9 @@ pub(super) fn target_test_report(label: &str, cases: Vec<TestCaseReport>) -> Tar
     }
 }
 
-fn extract_env_specs(fields: &BTreeMap<String, ProviderValue>) -> BTreeMap<String, CmdArgsSpec> {
+pub(super) fn extract_env_specs(
+    fields: &BTreeMap<String, ProviderValue>,
+) -> BTreeMap<String, CmdArgsSpec> {
     let mut map = BTreeMap::new();
     if let Some(ProviderValue::Dict(entries)) = fields.get("env") {
         for (key, val) in entries {
@@ -406,9 +408,9 @@ fn compute_single_test_digest(
     platform: &PlatformSpec,
     run_from_root: bool,
 ) -> Result<String> {
-    let input_summaries: BTreeMap<String, &ArtifactValue> = inputs
+    let input_summaries: BTreeMap<String, serde_json::Value> = inputs
         .iter()
-        .map(|(id, val)| (id.canonical_rel_path(), val))
+        .map(|(id, val)| (id.canonical_rel_path(), val.digest_summary()))
         .collect();
     let payload = json!({
         "cmd": cmd,

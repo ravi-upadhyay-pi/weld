@@ -459,7 +459,7 @@ fn materialize_dir_output(
         .collect();
     prune_stale_outputs(dest, &expected, &BTreeSet::new())?;
     let mut seen = BTreeSet::new();
-    for entry in &manifest.entries {
+    for entry in manifest.entries.iter() {
         let rel = normalize_rel_path(&entry.rel_path)?;
         if !seen.insert(rel.clone()) {
             bail!("duplicate entry '{rel}' in directory output manifest");

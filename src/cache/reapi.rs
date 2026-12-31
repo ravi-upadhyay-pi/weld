@@ -480,7 +480,7 @@ fn collect_upload_candidates(result: &ActionResultValue) -> Result<UploadCandida
                 candidates.insert(tree_digest.sha256.clone(), tree_digest.clone());
                 tree_digests.insert(path.clone(), tree_digest.clone());
                 tree_by_hash.insert(tree_digest.sha256, tree_bytes);
-                for entry in &manifest.entries {
+                for entry in manifest.entries.iter() {
                     if entry.symlink_target.is_none() {
                         candidates.insert(entry.digest.sha256.clone(), entry.digest.clone());
                     }

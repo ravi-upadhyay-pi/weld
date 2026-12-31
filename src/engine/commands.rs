@@ -59,6 +59,22 @@ impl Session {
         let stack = CallStack::default();
         let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
         let config_id = self.target_config_id();
+        let prefetch_targets: Vec<(ConfiguredLabel, Option<String>)> = expanded
+            .iter()
+            .map(|(label, subtarget, _)| {
+                (
+                    ConfiguredLabel {
+                        target: label.clone(),
+                        config: config_id.clone(),
+                    },
+                    subtarget.clone(),
+                )
+            })
+            .collect();
+        self.run_with_eviction_retry(|| {
+            self.prefetch_actions_for_targets(&prefetch_targets, &stack)?;
+            Ok(((), false))
+        })?;
         let results = self
             .scheduler
             .map_parallel(expanded, |(label, subtarget, is_wildcard)| {
@@ -132,6 +148,10 @@ impl Session {
             }
         }
         let test_labels = self.expand_test_targets(&candidates, &stack)?;
+        self.run_with_eviction_retry(|| {
+            self.prefetch_actions_for_tests(&test_labels, &stack)?;
+            Ok(((), false))
+        })?;
         let work_items: Vec<_> = test_labels
             .iter()
             .map(|label| {
@@ -225,6 +245,11 @@ impl Session {
         };
         let mut run_inputs = Vec::new();
         collect_cmd_inputs(cmd_spec, &mut run_inputs);
+        self.run_with_eviction_retry(|| {
+            self.prefetch_actions_for_targets(&[(configured.clone(), subtarget.clone())], &stack)?;
+            self.prefetch_actions_for_artifacts(&run_inputs, &stack)?;
+            Ok(((), false))
+        })?;
         let (materialized, _) = self.run_with_eviction_retry(|| {
             let (mut built, _) =
                 self.build_and_materialize_target(&configured, subtarget.as_deref(), &stack)?;
