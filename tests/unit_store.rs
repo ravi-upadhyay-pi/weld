@@ -710,3 +710,47 @@ fn session_begin_run_reloads_after_external_db_commit_with_monotonic_rev() {
         })
     );
 }
+
+#[test]
+fn commit_external_db_modification_rejects_stale_overlay_and_reloads() {
+    // Arrange: warm session with uncommitted overlay alongside an external session committing first.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let stale_session = GraphSession::open(&db_path, "/repo").unwrap();
+    let (r1, _) = stale_session.begin_run().unwrap();
+    let key = b"obs:shared".to_vec();
+    let rev1 = stale_session.alloc_rev();
+    stale_session
+        .put_node(
+            valid_node(key.clone(), KeyKind::RepoPackages, rev1, r1),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    stale_session.commit().unwrap();
+    let (_, _) = stale_session.begin_run().unwrap();
+    let stale_rev = stale_session.alloc_rev();
+    stale_session
+        .put_node(
+            valid_node(key.clone(), KeyKind::RepoPackages, stale_rev, r1 + 1),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    let external = GraphSession::open(&db_path, "/repo").unwrap();
+    let (r_ext, _) = external.begin_run().unwrap();
+    let ext_rev = external.alloc_rev();
+    external
+        .put_node(
+            valid_node(key.clone(), KeyKind::RepoPackages, ext_rev, r_ext),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    external.commit().unwrap();
+
+    // Act: attempt to commit the stale overlay after the external writer committed.
+    let commit_err = stale_session.commit();
+    let reloaded = stale_session.get_node(&key).unwrap().unwrap();
+
+    // Assert: commit refuses to overwrite newer DB state and reloads the external record.
+    assert!(commit_err.is_err());
+    assert_eq!(reloaded.value_rev, ext_rev);
+}

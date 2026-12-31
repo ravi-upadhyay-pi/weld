@@ -2889,3 +2889,103 @@ app(name = "s2", src = ":s1")
     assert!(outputs_out.ok, "{:?}", outputs_out.error);
     assert_eq!(outputs_out.targets, vec!["stage2.txt"]);
 }
+
+#[test]
+fn aquery_with_inputs_traverses_transitive_producers_and_inputs() {
+    // Arrange: producer -> write(with_inputs=True) manifest -> consumer action.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"aq_with_inputs\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _chain_impl(ctx):
+    leaf = ctx.actions.declare_output("leaf.txt")
+    ctx.actions.write(leaf, "data")
+    manifest = ctx.actions.declare_output("manifest.txt")
+    ctx.actions.write(manifest, cmd_args(leaf), with_inputs = True)
+    final_out = ctx.actions.declare_output("final.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cp \"$1\" \"$2\"", "--", manifest, final_out.as_output()],
+        category = "UseManifest",
+    )
+    return [DefaultInfo(default_output = final_out)]
+
+chain = rule(impl = _chain_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"chain\")\nchain(name = \"target\")\n",
+    );
+    let run = |expr: &str| {
+        let args =
+            CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "aquery", expr])
+                .unwrap();
+        execute(&args, repo).unwrap()
+    };
+
+    // Act: query transitive inputs and action deps of the consumer action.
+    let inputs_out = run("inputs(kind('UseManifest', //:target))");
+    let deps_out = run("deps(kind('UseManifest', //:target))");
+
+    // Assert: leaf.txt and its write action appear transitively through manifest.txt.
+    assert!(inputs_out.ok, "{:?}", inputs_out.error);
+    assert!(inputs_out.targets.iter().any(|p| p.ends_with("leaf.txt")));
+    assert!(deps_out.ok, "{:?}", deps_out.error);
+    assert!(
+        deps_out
+            .aquery_actions
+            .iter()
+            .any(|a| { a.outputs.iter().any(|out| out == "leaf.txt") })
+    );
+}
+
+#[test]
+fn dynamic_output_persists_tset_nodes_for_downstream_actions() {
+    // Arrange: a rule whose dynamic_output creates a tset projection consumed by a dynamic run action.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"dyn_tset\")\n");
+    write_text(&repo.join("spec.txt"), "hello-dyn");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+ArgsSet = transitive_set(args_projections = {"args": lambda v: cmd_args(v)})
+
+def _emit(ctx, artifacts, outputs, src):
+    t = ctx.actions.tset(ArgsSet, value = src)
+    out = outputs.values()[0]
+    ctx.actions.run(
+        cmd_args(["/bin/sh", "-c", "cat \"$1\" > \"$2\"", "--", t.project_as_args("args"), out.as_output()]),
+        category = "DynTset",
+    )
+
+def _dyn_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.spec],
+        outputs = [out.as_output()],
+        f = _emit,
+        args = {"src": ctx.attrs.spec},
+    )
+    return [DefaultInfo(default_output = out)]
+
+dyn_tset = rule(impl = _dyn_impl, attrs = {"spec": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"dyn_tset\")\ndyn_tset(name = \"d\", spec = \"spec.txt\")\n",
+    );
+    let args = CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:d"])
+        .unwrap();
+
+    // Act: build the target executing the dynamic_output callback and its spawned action.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: persisted dynamic TSetNode resolves cleanly and writes spec.txt contents to out.txt.
+    assert!(out.ok, "{:?}", out.error);
+    let path = &out.materialized[0].path;
+    assert_eq!(fs::read_to_string(path).unwrap(), "hello-dyn");
+}

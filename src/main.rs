@@ -12,6 +12,7 @@ pub mod starlark;
 pub mod store;
 
 use std::env;
+use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::IsTerminal;
@@ -35,6 +36,7 @@ use crate::cli::RepoCommand;
 use crate::cli::StateCommand;
 use crate::cli::WorkspaceCommand;
 use crate::cli::progress::ProgressReporter;
+use crate::cli::progress::TickGuard;
 use crate::cli::progress::UiRenderer;
 use crate::cli::render::print_command_output;
 use crate::cli::render::print_repo_inspect;
@@ -176,35 +178,12 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
             .as_deref()
             .expect("eligible command has repo root");
         let raw_args: Vec<String> = env::args().collect();
-        let ticker = progress.start_ticker();
+        let guard = ProgressFinishGuard::start(&progress);
         let resp = daemon::run_command_via_daemon(repo, &raw_args, &cwd, stream_events, &progress)?;
-        drop(ticker);
-        progress.finish();
+        drop(guard);
         let decoded_output = resp.decode_output()?;
-        if let Some((prog, fixed_args, user_args)) = resp.run_exec {
-            if let Some(output) = &decoded_output
-                && let Some(stats_path) = &parsed.stats_json
-            {
-                write_stats_json(stats_path, output)?;
-            }
-            let status = ProcessCommand::new(prog)
-                .args(fixed_args)
-                .args(user_args)
-                .current_dir(&cwd)
-                .status()?;
-            let code = status.code().unwrap_or(1);
-            if parsed.json
-                && let Some(mut output) = decoded_output
-            {
-                output.ok = code == 0;
-                output.run_exit_code = Some(code);
-                println!("{}", serde_json::to_string_pretty(&output)?);
-            }
-            return Ok(if code == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(code.clamp(1, 255) as u8)
-            });
+        if let Some(run_exec) = resp.run_exec {
+            return exec_prepared_run(parsed, &cwd, decoded_output, run_exec);
         }
         if let Some(output) = decoded_output {
             if let Some(stats_path) = &parsed.stats_json {
@@ -237,10 +216,28 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
             ExitCode::from(resp.exit_code.max(1))
         });
     }
-    let ticker = progress.start_ticker();
+    if matches!(parsed.command, Command::Run { .. }) {
+        let guard = ProgressFinishGuard::start(&progress);
+        let (output, run_exec) = engine::prepare_run_with_progress(parsed, &cwd, &progress)?;
+        drop(guard);
+        if let Some(run_exec) = run_exec {
+            return exec_prepared_run(parsed, &cwd, Some(output), run_exec);
+        }
+        if let Some(stats_path) = &parsed.stats_json {
+            write_stats_json(stats_path, &output)?;
+        }
+        print_command_output(
+            &output,
+            ui_ctx,
+            show_outputs,
+            progress.error_reported(),
+            repo_root.as_deref(),
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    let guard = ProgressFinishGuard::start(&progress);
     let output = engine::execute_with_progress(parsed, &cwd, &progress)?;
-    drop(ticker);
-    progress.finish();
+    drop(guard);
     if let Some(stats_path) = &parsed.stats_json {
         write_stats_json(stats_path, &output)?;
     }
@@ -267,7 +264,65 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     })
 }
 
+struct ProgressFinishGuard<'a> {
+    ticker: Option<TickGuard>,
+    progress: &'a ProgressReporter,
+}
+
+impl<'a> ProgressFinishGuard<'a> {
+    fn start(progress: &'a ProgressReporter) -> Self {
+        Self {
+            ticker: progress.start_ticker(),
+            progress,
+        }
+    }
+}
+
+impl Drop for ProgressFinishGuard<'_> {
+    fn drop(&mut self) {
+        self.ticker.take();
+        self.progress.finish();
+    }
+}
+
+fn exec_prepared_run(
+    parsed: &CliArgs,
+    cwd: &Path,
+    decoded_output: Option<CommandOutput>,
+    run_exec: (String, Vec<String>, Vec<String>),
+) -> Result<ExitCode> {
+    let (prog, fixed_args, user_args) = run_exec;
+    if let Some(output) = &decoded_output
+        && let Some(stats_path) = &parsed.stats_json
+    {
+        write_stats_json(stats_path, output)?;
+    }
+    let status = ProcessCommand::new(prog)
+        .args(fixed_args)
+        .args(user_args)
+        .current_dir(cwd)
+        .status()?;
+    let code = status.code().unwrap_or(1);
+    if parsed.json
+        && let Some(mut output) = decoded_output
+    {
+        output.ok = code == 0;
+        output.run_exit_code = Some(code);
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    }
+    Ok(if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(code.clamp(1, 255) as u8)
+    })
+}
+
 fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
+    if fs::metadata(dest).is_ok_and(|meta| meta.is_dir())
+        || fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir())
+    {
+        bail!("--out destination '{}' is a directory", dest.display());
+    }
     let [single]: &[BuiltOutput] = output.materialized.as_slice() else {
         bail!(
             "--out requires exactly 1 materialized file output, got {}",
@@ -307,5 +362,5 @@ fn resolve_workspace_dir(
     if let Some(dir) = explicit_dir.or(repo_override) {
         return dir.canonicalize().map_err(Into::into);
     }
-    Ok(find_workspace_manifest(cwd).unwrap_or_else(|| cwd.to_path_buf()))
+    Ok(find_workspace_manifest(cwd)?.unwrap_or_else(|| cwd.to_path_buf()))
 }

@@ -27,8 +27,9 @@ use crate::model::RepoId;
 use crate::model::Stats;
 use crate::model::Value;
 use crate::model::label::parent_rel_dir;
-use crate::repo::is_workspace_only_manifest;
+use crate::repo::classify_manifest;
 use crate::repo::manifest::MANIFEST_FILE;
+use crate::repo::manifest::ParsedManifest;
 use crate::store::GraphStore;
 
 pub use crate::changes::git::list_git_ignored;
@@ -130,7 +131,10 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     loop {
         let manifest_path = cursor.join(MANIFEST_FILE);
         if manifest_path.is_file() {
-            if !is_workspace_only_manifest(&manifest_path) {
+            if !matches!(
+                classify_manifest(&manifest_path)?,
+                ParsedManifest::Workspace(_)
+            ) {
                 return cursor.canonicalize().map_err(Into::into);
             }
         } else if cursor.join(".git").exists() {

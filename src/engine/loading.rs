@@ -81,7 +81,6 @@ impl EvalHost for SessionEvalHost<'_, '_> {
         packages: &[String],
     ) -> Result<Vec<DirObservation>> {
         self.session
-            .runtime
             .change_source
             .observe_dirs_batch(repo_root, packages)
     }
@@ -310,7 +309,7 @@ impl CommandSession<'_> {
 
     pub(super) fn compute_repo_packages(&self, repo: &RepoId) -> Result<ComputedNode> {
         let root = self.repo_root_of(repo)?;
-        let packages = self.runtime.change_source.discover_packages(&root)?;
+        let packages = self.change_source.discover_packages(&root)?;
         Ok(ComputedNode {
             value: Value::RepoPackages { packages },
             edges: Vec::new(),

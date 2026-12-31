@@ -78,7 +78,7 @@ impl CommandSession<'_> {
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         let argv = render_cmd_args_with_tsets(&spec.discover_cmd, sandbox.root(), &resolve_tset)?;
-        let env_map = render_env_map(&spec.env, sandbox.root())?;
+        let env_map = render_env_map(&spec.env, sandbox.root(), &resolve_tset)?;
         let known_inputs: BTreeSet<String> =
             inputs.keys().map(ArtifactId::canonical_rel_path).collect();
         let (cases, manifest_digest) = run_discover(
@@ -213,7 +213,7 @@ impl CommandSession<'_> {
             let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
             stage_inputs(sandbox.root(), &inputs, &self.cache)?;
             let argv = render_cmd_args_with_tsets(&spec.run_cmd, sandbox.root(), &resolve_tset)?;
-            let env_map = render_env_map(&spec.env, sandbox.root())?;
+            let env_map = render_env_map(&spec.env, sandbox.root(), &resolve_tset)?;
             let batch_specs: Vec<TestCaseSpec> = chunk.iter().map(|m| m.case.clone()).collect();
             let results = run_test_batch(
                 sandbox.root(),

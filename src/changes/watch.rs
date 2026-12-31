@@ -258,6 +258,18 @@ impl ChangeSource for WatchChangeSource {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn record_dirty_path(dirty: &mut DirtySet, rel_path: String) {
+    if dirty.overflowed {
+        return;
+    }
+    dirty.paths.insert(rel_path);
+    if dirty.paths.len() > MAX_TRACKED_DIRTY_PATHS {
+        dirty.overflowed = true;
+        dirty.paths.clear();
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn start_platform_watcher(
     repo_root: PathBuf,
@@ -568,7 +580,7 @@ mod linux {
         }
 
         fn record_path(&self, rel_path: &str) {
-            self.dirty.lock().paths.insert(rel_path.to_string());
+            super::record_dirty_path(&mut self.dirty.lock(), rel_path.to_string());
         }
     }
 }
@@ -584,6 +596,8 @@ mod macos {
     use std::ptr;
     use std::slice;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::thread;
     use std::thread::JoinHandle;
@@ -620,11 +634,21 @@ mod macos {
     const K_FS_EVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED: FSEventStreamEventFlags = 0x0000_0004;
     const K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED: FSEventStreamEventFlags = 0x0000_0008;
     const K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT: FSEventStreamEventFlags = 0x0000_0040;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT: FSEventStreamEventFlags = 0x0000_0080;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_REMOVED: FSEventStreamEventFlags = 0x0000_0200;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED: FSEventStreamEventFlags = 0x0000_0800;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR: FSEventStreamEventFlags = 0x0002_0000;
     const OVERFLOW_FLAGS: FSEventStreamEventFlags = K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUBDIRS
         | K_FS_EVENT_STREAM_EVENT_FLAG_USER_DROPPED
         | K_FS_EVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED
         | K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED
-        | K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED;
+        | K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED
+        | K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT
+        | K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT;
+    const DIR_TREE_INVALIDATION_FLAGS: FSEventStreamEventFlags =
+        K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED | K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_REMOVED;
+    const RUN_LOOP_SLICE_SECS: CFTimeInterval = 0.2;
     const LATENCY_SECS: CFTimeInterval = 0.05;
 
     #[repr(C)]
@@ -660,9 +684,14 @@ mod macos {
             num_values: CFIndex,
             call_backs: *const c_void,
         ) -> CFArrayRef;
+        fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
-        fn CFRunLoopRun();
+        fn CFRunLoopRunInMode(
+            mode: CFRunLoopMode,
+            seconds: CFTimeInterval,
+            return_after_source_handled: Boolean,
+        ) -> i32;
         fn CFRunLoopStop(rl: CFRunLoopRef);
         fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     }
@@ -699,6 +728,7 @@ mod macos {
         stream: usize,
         run_loop: usize,
         context_ptr: usize,
+        stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -706,6 +736,8 @@ mod macos {
         pub(super) fn start(repo_root: PathBuf, dirty: Arc<Mutex<DirtySet>>) -> Result<Self> {
             let canonical_root = fs::canonicalize(&repo_root).unwrap_or(repo_root);
             let root_c = CString::new(canonical_root.as_os_str().as_bytes())?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(usize, usize, usize)>>(1);
             let handle = thread::spawn(move || {
                 let ctx_box = Box::new(CallbackContext {
@@ -792,15 +824,26 @@ mod macos {
                     let _ = ready_tx.send(Err(anyhow::anyhow!("FSEventStreamStart failed")));
                     return;
                 }
-                let _ = ready_tx.send(Ok((stream as usize, run_loop as usize, ctx_ptr as usize)));
-                // SAFETY: runs until `Drop` calls `CFRunLoopStop` and `CFRunLoopWakeUp`.
-                unsafe { CFRunLoopRun() };
+                // SAFETY: `CFRetain` keeps `run_loop` valid across thread exit until `Drop` calls `CFRelease`.
+                let retained_run_loop = unsafe { CFRetain(run_loop) };
+                let _ = ready_tx.send(Ok((
+                    stream as usize,
+                    retained_run_loop as usize,
+                    ctx_ptr as usize,
+                )));
+                while !thread_stop.load(Ordering::Acquire) {
+                    // SAFETY: runs the dedicated thread's loop in bounded slices so `Drop` cannot deadlock on startup race.
+                    unsafe {
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, RUN_LOOP_SLICE_SECS, 0);
+                    }
+                }
             });
             match ready_rx.recv() {
                 Ok(Ok((stream, run_loop, context_ptr))) => Ok(Self {
                     stream,
                     run_loop,
                     context_ptr,
+                    stop,
                     thread: Some(handle),
                 }),
                 Ok(Err(err)) => {
@@ -825,7 +868,8 @@ mod macos {
         fn drop(&mut self) {
             let stream = self.stream as FSEventStreamRef;
             let run_loop = self.run_loop as CFRunLoopRef;
-            // SAFETY: stop and wake the dedicated run loop before joining the thread and releasing stream.
+            self.stop.store(true, Ordering::Release);
+            // SAFETY: `run_loop` is retained until after join and stream teardown.
             unsafe {
                 CFRunLoopStop(run_loop);
                 CFRunLoopWakeUp(run_loop);
@@ -838,6 +882,7 @@ mod macos {
                 FSEventStreamStop(stream);
                 FSEventStreamInvalidate(stream);
                 FSEventStreamRelease(stream);
+                CFRelease(run_loop);
                 drop(Box::from_raw(self.context_ptr as *mut CallbackContext));
             }
         }
@@ -864,6 +909,7 @@ mod macos {
         for (raw_path, flag) in paths.iter().zip(flags.iter()) {
             if flag & OVERFLOW_FLAGS != 0 {
                 dirty.overflowed = true;
+                dirty.paths.clear();
                 continue;
             }
             if raw_path.is_null() {
@@ -872,19 +918,31 @@ mod macos {
             // SAFETY: FSEvents provides valid NUL-terminated UTF-8 path strings.
             let Ok(path_str) = (unsafe { CStr::from_ptr(*raw_path) }).to_str() else {
                 dirty.overflowed = true;
+                dirty.paths.clear();
                 continue;
             };
-            let Some(rel_path) = relativize_event_path(&ctx.repo_root, Path::new(path_str)) else {
+            let event_path = Path::new(path_str);
+            if event_path == ctx.repo_root {
+                dirty.overflowed = true;
+                dirty.paths.clear();
+                continue;
+            }
+            let Some(rel_path) = relativize_event_path(&ctx.repo_root, event_path) else {
                 continue;
             };
             if is_ignored_repo_path(&rel_path) {
                 continue;
             }
-            if rel_path == ".gitignore" || rel_path.ends_with("/.gitignore") {
+            if rel_path == ".gitignore"
+                || rel_path.ends_with("/.gitignore")
+                || (flag & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR != 0
+                    && flag & DIR_TREE_INVALIDATION_FLAGS != 0)
+            {
                 dirty.overflowed = true;
+                dirty.paths.clear();
                 continue;
             }
-            dirty.paths.insert(rel_path);
+            super::record_dirty_path(&mut dirty, rel_path);
         }
     }
 

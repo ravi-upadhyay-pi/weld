@@ -368,6 +368,10 @@ impl H2cConnection {
         let mut offset = 0usize;
         let mut sent_end = false;
         while offset < data.len() {
+            if self.conn_send_window <= 0 || stream.send_window <= 0 {
+                // Flush buffered HEADERS/DATA before blocking on peer WINDOW_UPDATE.
+                self.writer.flush()?;
+            }
             while self.conn_send_window <= 0 || stream.send_window <= 0 {
                 let frame = self.read_frame()?;
                 self.handle_stream_frame(frame, stream, on_msg)?;

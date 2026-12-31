@@ -38,13 +38,15 @@ use crate::model::DynamicSpec;
 use crate::model::MapSpec;
 use crate::model::RepoId;
 use crate::model::RuleId;
+use crate::model::TSet;
+use crate::model::TSetNode;
 use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::builtins::unpack_string_list;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::conv_attr::starlark_to_provider_value;
-use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
+use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
 use crate::starlark::conv_cmd_json::collect_cmd_outputs;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::conv_cmd_json::starlark_to_json;
@@ -206,8 +208,9 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = false)] is_executable: bool,
         #[starlark(default = false)] with_inputs: bool,
         #[starlark(default = false)] allow_args: bool,
-        heap: Heap<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let extra = require_eval_extra(eval)?;
         let write_content = if let Some(text) = content.unpack_str() {
             WriteContent::Text(text.to_string())
         } else if allow_args
@@ -216,7 +219,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             || ListRef::from_value(content).is_some()
         {
             let spec = value_to_cmd_args_spec(content).map_err(starlark::Error::new_other)?;
-            if spec_uses_absolute(&spec) {
+            if spec_uses_absolute(&spec, &|id| extra.resolve_tset_node(id)) {
                 return Err(starlark::Error::new_other(anyhow!(
                     "actions.write disallows cmd_args(absolute = True)"
                 )));
@@ -238,7 +241,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
                 executable: is_executable,
                 with_inputs,
             },
-            heap,
+            eval.heap(),
         )
     }
 
@@ -279,16 +282,18 @@ fn actions_methods(builder: &mut MethodsBuilder) {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run(
-        this: Value<'_>,
-        cmd: Value<'_>,
-        #[starlark(default = NoneOr::None)] env: NoneOr<Value<'_>>,
+    fn run<'v>(
+        this: Value<'v>,
+        cmd: Value<'v>,
+        #[starlark(default = NoneOr::None)] env: NoneOr<Value<'v>>,
         #[starlark(default = NoneOr::None)] category: NoneOr<String>,
         #[starlark(default = NoneOr::None)] identifier: NoneOr<String>,
-        #[starlark(default = NoneOr::None)] cwd: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] cwd: NoneOr<Value<'v>>,
         #[starlark(default = false)] local_only: bool,
         #[starlark(default = true)] allow_cache_upload: bool,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
+        let extra = require_eval_extra(eval)?;
         let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
         let cmd_spec = value_to_cmd_args_spec(cmd).map_err(starlark::Error::new_other)?;
         let env_map =
@@ -316,10 +321,11 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             .map(|val| require_artifact(val, "actions.run cwd"))
             .transpose()
             .map_err(starlark::Error::new_other)?;
-        record_cmd_host_tools(&actions.collector, &cmd_spec);
+        let resolve_tset = |id: &str| extra.resolve_tset_node(id);
+        record_cmd_host_tools(&actions.collector, &cmd_spec, &resolve_tset);
         for (env_key, spec) in &env_map {
             if is_host_env_tracked(env_key) {
-                record_cmd_host_tools(&actions.collector, spec);
+                record_cmd_host_tools(&actions.collector, spec, &resolve_tset);
             }
         }
         actions
@@ -493,28 +499,31 @@ fn actions_methods(builder: &mut MethodsBuilder) {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn map(
-        this: Value<'_>,
+    fn map<'v>(
+        this: Value<'v>,
         name: &str,
-        discover: Value<'_>,
-        run: Value<'_>,
-        #[starlark(default = NoneOr::None)] env: NoneOr<Value<'_>>,
-        #[starlark(default = NoneOr::None)] inputs: NoneOr<Value<'_>>,
-        #[starlark(default = NoneOr::None)] fingerprint_covered_inputs: NoneOr<Value<'_>>,
+        discover: Value<'v>,
+        run: Value<'v>,
+        #[starlark(default = NoneOr::None)] env: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] inputs: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] fingerprint_covered_inputs: NoneOr<Value<'v>>,
         #[starlark(default = true)] batch: bool,
         #[starlark(default = 0)] max_batch_size: i64,
         #[starlark(default = false)] is_test: bool,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
+        let extra = require_eval_extra(eval)?;
         let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
         let discover_cmd = value_to_cmd_args_spec(discover).map_err(starlark::Error::new_other)?;
         let run_cmd = value_to_cmd_args_spec(run).map_err(starlark::Error::new_other)?;
         let env_map =
             unpack_env_specs(env, "actions.map env").map_err(starlark::Error::new_other)?;
-        record_cmd_host_tools(&actions.collector, &discover_cmd);
-        record_cmd_host_tools(&actions.collector, &run_cmd);
+        let resolve_tset = |id: &str| extra.resolve_tset_node(id);
+        record_cmd_host_tools(&actions.collector, &discover_cmd, &resolve_tset);
+        record_cmd_host_tools(&actions.collector, &run_cmd, &resolve_tset);
         for (env_key, spec) in &env_map {
             if is_host_env_tracked(env_key) {
-                record_cmd_host_tools(&actions.collector, spec);
+                record_cmd_host_tools(&actions.collector, spec, &resolve_tset);
             }
         }
         actions.collector.maps.lock().push(MapSpec {
@@ -705,12 +714,31 @@ fn resolve_callback_target<'v>(
     )
 }
 
-fn spec_uses_absolute(spec: &CmdArgsSpec) -> bool {
+fn spec_uses_absolute(
+    spec: &CmdArgsSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> bool {
     if spec.absolute {
         return true;
     }
     spec.parts.iter().any(|part| match part {
-        CmdArgPart::Nested(inner) => spec_uses_absolute(inner),
+        CmdArgPart::Nested(inner) => spec_uses_absolute(inner, resolve_tset),
+        CmdArgPart::TSetProjection {
+            root_id,
+            name,
+            order,
+        } => {
+            let tset = TSet {
+                root_id: root_id.clone(),
+            };
+            tset.traverse(*order, resolve_tset)
+                .into_iter()
+                .any(|(_, node)| {
+                    node.args_projections
+                        .get(name)
+                        .is_some_and(|proj| spec_uses_absolute(proj, resolve_tset))
+                })
+        }
         _ => false,
     })
 }
@@ -823,9 +851,13 @@ fn unpack_artifact_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<A
         .collect()
 }
 
-fn record_cmd_host_tools(collector: &AnalysisCollector, spec: &CmdArgsSpec) {
+fn record_cmd_host_tools(
+    collector: &AnalysisCollector,
+    spec: &CmdArgsSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) {
     let mut paths = Vec::new();
-    collect_cmd_host_paths(spec, &mut paths);
+    collect_cmd_host_paths_with_tsets(spec, resolve_tset, &mut paths);
     for path in paths {
         collector.record_host_file(&path);
     }

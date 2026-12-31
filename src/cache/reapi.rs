@@ -62,6 +62,7 @@ const BYTESTREAM_CHUNK_BYTES: usize = 256 * 1024;
 const BATCH_ENTRY_OVERHEAD_BYTES: u64 = 128;
 const FIND_MISSING_CHUNK_SIZE: usize = 2_000;
 const MAX_CONCURRENT_TRANSFERS: usize = 6;
+const MAX_KNOWN_REMOTE_BLOBS: usize = 16_384;
 const UNAVAILABLE_BACKOFF_MS: &[u64] = &[100, 300, 900, 2000];
 
 const PATH_GET_CAPABILITIES: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
@@ -152,6 +153,18 @@ impl ReapiClient {
     /// Fetches an `ActionResult` from the remote cache, returning `Ok(None)` on `NOT_FOUND`.
     pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
         self.get_action_result_with_local(action_digest, None)
+    }
+
+    /// Clears cached remote blob presence markers at command boundaries to avoid stale eviction assumptions.
+    pub fn clear_known_remote_blobs(&self) {
+        self.known_remote_blobs.clear();
+    }
+
+    fn remember_remote_blob(&self, sha256: &str) {
+        if self.known_remote_blobs.len() >= MAX_KNOWN_REMOTE_BLOBS {
+            self.known_remote_blobs.clear();
+        }
+        self.known_remote_blobs.insert(sha256.to_string());
     }
 
     /// Fetches an `ActionResult`, batching missing directory `Tree` fetches and caching them in `local`.
@@ -245,10 +258,8 @@ impl ReapiClient {
                 Some(bytes) => UploadSource::Memory(bytes.clone()),
                 None => {
                     let Some(blob_path) = local.verified_blob_path(&digest.sha256)? else {
-                        bail!(
-                            "missing local CAS blob '{}' while uploading action result",
-                            digest.sha256
-                        );
+                        // Skip remote AC upload for metadata-only outputs evicted remotely and absent locally.
+                        return Ok(());
                     };
                     UploadSource::File(blob_path)
                 }
@@ -325,8 +336,10 @@ impl ReapiClient {
                 .map(|digest| digest.sha256.as_str())
                 .collect();
             for digest in chunk {
-                if !missing_hashes.contains(digest.sha256.as_str()) {
-                    self.known_remote_blobs.insert(digest.sha256.clone());
+                if missing_hashes.contains(digest.sha256.as_str()) {
+                    self.known_remote_blobs.remove(&digest.sha256);
+                } else {
+                    self.remember_remote_blob(&digest.sha256);
                 }
             }
             missing.extend(chunk_missing);
@@ -351,7 +364,7 @@ impl ReapiClient {
         ensure_grpc_ok(resp.status, &resp.message, "BatchUpdateBlobs")?;
         verify_batch_update_response(&resp.body)?;
         for (digest, _) in blobs {
-            self.known_remote_blobs.insert(digest.sha256.clone());
+            self.remember_remote_blob(&digest.sha256);
         }
         Ok(())
     }
@@ -519,7 +532,7 @@ impl ReapiClient {
             |resp| resp.status,
         )?;
         ensure_grpc_ok(resp.status, &resp.message, "ByteStream/Write")?;
-        self.known_remote_blobs.insert(digest.sha256.clone());
+        self.remember_remote_blob(&digest.sha256);
         Ok(())
     }
 
@@ -577,11 +590,12 @@ impl ReapiClient {
             |st| st.code,
         )?;
         if status.code == GRPC_NOT_FOUND {
+            self.known_remote_blobs.remove(&digest.sha256);
             return Ok(false);
         }
         ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;
         writer.into_inner().finish()?;
-        self.known_remote_blobs.insert(digest.sha256.clone());
+        self.remember_remote_blob(&digest.sha256);
         Ok(true)
     }
 
@@ -597,16 +611,20 @@ impl ReapiClient {
         }
         let resp = self.unary_with_retry(PATH_BATCH_READ_BLOBS, &req)?;
         if resp.status == GRPC_NOT_FOUND {
+            for digest in digests {
+                self.known_remote_blobs.remove(&digest.sha256);
+            }
             return Ok(());
         }
         ensure_grpc_ok(resp.status, &resp.message, "BatchReadBlobs")?;
         for item in decode_batch_read_response(&resp.body)? {
             if item.code == GRPC_NOT_FOUND {
+                self.known_remote_blobs.remove(&item.digest.sha256);
                 continue;
             }
             ensure_grpc_ok(item.code, &item.message, "BatchReadBlobs item")?;
             verify_blob_integrity(&item.digest, &item.data)?;
-            self.known_remote_blobs.insert(item.digest.sha256.clone());
+            self.remember_remote_blob(&item.digest.sha256);
             out.insert(item.digest.sha256, item.data);
         }
         Ok(())
@@ -642,12 +660,13 @@ impl ReapiClient {
             |st| st.code,
         )?;
         if status.code == GRPC_NOT_FOUND {
+            self.known_remote_blobs.remove(&digest.sha256);
             return Ok(None);
         }
         ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;
         let bytes = data.into_inner();
         verify_blob_integrity(digest, &bytes)?;
-        self.known_remote_blobs.insert(digest.sha256.clone());
+        self.remember_remote_blob(&digest.sha256);
         Ok(Some(bytes))
     }
 
@@ -693,7 +712,7 @@ impl ReapiClient {
             |resp| resp.status,
         )?;
         ensure_grpc_ok(resp.status, &resp.message, "ByteStream/Write")?;
-        self.known_remote_blobs.insert(digest.sha256.clone());
+        self.remember_remote_blob(&digest.sha256);
         Ok(())
     }
 

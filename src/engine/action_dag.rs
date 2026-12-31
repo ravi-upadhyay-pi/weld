@@ -15,6 +15,7 @@ use parking_lot::Mutex;
 use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
 use crate::engine::CommandSession;
+use crate::engine::EvictionDigestChanged;
 use crate::engine::exec_action::collect_with_inputs_artifacts;
 use crate::engine::exec_action::find_dynamic_spec;
 use crate::engine::materialize::collect_default_artifacts;
@@ -121,7 +122,9 @@ impl ActiveNodeGuard<'_> {
             }
             Err(err) => {
                 if guard.first_error.is_none() {
-                    progress.report_error(&err);
+                    if !err.is::<EvictionDigestChanged>() {
+                        progress.report_error(&err);
+                    }
                     guard.first_error = Some(err);
                 }
             }

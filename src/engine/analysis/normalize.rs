@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::model::ActionKind;
+use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::CmdArgPart;
@@ -63,6 +64,33 @@ pub fn normalize_declared_action_indices(
         rewrite_action_artifacts(&mut action.kind, &rewrite, &id_remap);
     }
     retain_reachable_tset_nodes(analysis, tset_nodes);
+}
+
+/// Normalizes artifact `action_idx` references and newly created `TSetNode`s emitted by a `dynamic_output` callback.
+pub fn normalize_dynamic_tset_nodes(
+    actions: &mut [ActionSpec],
+    tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
+    current_owner: &ConfiguredLabel,
+) {
+    let mut owner_idx: BTreeMap<String, u32> = BTreeMap::new();
+    for action in actions.iter() {
+        for output in &action.outputs {
+            owner_idx.insert(output.short_path.clone(), action.idx);
+        }
+    }
+    let rewrite = |id: &mut ArtifactId| rewrite_artifact_owner_idx(id, current_owner, &owner_idx);
+    let id_remap = normalize_tset_nodes(tset_nodes, &rewrite);
+    for action in actions.iter_mut() {
+        rewrite_action_artifacts(&mut action.kind, &rewrite, &id_remap);
+    }
+    if tset_nodes.is_empty() {
+        return;
+    }
+    let mut roots = Vec::new();
+    for action in actions.iter() {
+        collect_action_tset_roots(&action.kind, &mut roots);
+    }
+    retain_reachable_from_roots(roots, tset_nodes);
 }
 
 fn rewrite_action_artifacts(
@@ -150,6 +178,11 @@ fn rewrite_cmd_artifacts(
     for hidden in &mut spec.hidden {
         rewrite(hidden);
     }
+    for proj in &mut spec.hidden_projections {
+        if let Some(new_id) = id_remap.get(proj.root_id.as_str()) {
+            proj.root_id = new_id.clone();
+        }
+    }
 }
 
 fn rewrite_provider_artifacts(
@@ -224,10 +257,6 @@ fn retain_reachable_tset_nodes(
     if tset_nodes.is_empty() {
         return;
     }
-    let pending: BTreeMap<String, &TSetNode> = tset_nodes
-        .iter()
-        .map(|(id, node)| (id.clone(), node.as_ref()))
-        .collect();
     let mut stack = Vec::new();
     for fields in analysis.providers.0.values() {
         for value in fields.values() {
@@ -249,6 +278,17 @@ fn retain_reachable_tset_nodes(
             collect_cmd_tset_roots(spec, &mut stack);
         }
     }
+    retain_reachable_from_roots(stack, tset_nodes);
+}
+
+fn retain_reachable_from_roots(
+    mut stack: Vec<String>,
+    tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
+) {
+    let pending: BTreeMap<String, &TSetNode> = tset_nodes
+        .iter()
+        .map(|(id, node)| (id.clone(), node.as_ref()))
+        .collect();
     let mut keep = BTreeSet::new();
     while let Some(id) = stack.pop() {
         if !keep.insert(id.clone()) {
@@ -292,6 +332,9 @@ fn collect_cmd_tset_roots(spec: &CmdArgsSpec, out: &mut Vec<String>) {
             CmdArgPart::TSetProjection { root_id, .. } => out.push(root_id.clone()),
             CmdArgPart::Literal(_) | CmdArgPart::Artifact(_) | CmdArgPart::Output(_) => {}
         }
+    }
+    for proj in &spec.hidden_projections {
+        out.push(proj.root_id.clone());
     }
 }
 

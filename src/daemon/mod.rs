@@ -341,6 +341,7 @@ mod unix {
         match try_run_once(&sock_path, &req, progress) {
             Ok(resp) => Ok(resp),
             Err(err) if is_retryable_daemon_error(&err) => {
+                progress.reset();
                 let restarted = ensure_daemon(&canonical)?;
                 try_run_once(Path::new(&restarted.socket_path), &req, progress)
             }
@@ -378,7 +379,9 @@ mod unix {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         write_frame(&mut stream, &ClientRequest::Flush)?;
         match read_frame::<ServerFrame>(&mut stream)? {
-            ServerFrame::Finished(resp) if resp.ok => Ok(true),
+            ServerFrame::Finished(resp) if resp.ok => {
+                Ok(resp.output_json.as_deref() == Some("true"))
+            }
             ServerFrame::Finished(resp) => {
                 bail!(
                     "{}",
@@ -661,10 +664,10 @@ mod unix {
             ClientRequest::Flush => {
                 let _cmd_guard = state.command_lock.lock();
                 let resp = match state.runtime.flush_state() {
-                    Ok(_) => CommandResponse {
+                    Ok(flushed) => CommandResponse {
                         ok: true,
                         exit_code: 0,
-                        output_json: None,
+                        output_json: Some(if flushed { "true" } else { "false" }.to_string()),
                         run_exec: None,
                         daemon_pid: state.meta.pid,
                         error: None,
@@ -983,6 +986,7 @@ mod unix {
         let keys = [
             "WELD_CACHE_DIR",
             "WELD_DOWNLOAD_CACHE",
+            "WELD_WATCHER",
             "HOME",
             "XDG_CACHE_HOME",
         ];

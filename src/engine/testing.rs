@@ -16,7 +16,7 @@ use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::make_edge;
 use crate::exec::canonical_cmd_args;
 use crate::exec::local::render_cmd_args_with_tsets;
-use crate::exec::local::render_cmd_string;
+use crate::exec::local::render_cmd_string_with_tsets;
 use crate::exec::local::run_subprocess;
 use crate::exec::staging::ExecSandbox;
 use crate::exec::staging::stage_inputs;
@@ -230,7 +230,7 @@ impl CommandSession<'_> {
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
         let argv = render_cmd_args_with_tsets(cmd_spec, sandbox.root(), &resolve_tset)?;
-        let env_map = render_env_map(&env_specs, sandbox.root())?;
+        let env_map = render_env_map(&env_specs, sandbox.root(), &resolve_tset)?;
         let output = run_subprocess(
             sandbox.root(),
             sandbox.tmp_dir(),
@@ -341,10 +341,14 @@ impl CommandSession<'_> {
 pub(super) fn render_env_map(
     specs: &BTreeMap<String, CmdArgsSpec>,
     exec_root: &Path,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for (key, spec) in specs {
-        map.insert(key.clone(), render_cmd_string(spec, exec_root)?);
+        map.insert(
+            key.clone(),
+            render_cmd_string_with_tsets(spec, exec_root, resolve_tset)?,
+        );
     }
     Ok(map)
 }

@@ -256,6 +256,14 @@ impl UiRenderer {
         }
     }
 
+    /// Resets transient progress state before retrying a daemon command.
+    pub fn reset(&self) {
+        let mut state = self.state.lock();
+        self.clear_interactive_locked(&mut state);
+        *state = RendererState::default();
+        self.error_reported.store(false, Ordering::Release);
+    }
+
     /// Erases any active interactive progress lines before final command output prints.
     pub fn finish(&self) {
         if self.ctx.mode != ResolvedUi::Interactive {
@@ -452,6 +460,13 @@ impl ProgressReporter {
             },
         };
         self.emit(event);
+    }
+
+    /// Resets transient renderer state before retrying a daemon command.
+    pub fn reset(&self) {
+        if let ReporterInner::Renderer(renderer) = &self.inner {
+            renderer.reset();
+        }
     }
 
     /// Clears any active interactive status lines before final command output prints.

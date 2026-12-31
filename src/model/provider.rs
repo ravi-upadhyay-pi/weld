@@ -170,11 +170,20 @@ pub fn compute_tset_node_id(node: &TSetNode) -> String {
     sha256_bytes(&encoded)
 }
 
+/// Lazy reference to a `TSet` `args_projections` entry attached as a hidden dependency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TSetProjectionRef {
+    pub root_id: String,
+    pub name: String,
+    pub order: TraversalOrder,
+}
+
 /// Declarative command-line argument specification evaluated at action execution time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CmdArgsSpec {
     pub parts: Vec<CmdArgPart>,
     pub hidden: Vec<ArtifactId>,
+    pub hidden_projections: Vec<TSetProjectionRef>,
     pub delimiter: Option<String>,
     pub format: Option<String>,
     pub prepend: Option<String>,

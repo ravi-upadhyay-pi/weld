@@ -52,6 +52,7 @@ pub use provider::ProviderMap;
 pub use provider::ProviderValue;
 pub use provider::TSet;
 pub use provider::TSetNode;
+pub use provider::TSetProjectionRef;
 pub use provider::TraversalOrder;
 pub use provider::compute_tset_node_id;
 pub use report::ActionFailure;

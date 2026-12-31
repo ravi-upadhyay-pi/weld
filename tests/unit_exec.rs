@@ -864,6 +864,7 @@ fn render_cmd_args_applies_relative_to_with_dotdot_format_delimiter_and_prepend(
             }),
         ],
         hidden: vec![],
+        hidden_projections: vec![],
         delimiter: Some(",".to_string()),
         format: Some("file={}".to_string()),
         prepend: Some("--inputs".to_string()),

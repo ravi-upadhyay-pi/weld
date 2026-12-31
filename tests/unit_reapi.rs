@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -1500,4 +1501,100 @@ fn reapi_upload_skips_find_missing_for_known_remote_blobs() {
     // Assert: second upload skipped FindMissingBlobs completely.
     assert_eq!(calls_after_first, 1);
     assert_eq!(server.state.lock().find_missing_calls, 1);
+}
+
+#[test]
+fn h2c_upload_exceeding_initial_window_flushes_and_completes() {
+    // Arrange: a mock h2c server with 32 KiB stream window and a 192 KiB blob payload.
+    let server = MockServer::start();
+    let payload: Vec<u8> = (0..(192 * 1024)).map(|i| (i % 251) as u8).collect();
+    let sha = sha256_bytes(&payload);
+    let digest = Digest {
+        sha256: sha.clone(),
+        size_bytes: payload.len() as u64,
+    };
+    let client = ReapiClient::connect(&server.addr, "", false).unwrap();
+
+    // Act: upload payload exceeding both initial stream and connection flow-control windows.
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = client.put_blob(&digest, &payload);
+        let _ = done_tx.send(res);
+    });
+    let outcome = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("h2c upload deadlocked waiting for WINDOW_UPDATE");
+
+    // Assert: upload completed without deadlock and stored exact bytes on server.
+    outcome.unwrap();
+    assert_eq!(server.state.lock().blobs[&sha].len(), 192 * 1024);
+}
+
+#[test]
+fn reapi_bwtb_evicted_remote_blob_recovers_by_bypassing_action_cache() {
+    // Arrange: repo built once uploading to remote REAPI, then remote CAS blob evicted while AC entry remains.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::write(repo.join("WELD"), "repo(name = \"bwtb_evict\")\n").unwrap();
+    fs::write(
+        repo.join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf 'recovered-ok' > \"$1\"", "--", out.as_output()],
+        category = "Gen",
+    )
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        "load(\":defs.bzl\", \"gen\")\ngen(name = \"a\")\n",
+    )
+    .unwrap();
+    let build_with = |args: &[&str]| {
+        let cli = <crate::cli::CliArgs as clap::Parser>::try_parse_from(args).unwrap();
+        crate::engine::execute(&cli, repo).unwrap()
+    };
+    let first = build_with(&[
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--remote-cache",
+        &server.addr,
+        "--remote-cache-upload",
+        "build",
+        "//:a",
+    ]);
+    assert!(first.ok, "{:?}", first.error);
+    let out_sha = first.materialized[0].sha256.clone();
+    server.state.lock().blobs.remove(&out_sha);
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+
+    // Act: build from clean local state; remote AC hits metadata-only with missing remote CAS blob.
+    let second = build_with(&[
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--remote-cache",
+        &server.addr,
+        "--remote-cache-upload",
+        "build",
+        "//:a",
+    ]);
+
+    // Assert: recovery bypassed the poisoned AC entry, re-executed, materialized output, and restored remote CAS.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.cas_evictions_recovered, 1);
+    assert_eq!(second.stats.actions_executed, 1);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "recovered-ok"
+    );
+    assert!(server.state.lock().blobs.contains_key(&out_sha));
 }

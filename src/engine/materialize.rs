@@ -93,16 +93,25 @@ impl CommandSession<'_> {
             let dirs = expected_dirs_by_dir.get(rel_dir).unwrap_or(&empty);
             let expected_hash = hash_expected_outputs(files, dirs);
             let current_stamp = FileStamp::from_path(&target_dir);
-            let is_clean = current_stamp.as_ref().is_some_and(|stamp| {
-                self.runtime
-                    .pruned_dirs
-                    .get(&target_dir)
-                    .is_some_and(|entry| entry.0 == expected_hash && entry.1 == *stamp)
-            });
+            let has_nested_outputs = files
+                .iter()
+                .chain(dirs.iter())
+                .any(|path| path.contains('/'));
+            let is_clean = !has_nested_outputs
+                && current_stamp.as_ref().is_some_and(|stamp| {
+                    self.runtime
+                        .pruned_dirs
+                        .get(&target_dir)
+                        .is_some_and(|entry| entry.0 == expected_hash && entry.1 == *stamp)
+                });
             if !is_clean {
                 prune_stale_outputs(&target_dir, files, dirs)?;
             }
-            pruned_hashes.push((target_dir, expected_hash));
+            if !has_nested_outputs {
+                pruned_hashes.push((target_dir, expected_hash));
+            } else {
+                self.runtime.pruned_dirs.remove(&target_dir);
+            }
         }
         let mut out = materialized;
         let mut stats_delta = Stats::default();
@@ -338,7 +347,13 @@ impl CommandSession<'_> {
         self.counters
             .cas_evictions_recovered
             .fetch_add(1, Ordering::Relaxed);
-        match self.recompute_node(producer_key, stack) {
+        let recomputed = match producer_key {
+            Key::ActionExec { owner, action_idx } => {
+                self.recompute_action_bypassing_cache(owner, *action_idx, stack)
+            }
+            _ => self.recompute_node(producer_key, stack),
+        };
+        match recomputed {
             Ok(rebuilt) => match rebuilt.value {
                 Some(val) if matches!(val.as_ref(), Value::ActionExec(_)) => {
                     guard.complete(Ok(Arc::clone(&val)), false);
@@ -422,7 +437,7 @@ impl CommandSession<'_> {
         Ok((materialized, action_groups))
     }
 
-    fn ensure_batch_present_or_recover(
+    pub(super) fn ensure_batch_present_or_recover(
         &self,
         resolved: &[(&ArtifactId, ArtifactValue)],
         stack: &CallStack,

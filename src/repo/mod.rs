@@ -126,42 +126,48 @@ pub trait RepoResolver {
     fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph>;
 }
 
-/// Machine-readable report emitted by `weld repo inspect`.
-
-/// Returns true if `path` parses cleanly as a workspace-only `WELD` manifest.
-pub fn is_workspace_only_manifest(path: &Path) -> bool {
-    let Ok(content) = fs::read_to_string(path) else {
-        return false;
-    };
-    matches!(parse_manifest(&content), Ok(ParsedManifest::Workspace(_)))
+/// Parses `path` as a unified `WELD` manifest, propagating I/O and Starlark errors.
+pub fn classify_manifest(path: &Path) -> Result<ParsedManifest> {
+    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    parse_manifest(&content).with_context(|| format!("parse {}", path.display()))
 }
 
 /// Walks upward from `start_dir` to locate the nearest directory containing a workspace `WELD` manifest.
-pub fn find_workspace_manifest(start_dir: &Path) -> Option<PathBuf> {
+pub fn find_workspace_manifest(start_dir: &Path) -> Result<Option<PathBuf>> {
     let mut cursor = start_dir;
     loop {
         let candidate = cursor.join(MANIFEST_FILE);
-        if candidate.is_file() && is_workspace_only_manifest(&candidate) {
-            return cursor.canonicalize().ok();
+        if candidate.is_file()
+            && matches!(classify_manifest(&candidate)?, ParsedManifest::Workspace(_))
+        {
+            return Ok(Some(cursor.canonicalize()?));
         }
-        cursor = cursor.parent()?;
+        let Some(parent) = cursor.parent() else {
+            return Ok(None);
+        };
+        cursor = parent;
     }
 }
 
 fn find_workspace_manifest_tracked(
     start_dir: &Path,
     stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>> {
     let mut cursor = start_dir;
     loop {
         let candidate = cursor.join(MANIFEST_FILE);
         let stamp = FileStamp::from_path(&candidate);
-        let found = stamp.is_some() && is_workspace_only_manifest(&candidate);
+        let found = stamp.is_some()
+            && candidate.is_file()
+            && matches!(classify_manifest(&candidate)?, ParsedManifest::Workspace(_));
         stamped.push((candidate, stamp));
         if found {
-            return cursor.canonicalize().ok();
+            return Ok(Some(cursor.canonicalize()?));
         }
-        cursor = cursor.parent()?;
+        let Some(parent) = cursor.parent() else {
+            return Ok(None);
+        };
+        cursor = parent;
     }
 }
 
@@ -245,10 +251,11 @@ impl DefaultRepoResolver {
             parse_repo_manifest,
             &mut stamped,
         )?;
-        let (workspace_dir, workspace) = match canonical_root
-            .parent()
-            .and_then(|parent| find_workspace_manifest_tracked(parent, &mut stamped))
-        {
+        let workspace_dir_opt = match canonical_root.parent() {
+            Some(parent) => find_workspace_manifest_tracked(parent, &mut stamped)?,
+            None => None,
+        };
+        let (workspace_dir, workspace) = match workspace_dir_opt {
             Some(dir) => {
                 let manifest =
                     load_required_file(&dir.join(MANIFEST_FILE), parse_workspace_manifest)?;

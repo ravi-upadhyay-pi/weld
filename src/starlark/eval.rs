@@ -88,6 +88,7 @@ pub struct RuleEvalOutput {
 /// Result of evaluating a `dynamic_output` callback.
 pub struct DynamicEvalOutput {
     pub actions: Vec<ActionSpec>,
+    pub tset_nodes: Vec<(String, Arc<TSetNode>)>,
     pub host_files: Vec<String>,
     pub config_reads: Vec<(Option<RepoId>, String, String)>,
 }
@@ -535,6 +536,7 @@ pub fn eval_dynamic_callback(
     })?;
     Ok(DynamicEvalOutput {
         actions: collector.actions.lock().clone(),
+        tset_nodes: extra.take_pending_tset_nodes(),
         host_files: collector.host_files.lock().clone(),
         config_reads: extra.config_reads.into_inner().into_iter().collect(),
     })

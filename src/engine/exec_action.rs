@@ -13,6 +13,7 @@ use crate::cache::CacheHitSource;
 use crate::cache::CasStore;
 use crate::engine::CommandSession;
 use crate::engine::action_dag::artifact_action_node;
+use crate::engine::analysis::normalize::normalize_dynamic_tset_nodes;
 use crate::engine::loading::SessionEvalHost;
 use crate::engine::materialize::project_tree_subpath;
 use crate::engine::scheduler::CallStack;
@@ -51,6 +52,7 @@ impl CommandSession<'_> {
         &self,
         owner: &ConfiguredLabel,
         action_idx: u32,
+        bypass_action_cache: bool,
         stack: &CallStack,
     ) -> Result<ComputedNode> {
         let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
@@ -117,7 +119,7 @@ impl CommandSession<'_> {
             sha256: digest.clone(),
             size_bytes: 0,
         };
-        let cached = if uses_cache {
+        let cached = if uses_cache && !bypass_action_cache {
             self.counters
                 .action_cache_lookups
                 .fetch_add(1, Ordering::Relaxed);
@@ -286,7 +288,13 @@ impl CommandSession<'_> {
             &host,
         )?;
         let mut actions = eval_out.actions;
+        let mut tset_nodes = eval_out.tset_nodes;
         remap_dynamic_action_indices(&mut actions, &spec.output_action_indices, next_idx, owner)?;
+        normalize_dynamic_tset_nodes(&mut actions, &mut tset_nodes, owner);
+        for (node_id, node) in tset_nodes {
+            self.store
+                .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
+        }
         for host_path in eval_out.host_files {
             let rec = self.demand_node(&Key::HostFile { path: host_path }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
@@ -568,11 +576,12 @@ impl CommandSession<'_> {
         }
         let parallel_results = self.scheduler.map_parallel(unique_needed, |id| {
             let mut local_edges = Vec::new();
-            let val = self.resolve_artifact_value(&id, stack, &mut local_edges)?;
+            let val = self.resolve_artifact_value_deferred(&id, stack, &mut local_edges)?;
             Ok((id, val, local_edges))
         });
         let mut resolved = BTreeMap::new();
         let mut direct_ids = Vec::new();
+        let mut batch_check = Vec::new();
         for item in parallel_results {
             let (id, val, local_edges) = item?;
             for mut edge in local_edges {
@@ -580,8 +589,14 @@ impl CommandSession<'_> {
                 edges.push(edge);
             }
             direct_ids.push(id.clone());
+            batch_check.push((id.clone(), val.clone()));
             resolved.insert(id, val);
         }
+        let batch_refs: Vec<(&ArtifactId, ArtifactValue)> = batch_check
+            .iter()
+            .map(|(id, val)| (id, val.clone()))
+            .collect();
+        self.ensure_batch_present_or_recover(&batch_refs, stack)?;
         let mut visited_written = BTreeSet::new();
         for id in direct_ids {
             self.collect_transitive_written_inputs(

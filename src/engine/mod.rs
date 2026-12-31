@@ -64,6 +64,7 @@ use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
+use crate::model::ConfiguredLabel;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::KeyKind;
@@ -211,7 +212,42 @@ pub fn execute_with_progress(
         return run_lock(&repo_root, args, start);
     }
     let runtime = WorkspaceRuntime::open(&repo_root, false, args.jobs)?;
-    execute_on_runtime(&runtime, args, cwd, progress, start)
+    execute_on_runtime_with_policy(&runtime, args, cwd, progress, start, true)
+}
+
+/// Builds and materializes a `weld run` target in one-shot mode before the caller spawns the child.
+pub fn prepare_run_with_progress(
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+) -> Result<(CommandOutput, Option<(String, Vec<String>, Vec<String>)>)> {
+    let start = Instant::now();
+    let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
+    let Command::Run {
+        target,
+        args: run_args,
+    } = &args.command
+    else {
+        unreachable!("prepare_run_with_progress requires Command::Run");
+    };
+    let runtime = WorkspaceRuntime::open(&repo_root, false, args.jobs)?;
+    progress.set_phase(BuildPhase::Resolving);
+    let session = runtime.begin_command(args, progress.clone())?;
+    let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
+    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg) {
+        Ok((prog_path, fixed_args, output)) => (
+            output,
+            Some((
+                prog_path.to_string_lossy().to_string(),
+                fixed_args,
+                run_args.clone(),
+            )),
+        ),
+        Err(err) => (failed_output_from_error("run", &err), None),
+    };
+    commit_session_state_with_policy(&session, &args.command, &output, true)?;
+    session.finalize_stats(&mut output.stats, start);
+    Ok((output, run_exec))
 }
 
 /// Executes a single command against a live `WorkspaceRuntime`, committing valid state.
@@ -221,6 +257,17 @@ pub fn execute_on_runtime(
     cwd: &Path,
     progress: &ProgressReporter,
     start: Instant,
+) -> Result<CommandOutput> {
+    execute_on_runtime_with_policy(runtime, args, cwd, progress, start, false)
+}
+
+fn execute_on_runtime_with_policy(
+    runtime: &WorkspaceRuntime,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+    start: Instant,
+    force_persist: bool,
 ) -> Result<CommandOutput> {
     progress.set_phase(BuildPhase::Resolving);
     let session = runtime.begin_command(args, progress.clone())?;
@@ -259,7 +306,7 @@ pub fn execute_on_runtime(
         Ok(res) => res,
         Err(err) => failed_output_from_error(commands::command_name(&args.command), &err),
     };
-    commit_session_state(&session, &args.command, &output)?;
+    commit_session_state_with_policy(&session, &args.command, &output, force_persist)?;
     session.finalize_stats(&mut output.stats, start);
     Ok(output)
 }
@@ -270,6 +317,15 @@ pub fn commit_session_state(
     command: &Command,
     output: &CommandOutput,
 ) -> Result<()> {
+    commit_session_state_with_policy(session, command, output, false)
+}
+
+fn commit_session_state_with_policy(
+    session: &CommandSession<'_>,
+    command: &Command,
+    output: &CommandOutput,
+    force_persist: bool,
+) -> Result<()> {
     if !should_commit(command, output) {
         return Ok(());
     }
@@ -277,6 +333,10 @@ pub fn commit_session_state(
         if session.dirty_or_new_source_repos.contains(repo_id) {
             refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
         }
+    }
+    if force_persist {
+        session.runtime.flush_state()?;
+        return Ok(());
     }
     match session.persistence_policy {
         PersistencePolicy::Always => {
@@ -442,6 +502,9 @@ impl WorkspaceRuntime {
                 ..session
             }),
             Err(err) => {
+                self.pruned_dirs.clear();
+                *self.last_config_snapshot.lock() = None;
+                self.change_source.invalidate_watch_state();
                 session.change_source.invalidate_watch_state();
                 let _ = self.store.rollback_uncommitted();
                 Err(err)
@@ -613,7 +676,10 @@ impl WorkspaceRuntime {
         let key = (addr.to_string(), tls);
         let mut slot = self.remote_cache_slot.lock();
         let client = match slot.as_ref() {
-            Some((existing_key, existing)) if *existing_key == key => Arc::clone(existing),
+            Some((existing_key, existing)) if *existing_key == key => {
+                existing.clear_known_remote_blobs();
+                Arc::clone(existing)
+            }
             _ => {
                 let connected = Arc::new(ReapiClient::connect(addr, "", tls)?);
                 *slot = Some((key, Arc::clone(&connected)));
@@ -737,6 +803,23 @@ impl CommandSession<'_> {
             })
     }
 
+    /// Re-executes `Key::ActionExec` bypassing action cache lookups to repair evicted CAS outputs.
+    pub fn recompute_action_bypassing_cache(
+        &self,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        stack: &CallStack,
+    ) -> Result<NodeRecord> {
+        let key = Key::ActionExec {
+            owner: owner.clone(),
+            action_idx,
+        };
+        self.scheduler
+            .recompute(self.store.as_ref(), &key, stack, |next_stack| {
+                self.compute_action_exec(owner, action_idx, true, next_stack)
+            })
+    }
+
     fn compute_node(&self, key: &Key, stack: &CallStack) -> Result<ComputedNode> {
         match key {
             Key::SourceFile { repo, path } => {
@@ -792,7 +875,7 @@ impl CommandSession<'_> {
                 bail!("TargetAnalysis must be computed via demand_target_analysis_iterative")
             }
             Key::ActionExec { owner, action_idx } => {
-                self.compute_action_exec(owner, *action_idx, stack)
+                self.compute_action_exec(owner, *action_idx, false, stack)
             }
             Key::ArtifactProjection {
                 owner,

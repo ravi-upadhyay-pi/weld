@@ -375,7 +375,26 @@ pub(crate) fn canonical_cmd_args(
             }
         })
         .collect();
-    json!({
+    let hidden_projections: Vec<JsonValue> = spec
+        .hidden_projections
+        .iter()
+        .map(|proj| {
+            let tset = TSet {
+                root_id: proj.root_id.clone(),
+            };
+            let expanded: Vec<JsonValue> = tset
+                .traverse(proj.order, resolve_tset)
+                .into_iter()
+                .filter_map(|(_, node)| {
+                    node.args_projections
+                        .get(&proj.name)
+                        .map(|inner| canonical_cmd_args(inner, resolve_tset))
+                })
+                .collect();
+            json!({ "kind": "tset_projection", "val": expanded })
+        })
+        .collect();
+    let mut payload = json!({
         "parts": parts,
         "hidden": spec.hidden.iter().map(ArtifactId::canonical_rel_path).collect::<Vec<_>>(),
         "delimiter": spec.delimiter,
@@ -384,7 +403,11 @@ pub(crate) fn canonical_cmd_args(
         "relative_to": spec.relative_to,
         "absolute_suffix": spec.absolute_suffix,
         "absolute": spec.absolute,
-    })
+    });
+    if !hidden_projections.is_empty() {
+        payload["hidden_projections"] = JsonValue::Array(hidden_projections);
+    }
+    payload
 }
 
 #[cfg(test)]

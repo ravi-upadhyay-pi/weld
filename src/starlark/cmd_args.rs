@@ -180,7 +180,7 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
         cmd.check_mutable()?;
         let mut spec = cmd.spec.lock();
         for item in items.items {
-            collect_hidden_artifacts(item, &mut spec.hidden).map_err(starlark::Error::new_other)?;
+            collect_hidden_artifacts(item, &mut spec).map_err(starlark::Error::new_other)?;
         }
         drop(spec);
         Ok(this)

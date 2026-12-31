@@ -11,6 +11,7 @@ use super::DefaultRepoResolver;
 use super::RepoResolver;
 use super::ResolveOptions;
 use super::apply_subdir;
+use super::find_workspace_manifest;
 use super::git_fetch::GitCache;
 use super::git_fetch::normalize_git_origin;
 use super::manifest::DepSpec;
@@ -856,4 +857,19 @@ fn parse_manifest_supports_persistence_and_watcher_modes() {
     assert_eq!(cfg.watcher, Some(WatcherMode::Os));
     assert!(bad_p.is_err());
     assert!(bad_w.is_err());
+}
+
+#[test]
+fn find_workspace_manifest_invalid_starlark_returns_error() {
+    // Arrange: nested subdirectory under a directory containing a syntactically broken WELD file.
+    let dir = TempDir::new().unwrap();
+    let nested = dir.path().join("pkg").join("sub");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(dir.path().join("WELD"), "workspace(name = \"bad\"\n").unwrap();
+
+    // Act: walk upward looking for a workspace manifest.
+    let result = find_workspace_manifest(&nested);
+
+    // Assert: syntax errors propagate instead of being silently ignored.
+    assert!(result.is_err());
 }

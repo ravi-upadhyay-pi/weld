@@ -321,6 +321,13 @@ impl GraphSession {
             return Ok(false);
         }
         let _lock = lock_state(&self.state_dir)?;
+        if self.external_modification_detected() {
+            self.reload_from_disk_under_lock()?;
+            bail!(
+                "graph {} was modified externally; reloaded state from disk",
+                self.db_path.display()
+            );
+        }
         before_commit()?;
         let conn = open_write_conn(&self.db_path)?;
         conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -351,10 +358,12 @@ impl GraphSession {
     }
 
     fn reload_from_disk_locked(&self) -> Result<u64> {
-        let opened = {
-            let _lock = lock_state(&self.state_dir)?;
-            open_or_init_db(&self.db_path, &self.repo_root)?
-        };
+        let _lock = lock_state(&self.state_dir)?;
+        self.reload_from_disk_under_lock()
+    }
+
+    fn reload_from_disk_under_lock(&self) -> Result<u64> {
+        let opened = open_or_init_db(&self.db_path, &self.repo_root)?;
         self.reader_pool.idle.lock().clear();
         let fresh_monitor = open_read_conn(&self.db_path)?;
         let fingerprint = read_db_fingerprint(&self.db_path, &fresh_monitor)?;

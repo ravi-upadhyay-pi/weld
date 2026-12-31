@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::mem;
 use std::slice;
+use std::sync::Arc;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -13,15 +14,19 @@ use crate::engine::CommandSession;
 use crate::engine::action_dag::artifact_action_node;
 use crate::engine::action_dag::collect_kind_inputs;
 use crate::engine::analysis::WELD_VIRTUAL_REPO;
+use crate::engine::exec_action::collect_with_inputs_artifacts;
 use crate::engine::scheduler::CallStack;
 use crate::exec::builtin_ops::glob_matches;
+use crate::model::ActionKind;
 use crate::model::AqueryAction;
+use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::ConfiguredLabel;
 use crate::model::Key;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::SelectExpr;
+use crate::model::TSetNode;
 use crate::model::TargetDecl;
 use crate::model::label::scan_embedded_locations;
 
@@ -728,7 +733,13 @@ fn index_target_actions(
             continue;
         }
         let mut raw_inputs = Vec::new();
-        collect_kind_inputs(&action.kind, &resolve_tset, &mut raw_inputs);
+        collect_action_inputs_transitive(
+            session,
+            &action.kind,
+            stack,
+            &resolve_tset,
+            &mut raw_inputs,
+        )?;
         let inputs: Vec<String> = raw_inputs
             .iter()
             .map(|id| id.canonical_rel_path())
@@ -823,6 +834,39 @@ fn collect_action_rdeps(
     Ok(matched)
 }
 
+fn collect_action_inputs_transitive(
+    session: &CommandSession<'_>,
+    kind: &ActionKind,
+    stack: &CallStack,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    out: &mut Vec<ArtifactId>,
+) -> Result<()> {
+    let mut queue = Vec::new();
+    collect_kind_inputs(kind, resolve_tset, &mut queue);
+    let mut visited = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        out.push(id.clone());
+        let Some((owner, action_idx)) = artifact_action_node(&id) else {
+            continue;
+        };
+        let (analysis, _) = session.demand_target_analysis(&owner, stack)?;
+        let Ok(pos) = analysis
+            .actions
+            .binary_search_by_key(&action_idx, |item| item.idx)
+        else {
+            continue;
+        };
+        let mut nested = Vec::new();
+        if collect_with_inputs_artifacts(&analysis.actions[pos].kind, resolve_tset, &mut nested) {
+            queue.extend(nested);
+        }
+    }
+    Ok(())
+}
+
 fn direct_action_deps(
     session: &CommandSession<'_>,
     key: &ActionKey,
@@ -838,7 +882,13 @@ fn direct_action_deps(
     };
     let resolve_tset = |id: &str| session.store.get_tset_node(id).ok().flatten();
     let mut raw_inputs = Vec::new();
-    collect_kind_inputs(&analysis.actions[pos].kind, &resolve_tset, &mut raw_inputs);
+    collect_action_inputs_transitive(
+        session,
+        &analysis.actions[pos].kind,
+        stack,
+        &resolve_tset,
+        &mut raw_inputs,
+    )?;
     let mut deps = BTreeSet::new();
     for id in raw_inputs {
         if let Some(dep_key) = artifact_action_node(&id) {

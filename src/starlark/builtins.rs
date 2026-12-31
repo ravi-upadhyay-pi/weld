@@ -265,8 +265,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
             append_cmd_arg(item, &mut spec.parts).map_err(starlark::Error::new_other)?;
         }
         if let NoneOr::Other(raw_hidden) = hidden {
-            collect_hidden_artifacts(raw_hidden, &mut spec.hidden)
-                .map_err(starlark::Error::new_other)?;
+            collect_hidden_artifacts(raw_hidden, &mut spec).map_err(starlark::Error::new_other)?;
         }
         Ok(CmdArgsValue::from_spec(spec))
     }

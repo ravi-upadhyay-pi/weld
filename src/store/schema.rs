@@ -257,7 +257,7 @@ fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
     write_meta(conn, "repo_root", repo_root)?;
     write_meta(conn, "next_rev", "1")?;
     write_meta(conn, "next_run_id", "1")?;
-    write_meta(conn, "checkpoint_complete", "0")?;
+    write_meta(conn, "checkpoint_complete", "1")?;
     Ok(())
 }
 

@@ -2219,3 +2219,78 @@ gen = rule(impl = _gen_impl, attrs = {})
     assert_eq!(after_stop_json["stats"]["starlark_build_evals"], 0);
     assert_eq!(after_stop_json["stats"]["actions_executed"], 0);
 }
+
+#[test]
+fn build_out_existing_directory_fails_without_removing_contents() {
+    // Arrange: a built single-file target and an existing destination directory containing a sentinel file.
+    let dir = tempdir().unwrap();
+    write_file(&dir.path().join("WELD"), "repo(name = \"outdir\")\n");
+    write_file(
+        &dir.path().join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "hello\n")
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &dir.path().join("BUILD"),
+        "load(\":defs.bzl\", \"gen\")\ngen(name = \"b\")\n",
+    );
+    let dest_dir = dir.path().join("existing");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let keep_file = dest_dir.join("keep.txt");
+    write_file(&keep_file, "do-not-delete");
+
+    // Act: invoke weld build --out pointing at the existing directory.
+    let (res, json) = run_weld(
+        dir.path(),
+        &["build", "//:b", "--out", dest_dir.to_str().unwrap()],
+    );
+
+    // Assert: command fails explicitly and leaves the directory and its contents intact.
+    assert!(!res.status.success(), "{json}");
+    assert_eq!(fs::read_to_string(&keep_file).unwrap(), "do-not-delete");
+}
+
+#[test]
+fn build_hidden_tset_projection_stages_transitive_artifacts() {
+    // Arrange: a rule attaching a transitive set projection exclusively via cmd_args.hidden().
+    let dir = tempdir().unwrap();
+    write_file(&dir.path().join("WELD"), "repo(name = \"hiddentset\")\n");
+    write_file(&dir.path().join("a.txt"), "alpha");
+    write_file(&dir.path().join("b.txt"), "beta");
+    write_file(
+        &dir.path().join("defs.bzl"),
+        r#"
+DataSet = transitive_set(args_projections = {"files": lambda v: cmd_args(v)})
+
+def _wrap_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    t_leaf = ctx.actions.tset(DataSet, value = ctx.attrs.leaf)
+    t_root = ctx.actions.tset(DataSet, value = ctx.attrs.extra, children = [t_leaf])
+    hidden_args = cmd_args().hidden(t_root.project_as_args("files"))
+    cmd = cmd_args(["/bin/sh", "-c", "cat a.txt b.txt > \"$1\"", "--", out.as_output()])
+    cmd.add(hidden_args)
+    ctx.actions.run(cmd, category = "ConcatHidden")
+    return [DefaultInfo(default_output = out)]
+
+wrap = rule(impl = _wrap_impl, attrs = {"leaf": attrs.source(), "extra": attrs.source()})
+"#,
+    );
+    write_file(
+        &dir.path().join("BUILD"),
+        "load(\":defs.bzl\", \"wrap\")\nwrap(name = \"cat\", leaf = \"a.txt\", extra = \"b.txt\")\n",
+    );
+
+    // Act: build the target whose action only receives a.txt and b.txt via hidden TSetProjection.
+    let (res, json) = run_weld(dir.path(), &["build", "//:cat"]);
+
+    // Assert: both transitive artifacts were staged into the sandbox and concatenated.
+    assert!(res.status.success(), "{json}");
+    let out_path = json["materialized"][0]["path"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(out_path).unwrap(), "alphabeta");
+}

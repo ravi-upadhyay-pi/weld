@@ -26,6 +26,7 @@ use crate::model::CmdArgsSpec;
 use crate::model::ProviderValue;
 use crate::model::TSet;
 use crate::model::TSetNode;
+use crate::model::TSetProjectionRef;
 use crate::model::TraversalOrder;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkLabel;
@@ -285,17 +286,25 @@ pub fn append_cmd_arg(value: Value<'_>, parts: &mut Vec<CmdArgPart>) -> Result<(
     bail!("unsupported cmd_args item of type '{}'", value.get_type())
 }
 
-/// Extracts hidden artifact dependencies from artifacts, `cmd_args`, `RunInfo`, and nested lists/tuples.
-pub fn collect_hidden_artifacts(value: Value<'_>, out: &mut Vec<ArtifactId>) -> Result<()> {
+/// Extracts hidden artifact and lazy `TSetProjection` dependencies from artifacts, `cmd_args`, `RunInfo`, and nested lists/tuples.
+pub fn collect_hidden_artifacts(value: Value<'_>, target: &mut CmdArgsSpec) -> Result<()> {
+    collect_hidden_into(value, &mut target.hidden, &mut target.hidden_projections)
+}
+
+fn collect_hidden_into(
+    value: Value<'_>,
+    hidden: &mut Vec<ArtifactId>,
+    hidden_projections: &mut Vec<TSetProjectionRef>,
+) -> Result<()> {
     if value.is_none() {
         return Ok(());
     }
     if let Some(artifact) = value.downcast_ref::<StarlarkArtifact>() {
-        out.push(artifact.id.clone());
+        hidden.push(artifact.id.clone());
         return Ok(());
     }
     if let Some(cmd) = value.downcast_ref::<CmdArgsValue>() {
-        collect_cmd_inputs(&cmd.to_spec(), out);
+        collect_cmd_hidden_into(&cmd.to_spec(), hidden, hidden_projections);
         return Ok(());
     }
     if let Some(instance) = value.downcast_ref::<ProviderInstance>()
@@ -303,19 +312,19 @@ pub fn collect_hidden_artifacts(value: Value<'_>, out: &mut Vec<ArtifactId>) -> 
     {
         if let Some(args) = instance.fields.get("args") {
             let spec = provider_value_to_cmd_args_spec(args)?;
-            collect_cmd_inputs(&spec, out);
+            collect_cmd_hidden_into(&spec, hidden, hidden_projections);
         }
         return Ok(());
     }
     if let Some(list) = ListRef::from_value(value) {
         for item in list.iter() {
-            collect_hidden_artifacts(item, out)?;
+            collect_hidden_into(item, hidden, hidden_projections)?;
         }
         return Ok(());
     }
     if let Some(tuple) = TupleRef::from_value(value) {
         for item in tuple.iter() {
-            collect_hidden_artifacts(item, out)?;
+            collect_hidden_into(item, hidden, hidden_projections)?;
         }
         return Ok(());
     }
@@ -323,6 +332,33 @@ pub fn collect_hidden_artifacts(value: Value<'_>, out: &mut Vec<ArtifactId>) -> 
         "cmd_args.hidden expects artifact(s), cmd_args, or RunInfo, got '{}'",
         value.get_type()
     )
+}
+
+fn collect_cmd_hidden_into(
+    spec: &CmdArgsSpec,
+    hidden: &mut Vec<ArtifactId>,
+    hidden_projections: &mut Vec<TSetProjectionRef>,
+) {
+    for part in &spec.parts {
+        match part {
+            CmdArgPart::Artifact(id) => hidden.push(id.clone()),
+            CmdArgPart::Nested(inner) => {
+                collect_cmd_hidden_into(inner, hidden, hidden_projections);
+            }
+            CmdArgPart::TSetProjection {
+                root_id,
+                name,
+                order,
+            } => hidden_projections.push(TSetProjectionRef {
+                root_id: root_id.clone(),
+                name: name.clone(),
+                order: *order,
+            }),
+            CmdArgPart::Output(_) | CmdArgPart::Literal(_) => {}
+        }
+    }
+    hidden.extend(spec.hidden.iter().cloned());
+    hidden_projections.extend(spec.hidden_projections.iter().cloned());
 }
 
 /// Collects every artifact referenced inside `spec` (direct and hidden), without expanding `TSetProjection`.
@@ -359,6 +395,16 @@ pub fn collect_cmd_inputs_with_tsets(
     }
     for hidden in &spec.hidden {
         out.push(hidden.clone());
+    }
+    for proj in &spec.hidden_projections {
+        let tset = TSet {
+            root_id: proj.root_id.clone(),
+        };
+        for (_, node) in tset.traverse(proj.order, resolve_tset) {
+            if let Some(projected) = node.args_projections.get(&proj.name) {
+                collect_cmd_inputs_with_tsets(projected, resolve_tset, out);
+            }
+        }
     }
 }
 
