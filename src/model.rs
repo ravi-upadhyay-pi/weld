@@ -8,7 +8,7 @@ use serde::Serialize;
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// Evaluation and action semantics version; bump when invalidating old snapshots.
-pub const SEMANTICS_VERSION: u32 = 1;
+pub const SEMANTICS_VERSION: u32 = 2;
 
 /// A stable computation key persisted in the dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -295,7 +295,10 @@ impl Value {
                     && a.is_test == b.is_test
                     && artifacts_semantic_eq(&a.outputs, &b.outputs)
                     && subtargets_semantic_eq(&a.subtargets, &b.subtargets)
-                    && opt_artifact_semantic_eq(a.run_executable.as_ref(), b.run_executable.as_ref())
+                    && opt_artifact_semantic_eq(
+                        a.run_executable.as_ref(),
+                        b.run_executable.as_ref(),
+                    )
                     && a.map_name == b.map_name
             }
             (Self::MapItem(a), Self::MapItem(b)) => {
@@ -319,7 +322,10 @@ fn artifact_semantic_eq(a: &Artifact, b: &Artifact) -> bool {
 }
 
 fn artifacts_semantic_eq(a: &[Artifact], b: &[Artifact]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| artifact_semantic_eq(x, y))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| artifact_semantic_eq(x, y))
 }
 
 fn opt_artifact_semantic_eq(a: Option<&Artifact>, b: Option<&Artifact>) -> bool {

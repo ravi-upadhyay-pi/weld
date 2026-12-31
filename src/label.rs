@@ -76,7 +76,9 @@ impl TargetLabel {
         if self.package.is_empty() {
             format!("root/{}", self.name)
         } else {
-            format!("pkg/{}/{}", self.package, self.name)
+            // Keep //a:b disjoint from //a/b:c even when either output tree shrinks.
+            let depth = self.package.split('/').count();
+            format!("pkg/{depth}/{}/{}", self.package, self.name)
         }
     }
 }
@@ -207,11 +209,7 @@ pub fn infer_current_package(repo_root: &Path, cwd: &Path) -> String {
         return String::new();
     };
     let text = rel.to_string_lossy().replace('\\', "/");
-    if text == "." {
-        String::new()
-    } else {
-        text
-    }
+    if text == "." { String::new() } else { text }
 }
 
 /// Returns true if `path` is excluded from repository package discovery and globs.

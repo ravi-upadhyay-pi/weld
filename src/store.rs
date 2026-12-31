@@ -439,20 +439,23 @@ fn configure_connection(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
-    let table_exists: Option<String> = conn
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if table_exists.is_none() {
+    let tables: u32 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta','nodes','edges')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables != 3 {
         return Ok(false);
     }
     let schema_ok = read_meta_u64(conn, "schema_version")? == Some(SCHEMA_VERSION as u64);
     let semantics_ok = read_meta_u64(conn, "semantics_version")? == Some(SEMANTICS_VERSION as u64);
     let complete_ok = read_meta(conn, "checkpoint_complete")?.as_deref() == Some("1");
-    Ok(schema_ok && semantics_ok && complete_ok)
+    Ok(schema_ok
+        && semantics_ok
+        && complete_ok
+        && read_meta_u64(conn, "next_rev")?.is_some_and(|n| n > 0)
+        && read_meta_u64(conn, "next_run_id")?.is_some_and(|n| n > 0)
+        && read_meta(conn, "baseline_json")?.is_some())
 }
 
 fn reset_schema(conn: &Connection, repo_root: &str) -> Result<()> {

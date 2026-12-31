@@ -28,6 +28,7 @@ pub fn transfer(repo: &Path, command: &StateCommand) -> Result<PathBuf> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
     let staged = NamedTempFile::new_in(dir)?;
     let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open checkpoint {}", source.display()))?;
@@ -35,6 +36,8 @@ pub fn transfer(repo: &Path, command: &StateCommand) -> Result<PathBuf> {
         has_compatible_schema(&db)?,
         "incomplete or incompatible Weld checkpoint"
     );
+    let integrity: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    ensure!(integrity == "ok", "invalid checkpoint: {integrity}");
     // Export through SQLite, not by copying a database with a possible live journal.
     db.execute(
         "VACUUM INTO ?1",

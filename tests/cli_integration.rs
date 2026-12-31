@@ -1081,3 +1081,33 @@ test_rule(name = "check", tool = {fixture}, args = ["exit-with", "0"], deps = ["
     let path = output["materialized"][0].as_str().unwrap();
     assert_eq!(fs::read_to_string(path).unwrap(), "HELLO");
 }
+
+#[test]
+fn build_nested_packages_preserve_disjoint_output_trees() {
+    // Arrange: the outer target has the same name as the nested package.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    write_file(
+        &repo.join("foo/BUILD"),
+        r#"export_file(name = "bar", src = "input")"#,
+    );
+    write_file(&repo.join("foo/input"), "outer");
+    write_file(
+        &repo.join("foo/bar/BUILD"),
+        r#"export_file(name = "baz", src = "input")"#,
+    );
+    write_file(&repo.join("foo/bar/input"), "inner");
+    git_commit_all(repo, "nested packages");
+
+    // Act: materialize the inner target before pruning the outer target's outputs.
+    let (inner, inner_report) = run_weld(repo, &["build", "//foo/bar:baz"]);
+    let (outer, outer_report) = run_weld(repo, &["build", "//foo:bar"]);
+
+    // Assert: both targets still own their content after the second invocation.
+    assert!(inner.status.success(), "{inner_report}");
+    assert!(outer.status.success(), "{outer_report}");
+    for (report, expected) in [(inner_report, "inner"), (outer_report, "outer")] {
+        let output = report["materialized"][0].as_str().unwrap();
+        assert_eq!(fs::read_to_string(output).unwrap(), expected);
+    }
+}

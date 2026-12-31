@@ -50,3 +50,20 @@ fn restore_unrelated_database_leaves_graph_absent() -> Result<()> {
     assert!(!repo.path().join("weld-out/state/graph.db").exists());
     Ok(())
 }
+
+#[test]
+fn restore_checkpoint_without_edges_rejects_partial_graph() -> Result<()> {
+    // Arrange: a checkpoint with intact version metadata but missing topology.
+    let repo = tempdir()?;
+    let file = repo.path().join("missing-edges.db");
+    GraphStore::open(&file, "origin")?.commit(&mut Stats::default())?;
+    Connection::open(&file)?.execute_batch("DROP TABLE edges")?;
+
+    // Act: try to restore it as the active graph.
+    let result = transfer(repo.path(), &StateCommand::Restore { file });
+
+    // Assert: reject it before it can block the next build.
+    assert!(result.is_err());
+    assert!(!repo.path().join("weld-out/state/graph.db").exists());
+    Ok(())
+}
