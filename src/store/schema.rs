@@ -26,6 +26,8 @@ use crate::store::sqlite::load_all_baselines;
 pub(crate) const SQL_CHUNK_SIZE: usize = 500;
 pub(crate) const SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
 const SQLITE_CACHE_KB: i64 = -32_768;
+const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const INCREMENTAL_VACUUM_PAGES: u32 = 256;
 
 pub(crate) struct OpenedState {
     pub(crate) next_rev: u64,
@@ -50,18 +52,11 @@ pub(crate) fn lock_state(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Opens an existing compatible WAL database or initializes a fresh schema on cold/corrupt state.
+/// Opens an existing compatible WAL database or recreates a fresh schema on cold/corrupt state.
 pub(crate) fn open_or_init_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     match try_open_or_init(db_path, repo_root) {
         Ok(state) => Ok(state),
-        Err(err) if is_sqlite_corruption(&err) => {
-            remove_corrupt_db_files(db_path)?;
-            let conn = open_write_conn(db_path)?;
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            init_fresh_db(&conn, repo_root)?;
-            conn.execute_batch("COMMIT;")?;
-            Ok(fresh_opened_state())
-        }
+        Err(err) if is_sqlite_corruption(&err) => recreate_fresh_db(db_path, repo_root),
         Err(err) => Err(err),
     }
 }
@@ -85,26 +80,42 @@ pub(crate) fn open_read_conn(db_path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Checkpoints WAL and incrementally reclaims freelist pages when the WAL exceeds 8 MiB.
+pub(crate) fn maybe_checkpoint_and_vacuum(conn: &Connection, db_path: &Path) -> Result<()> {
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.as_os_str().to_string_lossy()));
+    let wal_len = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    if wal_len <= WAL_CHECKPOINT_THRESHOLD_BYTES {
+        return Ok(());
+    }
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES});"
+    ));
+    Ok(())
+}
+
 /// Validates table set, exact column layout, schema/semantics versions, and completion metadata.
 pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
     let tables: u32 = conn.query_row(
         "SELECT count(*) FROM sqlite_master
          WHERE type = 'table'
-           AND name IN ('meta','nodes','edges','repo_baselines')",
+           AND name IN ('meta','nodes','edges','tree_manifests','tset_nodes','baselines')",
         [],
         |row| row.get(0),
     )?;
-    if tables != 4 {
+    if tables != 6 {
         return Ok(false);
     }
     let expected_columns = [
         ("meta", "key,value"),
         (
             "nodes",
-            "node_key,kind,state,value_rev,value_json,error_text,updated_run_id",
+            "node_id,key_blob,kind,state,value_rev,value_blob,error_text,updated_run_id",
         ),
-        ("edges", "node_key,ordinal,dep_key,observed_rev"),
-        ("repo_baselines", "repo_id,baseline_json"),
+        ("edges", "node_id,ordinal,dep_id,observed_rev"),
+        ("tree_manifests", "tree_sha256,data"),
+        ("tset_nodes", "node_id,data"),
+        ("baselines", "repo_id,data"),
     ];
     for (table, expected) in expected_columns {
         let actual: String = conn.query_row(
@@ -168,9 +179,9 @@ fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     let conn = open_write_conn(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     if !has_compatible_schema(&conn)? {
-        init_fresh_db(&conn, repo_root)?;
-        conn.execute_batch("COMMIT;")?;
-        return Ok(fresh_opened_state());
+        conn.execute_batch("ROLLBACK;")?;
+        drop(conn);
+        return recreate_fresh_db(db_path, repo_root);
     }
     let next_rev = read_meta_u64(&conn, "next_rev")?.unwrap_or(1);
     let run_id = read_meta_u64(&conn, "next_run_id")?.unwrap_or(1);
@@ -186,49 +197,60 @@ fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     })
 }
 
-fn fresh_opened_state() -> OpenedState {
-    OpenedState {
+fn recreate_fresh_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
+    remove_corrupt_db_files(db_path)?;
+    let conn = open_write_conn(db_path)?;
+    // `auto_vacuum = INCREMENTAL` must be set before the database creates its first table.
+    conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    init_fresh_db(&conn, repo_root)?;
+    conn.execute_batch("COMMIT;")?;
+    Ok(OpenedState {
         next_rev: 1,
         run_id: 1,
         baselines: BTreeMap::new(),
         cold_start: true,
         rehomed: false,
-    }
+    })
 }
 
 fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
     conn.execute_batch(
-        "DROP TABLE IF EXISTS repo_baselines;
-         DROP TABLE IF EXISTS edges;
-         DROP TABLE IF EXISTS nodes;
-         DROP TABLE IF EXISTS meta;
-         CREATE TABLE meta (
+        "CREATE TABLE meta (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
-         );
+         ) WITHOUT ROWID;
          CREATE TABLE nodes (
-             node_key TEXT PRIMARY KEY,
-             kind TEXT NOT NULL,
-             state TEXT NOT NULL,
+             node_id INTEGER PRIMARY KEY,
+             key_blob BLOB NOT NULL UNIQUE,
+             kind INTEGER NOT NULL,
+             state INTEGER NOT NULL,
              value_rev INTEGER NOT NULL,
-             value_json TEXT,
+             value_blob BLOB,
              error_text TEXT,
              updated_run_id INTEGER NOT NULL
          );
          CREATE TABLE edges (
-             node_key TEXT NOT NULL,
+             node_id INTEGER NOT NULL,
              ordinal INTEGER NOT NULL,
-             dep_key TEXT NOT NULL,
+             dep_id INTEGER NOT NULL,
              observed_rev INTEGER NOT NULL,
-             PRIMARY KEY (node_key, ordinal)
-         );
-         CREATE TABLE repo_baselines (
+             PRIMARY KEY (node_id, ordinal)
+         ) WITHOUT ROWID;
+         CREATE TABLE tree_manifests (
+             tree_sha256 TEXT PRIMARY KEY,
+             data BLOB NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE tset_nodes (
+             node_id TEXT PRIMARY KEY,
+             data BLOB NOT NULL
+         ) WITHOUT ROWID;
+         CREATE TABLE baselines (
              repo_id TEXT PRIMARY KEY,
-             baseline_json TEXT NOT NULL
-         );
-         CREATE INDEX idx_edges_dep ON edges(dep_key, node_key);
-         CREATE INDEX idx_nodes_kind ON nodes(kind);
-         CREATE INDEX idx_nodes_state ON nodes(state);",
+             data BLOB NOT NULL
+         ) WITHOUT ROWID;
+         CREATE INDEX idx_edges_dep ON edges(dep_id, node_id);
+         CREATE INDEX idx_nodes_kind ON nodes(kind);",
     )?;
     write_meta(conn, "schema_version", &SCHEMA_VERSION.to_string())?;
     write_meta(conn, "semantics_version", &SEMANTICS_VERSION.to_string())?;

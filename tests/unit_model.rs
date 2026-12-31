@@ -310,31 +310,41 @@ fn visibility_validate_malformed_patterns_returns_error() {
     assert!(results.iter().all(Result::is_err));
 }
 
+use std::sync::Arc;
+
 #[test]
 fn tset_traverse_diamond_deduplicates_across_orders() {
     // Arrange: deduplicated diamond DAG where `root -> [left, right]` and both depend on `leaf`.
-    let nodes = BTreeMap::from([
-        ("leaf".to_string(), empty_tset_node(Vec::new())),
+    let nodes: BTreeMap<String, Arc<TSetNode>> = BTreeMap::from([
+        ("leaf".to_string(), Arc::new(empty_tset_node(Vec::new()))),
         (
             "left".to_string(),
-            empty_tset_node(vec!["leaf".to_string()]),
+            Arc::new(empty_tset_node(vec!["leaf".to_string()])),
         ),
         (
             "right".to_string(),
-            empty_tset_node(vec!["leaf".to_string()]),
+            Arc::new(empty_tset_node(vec!["leaf".to_string()])),
         ),
         (
             "root".to_string(),
-            empty_tset_node(vec!["left".to_string(), "right".to_string()]),
+            Arc::new(empty_tset_node(vec![
+                "left".to_string(),
+                "right".to_string(),
+            ])),
         ),
     ]);
     let tset = TSet {
         root_id: "root".to_string(),
-        nodes,
     };
+    let resolve = |id: &str| nodes.get(id).cloned();
 
     // Act: traverse in all four orders.
-    let ids = |order| -> Vec<&str> { tset.traverse(order).into_iter().map(|(id, _)| id).collect() };
+    let ids = |order| -> Vec<String> {
+        tset.traverse(order, &resolve)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
 
     // Assert: each node appears once in the expected order.
     assert_eq!(
@@ -356,22 +366,21 @@ fn tset_traverse_diamond_deduplicates_across_orders() {
 fn tset_traverse_deep_chain_succeeds_without_stack_overflow() {
     // Arrange: a deep chain of 20,000 nodes that would overflow recursive traversal.
     let count = 20_000usize;
-    let mut nodes = BTreeMap::new();
+    let mut nodes: BTreeMap<String, Arc<TSetNode>> = BTreeMap::new();
     for idx in 0..count {
         let deps = if idx + 1 < count {
             vec![format!("n{}", idx + 1)]
         } else {
             Vec::new()
         };
-        nodes.insert(format!("n{idx}"), empty_tset_node(deps));
+        nodes.insert(format!("n{idx}"), Arc::new(empty_tset_node(deps)));
     }
     let tset = TSet {
         root_id: "n0".to_string(),
-        nodes,
     };
 
     // Act: traverse iteratively in postorder.
-    let visited = tset.traverse(TraversalOrder::Postorder);
+    let visited = tset.traverse(TraversalOrder::Postorder, &|id| nodes.get(id).cloned());
 
     // Assert: every node is visited with the deepest dep first and root last.
     assert_eq!(visited.len(), count);

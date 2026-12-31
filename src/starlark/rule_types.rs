@@ -232,9 +232,15 @@ pub fn unpack_string_dict<'v>(
 
 #[starlark_module]
 fn json_methods(builder: &mut MethodsBuilder) {
-    fn encode(#[starlark(this)] _this: Value<'_>, value: Value<'_>) -> starlark::Result<String> {
+    fn encode<'v>(
+        #[starlark(this)] _this: Value<'v>,
+        value: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<String> {
+        let extra = require_eval_extra(eval)?;
         let mut sink = Vec::new();
-        let encoded = starlark_to_json(value, &mut sink).map_err(starlark::Error::new_other)?;
+        let encoded = starlark_to_json(value, &mut sink, &|id| extra.resolve_tset_node(id))
+            .map_err(starlark::Error::new_other)?;
         serde_json::to_string(&encoded).map_err(starlark::Error::new_other)
     }
 

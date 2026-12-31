@@ -75,8 +75,8 @@ fn scheduler_concurrent_demand_deduplicates_single_flight() {
     for res in results {
         let rec = res.unwrap();
         assert_eq!(
-            rec.value,
-            Some(Value::ConfigValue {
+            rec.value.as_deref(),
+            Some(&Value::ConfigValue {
                 value: Some("once".to_string())
             })
         );
@@ -1946,4 +1946,101 @@ fn compute_critical_path_priorities_ranks_deep_heavy_chain_before_shallow_leaf()
     assert_eq!(priorities[&e], (120, 1));
     assert_eq!(priorities[&d], (120, 0));
     assert_eq!(order, vec![a, e, d]);
+}
+
+#[test]
+fn build_deep_tset_chain_normalizes_action_indices_and_deduplicates_tset_nodes() {
+    // Arrange: a 5-target chain where the leaf binds two outputs to one action and stores the second in a tset.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"tsetchain\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+_ArtTSet = transitive_set(json_projections = {"paths": lambda a: a.short_path})
+_ArtInfo = provider(fields = ["ts"])
+
+def _multi_impl(ctx):
+    first = ctx.actions.declare_output("m1.txt")
+    second = ctx.actions.declare_output("m2.txt")
+    ts = ctx.actions.tset(_ArtTSet, value = second)
+    ctx.actions.run(["/bin/sh", "-c", "printf one > \"$1\" && printf two > \"$2\"", "_", first.as_output(), second.as_output()])
+    return [DefaultInfo(default_outputs = [first, second]), _ArtInfo(ts = ts)]
+
+def _chain_impl(ctx):
+    dep_ts = ctx.attrs.dep[_ArtInfo].ts
+    out = ctx.actions.declare_output(ctx.label.name + ".json")
+    ts = ctx.actions.tset(_ArtTSet, value = out, children = [dep_ts])
+    ctx.actions.write_json(out, {"paths": ts.project_as_json("paths")}, with_inputs = True)
+    return [DefaultInfo(default_output = out), _ArtInfo(ts = ts)]
+
+multi = rule(impl = _multi_impl, attrs = {})
+chain = rule(impl = _chain_impl, attrs = {"dep": attrs.dep()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "chain", "multi")
+multi(name = "n0")
+chain(name = "n1", dep = ":n0")
+chain(name = "n2", dep = ":n1")
+chain(name = "n3", dep = ":n2")
+chain(name = "n4", dep = ":n3")
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:n4"])
+            .unwrap();
+    let session = Session::open(repo, &args).unwrap();
+    let cfg = session.target_config_id();
+
+    // Act: build //:n4, commit graph, and inspect normalized tset_nodes and m2.txt action_idx.
+    let output = session.run_build(&["//:n4".to_string()], "").unwrap();
+    assert!(output.ok, "{:?}", output.error);
+    session.store.commit().unwrap();
+    let conn = rusqlite::Connection::open(repo.join("weld-out/graph.db")).unwrap();
+    let tset_count: i64 = conn
+        .query_row("SELECT count(*) FROM tset_nodes", [], |r| r.get(0))
+        .unwrap();
+    let n0_rec = session
+        .store
+        .get_node(
+            &Key::TargetAnalysis {
+                label: ConfiguredLabel {
+                    target: CanonicalLabel::new(RepoId::root(), "", "n0").unwrap(),
+                    config: cfg,
+                },
+            }
+            .encode(),
+        )
+        .unwrap()
+        .unwrap();
+    let Some(Value::TargetAnalysis(analysis)) = n0_rec.value.as_deref() else {
+        panic!("expected TargetAnalysis");
+    };
+    let art_info = crate::model::CanonicalProviderId {
+        repo: RepoId::root(),
+        bzl_path: "defs.bzl".to_string(),
+        name: "_ArtInfo".to_string(),
+    };
+    let Some(crate::model::ProviderValue::TSet(ts)) =
+        analysis.providers.get(&art_info).and_then(|f| f.get("ts"))
+    else {
+        panic!("expected TSet in _ArtInfo");
+    };
+    let root_node = session.store.get_tset_node(&ts.root_id).unwrap().unwrap();
+    let Some(crate::model::ProviderValue::Artifact(crate::model::ArtifactId::Declared {
+        action_idx,
+        short_path,
+        ..
+    })) = root_node.value.as_deref()
+    else {
+        panic!("expected declared artifact in normalized TSetNode");
+    };
+
+    // Assert: 5 unique tset nodes persisted and multi-output artifact action_idx was normalized to 0.
+    assert_eq!(tset_count, 5);
+    assert_eq!(short_path, "m2.txt");
+    assert_eq!(*action_idx, 0);
 }

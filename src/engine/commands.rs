@@ -33,6 +33,7 @@ use crate::model::CmdArgsSpec;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::ProviderValue;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
@@ -303,9 +304,9 @@ impl Session {
         })
     }
 
-    pub(super) fn reconcile_config_values(&self) -> Result<Vec<String>> {
+    pub(super) fn reconcile_config_values(&self) -> Result<Vec<Vec<u8>>> {
         let mut changed = Vec::new();
-        for encoded in self.store.list_keys_by_kind("config_value")? {
+        for encoded in self.store.list_keys_by_kind(KeyKind::ConfigValue)? {
             let Ok(Key::ConfigValue { section, key }) = Key::decode(&encoded) else {
                 continue;
             };
@@ -322,10 +323,10 @@ impl Session {
         Ok(changed)
     }
 
-    pub(super) fn reconcile_host_files(&self) -> Result<Vec<String>> {
+    pub(super) fn reconcile_host_files(&self) -> Result<Vec<Vec<u8>>> {
         let mut changed = Vec::new();
         let mut stats = Stats::default();
-        for encoded in self.store.list_keys_by_kind("host_file")? {
+        for encoded in self.store.list_keys_by_kind(KeyKind::HostFile)? {
             let Ok(Key::HostFile { path }) = Key::decode(&encoded) else {
                 continue;
             };

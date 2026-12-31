@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use anyhow::Result;
 use anyhow::bail;
@@ -11,6 +12,7 @@ use crate::model::action::ActionSpec;
 use crate::model::action::DynamicSpec;
 use crate::model::action::MapSpec;
 use crate::model::artifact::ArtifactValue;
+use crate::model::key::KeyKind;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::RepoId;
 use crate::model::label::TargetPattern;
@@ -35,7 +37,6 @@ pub struct SelectExpr {
 
 /// Unresolved rule attribute value preserved across loading and configuration phases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub enum RawAttrValue {
     None,
     Bool(bool),
@@ -49,7 +50,6 @@ pub enum RawAttrValue {
 
 /// Visibility specification attached to a declared target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "patterns", rename_all = "snake_case")]
 pub enum Visibility {
     Public,
     Private,
@@ -84,16 +84,15 @@ pub struct AnalysisResult {
 
 /// Validity state of a persisted computation node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum NodeState {
-    Valid,
-    Suspect,
-    Failed,
+    Valid = 0,
+    Suspect = 1,
+    Failed = 2,
 }
 
 /// Observed state of a single file path on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "entry", rename_all = "snake_case")]
 pub enum FileObservation {
     Missing,
     File { sha256: String, executable: bool },
@@ -134,7 +133,6 @@ pub struct MapDiscoverValue {
 
 /// Typed value persisted for each computation node in `GraphStore`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "value_kind", rename_all = "snake_case")]
 pub enum Value {
     SourceFile(FileObservation),
     HostFile(FileObservation),
@@ -167,14 +165,14 @@ pub enum Value {
     },
 }
 
-/// Stored graph record including revision and validity state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Stored graph record including revision, validity state, and shared immutable value.
+#[derive(Debug, Clone)]
 pub struct NodeRecord {
-    pub key: String,
-    pub kind: String,
+    pub key: Vec<u8>,
+    pub kind: KeyKind,
     pub state: NodeState,
     pub value_rev: u64,
-    pub value: Option<Value>,
+    pub value: Option<Arc<Value>>,
     pub error: Option<String>,
     pub updated_run_id: u64,
 }
@@ -182,7 +180,7 @@ pub struct NodeRecord {
 /// Ordered forward edge from a consumer node to a dependency node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
-    pub dep_key: String,
+    pub dep_key: Vec<u8>,
     pub ordinal: usize,
     pub observed_rev: u64,
 }
@@ -230,21 +228,17 @@ impl Visibility {
 }
 
 impl NodeState {
-    /// Returns the persisted string representation of this state.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Valid => "valid",
-            Self::Suspect => "suspect",
-            Self::Failed => "failed",
-        }
+    /// Returns the persisted SQLite integer representation of this state.
+    pub fn as_i64(self) -> i64 {
+        self as i64
     }
 
-    /// Parses a persisted state string back into a `NodeState`.
-    pub fn parse(raw: &str) -> Option<Self> {
+    /// Parses a persisted SQLite integer state back into a `NodeState`.
+    pub fn from_i64(raw: i64) -> Option<Self> {
         match raw {
-            "valid" => Some(Self::Valid),
-            "suspect" => Some(Self::Suspect),
-            "failed" => Some(Self::Failed),
+            0 => Some(Self::Valid),
+            1 => Some(Self::Suspect),
+            2 => Some(Self::Failed),
             _ => None,
         }
     }

@@ -37,6 +37,7 @@ use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::RuleId;
+use crate::model::TSetNode;
 use crate::model::TargetDecl;
 use crate::model::Visibility;
 use crate::model::label::resolve_bzl_load;
@@ -77,6 +78,7 @@ pub struct BuildEvalOutput {
 /// Result of evaluating a rule implementation function.
 pub struct RuleEvalOutput {
     pub analysis: AnalysisResult,
+    pub tset_nodes: Vec<(String, Arc<TSetNode>)>,
     pub host_files: Vec<String>,
     pub config_reads: Vec<(String, String)>,
 }
@@ -88,12 +90,15 @@ pub struct DynamicEvalOutput {
     pub config_reads: Vec<(String, String)>,
 }
 
-/// Callback trait resolving repo aliases, root repo display name, and tracked config values.
+/// Callback trait resolving repo aliases, root repo display name, config values, and tset nodes.
 pub trait EvalHost {
     fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId>;
     fn read_config(&self, section: &str, key: &str) -> Option<String>;
     fn root_repo_name(&self) -> &str {
         ""
+    }
+    fn get_tset_node(&self, _node_id: &str) -> Option<Arc<TSetNode>> {
+        None
     }
 }
 
@@ -108,6 +113,8 @@ pub struct EvalExtra<'a> {
     pub observed_dirs: RefCell<BTreeSet<String>>,
     pub config_reads: RefCell<BTreeSet<(String, String)>>,
     pub pending_callables: RefCell<Vec<(String, Arc<FrozenFuncHolder>)>>,
+    pub pending_tset_nodes: RefCell<BTreeMap<String, Arc<TSetNode>>>,
+    pub pending_tset_order: RefCell<Vec<String>>,
     pub is_build: bool,
 }
 
@@ -129,8 +136,41 @@ impl<'a> EvalExtra<'a> {
             observed_dirs: RefCell::new(BTreeSet::new()),
             config_reads: RefCell::new(BTreeSet::new()),
             pending_callables: RefCell::new(Vec::new()),
+            pending_tset_nodes: RefCell::new(BTreeMap::new()),
+            pending_tset_order: RefCell::new(Vec::new()),
             is_build,
         }
+    }
+
+    /// Stages a newly constructed `TSetNode` in topological creation order for post-analysis persistence.
+    pub fn register_tset_node(&self, node_id: String, node: TSetNode) {
+        let mut map = self.pending_tset_nodes.borrow_mut();
+        if !map.contains_key(&node_id) {
+            map.insert(node_id.clone(), Arc::new(node));
+            self.pending_tset_order.borrow_mut().push(node_id);
+        }
+    }
+
+    /// Resolves a `TSetNode` from nodes created in this evaluation or upstream `GraphStore` storage.
+    pub fn resolve_tset_node(&self, node_id: &str) -> Option<Arc<TSetNode>> {
+        self.pending_tset_nodes
+            .borrow()
+            .get(node_id)
+            .cloned()
+            .or_else(|| self.host.get_tset_node(node_id))
+    }
+
+    /// Drains newly constructed `TSetNode`s in creation (topological) order.
+    pub fn take_pending_tset_nodes(&self) -> Vec<(String, Arc<TSetNode>)> {
+        let mut map = self.pending_tset_nodes.borrow_mut();
+        let order = self.pending_tset_order.borrow_mut();
+        let mut out = Vec::with_capacity(order.len());
+        for id in order.iter() {
+            if let Some(node) = map.remove(id) {
+                out.push((id.clone(), node));
+            }
+        }
+        out
     }
 
     /// Allocates a module-private slot name to preserve a callable across module freezing.
@@ -365,6 +405,7 @@ where
             incompatible: false,
             has_transitive_validations: false,
         },
+        tset_nodes: extra.take_pending_tset_nodes(),
         host_files: collector.host_files.lock().clone(),
         config_reads: extra.config_reads.into_inner().into_iter().collect(),
     })

@@ -3,126 +3,215 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::fs_util::hex_encode;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::ConfiguredLabel;
 use crate::model::label::RepoId;
 
+/// Compact persisted category identifier stored in SQLite `nodes.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum KeyKind {
+    SourceFile = 0,
+    PackageDir = 1,
+    RepoPackages = 2,
+    ConfigValue = 3,
+    HostFile = 4,
+    BzlModule = 5,
+    BuildPackage = 6,
+    TargetDecl = 7,
+    TargetAnalysis = 8,
+    ActionExec = 9,
+    ArtifactProjection = 10,
+    MapDiscover = 11,
+    MapItem = 12,
+    DynamicPlan = 13,
+}
+
+impl KeyKind {
+    /// Returns the human-readable kind name for diagnostics and formatting.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceFile => "source_file",
+            Self::PackageDir => "package_dir",
+            Self::RepoPackages => "repo_packages",
+            Self::ConfigValue => "config_value",
+            Self::HostFile => "host_file",
+            Self::BzlModule => "bzl_module",
+            Self::BuildPackage => "build_package",
+            Self::TargetDecl => "target_decl",
+            Self::TargetAnalysis => "target_analysis",
+            Self::ActionExec => "action_exec",
+            Self::ArtifactProjection => "artifact_projection",
+            Self::MapDiscover => "map_discover",
+            Self::MapItem => "map_item",
+            Self::DynamicPlan => "dynamic_plan",
+        }
+    }
+
+    /// Converts this kind tag to its persisted SQLite integer representation.
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    /// Parses a persisted SQLite integer kind tag back into a `KeyKind`.
+    pub fn from_i64(raw: i64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::SourceFile),
+            1 => Some(Self::PackageDir),
+            2 => Some(Self::RepoPackages),
+            3 => Some(Self::ConfigValue),
+            4 => Some(Self::HostFile),
+            5 => Some(Self::BzlModule),
+            6 => Some(Self::BuildPackage),
+            7 => Some(Self::TargetDecl),
+            8 => Some(Self::TargetAnalysis),
+            9 => Some(Self::ActionExec),
+            10 => Some(Self::ArtifactProjection),
+            11 => Some(Self::MapDiscover),
+            12 => Some(Self::MapItem),
+            13 => Some(Self::DynamicPlan),
+            _ => None,
+        }
+    }
+}
+
 /// Stable computation key persisted in the dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "k", rename_all = "snake_case")]
 pub enum Key {
     SourceFile {
-        #[serde(rename = "r")]
         repo: RepoId,
-        #[serde(rename = "p")]
         path: String,
     },
     PackageDir {
-        #[serde(rename = "r")]
         repo: RepoId,
-        #[serde(rename = "p")]
         pkg: String,
     },
     RepoPackages {
-        #[serde(rename = "r")]
         repo: RepoId,
     },
     ConfigValue {
-        #[serde(rename = "s")]
         section: String,
-        #[serde(rename = "n")]
         key: String,
     },
     HostFile {
-        #[serde(rename = "p")]
         path: String,
     },
     BzlModule {
-        #[serde(rename = "r")]
         repo: RepoId,
-        #[serde(rename = "p")]
         path: String,
     },
     BuildPackage {
-        #[serde(rename = "r")]
         repo: RepoId,
-        #[serde(rename = "p")]
         pkg: String,
     },
     TargetDecl {
-        #[serde(rename = "l")]
         label: CanonicalLabel,
     },
     TargetAnalysis {
-        #[serde(rename = "l")]
         label: ConfiguredLabel,
     },
     ActionExec {
-        #[serde(rename = "o")]
         owner: ConfiguredLabel,
-        #[serde(rename = "a")]
         action_idx: u32,
     },
     ArtifactProjection {
-        #[serde(rename = "o")]
         owner: ConfiguredLabel,
-        #[serde(rename = "a")]
         action_idx: u32,
-        #[serde(rename = "p")]
         output_short_path: String,
-        #[serde(rename = "s")]
         sub_path: String,
     },
     MapDiscover {
-        #[serde(rename = "o")]
         owner: ConfiguredLabel,
-        #[serde(rename = "m")]
         map_name: String,
     },
     MapItem {
-        #[serde(rename = "o")]
         owner: ConfiguredLabel,
-        #[serde(rename = "m")]
         map_name: String,
-        #[serde(rename = "i")]
         item_id: String,
     },
     DynamicPlan {
-        #[serde(rename = "o")]
         owner: ConfiguredLabel,
-        #[serde(rename = "d")]
         dynamic_idx: u32,
     },
 }
 
 impl Key {
-    /// Returns the short type tag stored in SQLite for indexed lookups.
-    pub fn kind(&self) -> &'static str {
+    /// Returns the compact typed kind stored in SQLite for indexed lookups.
+    pub fn kind_id(&self) -> KeyKind {
         match self {
-            Self::SourceFile { .. } => "source_file",
-            Self::PackageDir { .. } => "package_dir",
-            Self::RepoPackages { .. } => "repo_packages",
-            Self::ConfigValue { .. } => "config_value",
-            Self::HostFile { .. } => "host_file",
-            Self::BzlModule { .. } => "bzl_module",
-            Self::BuildPackage { .. } => "build_package",
-            Self::TargetDecl { .. } => "target_decl",
-            Self::TargetAnalysis { .. } => "target_analysis",
-            Self::ActionExec { .. } => "action_exec",
-            Self::ArtifactProjection { .. } => "artifact_projection",
-            Self::MapDiscover { .. } => "map_discover",
-            Self::MapItem { .. } => "map_item",
-            Self::DynamicPlan { .. } => "dynamic_plan",
+            Self::SourceFile { .. } => KeyKind::SourceFile,
+            Self::PackageDir { .. } => KeyKind::PackageDir,
+            Self::RepoPackages { .. } => KeyKind::RepoPackages,
+            Self::ConfigValue { .. } => KeyKind::ConfigValue,
+            Self::HostFile { .. } => KeyKind::HostFile,
+            Self::BzlModule { .. } => KeyKind::BzlModule,
+            Self::BuildPackage { .. } => KeyKind::BuildPackage,
+            Self::TargetDecl { .. } => KeyKind::TargetDecl,
+            Self::TargetAnalysis { .. } => KeyKind::TargetAnalysis,
+            Self::ActionExec { .. } => KeyKind::ActionExec,
+            Self::ArtifactProjection { .. } => KeyKind::ArtifactProjection,
+            Self::MapDiscover { .. } => KeyKind::MapDiscover,
+            Self::MapItem { .. } => KeyKind::MapItem,
+            Self::DynamicPlan { .. } => KeyKind::DynamicPlan,
         }
     }
 
-    /// Encodes this key into a deterministic, canonical SQLite primary key string.
-    pub fn encode(&self) -> String {
-        serde_json::to_string(self).expect("key serialization is infallible")
+    /// Returns the human-readable type tag for this key.
+    pub fn kind(&self) -> &'static str {
+        self.kind_id().as_str()
     }
 
-    /// Decodes a persisted SQLite key string back into a typed `Key`.
-    pub fn decode(raw: &str) -> Result<Self> {
-        serde_json::from_str(raw).with_context(|| format!("decode graph key '{raw}'"))
+    /// Encodes this key into deterministic canonical `postcard` bytes for SQLite storage.
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).expect("key serialization is infallible")
+    }
+
+    /// Decodes persisted `postcard` bytes back into a typed `Key`.
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        postcard::from_bytes(raw).with_context(|| format!("decode graph key '{}'", hex_encode(raw)))
+    }
+
+    /// Formats a concise human-readable label for diagnostics and cycle traces.
+    pub fn display_short(&self) -> String {
+        match self {
+            Self::SourceFile { repo, path } => format!("source:{repo}//{path}"),
+            Self::PackageDir { repo, pkg } => format!("dir:{repo}//{pkg}"),
+            Self::RepoPackages { repo } => format!("packages:{repo}//"),
+            Self::ConfigValue { section, key } => format!("config:{section}.{key}"),
+            Self::HostFile { path } => format!("host:{path}"),
+            Self::BzlModule { repo, path } => format!("bzl:{repo}//{path}"),
+            Self::BuildPackage { repo, pkg } => format!("build:{repo}//{pkg}"),
+            Self::TargetDecl { label } => format!("decl:{label}"),
+            Self::TargetAnalysis { label } => format!("analysis:{label}"),
+            Self::ActionExec { owner, action_idx } => format!("action:{owner}#{action_idx}"),
+            Self::ArtifactProjection {
+                owner,
+                action_idx,
+                output_short_path,
+                sub_path,
+            } if sub_path.is_empty() => format!("proj:{owner}#{action_idx}:{output_short_path}"),
+            Self::ArtifactProjection {
+                owner,
+                action_idx,
+                output_short_path,
+                sub_path,
+            } => format!("proj:{owner}#{action_idx}:{output_short_path}/{sub_path}"),
+            Self::MapDiscover { owner, map_name } => format!("map_discover:{owner}:{map_name}"),
+            Self::MapItem {
+                owner,
+                map_name,
+                item_id,
+            } => format!("map_item:{owner}:{map_name}:{item_id}"),
+            Self::DynamicPlan { owner, dynamic_idx } => format!("dynamic:{owner}#{dynamic_idx}"),
+        }
+    }
+
+    /// Formats encoded key bytes into a readable string, falling back to UTF-8 or hex for raw keys.
+    pub fn display_encoded(raw: &[u8]) -> String {
+        if let Ok(key) = postcard::from_bytes::<Self>(raw) {
+            return key.display_short();
+        }
+        String::from_utf8(raw.to_vec()).unwrap_or_else(|_| hex_encode(raw))
     }
 }

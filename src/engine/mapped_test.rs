@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -32,6 +33,7 @@ use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Edge;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::MapDiscoverValue;
 use crate::model::MapSpec;
 use crate::model::NodeRecord;
@@ -111,7 +113,7 @@ impl Session {
             },
             stack,
         )?;
-        let Some(Value::MapDiscover(discover)) = disc_rec.value.as_ref() else {
+        let Some(Value::MapDiscover(discover)) = disc_rec.value.as_deref() else {
             bail!(
                 "missing discovery output for '{}'",
                 configured.target.canonical()
@@ -136,7 +138,7 @@ impl Session {
         let mut host_obs = BTreeMap::new();
         for path in host_paths {
             let rec = self.demand_node(&Key::HostFile { path: path.clone() }, stack)?;
-            if let Some(Value::HostFile(obs)) = rec.value.as_ref() {
+            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
                 host_obs.insert(path, obs.clone());
             }
             common_edges.push(make_edge(common_edges.len(), &rec));
@@ -169,14 +171,18 @@ impl Session {
                     .map_items_reused
                     .fetch_add(1, Ordering::Relaxed);
                 let prev_edges = self.store.get_forward_edges(&encoded)?;
-                if prev_rec.state != NodeState::Valid || prev_edges != common_edges {
+                if prev_edges.as_ref() != common_edges.as_slice() {
                     let promoted = NodeRecord {
                         state: NodeState::Valid,
                         error: None,
                         updated_run_id: self.store.run_id(),
                         ..prev_rec.clone()
                     };
-                    self.store.put_node(promoted, Some(common_edges.clone()))?;
+                    self.store
+                        .put_node(promoted, Some(common_edges.clone().into()))?;
+                } else if prev_rec.state != NodeState::Valid {
+                    self.store
+                        .promote_node_valid(&encoded, self.store.run_id())?;
                 }
                 reports.insert(case.id, case_report_from_verdict(verdict.clone(), true));
                 continue;
@@ -245,13 +251,13 @@ impl Session {
             if rec.state != NodeState::Valid {
                 return Ok(None);
             }
-            let Some(Value::MapItem(verdict)) = rec.value else {
+            let Some(Value::MapItem(verdict)) = rec.value.as_deref() else {
                 return Ok(None);
             };
             if verdict.outcome != TestOutcome::Pass {
                 return Ok(None);
             }
-            reports.push(case_report_from_verdict(verdict, true));
+            reports.push(case_report_from_verdict(verdict.clone(), true));
         }
         Ok(Some(reports))
     }
@@ -286,7 +292,7 @@ impl Session {
             let rev = match miss
                 .prev
                 .as_ref()
-                .and_then(|rec| rec.value.as_ref().map(|v| (rec.value_rev, v)))
+                .and_then(|rec| rec.value.as_deref().map(|v| (rec.value_rev, v)))
             {
                 Some((prev_rev, prev_val)) if prev_val.semantic_eq(&new_val) => prev_rev,
                 _ => self.store.alloc_rev(),
@@ -299,14 +305,14 @@ impl Session {
                         item_id: miss.case.id.clone(),
                     }
                     .encode(),
-                    kind: "map_item".to_string(),
+                    kind: KeyKind::MapItem,
                     state,
                     value_rev: rev,
-                    value: Some(new_val),
+                    value: Some(Arc::new(new_val)),
                     error,
                     updated_run_id: self.store.run_id(),
                 },
-                Some(common_edges.to_vec()),
+                Some(common_edges.into()),
             )?;
             reports.insert(verdict.id.clone(), case_report_from_verdict(verdict, false));
         }

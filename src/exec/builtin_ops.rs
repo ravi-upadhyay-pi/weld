@@ -61,18 +61,10 @@ pub fn execute_builtin_action(
             ))
         }
         ActionKind::WriteJson {
-            output_idx,
-            value,
-            pretty,
-            ..
+            output_idx, value, ..
         } => {
             let output = require_output(&action.outputs, *output_idx)?;
-            let bytes = if *pretty {
-                serde_json::to_vec_pretty(value)?
-            } else {
-                serde_json::to_vec(value)?
-            };
-            let digest = cache.put_bytes(&bytes)?;
+            let digest = cache.put_bytes(value.as_bytes())?;
             Ok(single_output(
                 output,
                 ArtifactValue::File {

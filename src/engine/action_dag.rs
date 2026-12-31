@@ -3,6 +3,7 @@ use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use anyhow::Error;
 use anyhow::Result;
@@ -235,7 +236,7 @@ impl Session {
         let mut visited: HashSet<ActionNode> = HashSet::new();
         let mut queue: VecDeque<ActionNode> = VecDeque::new();
         let mut has_dynamic_wave = false;
-        let mut analysis_cache: HashMap<ConfiguredLabel, AnalysisResult> = HashMap::new();
+        let mut analysis_cache: HashMap<ConfiguredLabel, Arc<Value>> = HashMap::new();
         for artifact in roots {
             if let Some(node) = artifact_action_node(artifact)
                 && self.is_action_dirty(&node)?
@@ -246,10 +247,13 @@ impl Session {
             }
         }
         while let Some(node) = queue.pop_front() {
-            let analysis = self.cached_analysis(&node.0, stack, &mut analysis_cache)?;
-            let action_opt = self.lookup_planned_action(&analysis, &node.0, node.1, stack)?;
+            let analysis_val = self.cached_analysis(&node.0, stack, &mut analysis_cache)?;
+            let Value::TargetAnalysis(analysis) = analysis_val.as_ref() else {
+                continue;
+            };
+            let action_opt = self.lookup_planned_action(analysis, &node.0, node.1, stack)?;
             let Some(action) = action_opt else {
-                if let Some(dyn_spec) = find_dynamic_spec(&analysis, node.1) {
+                if let Some(dyn_spec) = find_dynamic_spec(analysis, node.1) {
                     has_dynamic_wave = true;
                     in_degree.remove(&node);
                     for input_id in &dyn_spec.inputs {
@@ -375,10 +379,8 @@ impl Session {
             action_idx: node.1,
         }
         .encode();
-        if let Some(NodeRecord {
-            value: Some(Value::ActionExec(prev)),
-            ..
-        }) = self.store.get_node(&encoded)?
+        if let Some(rec) = self.store.get_node(&encoded)?
+            && let Some(Value::ActionExec(prev)) = rec.value.as_deref()
             && prev.duration_ms > 0
         {
             return Ok(prev.duration_ms);
@@ -390,7 +392,7 @@ impl Session {
         &self,
         kind: &ActionKind,
         stack: &CallStack,
-        analysis_cache: &mut HashMap<ConfiguredLabel, AnalysisResult>,
+        analysis_cache: &mut HashMap<ConfiguredLabel, Arc<Value>>,
         visited_written: &mut HashSet<ActionNode>,
         out: &mut HashSet<ActionNode>,
     ) -> Result<()> {
@@ -405,9 +407,12 @@ impl Session {
             if !visited_written.insert(dep_node.clone()) {
                 continue;
             }
-            let analysis = self.cached_analysis(&dep_node.0, stack, analysis_cache)?;
+            let analysis_val = self.cached_analysis(&dep_node.0, stack, analysis_cache)?;
+            let Value::TargetAnalysis(analysis) = analysis_val.as_ref() else {
+                continue;
+            };
             let Some(action) =
-                self.lookup_planned_action(&analysis, &dep_node.0, dep_node.1, stack)?
+                self.lookup_planned_action(analysis, &dep_node.0, dep_node.1, stack)?
             else {
                 continue;
             };
@@ -447,7 +452,7 @@ impl Session {
                 },
                 stack,
             )?;
-            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
+            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref() else {
                 return Ok(None);
             };
             return Ok(actions
@@ -469,7 +474,7 @@ impl Session {
                 },
                 stack,
             )?;
-            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref()
+            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref()
                 && let Some(found) = actions
                     .iter()
                     .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
@@ -495,14 +500,17 @@ impl Session {
         &self,
         label: &ConfiguredLabel,
         stack: &CallStack,
-        cache: &mut HashMap<ConfiguredLabel, AnalysisResult>,
-    ) -> Result<AnalysisResult> {
+        cache: &mut HashMap<ConfiguredLabel, Arc<Value>>,
+    ) -> Result<Arc<Value>> {
         if let Some(existing) = cache.get(label) {
-            return Ok(existing.clone());
+            return Ok(Arc::clone(existing));
         }
-        let (analysis, _) = self.demand_target_analysis(label, stack)?;
-        cache.insert(label.clone(), analysis.clone());
-        Ok(analysis)
+        let rec = self.demand_target_analysis_iterative(label, stack)?;
+        let value = rec
+            .value
+            .ok_or_else(|| anyhow!("missing TargetAnalysis for '{}'", label.target.canonical()))?;
+        cache.insert(label.clone(), Arc::clone(&value));
+        Ok(value)
     }
 
     fn is_action_dirty(&self, node: &ActionNode) -> Result<bool> {
@@ -511,10 +519,7 @@ impl Session {
             action_idx: node.1,
         }
         .encode();
-        Ok(!matches!(
-            self.store.get_node(&key)?,
-            Some(rec) if rec.state == NodeState::Valid && rec.value.is_some()
-        ))
+        Ok(self.store.get_node_state(&key)? != Some(NodeState::Valid))
     }
 }
 

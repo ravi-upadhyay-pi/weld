@@ -7,56 +7,79 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::thread;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use rusqlite::Connection;
 
+use crate::model::ArtifactValue;
 use crate::model::Baseline;
 use crate::model::Edge;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::RepoId;
 use crate::model::Stats;
+use crate::model::TSetNode;
+use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::store::schema::lock_state;
+use crate::store::schema::maybe_checkpoint_and_vacuum;
 use crate::store::schema::open_or_init_db;
 use crate::store::schema::open_read_conn;
 use crate::store::schema::open_write_conn;
 use crate::store::schema::read_meta_u64;
 use crate::store::schema::write_meta;
+use crate::store::sqlite::decode_value_blob;
 use crate::store::sqlite::list_keys_by_kind;
 use crate::store::sqlite::mark_downstream_suspect_cte;
-use crate::store::sqlite::mark_keys_suspect;
+use crate::store::sqlite::mark_node_ids_suspect;
+use crate::store::sqlite::promote_node_state;
 use crate::store::sqlite::read_forward_edges;
-use crate::store::sqlite::read_node;
+use crate::store::sqlite::read_node_id;
+use crate::store::sqlite::read_node_raw;
 use crate::store::sqlite::read_node_state;
 use crate::store::sqlite::read_reverse_dependents;
+use crate::store::sqlite::read_tree_manifest_raw;
+use crate::store::sqlite::read_tset_node_raw;
 use crate::store::sqlite::replace_edges;
 use crate::store::sqlite::upsert_baseline;
 use crate::store::sqlite::upsert_node;
+use crate::store::sqlite::upsert_tree_manifest;
+use crate::store::sqlite::upsert_tset_node;
+
+const MAX_READER_POOL: usize = 8;
 
 /// Boundary trait for reading, mutating, and committing the persisted dependency graph.
 pub trait GraphStore: Send + Sync {
     fn run_id(&self) -> u64;
     fn is_cold_start(&self) -> bool;
     fn is_rehomed(&self) -> bool;
-    fn get_node(&self, key: &str) -> Result<Option<NodeRecord>>;
-    fn get_forward_edges(&self, node_key: &str) -> Result<Vec<Edge>>;
-    fn list_keys_by_kind(&self, kind: &str) -> Result<Vec<String>>;
+    fn get_node(&self, key: &[u8]) -> Result<Option<NodeRecord>>;
+    fn get_node_state(&self, key: &[u8]) -> Result<Option<NodeState>>;
+    fn get_forward_edges(&self, node_key: &[u8]) -> Result<Arc<[Edge]>>;
+    fn list_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<Vec<u8>>>;
     fn alloc_rev(&self) -> u64;
-    fn put_node(&self, record: NodeRecord, edges: Option<Vec<Edge>>) -> Result<()>;
+    fn put_node(&self, record: NodeRecord, edges: Option<Arc<[Edge]>>) -> Result<()>;
+    fn promote_node_valid(&self, key: &[u8], updated_run_id: u64) -> Result<()>;
+    fn get_tree_manifest(&self, tree_sha256: &str) -> Result<Option<Arc<TreeManifest>>>;
+    fn put_tree_manifest(&self, manifest: TreeManifest) -> Result<()>;
+    fn get_tset_node(&self, node_id: &str) -> Result<Option<Arc<TSetNode>>>;
+    fn put_tset_node(&self, node_id: String, node: TSetNode) -> Result<()>;
     fn get_baseline(&self, repo: &RepoId) -> Option<Baseline>;
     fn set_baseline(&self, repo: RepoId, baseline: Baseline);
     fn list_baselines(&self) -> BTreeMap<RepoId, Baseline>;
-    fn mark_downstream_suspect(&self, seed_keys: &[String]) -> Result<u64>;
+    fn mark_downstream_suspect(&self, seed_keys: &[Vec<u8>]) -> Result<u64>;
     fn update_observation_if_changed(
         &self,
         key: &Key,
@@ -64,6 +87,57 @@ pub trait GraphStore: Send + Sync {
     ) -> Result<Option<NodeRecord>>;
     fn commit(&self) -> Result<bool>;
     fn apply_stats(&self, stats: &mut Stats);
+}
+
+struct ReaderPool {
+    db_path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+    max_idle: usize,
+}
+
+struct PooledReader<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl ReaderPool {
+    fn new(db_path: PathBuf, max_idle: usize) -> Result<Self> {
+        let initial = open_read_conn(&db_path)?;
+        Ok(Self {
+            db_path,
+            idle: Mutex::new(vec![initial]),
+            max_idle: max_idle.clamp(1, MAX_READER_POOL),
+        })
+    }
+
+    fn checkout(&self) -> Result<PooledReader<'_>> {
+        let conn = match self.idle.lock().pop() {
+            Some(existing) => existing,
+            None => open_read_conn(&self.db_path)?,
+        };
+        Ok(PooledReader {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+}
+
+impl PooledReader<'_> {
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("pooled reader active")
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let mut idle = self.pool.idle.lock();
+        if idle.len() < self.pool.max_idle {
+            idle.push(conn);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -89,12 +163,18 @@ pub struct GraphSession {
     dirty: AtomicBool,
     // Serializes `commit()` against concurrent overlay mutations without blocking parallel workers.
     commit_lock: RwLock<()>,
-    reader: Mutex<Connection>,
-    nodes: DashMap<String, NodeRecord>,
-    dirty_node_keys: DashMap<String, ()>,
-    edges: DashMap<String, Vec<Edge>>,
-    dirty_edge_keys: DashMap<String, ()>,
-    dirty_suspect_keys: DashMap<String, ()>,
+    reader_pool: ReaderPool,
+    node_ids: DashMap<Vec<u8>, i64>,
+    nodes: DashMap<Vec<u8>, NodeRecord>,
+    dirty_node_keys: DashMap<Vec<u8>, ()>,
+    dirty_promoted_keys: DashMap<Vec<u8>, u64>,
+    edges: DashMap<Vec<u8>, Arc<[Edge]>>,
+    dirty_edge_keys: DashMap<Vec<u8>, ()>,
+    dirty_suspect_keys: DashMap<Vec<u8>, ()>,
+    tree_manifests: DashMap<String, Arc<TreeManifest>>,
+    dirty_tree_manifests: DashMap<String, ()>,
+    tset_nodes: DashMap<String, Arc<TSetNode>>,
+    dirty_tset_nodes: DashMap<String, ()>,
     baselines: DashMap<RepoId, Baseline>,
     dirty_baselines: DashMap<RepoId, ()>,
     counters: StoreCounters,
@@ -112,7 +192,10 @@ impl GraphSession {
             let _lock = lock_state(&state_dir)?;
             open_or_init_db(db_path, repo_root)?
         };
-        let reader = open_read_conn(db_path)?;
+        let pool_size = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4);
+        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size)?;
         let baselines = DashMap::new();
         for (repo, baseline) in opened.baselines {
             baselines.insert(repo, baseline);
@@ -127,29 +210,58 @@ impl GraphSession {
             next_rev: AtomicU64::new(opened.next_rev),
             dirty: AtomicBool::new(opened.cold_start),
             commit_lock: RwLock::new(()),
-            reader: Mutex::new(reader),
+            reader_pool,
+            node_ids: DashMap::new(),
             nodes: DashMap::new(),
             dirty_node_keys: DashMap::new(),
+            dirty_promoted_keys: DashMap::new(),
             edges: DashMap::new(),
             dirty_edge_keys: DashMap::new(),
             dirty_suspect_keys: DashMap::new(),
+            tree_manifests: DashMap::new(),
+            dirty_tree_manifests: DashMap::new(),
+            tset_nodes: DashMap::new(),
+            dirty_tset_nodes: DashMap::new(),
             baselines,
             dirty_baselines: DashMap::new(),
             counters: StoreCounters::default(),
         })
     }
 
-    fn get_node_unlocked(&self, key: &str) -> Result<Option<NodeRecord>> {
+    fn get_node_unlocked(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
         if let Some(cached) = self.nodes.get(key) {
             return Ok(Some(cached.clone()));
         }
-        let Some(loaded) = read_node(&self.reader.lock(), key)? else {
+        let raw = {
+            let reader = self.reader_pool.checkout()?;
+            read_node_raw(reader.conn(), key)?
+        };
+        let Some(row) = raw else {
             return Ok(None);
         };
-        let entry = self.nodes.entry(key.to_string()).or_insert_with(|| {
+        self.node_ids.insert(key.to_vec(), row.node_id);
+        let value = row
+            .value_blob
+            .as_deref()
+            .map(|blob| decode_value_blob(key, blob, &|sha| self.get_tree_manifest(sha)))
+            .transpose()?;
+        let loaded = NodeRecord {
+            key: key.to_vec(),
+            kind: row.kind,
+            state: row.state,
+            value_rev: row.value_rev,
+            value,
+            error: row.error,
+            updated_run_id: row.updated_run_id,
+        };
+        let entry = self.nodes.entry(key.to_vec()).or_insert_with(|| {
             let mut record = loaded;
             if self.dirty_suspect_keys.contains_key(key) {
                 record.state = NodeState::Suspect;
+            } else if let Some(run_id) = self.dirty_promoted_keys.get(key) {
+                record.state = NodeState::Valid;
+                record.error = None;
+                record.updated_run_id = *run_id;
             }
             record
         });
@@ -161,10 +273,12 @@ impl GraphSession {
         self.next_rev.fetch_add(1, Ordering::AcqRel)
     }
 
-    fn put_node_unlocked(&self, record: NodeRecord, edges: Option<Vec<Edge>>) {
+    fn put_node_unlocked(&self, record: NodeRecord, edges: Option<Arc<[Edge]>>) {
         let key = record.key.clone();
+        self.cache_embedded_manifests(&record);
         self.nodes.insert(key.clone(), record);
         self.dirty_node_keys.insert(key.clone(), ());
+        self.dirty_promoted_keys.remove(&key);
         self.dirty_suspect_keys.remove(&key);
         if let Some(edge_list) = edges {
             self.edges.insert(key.clone(), edge_list);
@@ -174,9 +288,62 @@ impl GraphSession {
         self.dirty.store(true, Ordering::Release);
     }
 
-    fn snapshot_dirty_edges(&self) -> (HashSet<String>, BTreeMap<String, Vec<String>>) {
+    fn promote_node_valid_unlocked(&self, key: &[u8], updated_run_id: u64) {
+        self.dirty_suspect_keys.remove(key);
+        if let Some(mut cached) = self.nodes.get_mut(key) {
+            cached.state = NodeState::Valid;
+            cached.error = None;
+            cached.updated_run_id = updated_run_id;
+        }
+        if !self.dirty_node_keys.contains_key(key) {
+            self.dirty_promoted_keys
+                .insert(key.to_vec(), updated_run_id);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    fn cache_embedded_manifests(&self, record: &NodeRecord) {
+        let Some(value) = record.value.as_deref() else {
+            return;
+        };
+        match value {
+            Value::ActionExec(res) => {
+                for val in res.outputs.values() {
+                    if let ArtifactValue::Directory { manifest } = val {
+                        self.cache_tree_manifest(manifest.clone());
+                    }
+                }
+            }
+            Value::ArtifactProjection(ArtifactValue::Directory { manifest }) => {
+                self.cache_tree_manifest(manifest.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn cache_tree_manifest(&self, manifest: TreeManifest) {
+        let sha = manifest.tree_digest.sha256.clone();
+        if !self.tree_manifests.contains_key(&sha) {
+            self.tree_manifests.insert(sha.clone(), Arc::new(manifest));
+            self.dirty_tree_manifests.insert(sha, ());
+        }
+    }
+
+    fn lookup_node_id(&self, key: &[u8]) -> Result<Option<i64>> {
+        if let Some(id) = self.node_ids.get(key) {
+            return Ok(Some(*id));
+        }
+        let reader = self.reader_pool.checkout()?;
+        let id = read_node_id(reader.conn(), key)?;
+        if let Some(found) = id {
+            self.node_ids.insert(key.to_vec(), found);
+        }
+        Ok(id)
+    }
+
+    fn snapshot_dirty_edges(&self) -> (HashSet<Vec<u8>>, BTreeMap<Vec<u8>, Vec<Vec<u8>>>) {
         let mut dirty_edge_snapshot = HashSet::new();
-        let mut overlay_reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut overlay_reverse: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
         for entry in self.dirty_edge_keys.iter() {
             let key = entry.key().clone();
             if let Some(edge_list) = self.edges.get(&key) {
@@ -194,24 +361,36 @@ impl GraphSession {
 
     fn collect_downstream_with_overlay(
         &self,
-        seed_keys: &[String],
-        dirty_edge_snapshot: &HashSet<String>,
-        overlay_reverse: &BTreeMap<String, Vec<String>>,
-    ) -> Result<HashSet<String>> {
-        let mut visited: HashSet<String> = seed_keys.iter().cloned().collect();
-        let mut frontier: Vec<String> = visited.iter().cloned().collect();
+        seed_keys: &[Vec<u8>],
+        dirty_edge_snapshot: &HashSet<Vec<u8>>,
+        overlay_reverse: &BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+    ) -> Result<HashSet<Vec<u8>>> {
+        let mut visited: HashSet<Vec<u8>> = seed_keys.iter().cloned().collect();
+        let mut frontier: Vec<Vec<u8>> = visited.iter().cloned().collect();
         while !frontier.is_empty() {
-            let db_deps = read_reverse_dependents(&self.reader.lock(), &frontier)?;
+            let mut db_ids = Vec::new();
+            for key in &frontier {
+                if let Some(id) = self.lookup_node_id(key)? {
+                    db_ids.push(id);
+                }
+            }
+            let db_deps = if db_ids.is_empty() {
+                Vec::new()
+            } else {
+                let reader = self.reader_pool.checkout()?;
+                read_reverse_dependents(reader.conn(), &db_ids)?
+            };
             let mut next = Vec::new();
-            for dep in db_deps {
-                if dirty_edge_snapshot.contains(&dep) {
+            for (dep_id, dep_key) in db_deps {
+                self.node_ids.insert(dep_key.clone(), dep_id);
+                if dirty_edge_snapshot.contains(&dep_key) {
                     continue;
                 }
                 self.counters
                     .reverse_edges_read
                     .fetch_add(1, Ordering::Relaxed);
-                if visited.insert(dep.clone()) {
-                    next.push(dep);
+                if visited.insert(dep_key.clone()) {
+                    next.push(dep_key);
                 }
             }
             for seed in &frontier {
@@ -232,25 +411,25 @@ impl GraphSession {
         Ok(visited)
     }
 
-    fn mark_single_suspect(&self, key: &str) -> Result<bool> {
+    fn mark_single_suspect(&self, key: &[u8]) -> Result<bool> {
         if let Some(mut cached) = self.nodes.get_mut(key) {
             if cached.state == NodeState::Suspect {
                 return Ok(false);
             }
             cached.state = NodeState::Suspect;
-            self.dirty_suspect_keys.insert(key.to_string(), ());
+            self.dirty_promoted_keys.remove(key);
+            self.dirty_suspect_keys.insert(key.to_vec(), ());
             return Ok(true);
         }
-        let Some(db_state) = read_node_state(&self.reader.lock(), key)? else {
-            return Ok(false);
+        let db_state = {
+            let reader = self.reader_pool.checkout()?;
+            read_node_state(reader.conn(), key)?
         };
-        if db_state == NodeState::Suspect {
+        if db_state.is_none() || db_state == Some(NodeState::Suspect) {
             return Ok(false);
         }
-        let newly_marked = self
-            .dirty_suspect_keys
-            .insert(key.to_string(), ())
-            .is_none();
+        self.dirty_promoted_keys.remove(key);
+        let newly_marked = self.dirty_suspect_keys.insert(key.to_vec(), ()).is_none();
         if let Some(mut cached) = self.nodes.get_mut(key) {
             if cached.state == NodeState::Suspect {
                 return Ok(false);
@@ -261,29 +440,71 @@ impl GraphSession {
         Ok(newly_marked)
     }
 
+    fn resolve_db_node_id(&self, conn: &Connection, key: &[u8]) -> Result<i64> {
+        if let Some(id) = self.node_ids.get(key) {
+            return Ok(*id);
+        }
+        let id = read_node_id(conn, key)?
+            .ok_or_else(|| anyhow!("missing node_id for '{}'", Key::display_encoded(key)))?;
+        self.node_ids.insert(key.to_vec(), id);
+        Ok(id)
+    }
+
     fn flush_to_db(&self, conn: &Connection) -> Result<()> {
+        for entry in self.dirty_tree_manifests.iter() {
+            if let Some(manifest) = self.tree_manifests.get(entry.key()) {
+                upsert_tree_manifest(conn, manifest.as_ref())?;
+            }
+        }
+        for entry in self.dirty_tset_nodes.iter() {
+            if let Some(node) = self.tset_nodes.get(entry.key()) {
+                upsert_tset_node(conn, entry.key(), node.as_ref())?;
+            }
+        }
+        let mut embedded_manifests = Vec::new();
         for entry in self.dirty_node_keys.iter() {
             if let Some(record) = self.nodes.get(entry.key()) {
-                upsert_node(conn, &record)?;
+                let node_id = upsert_node(conn, &record, &mut embedded_manifests)?;
+                self.node_ids.insert(record.key.clone(), node_id);
             }
+        }
+        for manifest in embedded_manifests {
+            upsert_tree_manifest(conn, &manifest)?;
         }
         for entry in self.dirty_edge_keys.iter() {
             if let Some(edge_list) = self.edges.get(entry.key()) {
-                replace_edges(conn, entry.key(), &edge_list)?;
+                let owner_id = self.resolve_db_node_id(conn, entry.key())?;
+                replace_edges(conn, owner_id, &edge_list, &|dep_key| {
+                    self.resolve_db_node_id(conn, dep_key)
+                })?;
             }
         }
-        let suspect_keys: Vec<String> = self
-            .dirty_suspect_keys
-            .iter()
-            .filter(|entry| {
-                self.nodes
-                    .get(entry.key())
-                    .is_none_or(|record| record.state == NodeState::Suspect)
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        if !suspect_keys.is_empty() {
-            mark_keys_suspect(conn, &suspect_keys)?;
+        for entry in self.dirty_promoted_keys.iter() {
+            if self.dirty_node_keys.contains_key(entry.key()) {
+                continue;
+            }
+            if let Some(id) = self.node_ids.get(entry.key()).map(|entry| *entry) {
+                promote_node_state(conn, id, *entry.value())?;
+            } else if let Some(node_id) = read_node_id(conn, entry.key())? {
+                self.node_ids.insert(entry.key().clone(), node_id);
+                promote_node_state(conn, node_id, *entry.value())?;
+            }
+        }
+        let mut suspect_ids = Vec::new();
+        for entry in self.dirty_suspect_keys.iter() {
+            let still_suspect = self
+                .nodes
+                .get(entry.key())
+                .is_none_or(|record| record.state == NodeState::Suspect);
+            if still_suspect && let Some(id) = self.node_ids.get(entry.key()) {
+                suspect_ids.push(*id);
+            } else if still_suspect && let Some(id) = read_node_id(conn, entry.key())? {
+                self.node_ids.insert(entry.key().clone(), id);
+                suspect_ids.push(id);
+            }
+        }
+        if !suspect_ids.is_empty() {
+            mark_node_ids_suspect(conn, &suspect_ids)?;
         }
         for entry in self.dirty_baselines.iter() {
             if let Some(baseline) = self.baselines.get(entry.key()) {
@@ -304,8 +525,11 @@ impl GraphSession {
 
     fn clear_dirty(&self) {
         self.dirty_node_keys.clear();
+        self.dirty_promoted_keys.clear();
         self.dirty_edge_keys.clear();
         self.dirty_suspect_keys.clear();
+        self.dirty_tree_manifests.clear();
+        self.dirty_tset_nodes.clear();
         self.dirty_baselines.clear();
         self.dirty.store(false, Ordering::Release);
     }
@@ -324,7 +548,7 @@ impl GraphStore for GraphSession {
         self.rehomed
     }
 
-    fn get_node(&self, key: &str) -> Result<Option<NodeRecord>> {
+    fn get_node(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
         self.counters.nodes_read.fetch_add(1, Ordering::Relaxed);
         if let Some(cached) = self.nodes.get(key) {
             return Ok(Some(cached.clone()));
@@ -333,29 +557,49 @@ impl GraphStore for GraphSession {
         self.get_node_unlocked(key)
     }
 
-    fn get_forward_edges(&self, node_key: &str) -> Result<Vec<Edge>> {
+    fn get_node_state(&self, key: &[u8]) -> Result<Option<NodeState>> {
+        if let Some(cached) = self.nodes.get(key) {
+            return Ok(cached.value.is_some().then_some(cached.state));
+        }
+        if self.dirty_suspect_keys.contains_key(key) {
+            return Ok(Some(NodeState::Suspect));
+        }
+        let reader = self.reader_pool.checkout()?;
+        let db_state = read_node_state(reader.conn(), key)?;
+        if db_state.is_some() && self.dirty_promoted_keys.contains_key(key) {
+            return Ok(Some(NodeState::Valid));
+        }
+        Ok(db_state)
+    }
+
+    fn get_forward_edges(&self, node_key: &[u8]) -> Result<Arc<[Edge]>> {
         if let Some(cached) = self.edges.get(node_key) {
             self.counters
                 .forward_edges_read
                 .fetch_add(cached.len() as u64, Ordering::Relaxed);
-            return Ok(cached.clone());
+            return Ok(Arc::clone(&cached));
         }
-        let loaded = read_forward_edges(&self.reader.lock(), node_key)?;
+        let loaded: Arc<[Edge]> = {
+            let reader = self.reader_pool.checkout()?;
+            read_forward_edges(reader.conn(), node_key)?.into()
+        };
         self.counters
             .forward_edges_read
             .fetch_add(loaded.len() as u64, Ordering::Relaxed);
-        let edges = self
+        let entry = self
             .edges
-            .entry(node_key.to_string())
-            .or_insert(loaded)
-            .clone();
-        Ok(edges)
+            .entry(node_key.to_vec())
+            .or_insert_with(|| Arc::clone(&loaded));
+        Ok(Arc::clone(&entry))
     }
 
-    fn list_keys_by_kind(&self, kind: &str) -> Result<Vec<String>> {
-        let mut keys: BTreeSet<String> = list_keys_by_kind(&self.reader.lock(), kind)?
-            .into_iter()
-            .collect();
+    fn list_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<Vec<u8>>> {
+        let mut keys: BTreeSet<Vec<u8>> = {
+            let reader = self.reader_pool.checkout()?;
+            list_keys_by_kind(reader.conn(), kind)?
+                .into_iter()
+                .collect()
+        };
         for entry in self.dirty_node_keys.iter() {
             if let Some(record) = self.nodes.get(entry.key())
                 && record.kind == kind
@@ -374,9 +618,76 @@ impl GraphStore for GraphSession {
         self.alloc_rev_unlocked()
     }
 
-    fn put_node(&self, record: NodeRecord, edges: Option<Vec<Edge>>) -> Result<()> {
+    fn put_node(&self, record: NodeRecord, edges: Option<Arc<[Edge]>>) -> Result<()> {
         let _guard = self.commit_lock.read();
         self.put_node_unlocked(record, edges);
+        Ok(())
+    }
+
+    fn promote_node_valid(&self, key: &[u8], updated_run_id: u64) -> Result<()> {
+        let _guard = self.commit_lock.read();
+        self.promote_node_valid_unlocked(key, updated_run_id);
+        Ok(())
+    }
+
+    fn get_tree_manifest(&self, tree_sha256: &str) -> Result<Option<Arc<TreeManifest>>> {
+        if let Some(cached) = self.tree_manifests.get(tree_sha256) {
+            return Ok(Some(Arc::clone(&cached)));
+        }
+        let raw = {
+            let reader = self.reader_pool.checkout()?;
+            read_tree_manifest_raw(reader.conn(), tree_sha256)?
+        };
+        let Some(bytes) = raw else {
+            return Ok(None);
+        };
+        let manifest: TreeManifest =
+            postcard::from_bytes(&bytes).with_context(|| format!("decode tree '{tree_sha256}'"))?;
+        let entry = self
+            .tree_manifests
+            .entry(tree_sha256.to_string())
+            .or_insert_with(|| Arc::new(manifest));
+        Ok(Some(Arc::clone(&entry)))
+    }
+
+    fn put_tree_manifest(&self, manifest: TreeManifest) -> Result<()> {
+        let _guard = self.commit_lock.read();
+        let sha = manifest.tree_digest.sha256.clone();
+        if !self.tree_manifests.contains_key(&sha) {
+            self.tree_manifests.insert(sha.clone(), Arc::new(manifest));
+            self.dirty_tree_manifests.insert(sha, ());
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn get_tset_node(&self, node_id: &str) -> Result<Option<Arc<TSetNode>>> {
+        if let Some(cached) = self.tset_nodes.get(node_id) {
+            return Ok(Some(Arc::clone(&cached)));
+        }
+        let raw = {
+            let reader = self.reader_pool.checkout()?;
+            read_tset_node_raw(reader.conn(), node_id)?
+        };
+        let Some(bytes) = raw else {
+            return Ok(None);
+        };
+        let node: TSetNode =
+            postcard::from_bytes(&bytes).with_context(|| format!("decode tset '{node_id}'"))?;
+        let entry = self
+            .tset_nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| Arc::new(node));
+        Ok(Some(Arc::clone(&entry)))
+    }
+
+    fn put_tset_node(&self, node_id: String, node: TSetNode) -> Result<()> {
+        let _guard = self.commit_lock.read();
+        if !self.tset_nodes.contains_key(&node_id) {
+            self.tset_nodes.insert(node_id.clone(), Arc::new(node));
+            self.dirty_tset_nodes.insert(node_id, ());
+            self.dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -404,25 +715,42 @@ impl GraphStore for GraphSession {
             .collect()
     }
 
-    fn mark_downstream_suspect(&self, seed_keys: &[String]) -> Result<u64> {
+    fn mark_downstream_suspect(&self, seed_keys: &[Vec<u8>]) -> Result<u64> {
         if seed_keys.is_empty() {
             return Ok(0);
         }
         let _guard = self.commit_lock.read();
         let (dirty_edge_snapshot, overlay_reverse) = self.snapshot_dirty_edges();
         let affected = if dirty_edge_snapshot.is_empty() {
-            let db_downstream = mark_downstream_suspect_cte(&self.reader.lock(), seed_keys)?;
+            let mut seed_ids = Vec::new();
+            for key in seed_keys {
+                if let Some(id) = self.lookup_node_id(key)? {
+                    seed_ids.push(id);
+                }
+            }
+            let db_downstream = if seed_ids.is_empty() {
+                Vec::new()
+            } else {
+                let reader = self.reader_pool.checkout()?;
+                mark_downstream_suspect_cte(reader.conn(), &seed_ids)?
+            };
             self.counters
                 .reverse_edges_read
                 .fetch_add(db_downstream.len() as u64, Ordering::Relaxed);
-            db_downstream.into_iter().collect::<HashSet<String>>()
+            db_downstream
+                .into_iter()
+                .map(|(id, key)| {
+                    self.node_ids.insert(key.clone(), id);
+                    key
+                })
+                .collect::<HashSet<Vec<u8>>>()
         } else {
             self.collect_downstream_with_overlay(seed_keys, &dirty_edge_snapshot, &overlay_reverse)?
         };
-        let seed_set: HashSet<&str> = seed_keys.iter().map(String::as_str).collect();
+        let seed_set: HashSet<&[u8]> = seed_keys.iter().map(Vec::as_slice).collect();
         let mut marked = 0u64;
         for key in affected {
-            if seed_set.contains(key.as_str()) {
+            if seed_set.contains(key.as_slice()) {
                 continue;
             }
             if self.mark_single_suspect(&key)? {
@@ -449,30 +777,24 @@ impl GraphStore for GraphSession {
         if let Some(existing) = self.get_node_unlocked(&encoded)?
             && existing
                 .value
-                .as_ref()
+                .as_deref()
                 .is_some_and(|prev| prev.semantic_eq(&new_value))
         {
             if existing.state != NodeState::Valid {
-                let restored = NodeRecord {
-                    state: NodeState::Valid,
-                    error: None,
-                    updated_run_id: self.run_id,
-                    ..existing
-                };
-                self.put_node_unlocked(restored, Some(Vec::new()));
+                self.promote_node_valid_unlocked(&encoded, self.run_id);
             }
             return Ok(None);
         }
         let record = NodeRecord {
             key: encoded,
-            kind: key.kind().to_string(),
+            kind: key.kind_id(),
             state: NodeState::Valid,
             value_rev: self.alloc_rev_unlocked(),
-            value: Some(new_value),
+            value: Some(Arc::new(new_value)),
             error: None,
             updated_run_id: self.run_id,
         };
-        self.put_node_unlocked(record.clone(), Some(Vec::new()));
+        self.put_node_unlocked(record.clone(), Some(Arc::from([])));
         Ok(Some(record))
     }
 
@@ -491,6 +813,7 @@ impl GraphStore for GraphSession {
         }
         conn.execute_batch("COMMIT;")
             .with_context(|| format!("commit graph {}", self.db_path.display()))?;
+        maybe_checkpoint_and_vacuum(&conn, &self.db_path)?;
         self.clear_dirty();
         self.counters
             .checkpoint_written

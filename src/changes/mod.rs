@@ -19,6 +19,7 @@ use crate::model::Baseline;
 use crate::model::DirObservation;
 use crate::model::FileObservation;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::RepoId;
 use crate::model::Stats;
 use crate::model::Value;
@@ -35,7 +36,7 @@ pub use crate::changes::observe::observe_host_file;
 /// Result of reconciling one repository's persisted baseline against live disk state.
 pub struct ReconcileOutcome {
     pub mode: &'static str,
-    pub changed_keys: Vec<String>,
+    pub changed_keys: Vec<Vec<u8>>,
 }
 
 /// Boundary trait observing workspace files, directories, and repository deltas.
@@ -274,7 +275,7 @@ fn recheck_candidate_paths(
     store: &dyn GraphStore,
     paths: &BTreeSet<String>,
     stats: &mut Stats,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Vec<u8>>> {
     let mut changed = Vec::new();
     let mut dirs_to_check = BTreeSet::new();
     let mut check_repo_packages = false;
@@ -288,7 +289,7 @@ fn recheck_candidate_paths(
             check_repo_packages = true;
             insert_ancestor_dirs(path, &mut dirs_to_check);
         }
-        if store.get_node(&encoded)?.is_none() {
+        if store.get_node_state(&encoded)?.is_none() {
             insert_ancestor_dirs(path, &mut dirs_to_check);
             continue;
         }
@@ -313,10 +314,10 @@ fn rehash_all_observations(
     repo_root: &Path,
     store: &dyn GraphStore,
     stats: &mut Stats,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<Vec<u8>>, Vec<String>)> {
     let mut changed = Vec::new();
     let mut observed_files = Vec::new();
-    for encoded in store.list_keys_by_kind("source_file")? {
+    for encoded in store.list_keys_by_kind(KeyKind::SourceFile)? {
         let Ok(Key::SourceFile { repo, path }) = Key::decode(&encoded) else {
             continue;
         };
@@ -334,7 +335,7 @@ fn rehash_all_observations(
         }
     }
     let mut dirs = BTreeSet::new();
-    for encoded in store.list_keys_by_kind("package_dir")? {
+    for encoded in store.list_keys_by_kind(KeyKind::PackageDir)? {
         if let Ok(Key::PackageDir { repo, pkg }) = Key::decode(&encoded)
             && repo == *repo_id
         {
@@ -353,7 +354,7 @@ fn recheck_dirs_and_packages(
     store: &dyn GraphStore,
     dirs: &BTreeSet<String>,
     check_repo_packages: bool,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Vec<u8>>> {
     let mut existing_dirs = Vec::new();
     let mut packages = Vec::new();
     for dir in dirs {
@@ -362,7 +363,7 @@ fn recheck_dirs_and_packages(
             pkg: dir.clone(),
         };
         let encoded = key.encode();
-        if store.get_node(&encoded)?.is_some() {
+        if store.get_node_state(&encoded)?.is_some() {
             existing_dirs.push((key, encoded));
             packages.push(dir.clone());
         }
@@ -386,7 +387,7 @@ fn recheck_dirs_and_packages(
             repo: repo_id.clone(),
         };
         let encoded = pkg_key.encode();
-        if store.get_node(&encoded)?.is_some() {
+        if store.get_node_state(&encoded)?.is_some() {
             let value = Value::RepoPackages {
                 packages: discover_repo_packages(repo_root)?,
             };
@@ -407,7 +408,7 @@ fn collect_ignored_source_inputs(
     store: &dyn GraphStore,
 ) -> Result<BTreeSet<String>> {
     let mut observed_paths = Vec::new();
-    for encoded in store.list_keys_by_kind("source_file")? {
+    for encoded in store.list_keys_by_kind(KeyKind::SourceFile)? {
         if let Ok(Key::SourceFile { repo, path }) = Key::decode(&encoded)
             && repo == *repo_id
         {

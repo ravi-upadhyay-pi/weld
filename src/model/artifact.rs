@@ -27,12 +27,10 @@ pub struct Digest {
 
 /// Stable identifier of a source, declared, or projected artifact.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactId {
     Source {
         repo: RepoId,
         path: String,
-        #[serde(default)]
         package: String,
     },
     Declared {
@@ -169,7 +167,6 @@ impl PartialEq for TreeManifest {
 
 /// Materialized content identity produced by an action output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactValue {
     File { digest: Digest, executable: bool },
     Directory { manifest: TreeManifest },

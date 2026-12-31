@@ -72,7 +72,7 @@ impl Session {
                 },
                 stack,
             )?;
-            if let Some(Value::HostFile(obs)) = rec.value.as_ref() {
+            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
                 host_obs.insert(host_path, obs.clone());
             }
             edges.push(make_edge(edges.len(), &rec));
@@ -293,8 +293,11 @@ impl Session {
             action_idx,
         };
         let exec_rec = self.demand_node(&exec_key, stack)?;
-        let Some(Value::ActionExec(action_result)) = exec_rec.value.as_ref() else {
-            bail!("missing ActionExec result for '{}'", exec_key.encode());
+        let Some(Value::ActionExec(action_result)) = exec_rec.value.as_deref() else {
+            bail!(
+                "missing ActionExec result for '{}'",
+                exec_key.display_short()
+            );
         };
         let Some(output_val) = action_result.outputs.get(output_short_path) else {
             bail!(
@@ -331,7 +334,7 @@ impl Session {
                 )?;
                 edges.push(make_edge(edges.len(), &rec));
                 let Some(Value::SourceFile(FileObservation::File { sha256, executable })) =
-                    rec.value.as_ref()
+                    rec.value.as_deref()
                 else {
                     bail!("missing source file '{repo}//{path}'");
                 };
@@ -364,7 +367,7 @@ impl Session {
                     stack,
                 )?;
                 edges.push(make_edge(edges.len(), &proj_rec));
-                let Some(Value::ArtifactProjection(value)) = proj_rec.value else {
+                let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
                     bail!("missing ArtifactProjection for '{short_path}'");
                 };
                 self.ensure_artifact_present_or_recover(
@@ -372,10 +375,10 @@ impl Session {
                     *action_idx,
                     short_path,
                     "",
-                    &value,
+                    value,
                     stack,
                 )?;
-                Ok(value)
+                Ok(value.clone())
             }
             ArtifactId::Projected { base, sub_path } => match base.as_ref() {
                 ArtifactId::Declared {
@@ -394,7 +397,7 @@ impl Session {
                         stack,
                     )?;
                     edges.push(make_edge(edges.len(), &proj_rec));
-                    let Some(Value::ArtifactProjection(value)) = proj_rec.value else {
+                    let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
                         bail!("missing projected artifact '{short_path}/{sub_path}'");
                     };
                     self.ensure_artifact_present_or_recover(
@@ -402,10 +405,10 @@ impl Session {
                         *action_idx,
                         short_path,
                         sub_path,
-                        &value,
+                        value,
                         stack,
                     )?;
-                    Ok(value)
+                    Ok(value.clone())
                 }
                 _ => {
                     let base_val = self.resolve_artifact_value(base, stack, edges)?;
@@ -563,7 +566,7 @@ impl Session {
                 stack,
             )?;
             edges.push(make_edge(edges.len(), &plan_rec));
-            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
+            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref() else {
                 bail!(
                     "missing DynamicPlan #{} on '{}'",
                     dyn_spec.dynamic_idx,
@@ -587,7 +590,7 @@ impl Session {
                 stack,
             )?;
             edges.push(make_edge(edges.len(), &plan_rec));
-            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref()
+            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref()
                 && let Some(found) = actions
                     .iter()
                     .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))

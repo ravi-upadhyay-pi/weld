@@ -1,39 +1,72 @@
 use std::fs;
 
+use std::sync::Arc;
+
 use rusqlite::Connection;
 use tempfile::tempdir;
 
 use super::restore_snapshot;
 use super::save_snapshot;
+use crate::model::ArtifactValue;
+use crate::model::Digest;
+use crate::model::JsonData;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
+use crate::model::TSetNode;
+use crate::model::TreeEntry;
+use crate::model::TreeManifest;
 use crate::model::Value;
+use crate::model::compute_tset_node_id;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
 
 #[test]
 fn save_and_restore_snapshot_gzip_round_trip_survives_relocation() {
-    // Arrange: populate and commit a graph in source state directory.
+    // Arrange: populate and commit a graph including normalized tree_manifests and tset_nodes.
     let src_dir = tempdir().unwrap();
     let dst_dir = tempdir().unwrap();
     let snap_dir = tempdir().unwrap();
     let snap_path = snap_dir.path().join("graph.db.gz");
     let session = GraphSession::open(&src_dir.path().join("graph.db"), "/old").unwrap();
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "bin/app".to_string(),
+        digest: Digest {
+            sha256: "a".repeat(64),
+            size_bytes: 42,
+        },
+        executable: true,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let tree_sha = manifest.tree_digest.sha256.clone();
+    session.put_tree_manifest(manifest.clone()).unwrap();
+    let tset_node = TSetNode {
+        value: None,
+        deps: Vec::new(),
+        args_projections: Default::default(),
+        json_projections: [("tag".to_string(), JsonData::String("snap".to_string()))]
+            .into_iter()
+            .collect(),
+        json_projection_inputs: Default::default(),
+    };
+    let tset_id = compute_tset_node_id(&tset_node);
+    session.put_tset_node(tset_id.clone(), tset_node).unwrap();
     let rev = session.alloc_rev();
     session
         .put_node(
             NodeRecord {
-                key: "pkg:demo".to_string(),
-                kind: "repo_packages".to_string(),
+                key: b"pkg:demo".to_vec(),
+                kind: KeyKind::ArtifactProjection,
                 state: NodeState::Valid,
                 value_rev: rev,
-                value: Some(Value::RepoPackages {
-                    packages: vec!["pkg".to_string()],
-                }),
+                value: Some(Arc::new(Value::ArtifactProjection(
+                    ArtifactValue::Directory { manifest },
+                ))),
                 error: None,
                 updated_run_id: session.run_id(),
             },
-            Some(Vec::new()),
+            Some(Arc::from([])),
         )
         .unwrap();
     session.commit().unwrap();
@@ -44,11 +77,13 @@ fn save_and_restore_snapshot_gzip_round_trip_survives_relocation() {
     let restored_db = restore_snapshot(dst_dir.path(), &snap_path).unwrap();
     let reopened = GraphSession::open(&restored_db, "/new").unwrap();
 
-    // Assert: snapshot is gzip-compressed and restores all records cleanly.
+    // Assert: snapshot is gzip-compressed and restores nodes, tree_manifests, and tset_nodes.
     assert_eq!(magic, &[0x1f, 0x8b]);
     assert!(!reopened.is_cold_start());
     assert!(reopened.is_rehomed());
-    assert!(reopened.get_node("pkg:demo").unwrap().is_some());
+    assert!(reopened.get_node(b"pkg:demo").unwrap().is_some());
+    assert!(reopened.get_tree_manifest(&tree_sha).unwrap().is_some());
+    assert!(reopened.get_tset_node(&tset_id).unwrap().is_some());
 }
 
 #[test]
@@ -63,17 +98,17 @@ fn restore_snapshot_stale_sidecars_are_removed_before_install() {
     session
         .put_node(
             NodeRecord {
-                key: "pkg:clean".to_string(),
-                kind: "repo_packages".to_string(),
+                key: b"pkg:clean".to_vec(),
+                kind: KeyKind::RepoPackages,
                 state: NodeState::Valid,
                 value_rev: rev,
-                value: Some(Value::RepoPackages {
+                value: Some(Arc::new(Value::RepoPackages {
                     packages: vec!["clean".to_string()],
-                }),
+                })),
                 error: None,
                 updated_run_id: session.run_id(),
             },
-            Some(Vec::new()),
+            Some(Arc::from([])),
         )
         .unwrap();
     session.commit().unwrap();
@@ -89,7 +124,7 @@ fn restore_snapshot_stale_sidecars_are_removed_before_install() {
     // Assert: stale journal is removed and restored database opens warm with snapshot data.
     assert!(!dst_dir.path().join("graph.db-journal").exists());
     assert!(!reopened.is_cold_start());
-    assert!(reopened.get_node("pkg:clean").unwrap().is_some());
+    assert!(reopened.get_node(b"pkg:clean").unwrap().is_some());
 }
 
 #[test]

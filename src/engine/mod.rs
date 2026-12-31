@@ -39,6 +39,7 @@ use crate::changes::refresh_ignored_inputs;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::config::ConfigContext;
+use crate::config::ConfigId;
 use crate::config::toolchain::ToolchainRegistry;
 use crate::engine::commands::build_layered_cache;
 use crate::engine::commands::failed_output;
@@ -48,6 +49,7 @@ use crate::engine::commands::run_lock;
 use crate::engine::commands::should_commit;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
+use crate::engine::scheduler::DemandStatus;
 use crate::engine::scheduler::Scheduler;
 use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
@@ -92,7 +94,7 @@ pub struct EngineCounters {
 /// Sentinel error raised when CAS eviction recovery rebuilds a producer with a changed digest.
 #[derive(Debug, Clone)]
 pub struct EvictionDigestChanged {
-    pub producer_key: String,
+    pub producer_key: Vec<u8>,
     pub rel_path: String,
 }
 
@@ -101,7 +103,8 @@ impl fmt::Display for EvictionDigestChanged {
         write!(
             f,
             "CAS eviction recovery changed output digest for '{}' ({})",
-            self.producer_key, self.rel_path
+            Key::display_encoded(&self.producer_key),
+            self.rel_path
         )
     }
 }
@@ -109,7 +112,7 @@ impl fmt::Display for EvictionDigestChanged {
 impl Error for EvictionDigestChanged {}
 
 /// Single-flight coordination slot for CAS eviction recovery of one producer action.
-pub type RecoverySlot = Arc<(Mutex<Option<Result<Value, SlotError>>>, Condvar)>;
+pub type RecoverySlot = Arc<(Mutex<Option<Result<Arc<Value>, SlotError>>>, Condvar)>;
 
 /// Active Weld build/test/run/query session owning the scheduler, graph store, and caches.
 pub struct Session {
@@ -118,6 +121,8 @@ pub struct Session {
     pub exec_tmp_root: PathBuf,
     pub repo_graph: RepoGraph,
     pub config: ConfigContext,
+    pub target_config_id: ConfigId,
+    pub exec_config_id: ConfigId,
     pub toolchain_candidates: Vec<CanonicalLabel>,
     pub toolchain_registry: OnceLock<ToolchainRegistry>,
     pub store: Arc<dyn GraphStore>,
@@ -125,10 +130,10 @@ pub struct Session {
     pub change_source: Arc<dyn ChangeSource>,
     pub scheduler: Scheduler,
     pub bzl_cache: DashMap<(RepoId, String), FrozenModule>,
-    pub recovery_slots: DashMap<String, RecoverySlot>,
+    pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub dirty_or_new_source_repos: DashSet<RepoId>,
-    pub counted_clean_targets: DashSet<String>,
+    pub counted_clean_targets: DashSet<Vec<u8>>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
 }
@@ -220,6 +225,8 @@ impl Session {
         }
         let config = ConfigContext::from_host_and_values(config_values)
             .with_overrides(&cli_config_overrides);
+        let target_config_id = config.config_id();
+        let exec_config_id = config.for_exec().config_id();
         let graph_db_path = out_dir.join("graph.db");
         let store: Arc<dyn GraphStore> = Arc::new(GraphSession::open(
             &graph_db_path,
@@ -240,6 +247,8 @@ impl Session {
             exec_tmp_root,
             repo_graph,
             config,
+            target_config_id,
+            exec_config_id,
             toolchain_candidates,
             toolchain_registry: OnceLock::new(),
             store,
@@ -332,12 +341,7 @@ impl Session {
         if let Key::TargetAnalysis { label } = key {
             return self.demand_target_analysis_iterative(label, stack);
         }
-        let encoded = key.encode();
-        let prev_rev = self
-            .store
-            .get_node(&encoded)?
-            .map(|rec| (rec.value_rev, rec.value));
-        let (rec, recomputed) = self.scheduler.demand_verified(
+        let (rec, status) = self.scheduler.demand_verified(
             self.store.as_ref(),
             key,
             stack,
@@ -345,9 +349,7 @@ impl Session {
             |dep_key, dep_stack| self.demand_node(dep_key, dep_stack),
             |next_stack| self.compute_node(key, next_stack),
         )?;
-        if recomputed
-            && let Some((old_rev, Some(_))) = prev_rev
-            && rec.value_rev == old_rev
+        if status == DemandStatus::RecomputedCutoff
             && matches!(key, Key::ArtifactProjection { .. } | Key::TargetDecl { .. })
         {
             self.counters

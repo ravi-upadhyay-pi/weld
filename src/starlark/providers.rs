@@ -23,12 +23,13 @@ use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::starlark_value;
 
-use crate::fs_util::sha256_bytes;
 use crate::model::ArtifactId;
 use crate::model::CanonicalProviderId;
+use crate::model::JsonData;
 use crate::model::ProviderValue;
 use crate::model::TSet;
 use crate::model::TSetNode;
+use crate::model::compute_tset_node_id;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::conv_attr::provider_value_to_starlark;
 use crate::starlark::conv_attr::starlark_to_provider_value;
@@ -39,6 +40,7 @@ use crate::starlark::conv_cmd_json::project_tset_json_with_inputs;
 use crate::starlark::conv_cmd_json::provider_value_to_cmd_args_spec;
 use crate::starlark::conv_cmd_json::starlark_to_json;
 use crate::starlark::conv_cmd_json::value_to_cmd_args_spec;
+use crate::starlark::eval::require_eval_extra;
 use crate::starlark::impl_simple_alloc;
 use crate::starlark::rule_types::FrozenFuncHolder;
 
@@ -293,23 +295,19 @@ impl_simple_alloc!(
     TSetJsonProjection,
 );
 
-/// Constructs a `TSetNode` and merges upstream `TSet` DAGs into a deduplicated `TSet`.
+/// Constructs a normalized `TSetNode`, registers it in `EvalExtra`, and returns a handle `TSet`.
 pub fn build_tset_node<'v>(
     tset_type: &TSetType,
     value: Option<Value<'v>>,
     member_tsets: Vec<Value<'v>>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> Result<TSet> {
-    let mut nodes: BTreeMap<String, TSetNode> = BTreeMap::new();
     let mut deps = Vec::with_capacity(member_tsets.len());
     for member in member_tsets {
         let Some(member_tset) = member.downcast_ref::<TSetValue>() else {
             bail!("tset children must be transitive_set values");
         };
         deps.push(member_tset.data.root_id.clone());
-        for (id, node) in &member_tset.data.nodes {
-            nodes.entry(id.clone()).or_insert_with(|| node.clone());
-        }
     }
     let mut args_projections = BTreeMap::new();
     let mut json_projections = BTreeMap::new();
@@ -322,9 +320,12 @@ pub fn build_tset_node<'v>(
             }
             for (name, func) in &tset_type.json_projections {
                 let projected = func.call(eval, &[val]).map_err(|err| anyhow!("{err}"))?;
+                let extra = require_eval_extra(eval).map_err(|err| anyhow!("{err}"))?;
                 let mut proj_inputs = Vec::new();
-                json_projections
-                    .insert(name.clone(), starlark_to_json(projected, &mut proj_inputs)?);
+                let json_val = starlark_to_json(projected, &mut proj_inputs, &|id| {
+                    extra.resolve_tset_node(id)
+                })?;
+                json_projections.insert(name.clone(), JsonData::from_serde_json(&json_val));
                 if !proj_inputs.is_empty() {
                     json_projection_inputs.insert(name.clone(), proj_inputs);
                 }
@@ -340,12 +341,11 @@ pub fn build_tset_node<'v>(
         json_projections,
         json_projection_inputs,
     };
-    let digest = sha256_bytes(&serde_json::to_vec(&node)?);
-    nodes.entry(digest.clone()).or_insert(node);
-    Ok(TSet {
-        root_id: digest,
-        nodes,
-    })
+    let digest = compute_tset_node_id(&node);
+    require_eval_extra(eval)
+        .map_err(|err| anyhow!("{err}"))?
+        .register_tset_node(digest.clone(), node);
+    Ok(TSet { root_id: digest })
 }
 
 #[starlark_module]
@@ -353,12 +353,14 @@ fn tset_methods(builder: &mut MethodsBuilder) {
     fn traverse<'v>(
         this: Value<'v>,
         #[starlark(default = "preorder")] ordering: &str,
-        heap: Heap<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Vec<Value<'v>>> {
         let tset = this.downcast_ref::<TSetValue>().expect("receiver is tset");
         let order = parse_traversal_order(ordering).map_err(starlark::Error::new_other)?;
+        let extra = require_eval_extra(eval)?;
+        let heap = eval.heap();
         let mut out = Vec::new();
-        for (_, node) in tset.data.traverse(order) {
+        for (_, node) in tset.data.traverse(order, &|id| extra.resolve_tset_node(id)) {
             if let Some(val) = &node.value {
                 out.push(provider_value_to_starlark(val, heap));
             }
@@ -370,12 +372,16 @@ fn tset_methods(builder: &mut MethodsBuilder) {
         this: Value<'v>,
         name: &str,
         #[starlark(default = "preorder")] ordering: &str,
-        heap: Heap<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let tset = this.downcast_ref::<TSetValue>().expect("receiver is tset");
         let order = parse_traversal_order(ordering).map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(CmdArgsValue::from_spec(project_tset_args(
-            &tset.data, name, order,
+        let extra = require_eval_extra(eval)?;
+        Ok(eval.heap().alloc(CmdArgsValue::from_spec(project_tset_args(
+            &tset.data,
+            name,
+            order,
+            &|id| extra.resolve_tset_node(id),
         ))))
     }
 
@@ -383,12 +389,15 @@ fn tset_methods(builder: &mut MethodsBuilder) {
         this: Value<'v>,
         name: &str,
         #[starlark(default = "preorder")] ordering: &str,
-        heap: Heap<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let tset = this.downcast_ref::<TSetValue>().expect("receiver is tset");
         let order = parse_traversal_order(ordering).map_err(starlark::Error::new_other)?;
-        let (values, inputs) = project_tset_json_with_inputs(&tset.data, name, order);
-        Ok(heap.alloc(TSetJsonProjection { values, inputs }))
+        let extra = require_eval_extra(eval)?;
+        let (values, inputs) = project_tset_json_with_inputs(&tset.data, name, order, &|id| {
+            extra.resolve_tset_node(id)
+        });
+        Ok(eval.heap().alloc(TSetJsonProjection { values, inputs }))
     }
 }
 

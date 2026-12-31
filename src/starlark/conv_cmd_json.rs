@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -23,6 +25,7 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ProviderValue;
 use crate::model::TSet;
+use crate::model::TSetNode;
 use crate::model::TraversalOrder;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkLabel;
@@ -34,7 +37,11 @@ use crate::starlark::providers::TSetValue;
 
 /// Serializes a Starlark value (including artifacts, labels, cmd_args, structs, and tsets) to JSON,
 /// appending referenced artifact IDs into `inputs`.
-pub fn starlark_to_json(value: Value<'_>, inputs: &mut Vec<ArtifactId>) -> Result<JsonValue> {
+pub fn starlark_to_json(
+    value: Value<'_>,
+    inputs: &mut Vec<ArtifactId>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<JsonValue> {
     if value.is_none() {
         return Ok(JsonValue::Null);
     }
@@ -67,19 +74,19 @@ pub fn starlark_to_json(value: Value<'_>, inputs: &mut Vec<ArtifactId>) -> Resul
         return Ok(JsonValue::Array(proj.values.clone()));
     }
     if let Some(tset) = value.downcast_ref::<TSetValue>() {
-        return Ok(tset_to_json(&tset.data, inputs));
+        return Ok(tset_to_json(&tset.data, inputs, resolve_tset));
     }
     if let Some(list) = ListRef::from_value(value) {
         let items = list
             .iter()
-            .map(|item| starlark_to_json(item, inputs))
+            .map(|item| starlark_to_json(item, inputs, resolve_tset))
             .collect::<Result<Vec<_>>>()?;
         return Ok(JsonValue::Array(items));
     }
     if let Some(tuple) = TupleRef::from_value(value) {
         let items = tuple
             .iter()
-            .map(|item| starlark_to_json(item, inputs))
+            .map(|item| starlark_to_json(item, inputs, resolve_tset))
             .collect::<Result<Vec<_>>>()?;
         return Ok(JsonValue::Array(items));
     }
@@ -89,14 +96,20 @@ pub fn starlark_to_json(value: Value<'_>, inputs: &mut Vec<ArtifactId>) -> Resul
             let key_str = key
                 .unpack_str()
                 .ok_or_else(|| anyhow!("JSON object key must be string, got '{key}'"))?;
-            map.insert(key_str.to_string(), starlark_to_json(val, inputs)?);
+            map.insert(
+                key_str.to_string(),
+                starlark_to_json(val, inputs, resolve_tset)?,
+            );
         }
         return Ok(JsonValue::Object(map));
     }
     if let Some(structure) = StructRef::from_value(value) {
         let mut map = JsonMap::new();
         for (key, val) in structure.iter() {
-            map.insert(key.as_str().to_string(), starlark_to_json(val, inputs)?);
+            map.insert(
+                key.as_str().to_string(),
+                starlark_to_json(val, inputs, resolve_tset)?,
+            );
         }
         return Ok(JsonValue::Object(map));
     }
@@ -134,7 +147,10 @@ pub fn json_to_starlark<'v>(value: &JsonValue, heap: Heap<'v>) -> Value<'v> {
 }
 
 /// Converts a `ProviderValue` to JSON for projection encoding or dynamic callback args.
-pub fn provider_value_to_json(value: &ProviderValue) -> Result<JsonValue> {
+pub fn provider_value_to_json(
+    value: &ProviderValue,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<JsonValue> {
     match value {
         ProviderValue::None => Ok(JsonValue::Null),
         ProviderValue::Bool(flag) => Ok(JsonValue::Bool(*flag)),
@@ -155,18 +171,18 @@ pub fn provider_value_to_json(value: &ProviderValue) -> Result<JsonValue> {
         )),
         ProviderValue::TSet(tset) => {
             let mut sink = Vec::new();
-            Ok(tset_to_json(tset, &mut sink))
+            Ok(tset_to_json(tset, &mut sink, resolve_tset))
         }
         ProviderValue::List(items) => Ok(JsonValue::Array(
             items
                 .iter()
-                .map(provider_value_to_json)
+                .map(|item| provider_value_to_json(item, resolve_tset))
                 .collect::<Result<Vec<_>>>()?,
         )),
         ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
             let mut map = JsonMap::new();
             for (key, val) in entries {
-                map.insert(key.clone(), provider_value_to_json(val)?);
+                map.insert(key.clone(), provider_value_to_json(val, resolve_tset)?);
             }
             Ok(JsonValue::Object(map))
         }
@@ -175,7 +191,7 @@ pub fn provider_value_to_json(value: &ProviderValue) -> Result<JsonValue> {
             map.insert("provider".to_string(), JsonValue::String(id.to_string()));
             let mut field_map = JsonMap::new();
             for (key, val) in fields {
-                field_map.insert(key.clone(), provider_value_to_json(val)?);
+                field_map.insert(key.clone(), provider_value_to_json(val, resolve_tset)?);
             }
             map.insert("fields".to_string(), JsonValue::Object(field_map));
             Ok(JsonValue::Object(map))
@@ -361,9 +377,14 @@ pub fn parse_traversal_order(raw: &str) -> Result<TraversalOrder> {
 }
 
 /// Collects `CmdArgsSpec` entries from a `TSet` node projection.
-pub fn project_tset_args(tset: &TSet, name: &str, order: TraversalOrder) -> CmdArgsSpec {
+pub fn project_tset_args(
+    tset: &TSet,
+    name: &str,
+    order: TraversalOrder,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> CmdArgsSpec {
     let mut parts = Vec::new();
-    for (_, node) in tset.traverse(order) {
+    for (_, node) in tset.traverse(order, resolve_tset) {
         if let Some(projected) = node.args_projections.get(name) {
             parts.push(CmdArgPart::Nested(projected.clone()));
         }
@@ -379,12 +400,13 @@ pub fn project_tset_json_with_inputs(
     tset: &TSet,
     name: &str,
     order: TraversalOrder,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> (Vec<JsonValue>, Vec<ArtifactId>) {
     let mut values = Vec::new();
     let mut inputs = Vec::new();
-    for (_, node) in tset.traverse(order) {
+    for (_, node) in tset.traverse(order, resolve_tset) {
         if let Some(projected) = node.json_projections.get(name) {
-            values.push(projected.clone());
+            values.push(projected.to_serde_json());
         }
         if let Some(node_inputs) = node.json_projection_inputs.get(name) {
             inputs.extend(node_inputs.iter().cloned());
@@ -394,8 +416,13 @@ pub fn project_tset_json_with_inputs(
 }
 
 /// Collects `JsonValue` entries from a `TSet` node projection.
-pub fn project_tset_json(tset: &TSet, name: &str, order: TraversalOrder) -> Vec<JsonValue> {
-    project_tset_json_with_inputs(tset, name, order).0
+pub fn project_tset_json(
+    tset: &TSet,
+    name: &str,
+    order: TraversalOrder,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Vec<JsonValue> {
+    project_tset_json_with_inputs(tset, name, order, resolve_tset).0
 }
 
 fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -> Result<()> {
@@ -507,43 +534,51 @@ fn apply_format(value: &str, format: Option<&str>) -> String {
     }
 }
 
-fn tset_to_json(tset: &TSet, inputs: &mut Vec<ArtifactId>) -> JsonValue {
+fn tset_to_json(
+    tset: &TSet,
+    inputs: &mut Vec<ArtifactId>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> JsonValue {
     let mut items = Vec::new();
-    for (_, node) in tset.traverse(TraversalOrder::Preorder) {
+    for (_, node) in tset.traverse(TraversalOrder::Preorder, resolve_tset) {
         if let Some(value) = &node.value
-            && let Ok(encoded) = provider_value_to_json(value)
+            && let Ok(encoded) = provider_value_to_json(value, resolve_tset)
         {
-            collect_provider_artifacts(value, inputs);
+            collect_provider_artifacts(value, inputs, resolve_tset);
             items.push(encoded);
         }
     }
     JsonValue::Array(items)
 }
 
-fn collect_provider_artifacts(value: &ProviderValue, out: &mut Vec<ArtifactId>) {
+fn collect_provider_artifacts(
+    value: &ProviderValue,
+    out: &mut Vec<ArtifactId>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) {
     match value {
         ProviderValue::Artifact(id) => out.push(id.clone()),
         ProviderValue::CmdArgs(spec) => collect_cmd_inputs(spec, out),
         ProviderValue::TSet(tset) => {
-            for (_, node) in tset.traverse(TraversalOrder::Preorder) {
+            for (_, node) in tset.traverse(TraversalOrder::Preorder, resolve_tset) {
                 if let Some(item) = &node.value {
-                    collect_provider_artifacts(item, out);
+                    collect_provider_artifacts(item, out, resolve_tset);
                 }
             }
         }
         ProviderValue::List(items) => {
             for item in items {
-                collect_provider_artifacts(item, out);
+                collect_provider_artifacts(item, out, resolve_tset);
             }
         }
         ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
             for item in entries.values() {
-                collect_provider_artifacts(item, out);
+                collect_provider_artifacts(item, out, resolve_tset);
             }
         }
         ProviderValue::Provider { fields, .. } => {
             for item in fields.values() {
-                collect_provider_artifacts(item, out);
+                collect_provider_artifacts(item, out, resolve_tset);
             }
         }
         _ => {}

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -28,6 +29,7 @@ use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::FileObservation;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderValue;
@@ -134,7 +136,7 @@ impl Session {
         if !rerun
             && let Some(prev) = self.store.get_node(&encoded)?
             && prev.state == NodeState::Valid
-            && let Some(Value::MapItem(verdict)) = prev.value
+            && let Some(Value::MapItem(verdict)) = prev.value.as_deref()
             && verdict.outcome == TestOutcome::Pass
         {
             self.counters
@@ -142,7 +144,7 @@ impl Session {
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(target_test_report(
                 &configured.target.canonical(),
-                vec![case_report_from_verdict(verdict, true)],
+                vec![case_report_from_verdict(verdict.clone(), true)],
             ));
         }
         let Some(ProviderValue::CmdArgs(cmd_spec)) = test_info.get("command") else {
@@ -181,7 +183,7 @@ impl Session {
         let mut host_obs = BTreeMap::new();
         for path in host_paths {
             let rec = self.demand_node(&Key::HostFile { path: path.clone() }, stack)?;
-            if let Some(Value::HostFile(obs)) = rec.value.as_ref() {
+            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
                 host_obs.insert(path, obs.clone());
             }
             edges.push(make_edge(edges.len(), &rec));
@@ -201,14 +203,17 @@ impl Session {
                 .map_items_reused
                 .fetch_add(1, Ordering::Relaxed);
             let prev_edges = self.store.get_forward_edges(&encoded)?;
-            if prev.state != NodeState::Valid || prev_edges != edges {
+            if prev_edges.as_ref() != edges.as_slice() {
                 let promoted = NodeRecord {
                     state: NodeState::Valid,
                     error: None,
                     updated_run_id: self.store.run_id(),
                     ..prev.clone()
                 };
-                self.store.put_node(promoted, Some(edges))?;
+                self.store.put_node(promoted, Some(edges.into()))?;
+            } else if prev.state != NodeState::Valid {
+                self.store
+                    .promote_node_valid(&encoded, self.store.run_id())?;
             }
             return Ok(target_test_report(
                 &configured.target.canonical(),
@@ -259,14 +264,14 @@ impl Session {
         self.store.put_node(
             NodeRecord {
                 key: encoded,
-                kind: "map_item".to_string(),
+                kind: KeyKind::MapItem,
                 state,
                 value_rev: self.store.alloc_rev(),
-                value: Some(Value::MapItem(verdict.clone())),
+                value: Some(Arc::new(Value::MapItem(verdict.clone()))),
                 error: (outcome == TestOutcome::Fail).then(|| verdict.diagnostics.clone()),
                 updated_run_id: self.store.run_id(),
             },
-            Some(edges),
+            Some(edges.into()),
         )?;
         Ok(target_test_report(
             &configured.target.canonical(),
@@ -341,7 +346,7 @@ pub(super) fn reusable_pass_verdict<'a>(
     prev: Option<&'a NodeRecord>,
     input_digest: &str,
 ) -> Option<&'a TestVerdict> {
-    let Value::MapItem(verdict) = prev?.value.as_ref()? else {
+    let Value::MapItem(verdict) = prev?.value.as_deref()? else {
         return None;
     };
     (verdict.outcome == TestOutcome::Pass && verdict.input_digest == input_digest)

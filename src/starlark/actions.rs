@@ -47,6 +47,7 @@ use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
 use crate::starlark::conv_cmd_json::collect_cmd_outputs;
 use crate::starlark::conv_cmd_json::starlark_to_json;
 use crate::starlark::conv_cmd_json::value_to_cmd_args_spec;
+use crate::starlark::eval::require_eval_extra;
 use crate::starlark::impl_simple_alloc;
 use crate::starlark::providers::TSetType;
 use crate::starlark::providers::TSetValue;
@@ -245,10 +246,18 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         value: Value<'v>,
         #[starlark(default = false)] with_inputs: bool,
         #[starlark(default = false)] pretty: bool,
-        heap: Heap<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let extra = require_eval_extra(eval)?;
         let mut inputs = Vec::new();
-        let encoded = starlark_to_json(value, &mut inputs).map_err(starlark::Error::new_other)?;
+        let encoded = starlark_to_json(value, &mut inputs, &|id| extra.resolve_tset_node(id))
+            .map_err(starlark::Error::new_other)?;
+        let rendered = if pretty {
+            serde_json::to_string_pretty(&encoded)
+        } else {
+            serde_json::to_string(&encoded)
+        }
+        .map_err(starlark::Error::new_other)?;
         if !with_inputs {
             inputs.clear();
         }
@@ -259,11 +268,11 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             "write_json",
             ActionKind::WriteJson {
                 output_idx: 0,
-                value: encoded,
+                value: rendered,
                 inputs,
                 pretty,
             },
-            heap,
+            eval.heap(),
         )
     }
 

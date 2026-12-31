@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fs;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
@@ -23,6 +24,7 @@ use crate::model::Key;
 use crate::model::NodeRecord;
 use crate::model::RepoId;
 use crate::model::RuleId;
+use crate::model::TSetNode;
 use crate::model::TargetDecl;
 use crate::model::TargetPattern;
 use crate::model::Value;
@@ -66,6 +68,10 @@ impl EvalHost for SessionEvalHost<'_> {
 
     fn root_repo_name(&self) -> &str {
         self.session.root_repo_name()
+    }
+
+    fn get_tset_node(&self, node_id: &str) -> Option<Arc<TSetNode>> {
+        self.session.store.get_tset_node(node_id).ok().flatten()
     }
 }
 
@@ -118,17 +124,17 @@ impl Session {
                         },
                         stack,
                     )?;
-                    let Some(Value::RepoPackages { packages }) = repos_rec.value else {
+                    let Some(Value::RepoPackages { packages }) = repos_rec.value.as_deref() else {
                         bail!("missing repo packages for '{resolved_repo}'");
                     };
                     for pkg in packages {
-                        if !prefix_matches(&pkg, &prefix) {
+                        if !prefix_matches(pkg, &prefix) {
                             continue;
                         }
                         let pkg_rec = self.demand_node(
                             &Key::BuildPackage {
                                 repo: resolved_repo.clone(),
-                                pkg,
+                                pkg: pkg.clone(),
                             },
                             stack,
                         )?;
@@ -227,7 +233,8 @@ impl Session {
             },
             stack,
         )?;
-        let Some(Value::SourceFile(FileObservation::File { sha256, .. })) = src_rec.value.as_ref()
+        let Some(Value::SourceFile(FileObservation::File { sha256, .. })) =
+            src_rec.value.as_deref()
         else {
             bail!("missing loaded file '{repo}//{path}'");
         };
@@ -305,7 +312,7 @@ impl Session {
             },
             stack,
         )?;
-        let Some(Value::SourceFile(FileObservation::File { .. })) = src_rec.value else {
+        let Some(Value::SourceFile(FileObservation::File { .. })) = src_rec.value.as_deref() else {
             bail!("missing BUILD file '{repo}//{build_path}'");
         };
         let repo_root = self.repo_root_of(repo)?;
@@ -353,7 +360,7 @@ impl Session {
             },
             stack,
         )?;
-        let Some(Value::BuildPackage { targets, .. }) = pkg_rec.value.as_ref() else {
+        let Some(Value::BuildPackage { targets, .. }) = pkg_rec.value.as_deref() else {
             bail!("invalid package value for '{label}'");
         };
         let decl = targets.get(&label.canonical()).cloned().ok_or_else(|| {
@@ -382,10 +389,10 @@ impl Session {
             },
             stack,
         )?;
-        let Some(Value::TargetDecl(decl)) = rec.value.clone() else {
+        let Some(Value::TargetDecl(decl)) = rec.value.as_deref() else {
             bail!("missing TargetDecl value for '{label}'");
         };
-        Ok((decl, rec))
+        Ok((decl.clone(), rec))
     }
 
     fn load_json_uncached(&self, repo: &RepoId, path: &str) -> Result<FrozenModule> {
@@ -441,7 +448,7 @@ impl Session {
             edges.push(make_edge(edges.len(), &dep_rec));
             let Some(Value::BzlModule {
                 transitive_sha256, ..
-            }) = dep_rec.value.as_ref()
+            }) = dep_rec.value.as_deref()
             else {
                 bail!("invalid BzlModule value for '{dep_repo}//{dep_path}'");
             };
@@ -512,11 +519,11 @@ fn is_json_load(path: &str) -> bool {
 }
 
 fn collect_package_targets(
-    pkg_val: &Option<Value>,
+    pkg_val: &Option<Arc<Value>>,
     seen: &mut BTreeSet<(String, Option<String>)>,
     out: &mut Vec<(CanonicalLabel, Option<String>)>,
 ) -> Result<()> {
-    let Some(Value::BuildPackage { targets, .. }) = pkg_val else {
+    let Some(Value::BuildPackage { targets, .. }) = pkg_val.as_deref() else {
         bail!("invalid BuildPackage value");
     };
     for decl in targets.values() {

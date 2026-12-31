@@ -8,27 +8,37 @@ use tempfile::tempdir;
 
 use super::GraphSession;
 use super::GraphStore;
+use crate::model::ActionResultValue;
+use crate::model::ArtifactValue;
 use crate::model::Baseline;
+use crate::model::Digest;
 use crate::model::Edge;
 use crate::model::FileObservation;
+use crate::model::JsonData;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::RepoId;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
+use crate::model::TSetNode;
+use crate::model::TreeEntry;
+use crate::model::TreeManifest;
 use crate::model::Value;
+use crate::model::compute_tset_node_id;
+use crate::store::sqlite::read_node_raw;
 
-fn valid_node(key: String, kind: &str, rev: u64, run_id: u64) -> NodeRecord {
+fn valid_node(key: Vec<u8>, kind: KeyKind, rev: u64, run_id: u64) -> NodeRecord {
     NodeRecord {
         key,
-        kind: kind.to_string(),
+        kind,
         state: NodeState::Valid,
         value_rev: rev,
-        value: Some(Value::RepoPackages {
+        value: Some(Arc::new(Value::RepoPackages {
             packages: vec![rev.to_string()],
-        }),
+        })),
         error: None,
         updated_run_id: run_id,
     }
@@ -44,18 +54,23 @@ fn mark_downstream_suspect_deep_chain_marks_transitively_and_persists() {
     let run_id = session.run_id();
     for idx in 0..4 {
         let rev = session.alloc_rev();
-        let edges = if idx == 0 {
-            Some(Vec::new())
+        let edges: Option<Arc<[Edge]>> = if idx == 0 {
+            Some(Arc::from([]))
         } else {
-            Some(vec![Edge {
-                dep_key: format!("n{}", idx - 1),
+            Some(Arc::from([Edge {
+                dep_key: format!("n{}", idx - 1).into_bytes(),
                 ordinal: 0,
                 observed_rev: rev - 1,
-            }])
+            }]))
         };
         session
             .put_node(
-                valid_node(format!("n{idx}"), "target_decl", rev, run_id),
+                valid_node(
+                    format!("n{idx}").into_bytes(),
+                    KeyKind::TargetDecl,
+                    rev,
+                    run_id,
+                ),
                 edges,
             )
             .unwrap();
@@ -64,28 +79,26 @@ fn mark_downstream_suspect_deep_chain_marks_transitively_and_persists() {
 
     // Act: reopen, mark downstream of n0 suspect, commit, and reload.
     let reopened = GraphSession::open(&db_path, &root).unwrap();
-    let marked = reopened
-        .mark_downstream_suspect(&["n0".to_string()])
-        .unwrap();
+    let marked = reopened.mark_downstream_suspect(&[b"n0".to_vec()]).unwrap();
     reopened.commit().unwrap();
     let verify = GraphSession::open(&db_path, &root).unwrap();
 
     // Assert: n1, n2, n3 are marked suspect while seed n0 remains valid.
     assert_eq!(marked, 3);
     assert_eq!(
-        verify.get_node("n0").unwrap().unwrap().state,
+        verify.get_node(b"n0").unwrap().unwrap().state,
         NodeState::Valid
     );
     assert_eq!(
-        verify.get_node("n1").unwrap().unwrap().state,
+        verify.get_node(b"n1").unwrap().unwrap().state,
         NodeState::Suspect
     );
     assert_eq!(
-        verify.get_node("n2").unwrap().unwrap().state,
+        verify.get_node(b"n2").unwrap().unwrap().state,
         NodeState::Suspect
     );
     assert_eq!(
-        verify.get_node("n3").unwrap().unwrap().state,
+        verify.get_node(b"n3").unwrap().unwrap().state,
         NodeState::Suspect
     );
 }
@@ -100,24 +113,24 @@ fn mark_downstream_suspect_overlay_edge_override_skips_stale_db_edge() {
     let run_id = first.run_id();
     first
         .put_node(
-            valid_node("n0".to_string(), "source_file", 1, run_id),
-            Some(vec![]),
+            valid_node(b"n0".to_vec(), KeyKind::SourceFile, 1, run_id),
+            Some(Arc::from([])),
         )
         .unwrap();
     first
         .put_node(
-            valid_node("n2".to_string(), "source_file", 2, run_id),
-            Some(vec![]),
+            valid_node(b"n2".to_vec(), KeyKind::SourceFile, 2, run_id),
+            Some(Arc::from([])),
         )
         .unwrap();
     first
         .put_node(
-            valid_node("n1".to_string(), "target_decl", 3, run_id),
-            Some(vec![Edge {
-                dep_key: "n0".to_string(),
+            valid_node(b"n1".to_vec(), KeyKind::TargetDecl, 3, run_id),
+            Some(Arc::from([Edge {
+                dep_key: b"n0".to_vec(),
                 ordinal: 0,
                 observed_rev: 1,
-            }]),
+            }])),
         )
         .unwrap();
     first.commit().unwrap();
@@ -126,43 +139,46 @@ fn mark_downstream_suspect_overlay_edge_override_skips_stale_db_edge() {
     let second = GraphSession::open(&db_path, &root).unwrap();
     second
         .put_node(
-            valid_node("n1".to_string(), "target_decl", 4, second.run_id()),
-            Some(vec![Edge {
-                dep_key: "n2".to_string(),
+            valid_node(b"n1".to_vec(), KeyKind::TargetDecl, 4, second.run_id()),
+            Some(Arc::from([Edge {
+                dep_key: b"n2".to_vec(),
                 ordinal: 0,
                 observed_rev: 2,
-            }]),
+            }])),
         )
         .unwrap();
-    let from_n0 = second.mark_downstream_suspect(&["n0".to_string()]).unwrap();
-    let from_n2 = second.mark_downstream_suspect(&["n2".to_string()]).unwrap();
+    let from_n0 = second.mark_downstream_suspect(&[b"n0".to_vec()]).unwrap();
+    let from_n2 = second.mark_downstream_suspect(&[b"n2".to_vec()]).unwrap();
 
     // Assert: n0 no longer invalidates n1, while n2 does.
     assert_eq!(from_n0, 0);
     assert_eq!(from_n2, 1);
     assert_eq!(
-        second.get_node("n1").unwrap().unwrap().state,
+        second.get_node(b"n1").unwrap().unwrap().state,
         NodeState::Suspect
     );
 }
 
 #[test]
 fn open_incomplete_checkpoint_starts_cold() {
-    // Arrange: create a database with compatible tables but checkpoint_complete = '0'.
+    // Arrange: create a database with v3 tables but checkpoint_complete = '0'.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("graph.db");
     let conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(
-        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
          CREATE TABLE nodes (
-             node_key TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
-             value_rev INTEGER NOT NULL, value_json TEXT, error_text TEXT, updated_run_id INTEGER NOT NULL
+             node_id INTEGER PRIMARY KEY, key_blob BLOB NOT NULL UNIQUE, kind INTEGER NOT NULL,
+             state INTEGER NOT NULL, value_rev INTEGER NOT NULL, value_blob BLOB, error_text TEXT,
+             updated_run_id INTEGER NOT NULL
          );
          CREATE TABLE edges (
-             node_key TEXT NOT NULL, ordinal INTEGER NOT NULL, dep_key TEXT NOT NULL,
-             observed_rev INTEGER NOT NULL, PRIMARY KEY (node_key, ordinal)
-         );
-         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);",
+             node_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, dep_id INTEGER NOT NULL,
+             observed_rev INTEGER NOT NULL, PRIMARY KEY (node_id, ordinal)
+         ) WITHOUT ROWID;
+         CREATE TABLE tree_manifests (tree_sha256 TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;
+         CREATE TABLE tset_nodes (node_id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;
+         CREATE TABLE baselines (repo_id TEXT PRIMARY KEY, data BLOB NOT NULL) WITHOUT ROWID;",
     )
     .unwrap();
     for (k, v) in [
@@ -183,6 +199,54 @@ fn open_incomplete_checkpoint_starts_cold() {
     // Assert: session discards incomplete state and starts cold.
     assert!(session.is_cold_start());
     assert_eq!(session.run_id(), 1);
+}
+
+#[test]
+fn open_stale_schema_v2_database_resets_cold_to_v3() {
+    // Arrange: create a complete v2 schema database with legacy text columns.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE nodes (
+             node_key TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+             value_rev INTEGER NOT NULL, value_json TEXT, error_text TEXT, updated_run_id INTEGER NOT NULL
+         );
+         CREATE TABLE edges (
+             node_key TEXT NOT NULL, ordinal INTEGER NOT NULL, dep_key TEXT NOT NULL,
+             observed_rev INTEGER NOT NULL, PRIMARY KEY (node_key, ordinal)
+         );
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    for (k, v) in [
+        ("schema_version", "2"),
+        ("semantics_version", "2"),
+        ("next_rev", "9"),
+        ("next_run_id", "5"),
+        ("checkpoint_complete", "1"),
+    ] {
+        conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", [k, v])
+            .unwrap();
+    }
+    drop(conn);
+
+    // Act: open with v3 GraphSession and commit.
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    session.commit().unwrap();
+    let verify = Connection::open(&db_path).unwrap();
+    let version: String = verify
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Assert: stale v2 graph triggers a clean cold rebuild upgraded to schema v3.
+    assert!(session.is_cold_start());
+    assert_eq!(version, SCHEMA_VERSION.to_string());
 }
 
 #[test]
@@ -211,8 +275,8 @@ fn open_truncated_database_recovers_cold() {
     let rev = first.alloc_rev();
     first
         .put_node(
-            valid_node("k1".to_string(), "source_file", rev, first.run_id()),
-            Some(vec![]),
+            valid_node(b"k1".to_vec(), KeyKind::SourceFile, rev, first.run_id()),
+            Some(Arc::from([])),
         )
         .unwrap();
     first.commit().unwrap();
@@ -226,7 +290,7 @@ fn open_truncated_database_recovers_cold() {
 
     // Assert: truncated database recovers cleanly as a cold start.
     assert!(recovered.is_cold_start());
-    assert!(recovered.get_node("k1").unwrap().is_none());
+    assert!(recovered.get_node(b"k1").unwrap().is_none());
 }
 
 #[test]
@@ -261,19 +325,19 @@ fn session_concurrent_mutations_and_commits_preserve_valid_state_and_monotonic_r
     let seed_rev = session.alloc_rev();
     session
         .put_node(
-            valid_node("seed".to_string(), "source_file", seed_rev, run_id),
-            Some(vec![]),
+            valid_node(b"seed".to_vec(), KeyKind::SourceFile, seed_rev, run_id),
+            Some(Arc::from([])),
         )
         .unwrap();
     let dep_rev = session.alloc_rev();
     session
         .put_node(
-            valid_node("dep".to_string(), "target_decl", dep_rev, run_id),
-            Some(vec![Edge {
-                dep_key: "seed".to_string(),
+            valid_node(b"dep".to_vec(), KeyKind::TargetDecl, dep_rev, run_id),
+            Some(Arc::from([Edge {
+                dep_key: b"seed".to_vec(),
                 ordinal: 0,
                 observed_rev: seed_rev,
-            }]),
+            }])),
         )
         .unwrap();
     session.commit().unwrap();
@@ -289,12 +353,12 @@ fn session_concurrent_mutations_and_commits_preserve_valid_state_and_monotonic_r
                 };
                 shared
                     .put_node(
-                        valid_node(key.encode(), "source_file", rev, shared.run_id()),
-                        Some(vec![]),
+                        valid_node(key.encode(), KeyKind::SourceFile, rev, shared.run_id()),
+                        Some(Arc::from([])),
                     )
                     .unwrap();
                 if iter % 3 == 0 {
-                    let _ = shared.mark_downstream_suspect(&["seed".to_string()]);
+                    let _ = shared.mark_downstream_suspect(&[b"seed".to_vec()]);
                 }
                 if iter % 5 == 0 {
                     let _ = shared.commit();
@@ -308,31 +372,37 @@ fn session_concurrent_mutations_and_commits_preserve_valid_state_and_monotonic_r
         handle.join().unwrap();
     }
     session
-        .mark_downstream_suspect(&["seed".to_string()])
+        .mark_downstream_suspect(&[b"seed".to_vec()])
         .unwrap();
     let final_rev = session.alloc_rev();
     session
         .put_node(
             valid_node(
-                "dep".to_string(),
-                "target_decl",
+                b"dep".to_vec(),
+                KeyKind::TargetDecl,
                 final_rev,
                 session.run_id(),
             ),
-            Some(vec![Edge {
-                dep_key: "seed".to_string(),
+            Some(Arc::from([Edge {
+                dep_key: b"seed".to_vec(),
                 ordinal: 0,
                 observed_rev: seed_rev,
-            }]),
+            }])),
         )
         .unwrap();
     session.commit().unwrap();
     let reopened = GraphSession::open(&db_path, "/repo").unwrap();
 
     // Assert: all 80 writes survived, `dep` stayed Valid, and next_rev strictly exceeds final_rev.
-    assert_eq!(reopened.list_keys_by_kind("source_file").unwrap().len(), 81);
     assert_eq!(
-        reopened.get_node("dep").unwrap().unwrap().state,
+        reopened
+            .list_keys_by_kind(KeyKind::SourceFile)
+            .unwrap()
+            .len(),
+        81
+    );
+    assert_eq!(
+        reopened.get_node(b"dep").unwrap().unwrap().state,
         NodeState::Valid
     );
     assert!(reopened.alloc_rev() > final_rev);
@@ -392,7 +462,13 @@ fn session_concurrent_writes_and_baselines_commit_atomically() {
     // Assert: all concurrent nodes and both per-repo baselines survive reopen.
     assert!(committed);
     assert!(stats.checkpoint_written);
-    assert_eq!(reopened.list_keys_by_kind("source_file").unwrap().len(), 8);
+    assert_eq!(
+        reopened
+            .list_keys_by_kind(KeyKind::SourceFile)
+            .unwrap()
+            .len(),
+        8
+    );
     assert_eq!(
         reopened
             .get_baseline(&RepoId::root())
@@ -409,4 +485,182 @@ fn session_concurrent_writes_and_baselines_commit_atomically() {
             .as_deref(),
         Some("def")
     );
+}
+
+#[test]
+fn tree_manifests_across_action_exec_and_projection_are_deduplicated() {
+    // Arrange: store one ActionExec and one ArtifactProjection referencing the same large directory manifest.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let entries: Vec<TreeEntry> = (0..32)
+        .map(|idx| TreeEntry {
+            rel_path: format!("sub/file_{idx:02}.bin"),
+            digest: Digest {
+                sha256: format!("{idx:064x}"),
+                size_bytes: 128,
+            },
+            executable: false,
+            symlink_target: None,
+        })
+        .collect();
+    let manifest = TreeManifest::from_entries(entries).unwrap();
+    let dir_val = ArtifactValue::Directory {
+        manifest: manifest.clone(),
+    };
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let action_rev = session.alloc_rev();
+    session
+        .put_node(
+            NodeRecord {
+                key: b"act".to_vec(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Valid,
+                value_rev: action_rev,
+                value: Some(Arc::new(Value::ActionExec(ActionResultValue {
+                    action_digest: "deadbeef".to_string(),
+                    outputs: [("out".to_string(), dir_val.clone())].into_iter().collect(),
+                    duration_ms: 5,
+                }))),
+                error: None,
+                updated_run_id: session.run_id(),
+            },
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    let proj_rev = session.alloc_rev();
+    session
+        .put_node(
+            NodeRecord {
+                key: b"proj".to_vec(),
+                kind: KeyKind::ArtifactProjection,
+                state: NodeState::Valid,
+                value_rev: proj_rev,
+                value: Some(Arc::new(Value::ArtifactProjection(dir_val.clone()))),
+                error: None,
+                updated_run_id: session.run_id(),
+            },
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    session.commit().unwrap();
+
+    // Act: inspect raw SQLite row count, value_blob sizes, and reopen both nodes.
+    let conn = Connection::open(&db_path).unwrap();
+    let tree_count: i64 = conn
+        .query_row("SELECT count(*) FROM tree_manifests", [], |r| r.get(0))
+        .unwrap();
+    let proj_blob_len = read_node_raw(&conn, b"proj")
+        .unwrap()
+        .unwrap()
+        .value_blob
+        .unwrap()
+        .len();
+    drop(conn);
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+    let loaded_proj = reopened.get_node(b"proj").unwrap().unwrap();
+
+    // Assert: tree_manifests stores one normalized row, proj blob stays tiny, and hydration restores all entries.
+    assert_eq!(tree_count, 1);
+    assert!(proj_blob_len < 128, "unexpected blob len {proj_blob_len}");
+    assert_eq!(
+        loaded_proj.value.as_deref(),
+        Some(&Value::ArtifactProjection(dir_val))
+    );
+}
+
+#[test]
+fn promote_node_valid_preserves_value_blob_and_edges_without_rewriting() {
+    // Arrange: persist a node with an edge, reopen, mark suspect, then promote valid via state-only path.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let first = GraphSession::open(&db_path, "/repo").unwrap();
+    first
+        .put_node(
+            valid_node(b"dep".to_vec(), KeyKind::SourceFile, 1, first.run_id()),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    first
+        .put_node(
+            valid_node(
+                b"owner".to_vec(),
+                KeyKind::TargetAnalysis,
+                2,
+                first.run_id(),
+            ),
+            Some(Arc::from([Edge {
+                dep_key: b"dep".to_vec(),
+                ordinal: 0,
+                observed_rev: 1,
+            }])),
+        )
+        .unwrap();
+    first.commit().unwrap();
+    let conn_before = Connection::open(&db_path).unwrap();
+    let blob_before = read_node_raw(&conn_before, b"owner")
+        .unwrap()
+        .unwrap()
+        .value_blob
+        .unwrap();
+    drop(conn_before);
+
+    // Act: mark owner suspect, promote it back to valid, commit, and inspect persisted state.
+    let second = GraphSession::open(&db_path, "/repo").unwrap();
+    second.mark_downstream_suspect(&[b"dep".to_vec()]).unwrap();
+    assert_eq!(
+        second.get_node_state(b"owner").unwrap(),
+        Some(NodeState::Suspect)
+    );
+    second
+        .promote_node_valid(b"owner", second.run_id())
+        .unwrap();
+    second.commit().unwrap();
+    let conn_after = Connection::open(&db_path).unwrap();
+    let row_after = read_node_raw(&conn_after, b"owner").unwrap().unwrap();
+    drop(conn_after);
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+
+    // Assert: state is Valid with updated run_id while value_blob and edges remain intact.
+    assert_eq!(row_after.state, NodeState::Valid);
+    assert_eq!(row_after.updated_run_id, second.run_id());
+    assert_eq!(row_after.value_blob.unwrap(), blob_before);
+    assert_eq!(reopened.get_forward_edges(b"owner").unwrap().len(), 1);
+}
+
+#[test]
+fn tset_nodes_deduplicate_across_deep_chain_in_store() {
+    // Arrange: register a 12-node linear TSet chain in GraphSession and commit.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let mut prev_id: Option<String> = None;
+    for idx in 0..12 {
+        let node = TSetNode {
+            value: None,
+            deps: prev_id.into_iter().collect(),
+            args_projections: Default::default(),
+            json_projections: [("step".to_string(), JsonData::Int(idx))]
+                .into_iter()
+                .collect(),
+            json_projection_inputs: Default::default(),
+        };
+        let id = compute_tset_node_id(&node);
+        session.put_tset_node(id.clone(), node).unwrap();
+        prev_id = Some(id);
+    }
+    let root_id = prev_id.unwrap();
+    session.commit().unwrap();
+
+    // Act: reopen and count persisted tset_nodes rows while resolving root node.
+    let conn = Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM tset_nodes", [], |r| r.get(0))
+        .unwrap();
+    drop(conn);
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+    let loaded = reopened.get_tset_node(&root_id).unwrap().unwrap();
+
+    // Assert: each node is stored exactly once and resolves cleanly across reopen.
+    assert_eq!(count, 12);
+    assert_eq!(loaded.json_projections["step"], JsonData::Int(11));
 }

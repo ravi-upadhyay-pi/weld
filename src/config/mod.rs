@@ -20,6 +20,8 @@ use crate::model::label::RepoId;
 /// Nested `[section][key] -> value` configuration map.
 pub type ConfigValues = BTreeMap<String, BTreeMap<String, String>>;
 
+const CONFIG_ID_HEX_LEN: usize = 16;
+
 /// Deterministic identifier representing a resolved build configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -210,10 +212,11 @@ impl ConfigContext {
             .map(String::as_str)
     }
 
-    /// Computes a deterministic hash-based `ConfigId` covering platforms and sorted values.
+    /// Computes a deterministic 16-hex-char `ConfigId` covering platforms and sorted values.
     pub fn config_id(&self) -> ConfigId {
-        let encoded = serde_json::to_vec(self).expect("config context serialization is infallible");
-        ConfigId(sha256_bytes(&encoded))
+        let encoded =
+            postcard::to_allocvec(self).expect("config context serialization is infallible");
+        ConfigId(sha256_bytes(&encoded)[..CONFIG_ID_HEX_LEN].to_string())
     }
 
     /// Parses a CLI override string of the form `section.key=value`.

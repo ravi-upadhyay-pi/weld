@@ -4,13 +4,16 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde_json::Number as JsonNumber;
 use serde_json::Value as JsonValue;
 
+use crate::fs_util::sha256_bytes;
 use crate::model::artifact::ArtifactId;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::RepoId;
@@ -41,9 +44,65 @@ pub enum TraversalOrder {
     Bfs,
 }
 
+/// Postcard-compatible typed JSON tree preserving deterministic ordering and `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum JsonData {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Number(String),
+    String(String),
+    Array(Vec<JsonData>),
+    Object(BTreeMap<String, JsonData>),
+}
+
+impl JsonData {
+    /// Converts a `serde_json::Value` into a canonical `JsonData` value.
+    pub fn from_serde_json(value: &JsonValue) -> Self {
+        match value {
+            JsonValue::Null => Self::Null,
+            JsonValue::Bool(flag) => Self::Bool(*flag),
+            JsonValue::Number(num) => match num.as_i64() {
+                Some(int_val) => Self::Int(int_val),
+                None => Self::Number(num.to_string()),
+            },
+            JsonValue::String(text) => Self::String(text.clone()),
+            JsonValue::Array(items) => {
+                Self::Array(items.iter().map(Self::from_serde_json).collect())
+            }
+            JsonValue::Object(entries) => Self::Object(
+                entries
+                    .iter()
+                    .map(|(key, val)| (key.clone(), Self::from_serde_json(val)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Converts this typed JSON value back into a `serde_json::Value`.
+    pub fn to_serde_json(&self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Bool(flag) => JsonValue::Bool(*flag),
+            Self::Int(int_val) => JsonValue::Number(JsonNumber::from(*int_val)),
+            Self::Number(raw) => serde_json::from_str::<JsonNumber>(raw).map_or_else(
+                |_| JsonValue::Number(JsonNumber::from(0)),
+                JsonValue::Number,
+            ),
+            Self::String(text) => JsonValue::String(text.clone()),
+            Self::Array(items) => JsonValue::Array(items.iter().map(Self::to_serde_json).collect()),
+            Self::Object(entries) => JsonValue::Object(
+                entries
+                    .iter()
+                    .map(|(key, val)| (key.clone(), val.to_serde_json()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// Serializable recursive value stored inside provider fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub enum ProviderValue {
     None,
     Bool(bool),
@@ -55,9 +114,7 @@ pub enum ProviderValue {
     Artifact(ArtifactId),
     Label {
         label: CanonicalLabel,
-        #[serde(default)]
         sub_target: Option<String>,
-        #[serde(default)]
         repo_display: String,
     },
     CmdArgs(CmdArgsSpec),
@@ -69,7 +126,7 @@ pub enum ProviderValue {
 }
 
 /// Map from canonical provider identity to its field values.
-/// Serializes as a deterministic list of `(id, fields)` pairs because `serde_json` requires string object keys.
+/// Serializes as a deterministic list of `(id, fields)` pairs for format-independent encoding.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderMap(pub BTreeMap<CanonicalProviderId, BTreeMap<String, ProviderValue>>);
 
@@ -90,22 +147,26 @@ impl<'de> Deserialize<'de> for ProviderMap {
     }
 }
 
-/// Deduplicated transitive set DAG keyed by node ID.
+/// Handle to a normalized transitive set DAG whose nodes live in `GraphStore`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TSet {
     pub root_id: String,
-    pub nodes: BTreeMap<String, TSetNode>,
 }
 
-/// Single DAG node inside a `TSet`, referencing transitive deps by node ID.
+/// Single DAG node inside a `TSet`, referencing transitive deps by content-addressed node ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TSetNode {
     pub value: Option<Box<ProviderValue>>,
     pub deps: Vec<String>,
     pub args_projections: BTreeMap<String, CmdArgsSpec>,
-    pub json_projections: BTreeMap<String, JsonValue>,
-    #[serde(default)]
+    pub json_projections: BTreeMap<String, JsonData>,
     pub json_projection_inputs: BTreeMap<String, Vec<ArtifactId>>,
+}
+
+/// Computes the deterministic content-addressed ID for a normalized `TSetNode`.
+pub fn compute_tset_node_id(node: &TSetNode) -> String {
+    let encoded = postcard::to_allocvec(node).expect("TSetNode serialization is infallible");
+    sha256_bytes(&encoded)
 }
 
 /// Declarative command-line argument specification evaluated at action execution time.
@@ -122,7 +183,6 @@ pub struct CmdArgsSpec {
 
 /// Single element within a `CmdArgsSpec`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "val", rename_all = "snake_case")]
 pub enum CmdArgPart {
     Literal(String),
     Artifact(ArtifactId),
@@ -235,87 +295,100 @@ impl ProviderMap {
 }
 
 impl TSet {
-    /// Linearizes the DAG iteratively, deduplicated by node ID.
+    /// Linearizes the DAG iteratively, deduplicated by node ID, resolving nodes via `resolve`.
     /// `Topological` emits downstream nodes before their upstream deps (reverse postorder).
-    pub fn traverse(&self, order: TraversalOrder) -> Vec<(&str, &TSetNode)> {
+    pub fn traverse(
+        &self,
+        order: TraversalOrder,
+        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Vec<(String, Arc<TSetNode>)> {
         let mut out = Vec::new();
         let mut visited = HashSet::new();
         match order {
-            TraversalOrder::Preorder => self.visit_preorder(&mut visited, &mut out),
-            TraversalOrder::Postorder => self.visit_postorder(&mut visited, &mut out),
+            TraversalOrder::Preorder => self.visit_preorder(resolve, &mut visited, &mut out),
+            TraversalOrder::Postorder => self.visit_postorder(resolve, &mut visited, &mut out),
             TraversalOrder::Topological => {
-                self.visit_postorder(&mut visited, &mut out);
+                self.visit_postorder(resolve, &mut visited, &mut out);
                 out.reverse();
             }
-            TraversalOrder::Bfs => self.visit_bfs(&mut visited, &mut out),
+            TraversalOrder::Bfs => self.visit_bfs(resolve, &mut visited, &mut out),
         }
         out
     }
 
-    fn visit_preorder<'a>(
-        &'a self,
-        visited: &mut HashSet<&'a str>,
-        out: &mut Vec<(&'a str, &'a TSetNode)>,
+    fn visit_preorder(
+        &self,
+        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<(String, Arc<TSetNode>)>,
     ) {
-        let mut stack = vec![self.root_id.as_str()];
+        let mut stack = vec![self.root_id.clone()];
         while let Some(id) = stack.pop() {
-            let Some((key, node)) = self.nodes.get_key_value(id) else {
+            if visited.contains(&id) {
+                continue;
+            }
+            let Some(node) = resolve(&id) else {
                 continue;
             };
-            if !visited.insert(key.as_str()) {
-                continue;
-            }
-            out.push((key.as_str(), node));
+            visited.insert(id.clone());
             for dep in node.deps.iter().rev() {
-                stack.push(dep.as_str());
+                stack.push(dep.clone());
             }
+            out.push((id, node));
         }
     }
 
-    fn visit_postorder<'a>(
-        &'a self,
-        visited: &mut HashSet<&'a str>,
-        out: &mut Vec<(&'a str, &'a TSetNode)>,
+    fn visit_postorder(
+        &self,
+        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<(String, Arc<TSetNode>)>,
     ) {
-        let mut stack = vec![(self.root_id.as_str(), false)];
-        while let Some((id, expanded)) = stack.pop() {
-            let Some((key, node)) = self.nodes.get_key_value(id) else {
+        let mut stack = vec![(self.root_id.clone(), false, None)];
+        while let Some((id, expanded, cached)) = stack.pop() {
+            if expanded {
+                if let Some(node) = cached {
+                    out.push((id, node));
+                }
+                continue;
+            }
+            if visited.contains(&id) {
+                continue;
+            }
+            let Some(node) = resolve(&id) else {
                 continue;
             };
-            if expanded {
-                out.push((key.as_str(), node));
-                continue;
-            }
-            if !visited.insert(key.as_str()) {
-                continue;
-            }
-            stack.push((key.as_str(), true));
-            for dep in node.deps.iter().rev() {
-                stack.push((dep.as_str(), false));
+            visited.insert(id.clone());
+            let deps = node.deps.clone();
+            stack.push((id, true, Some(node)));
+            for dep in deps.into_iter().rev() {
+                stack.push((dep, false, None));
             }
         }
     }
 
-    fn visit_bfs<'a>(
-        &'a self,
-        visited: &mut HashSet<&'a str>,
-        out: &mut Vec<(&'a str, &'a TSetNode)>,
+    fn visit_bfs(
+        &self,
+        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<(String, Arc<TSetNode>)>,
     ) {
         let mut queue = VecDeque::new();
-        if let Some((root_key, root_node)) = self.nodes.get_key_value(self.root_id.as_str())
-            && visited.insert(root_key.as_str())
+        if let Some(root_node) = resolve(&self.root_id)
+            && visited.insert(self.root_id.clone())
         {
-            queue.push_back((root_key.as_str(), root_node));
+            queue.push_back((self.root_id.clone(), root_node));
         }
         while let Some((id, node)) = queue.pop_front() {
-            out.push((id, node));
             for dep in &node.deps {
-                if let Some((dep_key, dep_node)) = self.nodes.get_key_value(dep.as_str())
-                    && visited.insert(dep_key.as_str())
+                if !visited.contains(dep)
+                    && let Some(dep_node) = resolve(dep)
+                    && visited.insert(dep.clone())
                 {
-                    queue.push_back((dep_key.as_str(), dep_node));
+                    queue.push_back((dep.clone(), dep_node));
                 }
             }
+            out.push((id, node));
         }
     }
 }

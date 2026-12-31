@@ -291,9 +291,12 @@ fn tset_projections_preserve_preorder_and_json_entries() {
         )]
         .into_iter()
         .collect(),
-        json_projections: [("j".to_string(), serde_json::json!("leaf"))]
-            .into_iter()
-            .collect(),
+        json_projections: [(
+            "j".to_string(),
+            crate::model::JsonData::String("leaf".to_string()),
+        )]
+        .into_iter()
+        .collect(),
         json_projection_inputs: std::collections::BTreeMap::new(),
     };
     let root = crate::model::TSetNode {
@@ -308,21 +311,28 @@ fn tset_projections_preserve_preorder_and_json_entries() {
         )]
         .into_iter()
         .collect(),
-        json_projections: [("j".to_string(), serde_json::json!("root"))]
-            .into_iter()
-            .collect(),
+        json_projections: [(
+            "j".to_string(),
+            crate::model::JsonData::String("root".to_string()),
+        )]
+        .into_iter()
+        .collect(),
         json_projection_inputs: std::collections::BTreeMap::new(),
     };
+    let nodes: std::collections::BTreeMap<String, std::sync::Arc<crate::model::TSetNode>> = [
+        ("leaf".to_string(), std::sync::Arc::new(leaf)),
+        ("root".to_string(), std::sync::Arc::new(root)),
+    ]
+    .into_iter()
+    .collect();
     let tset = crate::model::TSet {
         root_id: "root".to_string(),
-        nodes: [("leaf".to_string(), leaf), ("root".to_string(), root)]
-            .into_iter()
-            .collect(),
     };
+    let resolve = |id: &str| nodes.get(id).cloned();
 
     // Act: project args and json in preorder and postorder.
-    let args = project_tset_args(&tset, "p", TraversalOrder::Preorder);
-    let json = project_tset_json(&tset, "j", TraversalOrder::Postorder);
+    let args = project_tset_args(&tset, "p", TraversalOrder::Preorder, &resolve);
+    let json = project_tset_json(&tset, "j", TraversalOrder::Postorder, &resolve);
 
     // Assert: ordering matches the requested DAG traversal.
     assert_eq!(args.parts.len(), 2);
@@ -676,7 +686,8 @@ demo = rule(impl = _impl, attrs = {"src": attrs.source()})
     let ActionKind::WriteJson { value, inputs, .. } = &out.analysis.actions[0].kind else {
         panic!("expected WriteJson");
     };
-    assert_eq!(value["short"], "sub/data.txt");
+    let parsed: serde_json::Value = serde_json::from_str(value).unwrap();
+    assert_eq!(parsed["short"], "sub/data.txt");
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].canonical_rel_path(), "pkg/sub/data.txt");
 }
@@ -970,7 +981,8 @@ demo = rule(impl = _impl, attrs = {"src": attrs.source()})
     let ActionKind::WriteJson { value, inputs, .. } = &out.analysis.actions[0].kind else {
         panic!("expected WriteJson");
     };
-    assert_eq!(value["cmd"], json!(["../data.txt"]));
+    let parsed: serde_json::Value = serde_json::from_str(value).unwrap();
+    assert_eq!(parsed["cmd"], json!(["../data.txt"]));
     assert!(
         inputs
             .iter()

@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value as JsonValue;
 
 use crate::model::artifact::ArtifactId;
 use crate::model::artifact::ArtifactValue;
@@ -30,7 +29,6 @@ pub struct DeclaredOutput {
 
 /// Payload for `ActionKind::Write`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "val", rename_all = "snake_case")]
 pub enum WriteContent {
     Text(String),
     CmdArgs(CmdArgsSpec),
@@ -38,7 +36,6 @@ pub enum WriteContent {
 
 /// Concrete execution strategy for an action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionKind {
     Run {
         cmd: CmdArgsSpec,
@@ -55,7 +52,7 @@ pub enum ActionKind {
     },
     WriteJson {
         output_idx: u32,
-        value: JsonValue,
+        value: String,
         inputs: Vec<ArtifactId>,
         pretty: bool,
     },

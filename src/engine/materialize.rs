@@ -191,7 +191,7 @@ impl Session {
         let Some(root_node) = self.store.get_node(&root_encoded)? else {
             return Ok(());
         };
-        let Some(Value::TargetAnalysis(root_analysis)) = root_node.value.as_ref() else {
+        let Some(Value::TargetAnalysis(root_analysis)) = root_node.value.as_deref() else {
             return Ok(());
         };
         if !root_analysis.has_transitive_validations {
@@ -206,16 +206,16 @@ impl Session {
             let Some(node) = self.store.get_node(&encoded)? else {
                 continue;
             };
-            let Some(Value::TargetAnalysis(analysis)) = node.value.as_ref() else {
+            let Some(Value::TargetAnalysis(analysis)) = node.value.as_deref() else {
                 continue;
             };
             if !analysis.has_transitive_validations {
                 continue;
             }
             collect_single_validation_artifacts(analysis, out);
-            for edge in self.store.get_forward_edges(&encoded)? {
+            for edge in self.store.get_forward_edges(&encoded)?.iter() {
                 if matches!(Key::decode(&edge.dep_key), Ok(Key::TargetAnalysis { .. })) {
-                    queue.push_back(edge.dep_key);
+                    queue.push_back(edge.dep_key.clone());
                 }
             }
         }
@@ -240,8 +240,11 @@ impl Session {
         };
         let encoded = producer_key.encode();
         let rebuilt_val = self.recover_producer_single_flight(&producer_key, &encoded, stack)?;
-        let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val else {
-            bail!("recovery rebuild missing ActionExec value for '{encoded}'");
+        let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val.as_ref() else {
+            bail!(
+                "recovery rebuild missing ActionExec value for '{}'",
+                Key::display_encoded(&encoded)
+            );
         };
         if let Some(new_val) = outputs.get(short_path) {
             let compared = if sub_path.is_empty() {
@@ -251,7 +254,7 @@ impl Session {
             };
             if !compared.semantic_eq(value) {
                 return Err(EvictionDigestChanged {
-                    producer_key: encoded,
+                    producer_key: encoded.to_vec(),
                     rel_path: if sub_path.is_empty() {
                         short_path.to_string()
                     } else {
@@ -270,10 +273,10 @@ impl Session {
     fn recover_producer_single_flight(
         &self,
         producer_key: &Key,
-        encoded: &str,
+        encoded: &[u8],
         stack: &CallStack,
-    ) -> Result<Value> {
-        let (slot, is_owner) = match self.recovery_slots.entry(encoded.to_string()) {
+    ) -> Result<Arc<Value>> {
+        let (slot, is_owner) = match self.recovery_slots.entry(encoded.to_vec()) {
             Entry::Occupied(existing) => (existing.get().clone(), false),
             Entry::Vacant(vacant) => {
                 let created = Arc::new((Mutex::new(None), Condvar::new()));
@@ -287,13 +290,13 @@ impl Session {
                 slot.1.wait(&mut guard);
             }
             return match guard.as_ref().expect("recovery slot populated") {
-                Ok(val) => Ok(val.clone()),
+                Ok(val) => Ok(Arc::clone(val)),
                 Err(err) => Err(err.clone().into_anyhow(encoded)),
             };
         }
         let guard = RecoveryGuard {
             session: self,
-            encoded: encoded.to_string(),
+            encoded: encoded.to_vec(),
             slot,
             completed: false,
         };
@@ -302,13 +305,15 @@ impl Session {
             .fetch_add(1, Ordering::Relaxed);
         match self.recompute_node(producer_key, stack) {
             Ok(rebuilt) => match rebuilt.value {
-                Some(val @ Value::ActionExec(_)) => {
-                    guard.complete(Ok(val.clone()), false);
+                Some(val) if matches!(val.as_ref(), Value::ActionExec(_)) => {
+                    guard.complete(Ok(Arc::clone(&val)), false);
                     Ok(val)
                 }
                 _ => {
-                    let message =
-                        format!("recovery rebuild missing ActionExec value for '{encoded}'");
+                    let message = format!(
+                        "recovery rebuild missing ActionExec value for '{}'",
+                        Key::display_encoded(encoded)
+                    );
                     guard.complete(Err(SlotError::Other(message.clone())), true);
                     bail!("{message}")
                 }
@@ -481,13 +486,13 @@ fn collect_expected_outputs(
 
 struct RecoveryGuard<'a> {
     session: &'a Session,
-    encoded: String,
+    encoded: Vec<u8>,
     slot: RecoverySlot,
     completed: bool,
 }
 
 impl RecoveryGuard<'_> {
-    fn complete(mut self, outcome: Result<Value, SlotError>, remove_slot: bool) {
+    fn complete(mut self, outcome: Result<Arc<Value>, SlotError>, remove_slot: bool) {
         self.completed = true;
         {
             let mut guard = self.slot.0.lock();
@@ -505,7 +510,10 @@ impl Drop for RecoveryGuard<'_> {
         if self.completed {
             return;
         }
-        let message = format!("recovery panicked or aborted for '{}'", self.encoded);
+        let message = format!(
+            "recovery panicked or aborted for '{}'",
+            Key::display_encoded(&self.encoded)
+        );
         {
             let mut guard = self.slot.0.lock();
             *guard = Some(Err(SlotError::Other(message)));

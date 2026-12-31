@@ -46,7 +46,7 @@ fn commit_all(repo: &Path, message: &str) {
     run_git(repo, &["commit", "-q", "-m", message]);
 }
 
-fn record_source_file(repo: &Path, store: &dyn GraphStore, rel: &str) -> String {
+fn record_source_file(repo: &Path, store: &dyn GraphStore, rel: &str) -> Vec<u8> {
     let mut stats = Stats::default();
     let obs = observe_file(repo, rel, &mut stats).unwrap();
     let key = Key::SourceFile {
@@ -59,7 +59,7 @@ fn record_source_file(repo: &Path, store: &dyn GraphStore, rel: &str) -> String 
     key.encode()
 }
 
-fn record_package_dir(repo: &Path, store: &dyn GraphStore, pkg: &str) -> String {
+fn record_package_dir(repo: &Path, store: &dyn GraphStore, pkg: &str) -> Vec<u8> {
     let obs = observe_dir(repo, pkg).unwrap();
     let key = Key::PackageDir {
         repo: RepoId::root(),
@@ -71,7 +71,7 @@ fn record_package_dir(repo: &Path, store: &dyn GraphStore, pkg: &str) -> String 
     key.encode()
 }
 
-fn record_repo_packages(repo: &Path, store: &dyn GraphStore) -> String {
+fn record_repo_packages(repo: &Path, store: &dyn GraphStore) -> Vec<u8> {
     let packages = discover_repo_packages(repo).unwrap();
     let key = Key::RepoPackages {
         repo: RepoId::root(),
@@ -626,8 +626,8 @@ fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
     assert!(outcome.changed_keys.contains(&pkg_key));
     let node = store.get_node(&pkg_key).unwrap().unwrap();
     assert_eq!(
-        node.value,
-        Some(Value::RepoPackages {
+        node.value.as_deref(),
+        Some(&Value::RepoPackages {
             packages: Vec::new(),
         })
     );

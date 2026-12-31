@@ -38,6 +38,7 @@ pub use decl::TestCaseSpec;
 pub use decl::Value;
 pub use decl::Visibility;
 pub use key::Key;
+pub use key::KeyKind;
 pub use label::CanonicalLabel;
 pub use label::ConfiguredLabel;
 pub use label::LabelRef;
@@ -46,11 +47,13 @@ pub use label::TargetPattern;
 pub use provider::CanonicalProviderId;
 pub use provider::CmdArgPart;
 pub use provider::CmdArgsSpec;
+pub use provider::JsonData;
 pub use provider::ProviderMap;
 pub use provider::ProviderValue;
 pub use provider::TSet;
 pub use provider::TSetNode;
 pub use provider::TraversalOrder;
+pub use provider::compute_tset_node_id;
 pub use report::BuiltOutput;
 pub use report::CommandOutput;
 pub use report::Stats;
@@ -60,7 +63,7 @@ pub use report::TestOutcome;
 pub use report::TestVerdict;
 
 /// Persisted SQLite graph schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Evaluation and action semantics version; bump when invalidating cached graphs.
 pub const SEMANTICS_VERSION: u32 = 2;

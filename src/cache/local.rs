@@ -46,6 +46,7 @@ use crate::fs_util::set_readonly_mode;
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::sha256_file;
 use crate::model::ActionResultValue;
+use crate::model::ArtifactValue;
 use crate::model::Digest;
 use crate::model::FileObservation;
 use crate::model::Stats;
@@ -57,6 +58,22 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 const STAMP_CACHE_VERSION: u32 = 2;
 const STAMP_CACHE_FILE: &str = "verified_stamps.bin";
+const AC_CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+enum CachedArtifactValue {
+    File { digest: Digest, executable: bool },
+    Directory { tree_digest: Digest },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ActionCacheEntry {
+    version: u32,
+    action_digest: String,
+    duration_ms: u64,
+    outputs: BTreeMap<String, CachedArtifactValue>,
+    tree_manifests: BTreeMap<String, TreeManifest>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct BlobStamp {
@@ -676,14 +693,40 @@ impl LocalCache {
         let Ok(bytes) = fs::read(&path) else {
             return Ok(None);
         };
-        let Ok(result) = serde_json::from_slice::<ActionResultValue>(&bytes) else {
+        let Ok(entry) = postcard::from_bytes::<ActionCacheEntry>(&bytes) else {
             let _ = remove_if_exists(&path);
             return Ok(None);
         };
-        Ok(Some(result))
+        if entry.version != AC_CACHE_VERSION {
+            let _ = remove_if_exists(&path);
+            return Ok(None);
+        }
+        let mut outputs = BTreeMap::new();
+        for (name, val) in entry.outputs {
+            let hydrated = match val {
+                CachedArtifactValue::File { digest, executable } => {
+                    ArtifactValue::File { digest, executable }
+                }
+                CachedArtifactValue::Directory { tree_digest } => {
+                    let Some(manifest) = entry.tree_manifests.get(&tree_digest.sha256) else {
+                        let _ = remove_if_exists(&path);
+                        return Ok(None);
+                    };
+                    ArtifactValue::Directory {
+                        manifest: manifest.clone(),
+                    }
+                }
+            };
+            outputs.insert(name, hydrated);
+        }
+        Ok(Some(ActionResultValue {
+            action_digest: entry.action_digest,
+            outputs,
+            duration_ms: entry.duration_ms,
+        }))
     }
 
-    /// Stores a local action cache entry keyed strictly by `action_digest.sha256`.
+    /// Stores a self-contained binary action cache entry keyed strictly by `action_digest.sha256`.
     pub fn put_action_result(
         &self,
         action_digest: &Digest,
@@ -694,7 +737,32 @@ impl LocalCache {
             .parent()
             .ok_or_else(|| anyhow!("AC entry has no parent: {}", path.display()))?;
         fs::create_dir_all(parent)?;
-        let bytes = serde_json::to_vec(result)?;
+        let mut outputs = BTreeMap::new();
+        let mut tree_manifests = BTreeMap::new();
+        for (name, val) in &result.outputs {
+            let cached = match val {
+                ArtifactValue::File { digest, executable } => CachedArtifactValue::File {
+                    digest: digest.clone(),
+                    executable: *executable,
+                },
+                ArtifactValue::Directory { manifest } => {
+                    tree_manifests
+                        .entry(manifest.tree_digest.sha256.clone())
+                        .or_insert_with(|| manifest.clone());
+                    CachedArtifactValue::Directory {
+                        tree_digest: manifest.tree_digest.clone(),
+                    }
+                }
+            };
+            outputs.insert(name.clone(), cached);
+        }
+        let bytes = postcard::to_allocvec(&ActionCacheEntry {
+            version: AC_CACHE_VERSION,
+            action_digest: result.action_digest.clone(),
+            duration_ms: result.duration_ms,
+            outputs,
+            tree_manifests,
+        })?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.persist(&path)
@@ -805,7 +873,7 @@ impl LocalCache {
         Ok(self
             .ac_root
             .join(&sha256[..2])
-            .join(format!("{sha256}.json")))
+            .join(format!("{sha256}.bin")))
     }
 }
 

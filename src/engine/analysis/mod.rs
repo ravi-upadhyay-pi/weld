@@ -5,6 +5,7 @@ pub mod normalize;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::mem;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -30,6 +31,7 @@ use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::InFlightGuard;
 use crate::engine::scheduler::SlotAcquire;
 use crate::engine::scheduler::SlotError;
+use crate::engine::scheduler::format_encoded_cycle;
 use crate::engine::scheduler::make_edge;
 use crate::model::AnalysisResult;
 use crate::model::CanonicalLabel;
@@ -37,6 +39,7 @@ use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
 use crate::model::Edge;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::LabelRef;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
@@ -45,7 +48,6 @@ use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::TargetDecl;
 use crate::model::Value;
-use crate::model::format_cycle;
 use crate::starlark::RuleValue;
 use crate::starlark::eval_rule_impl;
 
@@ -53,14 +55,14 @@ pub use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO;
 pub use crate::engine::analysis::config_eval::virtual_weld_target;
 
 impl Session {
-    /// Returns the active `ConfigId` for target-configured analysis.
+    /// Returns the cached `ConfigId` for target-configured analysis.
     pub fn target_config_id(&self) -> ConfigId {
-        self.config.config_id()
+        self.target_config_id.clone()
     }
 
-    /// Returns the active `ConfigId` for exec-configured dependencies (identical when exec == target).
+    /// Returns the cached `ConfigId` for exec-configured dependencies (identical when exec == target).
     pub fn exec_config_id(&self) -> ConfigId {
-        self.config.for_exec().config_id()
+        self.exec_config_id.clone()
     }
 
     /// Loads `AnalysisResult` for `configured` iteratively (safe for 512+ deep dependency chains).
@@ -70,13 +72,13 @@ impl Session {
         stack: &CallStack,
     ) -> Result<(AnalysisResult, NodeRecord)> {
         let rec = self.demand_target_analysis_iterative(configured, stack)?;
-        let Some(Value::TargetAnalysis(analysis)) = rec.value.clone() else {
+        let Some(Value::TargetAnalysis(analysis)) = rec.value.as_deref() else {
             bail!(
                 "missing TargetAnalysis value for '{}'",
                 configured.target.canonical()
             );
         };
-        Ok((analysis, rec))
+        Ok((analysis.clone(), rec))
     }
 
     /// Evaluates `Key::TargetAnalysis` using an explicit heap stack and single-flight slots.
@@ -89,7 +91,7 @@ impl Session {
             label: root.clone(),
         }
         .encode();
-        let mut owned_slots: BTreeMap<String, InFlightGuard<'_>> = BTreeMap::new();
+        let mut owned_slots: BTreeMap<Vec<u8>, InFlightGuard<'_>> = BTreeMap::new();
         let outcome = self.run_analysis_loop(root, &root_key, outer_stack, &mut owned_slots);
         if let Err(err) = &outcome {
             let slot_err = SlotError::from_anyhow(err);
@@ -103,9 +105,9 @@ impl Session {
     fn run_analysis_loop<'a>(
         &'a self,
         root: &ConfiguredLabel,
-        root_key: &str,
+        root_key: &[u8],
         outer_stack: &CallStack,
-        owned_slots: &mut BTreeMap<String, InFlightGuard<'a>>,
+        owned_slots: &mut BTreeMap<Vec<u8>, InFlightGuard<'a>>,
     ) -> Result<NodeRecord> {
         let mut state = AnalysisLoopState {
             root_key,
@@ -202,7 +204,7 @@ impl Session {
     fn step_inspect<'a>(
         &'a self,
         configured: ConfiguredLabel,
-        encoded: String,
+        encoded: Vec<u8>,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
         if let Some(existing) = self.store.get_node(&encoded)?
@@ -210,7 +212,7 @@ impl Session {
             && existing.value.is_some()
         {
             self.record_clean_skip(&encoded);
-            if encoded == state.root_key {
+            if encoded.as_slice() == state.root_key {
                 return Ok(Some(existing));
             }
             state.last_result = Some(existing);
@@ -219,13 +221,13 @@ impl Session {
         if state.active_set.contains(&encoded) {
             bail!(
                 "dependency cycle detected: {}",
-                format_cycle(&state.active_order, &encoded)
+                format_encoded_cycle(&state.active_order, &encoded)
             );
         }
         match self.scheduler.acquire_slot(&encoded, &state.active_order)? {
             SlotAcquire::Wait(slot, caller) => {
                 let rec = self.scheduler.wait_for_target(slot, &encoded, caller)?;
-                if encoded == state.root_key {
+                if encoded.as_slice() == state.root_key {
                     return Ok(Some(rec));
                 }
                 state.last_result = Some(rec);
@@ -239,7 +241,7 @@ impl Session {
             if existing.state == NodeState::Valid && existing.value.is_some() {
                 self.record_clean_skip(&encoded);
                 state.finish(&encoded, existing.clone());
-                if encoded == state.root_key {
+                if encoded.as_slice() == state.root_key {
                     return Ok(Some(existing));
                 }
                 state.last_result = Some(existing);
@@ -270,20 +272,21 @@ impl Session {
     fn step_verify_suspect<'a>(
         &'a self,
         configured: ConfiguredLabel,
-        encoded: String,
+        encoded: Vec<u8>,
         existing: NodeRecord,
-        edges: Vec<Edge>,
+        edges: Arc<[Edge]>,
         edge_idx: usize,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
         if edge_idx >= edges.len() {
+            let updated_run_id = self.store.run_id();
+            self.store.promote_node_valid(&encoded, updated_run_id)?;
             let promoted = NodeRecord {
                 state: NodeState::Valid,
                 error: None,
-                updated_run_id: self.store.run_id(),
+                updated_run_id,
                 ..existing
             };
-            self.store.put_node(promoted.clone(), None)?;
             self.record_clean_skip(&encoded);
             state.finish(&encoded, promoted.clone());
             state.last_result = Some(promoted);
@@ -297,7 +300,7 @@ impl Session {
             if state.active_set.contains(&dep_edge.dep_key) {
                 bail!(
                     "dependency cycle detected: {}",
-                    format_cycle(&state.active_order, &dep_edge.dep_key)
+                    format_encoded_cycle(&state.active_order, &dep_edge.dep_key)
                 );
             }
             state.work.push(AnalysisFrame {
@@ -339,7 +342,7 @@ impl Session {
     fn step_after_selects<'a>(
         &'a self,
         configured: ConfiguredLabel,
-        encoded: String,
+        encoded: Vec<u8>,
         decl: TargetDecl,
         rule: RuleValue,
         bzl_module: Option<FrozenModule>,
@@ -417,7 +420,7 @@ impl Session {
     fn step_check_compat<'a>(
         &'a self,
         configured: ConfiguredLabel,
-        encoded: String,
+        encoded: Vec<u8>,
         decl: TargetDecl,
         rule: RuleValue,
         bzl_module: Option<FrozenModule>,
@@ -520,7 +523,7 @@ impl Session {
     fn step_ready<'a>(
         &'a self,
         configured: ConfiguredLabel,
-        encoded: String,
+        encoded: Vec<u8>,
         decl: TargetDecl,
         rule: RuleValue,
         bzl_module: Option<FrozenModule>,
@@ -578,11 +581,16 @@ impl Session {
             &host,
         )?;
         let mut analysis = eval_out.analysis;
+        let mut tset_nodes = eval_out.tset_nodes;
         analysis.has_transitive_validations = dep_has_validations
             || analysis
                 .providers
                 .contains(&CanonicalProviderId::validation_info());
-        normalize_declared_action_indices(&mut analysis, &configured);
+        normalize_declared_action_indices(&mut analysis, &mut tset_nodes, &configured);
+        for (node_id, node) in tset_nodes {
+            self.store
+                .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
+        }
         let step_stack = make_stack(&state.active_order, &state.active_set);
         for host_path in eval_out.host_files {
             let rec = self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
@@ -601,7 +609,7 @@ impl Session {
     fn start_or_finish_virtual<'a>(
         &'a self,
         configured: ConfiguredLabel,
-        encoded: String,
+        encoded: Vec<u8>,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<()> {
         if let Some(rec) = self.try_finish_virtual(&configured, &encoded)? {
@@ -716,7 +724,7 @@ impl Session {
     fn try_finish_virtual(
         &self,
         configured: &ConfiguredLabel,
-        encoded: &str,
+        encoded: &[u8],
     ) -> Result<Option<NodeRecord>> {
         let Some(virtual_result) = virtual_weld_target(&configured.target) else {
             return Ok(None);
@@ -761,7 +769,7 @@ impl Session {
         Ok(compatible)
     }
 
-    fn store_incompatible(&self, encoded: &str, edges: Vec<Edge>) -> Result<NodeRecord> {
+    fn store_incompatible(&self, encoded: &[u8], edges: Vec<Edge>) -> Result<NodeRecord> {
         self.store_analysis_node(
             encoded,
             AnalysisResult {
@@ -776,19 +784,16 @@ impl Session {
         )
     }
 
-    fn record_clean_skip(&self, encoded: &str) {
-        if self.counted_clean_targets.insert(encoded.to_string()) {
+    fn record_clean_skip(&self, encoded: &[u8]) {
+        if self.counted_clean_targets.insert(encoded.to_vec()) {
             self.counters
                 .targets_skipped_clean
                 .fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn needs_target_work(&self, encoded: &str) -> Result<bool> {
-        let Some(rec) = self.store.get_node(encoded)? else {
-            return Ok(true);
-        };
-        Ok(rec.state != NodeState::Valid || rec.value.is_none())
+    fn needs_target_work(&self, encoded: &[u8]) -> Result<bool> {
+        Ok(self.store.get_node_state(encoded)? != Some(NodeState::Valid))
     }
 
     fn read_ready_analysis(
@@ -805,18 +810,18 @@ impl Session {
                 configured.target.canonical()
             )
         })?;
-        let Some(Value::TargetAnalysis(analysis)) = rec.value.clone() else {
+        let Some(Value::TargetAnalysis(analysis)) = rec.value.as_deref() else {
             bail!(
                 "invalid TargetAnalysis value for '{}'",
                 configured.target.canonical()
             );
         };
-        Ok((analysis, rec))
+        Ok((analysis.clone(), rec))
     }
 
     fn store_analysis_node(
         &self,
-        encoded: &str,
+        encoded: &[u8],
         analysis: AnalysisResult,
         edges: Vec<Edge>,
     ) -> Result<NodeRecord> {
@@ -824,7 +829,7 @@ impl Session {
         let prev = self.store.get_node(encoded)?;
         let value_rev = match prev
             .as_ref()
-            .and_then(|rec| rec.value.as_ref().map(|val| (rec.value_rev, val)))
+            .and_then(|rec| rec.value.as_deref().map(|val| (rec.value_rev, val)))
         {
             Some((old_rev, old_val)) if old_val.semantic_eq(&new_val) => {
                 self.counters
@@ -835,32 +840,36 @@ impl Session {
             _ => self.store.alloc_rev(),
         };
         let rec = NodeRecord {
-            key: encoded.to_string(),
-            kind: "target_analysis".to_string(),
+            key: encoded.to_vec(),
+            kind: KeyKind::TargetAnalysis,
             state: NodeState::Valid,
             value_rev,
-            value: Some(new_val),
+            value: Some(Arc::new(new_val)),
             error: None,
             updated_run_id: self.store.run_id(),
         };
-        self.store.put_node(rec.clone(), Some(edges))?;
+        self.store.put_node(rec.clone(), Some(edges.into()))?;
         Ok(rec)
     }
 }
 
 struct AnalysisLoopState<'a, 'b> {
-    root_key: &'b str,
-    active_order: Vec<String>,
-    active_set: BTreeSet<String>,
-    owned_slots: &'b mut BTreeMap<String, InFlightGuard<'a>>,
+    root_key: &'b [u8],
+    active_order: Vec<Vec<u8>>,
+    active_set: BTreeSet<Vec<u8>>,
+    owned_slots: &'b mut BTreeMap<Vec<u8>, InFlightGuard<'a>>,
     work: Vec<AnalysisFrame>,
     last_result: Option<NodeRecord>,
 }
 
 impl<'a> AnalysisLoopState<'a, '_> {
-    fn finish(&mut self, encoded: &str, record: NodeRecord) {
+    fn finish(&mut self, encoded: &[u8], record: NodeRecord) {
         self.active_set.remove(encoded);
-        if self.active_order.last().is_some_and(|top| top == encoded) {
+        if self
+            .active_order
+            .last()
+            .is_some_and(|top| top.as_slice() == encoded)
+        {
             self.active_order.pop();
         }
         if let Some(guard) = self.owned_slots.remove(encoded) {
@@ -871,7 +880,7 @@ impl<'a> AnalysisLoopState<'a, '_> {
 
 struct AnalysisFrame {
     configured: ConfiguredLabel,
-    encoded: String,
+    encoded: Vec<u8>,
     phase: FramePhase,
 }
 
@@ -893,7 +902,7 @@ enum FramePhase {
     Inspect,
     VerifySuspect {
         existing: NodeRecord,
-        edges: Vec<Edge>,
+        edges: Arc<[Edge]>,
         edge_idx: usize,
     },
     AfterSelects {
@@ -922,7 +931,7 @@ enum FramePhase {
     },
 }
 
-fn make_stack(active_order: &[String], active_set: &BTreeSet<String>) -> CallStack {
+fn make_stack(active_order: &[Vec<u8>], active_set: &BTreeSet<Vec<u8>>) -> CallStack {
     CallStack {
         stack: active_order.to_vec(),
         active: active_set.iter().cloned().collect(),
@@ -932,8 +941,8 @@ fn make_stack(active_order: &[String], active_set: &BTreeSet<String>) -> CallSta
 fn push_missing_targets(
     session: &Session,
     work: &mut Vec<AnalysisFrame>,
-    active_order: &[String],
-    active_set: &BTreeSet<String>,
+    active_order: &[Vec<u8>],
+    active_set: &BTreeSet<Vec<u8>>,
     needed: Vec<ConfiguredLabel>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
@@ -951,7 +960,7 @@ fn push_missing_targets(
         if active_set.contains(&encoded) {
             bail!(
                 "dependency cycle detected: {}",
-                format_cycle(active_order, &encoded)
+                format_encoded_cycle(active_order, &encoded)
             );
         }
         work.push(AnalysisFrame::inspect(label));

@@ -1,83 +1,168 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::Result as RusqliteResult;
 use rusqlite::params;
 use rusqlite::params_from_iter;
+use serde::Deserialize;
+use serde::Serialize;
 
+use crate::model::ActionResultValue;
+use crate::model::ArtifactValue;
 use crate::model::Baseline;
+use crate::model::Digest;
 use crate::model::Edge;
+use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::RepoId;
+use crate::model::TSetNode;
+use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::store::schema::SQL_CHUNK_SIZE;
 
-struct StoredNodeRow {
-    kind: String,
-    state: String,
-    value_rev: i64,
-    value_json: Option<String>,
-    error: Option<String>,
-    updated_run_id: i64,
+const TAG_INLINE_VALUE: u8 = 0;
+const TAG_ACTION_EXEC: u8 = 1;
+const TAG_ARTIFACT_PROJECTION: u8 = 2;
+
+#[derive(Serialize, Deserialize)]
+enum StoredArtifactValue {
+    File { digest: Digest, executable: bool },
+    Directory { tree_digest: Digest },
 }
 
-/// Loads a single node record by encoded key from `conn`.
-pub(crate) fn read_node(conn: &Connection, key: &str) -> Result<Option<NodeRecord>> {
+#[derive(Serialize, Deserialize)]
+struct StoredActionResult {
+    action_digest: String,
+    outputs: BTreeMap<String, StoredArtifactValue>,
+    duration_ms: u64,
+}
+
+pub(crate) struct RawNodeRow {
+    pub(crate) node_id: i64,
+    pub(crate) kind: KeyKind,
+    pub(crate) state: NodeState,
+    pub(crate) value_rev: u64,
+    pub(crate) value_blob: Option<Vec<u8>>,
+    pub(crate) error: Option<String>,
+    pub(crate) updated_run_id: u64,
+}
+
+/// Reads the raw serialized row for `key_blob` so callers can release the reader before decoding.
+pub(crate) fn read_node_raw(conn: &Connection, key_blob: &[u8]) -> Result<Option<RawNodeRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT kind, state, value_rev, value_json, error_text, updated_run_id
-         FROM nodes WHERE node_key = ?1",
+        "SELECT node_id, kind, state, value_rev, value_blob, error_text, updated_run_id
+         FROM nodes WHERE key_blob = ?1",
     )?;
     let row = stmt
-        .query_row(params![key], |r| {
-            Ok(StoredNodeRow {
-                kind: r.get(0)?,
-                state: r.get(1)?,
-                value_rev: r.get(2)?,
-                value_json: r.get(3)?,
-                error: r.get(4)?,
-                updated_run_id: r.get(5)?,
-            })
+        .query_row(params![key_blob], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<Vec<u8>>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
         })
         .optional()?;
-    let Some(row) = row else {
+    let Some((node_id, kind_raw, state_raw, value_rev, value_blob, error, updated_run_id)) = row
+    else {
         return Ok(None);
     };
-    let value = match row.value_json {
-        Some(raw) => Some(
-            serde_json::from_str::<Value>(&raw)
-                .with_context(|| format!("decode node value for {key}"))?,
-        ),
-        None => None,
-    };
-    Ok(Some(NodeRecord {
-        key: key.to_string(),
-        kind: row.kind,
-        state: NodeState::parse(&row.state).unwrap_or(NodeState::Suspect),
-        value_rev: row.value_rev as u64,
-        value,
-        error: row.error,
-        updated_run_id: row.updated_run_id as u64,
+    Ok(Some(RawNodeRow {
+        node_id,
+        kind: KeyKind::from_i64(kind_raw).unwrap_or(KeyKind::SourceFile),
+        state: NodeState::from_i64(state_raw).unwrap_or(NodeState::Suspect),
+        value_rev: value_rev as u64,
+        value_blob,
+        error,
+        updated_run_id: updated_run_id as u64,
     }))
 }
 
-/// Reads only the persisted state column for `key`, avoiding full JSON deserialization.
-pub(crate) fn read_node_state(conn: &Connection, key: &str) -> Result<Option<NodeState>> {
-    let mut stmt = conn.prepare_cached("SELECT state FROM nodes WHERE node_key = ?1")?;
-    let raw: Option<String> = stmt.query_row(params![key], |r| r.get(0)).optional()?;
-    Ok(raw.map(|text| NodeState::parse(&text).unwrap_or(NodeState::Suspect)))
+/// Decodes a persisted `value_blob`, hydrating normalized directory manifests via `lookup_tree`.
+pub(crate) fn decode_value_blob(
+    key_blob: &[u8],
+    blob: &[u8],
+    lookup_tree: &impl Fn(&str) -> Result<Option<Arc<TreeManifest>>>,
+) -> Result<Arc<Value>> {
+    let Some((&tag, payload)) = blob.split_first() else {
+        bail!("empty value blob for '{}'", Key::display_encoded(key_blob));
+    };
+    let decoded = match tag {
+        TAG_INLINE_VALUE => postcard::from_bytes::<Value>(payload).with_context(|| {
+            format!("decode node value for '{}'", Key::display_encoded(key_blob))
+        })?,
+        TAG_ACTION_EXEC => {
+            let stored: StoredActionResult = postcard::from_bytes(payload).with_context(|| {
+                format!(
+                    "decode action result for '{}'",
+                    Key::display_encoded(key_blob)
+                )
+            })?;
+            let mut outputs = BTreeMap::new();
+            for (name, val) in stored.outputs {
+                outputs.insert(name, hydrate_artifact_value(val, lookup_tree)?);
+            }
+            Value::ActionExec(ActionResultValue {
+                action_digest: stored.action_digest,
+                outputs,
+                duration_ms: stored.duration_ms,
+            })
+        }
+        TAG_ARTIFACT_PROJECTION => {
+            let stored: StoredArtifactValue = postcard::from_bytes(payload).with_context(|| {
+                format!(
+                    "decode artifact projection for '{}'",
+                    Key::display_encoded(key_blob)
+                )
+            })?;
+            Value::ArtifactProjection(hydrate_artifact_value(stored, lookup_tree)?)
+        }
+        other => bail!(
+            "unknown value blob tag {other} for '{}'",
+            Key::display_encoded(key_blob)
+        ),
+    };
+    Ok(Arc::new(decoded))
 }
 
-/// Reads ordered forward edges (`node_key -> dep_key`) for `node_key`.
-pub(crate) fn read_forward_edges(conn: &Connection, node_key: &str) -> Result<Vec<Edge>> {
+/// Reads only the persisted state for `key_blob` when a value blob is present.
+pub(crate) fn read_node_state(conn: &Connection, key_blob: &[u8]) -> Result<Option<NodeState>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT state FROM nodes WHERE key_blob = ?1 AND value_blob IS NOT NULL")?;
+    let raw: Option<i64> = stmt.query_row(params![key_blob], |r| r.get(0)).optional()?;
+    Ok(raw.map(|val| NodeState::from_i64(val).unwrap_or(NodeState::Suspect)))
+}
+
+/// Looks up the integer `node_id` assigned to `key_blob`.
+pub(crate) fn read_node_id(conn: &Connection, key_blob: &[u8]) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT node_id FROM nodes WHERE key_blob = ?1")?;
+    stmt.query_row(params![key_blob], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Reads ordered forward edges (`node -> dep`) for `key_blob`.
+pub(crate) fn read_forward_edges(conn: &Connection, key_blob: &[u8]) -> Result<Vec<Edge>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT dep_key, ordinal, observed_rev
-         FROM edges WHERE node_key = ?1 ORDER BY ordinal",
+        "SELECT d.key_blob, e.ordinal, e.observed_rev
+         FROM edges e
+         JOIN nodes owner ON owner.node_id = e.node_id
+         JOIN nodes d ON d.node_id = e.dep_id
+         WHERE owner.key_blob = ?1
+         ORDER BY e.ordinal",
     )?;
-    let rows = stmt.query_map(params![node_key], |r| {
+    let rows = stmt.query_map(params![key_blob], |r| {
         Ok(Edge {
             dep_key: r.get(0)?,
             ordinal: r.get::<_, i64>(1)? as usize,
@@ -87,147 +172,289 @@ pub(crate) fn read_forward_edges(conn: &Connection, node_key: &str) -> Result<Ve
     Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
-/// Reads immediate downstream dependents (`consumer_key`s) referencing any key in `dep_keys`.
+/// Reads immediate downstream dependents referencing any `dep_id` in `dep_ids`.
 pub(crate) fn read_reverse_dependents(
     conn: &Connection,
-    dep_keys: &[String],
-) -> Result<Vec<String>> {
+    dep_ids: &[i64],
+) -> Result<Vec<(i64, Vec<u8>)>> {
     let mut out = Vec::new();
-    for chunk in dep_keys.chunks(SQL_CHUNK_SIZE) {
+    for chunk in dep_ids.chunks(SQL_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len());
-        let sql = format!("SELECT DISTINCT node_key FROM edges WHERE dep_key IN ({placeholders})");
+        let sql = format!(
+            "SELECT DISTINCT n.node_id, n.key_blob
+             FROM edges e
+             JOIN nodes n ON n.node_id = e.node_id
+             WHERE e.dep_id IN ({placeholders})"
+        );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
         out.extend(rows.collect::<RusqliteResult<Vec<_>>>()?);
     }
     Ok(out)
 }
 
-/// Marks all transitive downstream nodes of `seed_keys` suspect via an indexed recursive CTE.
+/// Finds all transitive downstream nodes of `seed_ids` via an indexed integer recursive CTE.
 pub(crate) fn mark_downstream_suspect_cte(
     conn: &Connection,
-    seed_keys: &[String],
-) -> Result<Vec<String>> {
-    if seed_keys.is_empty() {
+    seed_ids: &[i64],
+) -> Result<Vec<(i64, Vec<u8>)>> {
+    if seed_ids.is_empty() {
         return Ok(Vec::new());
     }
     conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS _suspect_seeds (seed_key TEXT PRIMARY KEY);
+        "CREATE TEMP TABLE IF NOT EXISTS _suspect_seeds (seed_id INTEGER PRIMARY KEY);
          DELETE FROM _suspect_seeds;",
     )?;
     {
         let mut insert =
-            conn.prepare_cached("INSERT OR IGNORE INTO _suspect_seeds (seed_key) VALUES (?1)")?;
-        for key in seed_keys {
-            insert.execute(params![key])?;
+            conn.prepare_cached("INSERT OR IGNORE INTO _suspect_seeds (seed_id) VALUES (?1)")?;
+        for id in seed_ids {
+            insert.execute(params![id])?;
         }
     }
     let mut query = conn.prepare_cached(
-        "WITH RECURSIVE downstream(key) AS (
-             SELECT e.node_key FROM edges e
-             JOIN _suspect_seeds s ON e.dep_key = s.seed_key
+        "WITH RECURSIVE downstream(id) AS (
+             SELECT e.node_id FROM edges e
+             JOIN _suspect_seeds s ON e.dep_id = s.seed_id
              UNION
-             SELECT e.node_key FROM edges e
-             JOIN downstream d ON e.dep_key = d.key
+             SELECT e.node_id FROM edges e
+             JOIN downstream d ON e.dep_id = d.id
          )
-         SELECT key FROM downstream",
+         SELECT n.node_id, n.key_blob
+         FROM downstream d
+         JOIN nodes n ON n.node_id = d.id",
     )?;
-    let rows = query.query_map([], |r| r.get::<_, String>(0))?;
+    let rows = query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
     Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
 /// Lists all persisted node keys matching `kind`.
-pub(crate) fn list_keys_by_kind(conn: &Connection, kind: &str) -> Result<Vec<String>> {
+pub(crate) fn list_keys_by_kind(conn: &Connection, kind: KeyKind) -> Result<Vec<Vec<u8>>> {
     let mut stmt =
-        conn.prepare_cached("SELECT node_key FROM nodes WHERE kind = ?1 ORDER BY node_key")?;
-    let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
+        conn.prepare_cached("SELECT key_blob FROM nodes WHERE kind = ?1 ORDER BY key_blob")?;
+    let rows = stmt.query_map(params![kind.as_i64()], |r| r.get::<_, Vec<u8>>(0))?;
     Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
-/// Upserts a node record into `nodes`.
-pub(crate) fn upsert_node(conn: &Connection, record: &NodeRecord) -> Result<()> {
-    let value_json = record
+/// Upserts a node record into `nodes`, collecting normalized directory manifests into `manifests_out`.
+pub(crate) fn upsert_node(
+    conn: &Connection,
+    record: &NodeRecord,
+    manifests_out: &mut Vec<TreeManifest>,
+) -> Result<i64> {
+    let value_blob = record
         .value
-        .as_ref()
-        .map(serde_json::to_string)
+        .as_deref()
+        .map(|val| encode_value_blob(val, manifests_out))
         .transpose()?;
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO nodes (node_key, kind, state, value_rev, value_json, error_text, updated_run_id)
+        "INSERT INTO nodes (key_blob, kind, state, value_rev, value_blob, error_text, updated_run_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(node_key) DO UPDATE SET
+         ON CONFLICT(key_blob) DO UPDATE SET
            kind = excluded.kind,
            state = excluded.state,
            value_rev = excluded.value_rev,
-           value_json = excluded.value_json,
+           value_blob = excluded.value_blob,
            error_text = excluded.error_text,
-           updated_run_id = excluded.updated_run_id",
+           updated_run_id = excluded.updated_run_id
+         RETURNING node_id",
     )?;
-    stmt.execute(params![
-        record.key,
-        record.kind,
-        record.state.as_str(),
-        record.value_rev as i64,
-        value_json,
-        record.error,
-        record.updated_run_id as i64,
-    ])?;
+    let node_id: i64 = stmt.query_row(
+        params![
+            &record.key,
+            record.kind.as_i64(),
+            record.state.as_i64(),
+            record.value_rev as i64,
+            value_blob,
+            &record.error,
+            record.updated_run_id as i64,
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(node_id)
+}
+
+/// Updates only validity metadata for a node verified clean without rewriting blobs or edges.
+pub(crate) fn promote_node_state(
+    conn: &Connection,
+    node_id: i64,
+    updated_run_id: u64,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "UPDATE nodes SET state = 0, error_text = NULL, updated_run_id = ?1 WHERE node_id = ?2",
+    )?;
+    stmt.execute(params![updated_run_id as i64, node_id])?;
     Ok(())
 }
 
-/// Replaces all forward edges owned by `node_key`.
-pub(crate) fn replace_edges(conn: &Connection, node_key: &str, edges: &[Edge]) -> Result<()> {
-    let mut delete_stmt = conn.prepare_cached("DELETE FROM edges WHERE node_key = ?1")?;
-    delete_stmt.execute(params![node_key])?;
+/// Replaces all forward edges owned by `node_id`.
+pub(crate) fn replace_edges(
+    conn: &Connection,
+    node_id: i64,
+    edges: &[Edge],
+    resolve_id: &impl Fn(&[u8]) -> Result<i64>,
+) -> Result<()> {
+    let mut delete_stmt = conn.prepare_cached("DELETE FROM edges WHERE node_id = ?1")?;
+    delete_stmt.execute(params![node_id])?;
     let mut insert_stmt = conn.prepare_cached(
-        "INSERT INTO edges (node_key, ordinal, dep_key, observed_rev) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO edges (node_id, ordinal, dep_id, observed_rev) VALUES (?1, ?2, ?3, ?4)",
     )?;
     for edge in edges {
+        let dep_id = resolve_id(&edge.dep_key)?;
         insert_stmt.execute(params![
-            node_key,
+            node_id,
             edge.ordinal as i64,
-            edge.dep_key,
+            dep_id,
             edge.observed_rev as i64,
         ])?;
     }
     Ok(())
 }
 
-/// Bulk-marks the provided `node_keys` as `suspect` when not already `suspect`.
-pub(crate) fn mark_keys_suspect(conn: &Connection, node_keys: &[String]) -> Result<u64> {
+/// Bulk-marks the provided `node_ids` as `Suspect` when not already `Suspect`.
+pub(crate) fn mark_node_ids_suspect(conn: &Connection, node_ids: &[i64]) -> Result<u64> {
     let mut marked = 0u64;
-    for chunk in node_keys.chunks(SQL_CHUNK_SIZE) {
+    for chunk in node_ids.chunks(SQL_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len());
-        let sql = format!(
-            "UPDATE nodes SET state = 'suspect' WHERE state != 'suspect' AND node_key IN ({placeholders})"
-        );
+        let sql =
+            format!("UPDATE nodes SET state = 1 WHERE state != 1 AND node_id IN ({placeholders})");
         let changed = conn.execute(&sql, params_from_iter(chunk.iter()))?;
         marked += changed as u64;
     }
     Ok(marked)
 }
 
-/// Loads all per-repo Git baselines from `repo_baselines`.
+/// Reads a normalized `TreeManifest` by its SHA-256 digest.
+pub(crate) fn read_tree_manifest_raw(
+    conn: &Connection,
+    tree_sha256: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut stmt = conn.prepare_cached("SELECT data FROM tree_manifests WHERE tree_sha256 = ?1")?;
+    stmt.query_row(params![tree_sha256], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Persists a normalized `TreeManifest` once keyed by its SHA-256 digest.
+pub(crate) fn upsert_tree_manifest(conn: &Connection, manifest: &TreeManifest) -> Result<()> {
+    let data = postcard::to_allocvec(manifest).context("serialize tree manifest")?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT OR IGNORE INTO tree_manifests (tree_sha256, data) VALUES (?1, ?2)",
+    )?;
+    stmt.execute(params![&manifest.tree_digest.sha256, data])?;
+    Ok(())
+}
+
+/// Reads raw `postcard` bytes for a normalized `TSetNode`.
+pub(crate) fn read_tset_node_raw(conn: &Connection, node_id: &str) -> Result<Option<Vec<u8>>> {
+    let mut stmt = conn.prepare_cached("SELECT data FROM tset_nodes WHERE node_id = ?1")?;
+    stmt.query_row(params![node_id], |r| r.get(0))
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Persists a normalized `TSetNode` once keyed by its content-addressed ID.
+pub(crate) fn upsert_tset_node(conn: &Connection, node_id: &str, node: &TSetNode) -> Result<()> {
+    let data = postcard::to_allocvec(node).context("serialize tset node")?;
+    let mut stmt =
+        conn.prepare_cached("INSERT OR IGNORE INTO tset_nodes (node_id, data) VALUES (?1, ?2)")?;
+    stmt.execute(params![node_id, data])?;
+    Ok(())
+}
+
+/// Loads all per-repo baselines from `baselines`.
 pub(crate) fn load_all_baselines(conn: &Connection) -> Result<BTreeMap<RepoId, Baseline>> {
-    let mut stmt = conn.prepare_cached("SELECT repo_id, baseline_json FROM repo_baselines")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut stmt = conn.prepare_cached("SELECT repo_id, data FROM baselines")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
     let mut baselines = BTreeMap::new();
     for row in rows {
-        let (repo_raw, json) = row?;
-        if let Ok(baseline) = serde_json::from_str::<Baseline>(&json) {
+        let (repo_raw, bytes) = row?;
+        if let Ok(baseline) = postcard::from_bytes::<Baseline>(&bytes) {
             baselines.insert(RepoId(repo_raw), baseline);
         }
     }
     Ok(baselines)
 }
 
-/// Upserts a single repository baseline into `repo_baselines`.
+/// Upserts a single repository baseline into `baselines`.
 pub(crate) fn upsert_baseline(conn: &Connection, repo: &RepoId, baseline: &Baseline) -> Result<()> {
+    let data = postcard::to_allocvec(baseline).context("serialize baseline")?;
     let mut stmt = conn.prepare_cached(
-        "INSERT INTO repo_baselines (repo_id, baseline_json) VALUES (?1, ?2)
-         ON CONFLICT(repo_id) DO UPDATE SET baseline_json = excluded.baseline_json",
+        "INSERT INTO baselines (repo_id, data) VALUES (?1, ?2)
+         ON CONFLICT(repo_id) DO UPDATE SET data = excluded.data",
     )?;
-    stmt.execute(params![repo.as_str(), serde_json::to_string(baseline)?])?;
+    stmt.execute(params![repo.as_str(), data])?;
     Ok(())
+}
+
+fn encode_value_blob(value: &Value, manifests_out: &mut Vec<TreeManifest>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    match value {
+        Value::ActionExec(res) => {
+            out.push(TAG_ACTION_EXEC);
+            let mut outputs = BTreeMap::new();
+            for (name, val) in &res.outputs {
+                outputs.insert(name.clone(), dehydrate_artifact_value(val, manifests_out));
+            }
+            let stored = StoredActionResult {
+                action_digest: res.action_digest.clone(),
+                outputs,
+                duration_ms: res.duration_ms,
+            };
+            out.extend_from_slice(&postcard::to_allocvec(&stored)?);
+        }
+        Value::ArtifactProjection(val) => {
+            out.push(TAG_ARTIFACT_PROJECTION);
+            let stored = dehydrate_artifact_value(val, manifests_out);
+            out.extend_from_slice(&postcard::to_allocvec(&stored)?);
+        }
+        other => {
+            out.push(TAG_INLINE_VALUE);
+            out.extend_from_slice(&postcard::to_allocvec(other)?);
+        }
+    }
+    Ok(out)
+}
+
+fn dehydrate_artifact_value(
+    value: &ArtifactValue,
+    manifests_out: &mut Vec<TreeManifest>,
+) -> StoredArtifactValue {
+    match value {
+        ArtifactValue::File { digest, executable } => StoredArtifactValue::File {
+            digest: digest.clone(),
+            executable: *executable,
+        },
+        ArtifactValue::Directory { manifest } => {
+            manifests_out.push(manifest.clone());
+            StoredArtifactValue::Directory {
+                tree_digest: manifest.tree_digest.clone(),
+            }
+        }
+    }
+}
+
+fn hydrate_artifact_value(
+    stored: StoredArtifactValue,
+    lookup_tree: &impl Fn(&str) -> Result<Option<Arc<TreeManifest>>>,
+) -> Result<ArtifactValue> {
+    match stored {
+        StoredArtifactValue::File { digest, executable } => {
+            Ok(ArtifactValue::File { digest, executable })
+        }
+        StoredArtifactValue::Directory { tree_digest } => {
+            let manifest = lookup_tree(&tree_digest.sha256)?.ok_or_else(|| {
+                anyhow!("missing normalized tree manifest '{}'", tree_digest.sha256)
+            })?;
+            Ok(ArtifactValue::Directory {
+                manifest: manifest.as_ref().clone(),
+            })
+        }
+    }
 }
 
 fn sql_placeholders(count: usize) -> String {

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::model::ActionKind;
 use crate::model::AnalysisResult;
@@ -7,12 +9,15 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::ProviderValue;
-use crate::model::TSet;
+use crate::model::TSetNode;
 use crate::model::WriteContent;
+use crate::model::compute_tset_node_id;
 
-/// Rewrites declared artifact `action_idx` fields strictly for artifacts owned by `current_owner`.
+/// Rewrites declared artifact `action_idx` fields strictly for artifacts owned by `current_owner`,
+/// updating newly created `TSetNode` IDs bottom-up and returning only nodes reachable from `analysis`.
 pub fn normalize_declared_action_indices(
     analysis: &mut AnalysisResult,
+    tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
     current_owner: &ConfiguredLabel,
 ) {
     let mut owner_idx: BTreeMap<String, u32> = BTreeMap::new();
@@ -27,9 +32,10 @@ pub fn normalize_declared_action_indices(
         }
     }
     let rewrite = |id: &mut ArtifactId| rewrite_artifact_owner_idx(id, current_owner, &owner_idx);
+    let id_remap = normalize_tset_nodes(tset_nodes, &rewrite);
     for fields in analysis.providers.0.values_mut() {
         for value in fields.values_mut() {
-            rewrite_provider_artifacts(value, &rewrite);
+            rewrite_provider_artifacts(value, &rewrite, &id_remap);
         }
     }
     for map in &mut analysis.maps {
@@ -50,12 +56,13 @@ pub fn normalize_declared_action_indices(
             rewrite(id);
         }
         for val in dyn_spec.captured_args.values_mut() {
-            rewrite_provider_artifacts(val, &rewrite);
+            rewrite_provider_artifacts(val, &rewrite, &id_remap);
         }
     }
     for action in &mut analysis.actions {
         rewrite_action_artifacts(&mut action.kind, &rewrite);
     }
+    retain_reachable_tset_nodes(analysis, tset_nodes);
 }
 
 fn rewrite_action_artifacts(kind: &mut ActionKind, rewrite: &impl Fn(&mut ArtifactId)) {
@@ -132,42 +139,128 @@ fn rewrite_cmd_artifacts(spec: &mut CmdArgsSpec, rewrite: &impl Fn(&mut Artifact
     }
 }
 
-fn rewrite_provider_artifacts(value: &mut ProviderValue, rewrite: &impl Fn(&mut ArtifactId)) {
+fn rewrite_provider_artifacts(
+    value: &mut ProviderValue,
+    rewrite: &impl Fn(&mut ArtifactId),
+    id_remap: &BTreeMap<String, String>,
+) {
     match value {
         ProviderValue::Artifact(id) => rewrite(id),
         ProviderValue::CmdArgs(spec) => rewrite_cmd_artifacts(spec, rewrite),
-        ProviderValue::TSet(tset) => rewrite_tset_artifacts(tset, rewrite),
+        ProviderValue::TSet(tset) => {
+            if let Some(new_id) = id_remap.get(&tset.root_id) {
+                tset.root_id = new_id.clone();
+            }
+        }
         ProviderValue::List(items) => {
             for item in items {
-                rewrite_provider_artifacts(item, rewrite);
+                rewrite_provider_artifacts(item, rewrite, id_remap);
             }
         }
         ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
             for item in entries.values_mut() {
-                rewrite_provider_artifacts(item, rewrite);
+                rewrite_provider_artifacts(item, rewrite, id_remap);
             }
         }
         ProviderValue::Provider { fields, .. } => {
             for item in fields.values_mut() {
-                rewrite_provider_artifacts(item, rewrite);
+                rewrite_provider_artifacts(item, rewrite, id_remap);
             }
         }
         _ => {}
     }
 }
 
-fn rewrite_tset_artifacts(tset: &mut TSet, rewrite: &impl Fn(&mut ArtifactId)) {
-    for node in tset.nodes.values_mut() {
-        if let Some(val) = node.value.as_deref_mut() {
-            rewrite_provider_artifacts(val, rewrite);
+fn normalize_tset_nodes(
+    tset_nodes: &mut [(String, Arc<TSetNode>)],
+    rewrite: &impl Fn(&mut ArtifactId),
+) -> BTreeMap<String, String> {
+    let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+    for (old_id, node_arc) in tset_nodes.iter_mut() {
+        let mut updated = node_arc.as_ref().clone();
+        for dep in &mut updated.deps {
+            if let Some(new_dep) = id_remap.get(dep.as_str()) {
+                *dep = new_dep.clone();
+            }
         }
-        for spec in node.args_projections.values_mut() {
+        if let Some(val) = updated.value.as_deref_mut() {
+            rewrite_provider_artifacts(val, rewrite, &id_remap);
+        }
+        for spec in updated.args_projections.values_mut() {
             rewrite_cmd_artifacts(spec, rewrite);
         }
-        for inputs in node.json_projection_inputs.values_mut() {
+        for inputs in updated.json_projection_inputs.values_mut() {
             for id in inputs {
                 rewrite(id);
             }
         }
+        if updated != *node_arc.as_ref() {
+            let new_id = compute_tset_node_id(&updated);
+            id_remap.insert(old_id.clone(), new_id.clone());
+            *old_id = new_id;
+            *node_arc = Arc::new(updated);
+        }
+    }
+    id_remap
+}
+
+fn retain_reachable_tset_nodes(
+    analysis: &AnalysisResult,
+    tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
+) {
+    if tset_nodes.is_empty() {
+        return;
+    }
+    let pending: BTreeMap<String, &TSetNode> = tset_nodes
+        .iter()
+        .map(|(id, node)| (id.clone(), node.as_ref()))
+        .collect();
+    let mut stack = Vec::new();
+    for fields in analysis.providers.0.values() {
+        for value in fields.values() {
+            collect_provider_tset_roots(value, &mut stack);
+        }
+    }
+    for dyn_spec in &analysis.dynamics {
+        for val in dyn_spec.captured_args.values() {
+            collect_provider_tset_roots(val, &mut stack);
+        }
+    }
+    let mut keep = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !keep.insert(id.clone()) {
+            continue;
+        }
+        if let Some(node) = pending.get(&id) {
+            for dep in &node.deps {
+                stack.push(dep.clone());
+            }
+            if let Some(val) = node.value.as_deref() {
+                collect_provider_tset_roots(val, &mut stack);
+            }
+        }
+    }
+    tset_nodes.retain(|(id, _)| keep.contains(id));
+}
+
+fn collect_provider_tset_roots(value: &ProviderValue, out: &mut Vec<String>) {
+    match value {
+        ProviderValue::TSet(tset) => out.push(tset.root_id.clone()),
+        ProviderValue::List(items) => {
+            for item in items {
+                collect_provider_tset_roots(item, out);
+            }
+        }
+        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
+            for item in entries.values() {
+                collect_provider_tset_roots(item, out);
+            }
+        }
+        ProviderValue::Provider { fields, .. } => {
+            for item in fields.values() {
+                collect_provider_tset_roots(item, out);
+            }
+        }
+        _ => {}
     }
 }
