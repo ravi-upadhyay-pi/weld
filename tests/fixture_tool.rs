@@ -57,7 +57,7 @@ fn copy_pairs(args: &[String]) {
         !args.is_empty() && args.len().is_multiple_of(2),
         "usage: fixture_tool copy-pairs <src> <dst>..."
     );
-    for pair in args.chunks_exact(2) {
+    for pair in args.as_chunks::<2>().0 {
         let dst = Path::new(&pair[1]);
         if let Some(parent) = dst.parent()
             && !parent.as_os_str().is_empty()

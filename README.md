@@ -54,6 +54,16 @@ genrule(
 
 The initial rule set includes `export_file`, `filegroup`, `alias`, `genrule`, `test_rule` and `mapped_test_rule`. Use `load` for macros and `glob` for source lists. `weld run //:app -- ARG...` runs an executable after building it. Under `--json`, the program's output goes to stderr so stdout remains machine-readable.
 
+## Select one output
+
+A consumer of `:generate[api.txt]` observes just that file. Quote the brackets on the command line:
+
+```console
+weld build '//examples/catalog:index[index.txt]'
+```
+
+When a command declares multiple outputs, requesting two of them still runs the command at most once on a normal cache miss. If only another output changed, a consumer of `api.txt` can skip execution and its action-cache lookup. Selecting a single output does not remove other valid outputs. Removing the declaration itself invalidates that selection.
+
 ## Independent test cases
 
 `mapped_test_rule` is the first application of keyed execution. The discovery tool describes cases. The runner executes requested misses. The command combines results by ID, including passes reused from previous processes. There is no need to declare a separate target per test.
