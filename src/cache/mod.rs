@@ -1,9 +1,11 @@
+mod action_cache;
 mod h2c;
 mod hpack;
 pub mod local;
 mod proto;
 pub mod reapi;
 mod reapi_codec;
+mod reapi_transfer;
 mod stamps;
 mod tree;
 
@@ -17,7 +19,6 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::cache::local::LocalCache;
-use crate::cache::reapi::ReapiClient;
 use crate::model::ActionResultValue;
 use crate::model::Digest;
 use crate::model::TreeManifest;
@@ -51,10 +52,31 @@ pub trait ArtifactCache: CasStore + ActionCache {}
 
 impl<T: CasStore + ActionCache> ArtifactCache for T {}
 
-/// Local-first cache optionally layered over a remote REAPI v2 `package-cache` server.
+/// Pluggable remote CAS and action-cache backend layered beneath `LayeredCache`.
+pub trait RemoteCache: Send + Sync {
+    fn clear_known_remote_blobs(&self);
+    fn find_missing_blobs(&self, digests: &[Digest]) -> Result<Vec<Digest>>;
+    fn get_blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>>;
+    fn get_blob_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool>;
+    fn batch_download_to_local(&self, digests: &[Digest], local: &LocalCache) -> Result<bool>;
+    fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>>;
+    fn get_action_result_with_local(
+        &self,
+        action_digest: &Digest,
+        local: Option<&LocalCache>,
+    ) -> Result<Option<ActionResultValue>>;
+    fn upload_action_result(
+        &self,
+        action_digest: &Digest,
+        result: &ActionResultValue,
+        local: &LocalCache,
+    ) -> Result<()>;
+}
+
+/// Local-first cache optionally layered over a pluggable remote cache backend.
 pub struct LayeredCache {
     local: Arc<LocalCache>,
-    remote: Option<Arc<ReapiClient>>,
+    remote: Option<Arc<dyn RemoteCache>>,
     allow_upload: bool,
 }
 
@@ -68,8 +90,12 @@ impl LayeredCache {
         }
     }
 
-    /// Creates a local-first cache backed by an optional REAPI v2 client.
-    pub fn with_remote(local: LocalCache, remote: ReapiClient, allow_upload: bool) -> Self {
+    /// Creates a local-first cache backed by a pluggable `RemoteCache` implementation.
+    pub fn with_remote(
+        local: LocalCache,
+        remote: impl RemoteCache + 'static,
+        allow_upload: bool,
+    ) -> Self {
         Self {
             local: Arc::new(local),
             remote: Some(Arc::new(remote)),
@@ -77,10 +103,10 @@ impl LayeredCache {
         }
     }
 
-    /// Creates a layered cache sharing an already-opened `LocalCache` and optional `ReapiClient`.
+    /// Creates a layered cache sharing an already-opened `LocalCache` and optional `RemoteCache`.
     pub fn from_shared_local(
         local: Arc<LocalCache>,
-        remote: Option<Arc<ReapiClient>>,
+        remote: Option<Arc<dyn RemoteCache>>,
         allow_upload: bool,
     ) -> Self {
         Self {
@@ -96,7 +122,7 @@ impl LayeredCache {
     }
 
     /// Splits a `LayeredCache` into its shared local cache, optional remote client, and upload flag.
-    pub fn into_parts(self) -> (Arc<LocalCache>, Option<Arc<ReapiClient>>, bool) {
+    pub fn into_parts(self) -> (Arc<LocalCache>, Option<Arc<dyn RemoteCache>>, bool) {
         (self.local, self.remote, self.allow_upload)
     }
 

@@ -15,8 +15,19 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::de::Error as DeError;
 
-use crate::config::ConfigId;
 use crate::fs_util::short_hash;
+
+/// Deterministic identifier representing a resolved build configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ConfigId(pub String);
+
+impl ConfigId {
+    /// Returns the raw configuration identifier string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Canonical repository identifier (`""` for root, non-empty name for external repos).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

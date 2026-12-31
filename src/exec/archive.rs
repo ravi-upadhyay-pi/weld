@@ -22,11 +22,11 @@ use tar::Archive;
 use tar::EntryType;
 
 use crate::cache::LayeredCache;
-use crate::cache::local::validate_symlink_map;
-use crate::cache::local::validate_tree_symlink;
 use crate::fs_util::GZIP_MAGIC;
 use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::sha256_bytes;
+use crate::fs_util::validate_symlink_map;
+use crate::fs_util::validate_tree_symlink;
 use crate::model::Digest;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;

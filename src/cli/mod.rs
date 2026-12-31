@@ -8,8 +8,8 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 
-use crate::changes::WatcherMode;
-use crate::store::PersistencePolicy;
+use crate::model::PersistencePolicy;
+use crate::model::WatcherMode;
 
 /// Semantic version string shared by CLI `--version` and daemon binary checks.
 pub const WELD_VERSION: &str = "0.2.0";

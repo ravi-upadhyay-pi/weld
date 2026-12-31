@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::fs;
+#[cfg(unix)]
+use std::fs::DirBuilder;
 use std::fs::File;
 use std::fs::Metadata;
 #[cfg(unix)]
@@ -7,6 +11,8 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
@@ -21,6 +27,7 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -49,11 +56,287 @@ pub fn lock_exec_write() -> RwLockWriteGuard<'static, ()> {
 
 pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_SYMLINK_HOPS: usize = 40;
 const SHORT_HASH_HEX_LEN: usize = 8;
 const HEX_DIGITS: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 ];
 static LINK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Lightweight filesystem stamp used to validate cached manifests, ignore files, and outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+impl FileStamp {
+    /// Captures metadata for `path`, returning `None` if missing or inaccessible.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::from_meta(&meta))
+    }
+
+    /// Captures metadata from an already-fetched `fs::Metadata`.
+    pub fn from_meta(meta: &Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime_sec: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
+}
+
+/// Ensures `dir` exists as a real directory owned by the current user with `0o700` permissions on Unix.
+#[cfg(unix)]
+pub fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => verify_private_cache_dir(dir, &meta, uid),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder
+                .create(dir)
+                .with_context(|| format!("create temp cache dir {}", dir.display()))?;
+            let meta = fs::symlink_metadata(dir)
+                .with_context(|| format!("stat temp cache dir {}", dir.display()))?;
+            verify_private_cache_dir(dir, &meta, uid)
+        }
+        Err(err) => Err(err).with_context(|| format!("stat temp cache dir {}", dir.display())),
+    }
+}
+
+#[cfg(unix)]
+fn verify_private_cache_dir(dir: &Path, meta: &Metadata, uid: u32) -> Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("temp cache dir {} is not a real directory", dir.display());
+    }
+    if meta.uid() != uid {
+        bail!(
+            "temp cache dir {} is owned by uid {}, expected {uid}",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("create temp cache dir {}", dir.display()))
+}
+
+/// Returns true when `raw` names a single absolute host path rather than a `//` label or `:` search path list.
+pub fn is_abs_host_path(raw: &str) -> bool {
+    raw.starts_with('/') && !raw.starts_with("//") && !raw.contains(':')
+}
+
+/// Computes a normalized relative path from `base` to `target`.
+pub fn relative_path_from(target: &str, base: &str) -> String {
+    let target_parts = normalized_components(target);
+    let base_parts = normalized_components(base);
+    let common = target_parts
+        .iter()
+        .zip(base_parts.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut out = vec![".."; base_parts.len() - common];
+    for segment in &target_parts[common..] {
+        out.push(*segment);
+    }
+    if out.is_empty() {
+        return ".".to_string();
+    }
+    out.join("/")
+}
+
+fn normalized_components(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(segment) => {
+                if let Some(text) = segment.to_str() {
+                    parts.push(text);
+                }
+            }
+            Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+/// Returns true when `path` matches segment-aware glob `pattern` supporting `*`, `**`, `?`, and dir prefixes.
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let is_dir_prefix = pattern.ends_with('/');
+    let mut pat_segs: Vec<&str> = pattern
+        .trim_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if is_dir_prefix {
+        if pat_segs.is_empty() {
+            return true;
+        }
+        pat_segs.push("**");
+    }
+    let path_segs: Vec<Vec<char>> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.chars().collect())
+        .collect();
+    let mut dp = vec![false; path_segs.len() + 1];
+    dp[0] = true;
+    for pat_seg in &pat_segs {
+        let mut next = vec![false; path_segs.len() + 1];
+        if *pat_seg == "**" {
+            next[0] = dp[0];
+            for j in 1..=path_segs.len() {
+                next[j] = dp[j] || next[j - 1];
+            }
+        } else {
+            let pat_chars: Vec<char> = pat_seg.chars().collect();
+            for j in 1..=path_segs.len() {
+                next[j] = dp[j - 1] && match_segment(&pat_chars, &path_segs[j - 1]);
+            }
+        }
+        dp = next;
+    }
+    dp[path_segs.len()]
+}
+
+fn match_segment(pat: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == '?') {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if pi < pat.len() && pat[pi] == '*' {
+            pi += 1;
+            star_pi = Some(pi);
+            star_ti = ti;
+            continue;
+        }
+        if let Some(saved_pi) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = saved_pi;
+            continue;
+        }
+        return false;
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// Checks whether `path` already exists as a regular file with matching SHA-256 and executable bit.
+pub fn file_matches(path: &Path, expected_sha256: &str, expected_exec: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || is_executable(&meta) != expected_exec {
+        return false;
+    }
+    sha256_file(path).is_ok_and(|(actual, _)| actual == expected_sha256)
+}
+
+/// Ensures a symlink inside an immutable tree stays relative and cannot escape the tree root.
+pub fn validate_tree_symlink(entry_rel: &str, target: &str) -> Result<()> {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.contains('\0')
+    {
+        bail!("unsafe symlink target '{target}' at '{entry_rel}'");
+    }
+    let mut depth: isize = entry_rel
+        .rsplit_once('/')
+        .map_or(0, |(parent, _)| parent.split('/').count() as isize);
+    for component in Path::new(target).components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    bail!("symlink target '{target}' at '{entry_rel}' escapes directory root");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("absolute symlink target '{target}' rejected at '{entry_rel}'");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates chained symlink paths from `(entry_rel, target)` pairs without constructing `TreeEntry`s.
+pub fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Result<()> {
+    for (entry_rel, target) in symlinks {
+        let mut current: Vec<String> = entry_rel
+            .rsplit_once('/')
+            .map_or(Vec::new(), |(parent, _)| {
+                parent.split('/').map(ToString::to_string).collect()
+            });
+        let mut remaining: VecDeque<String> = target.split('/').map(ToString::to_string).collect();
+        let mut hops = 0usize;
+        while let Some(segment) = remaining.pop_front() {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                if current.pop().is_none() {
+                    bail!("chained symlink '{entry_rel}' -> '{target}' escapes directory root");
+                }
+                continue;
+            }
+            current.push(segment);
+            let candidate = current.join("/");
+            if let Some(next_target) = symlinks.get(&candidate) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    bail!("symlink cycle or excessive chain depth at '{entry_rel}'");
+                }
+                validate_tree_symlink(&candidate, next_target)?;
+                current.pop();
+                for part in next_target.split('/').rev() {
+                    remaining.push_front(part.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Computes the lowercase hex SHA-256 digest of an in-memory byte slice.
 pub fn sha256_bytes(bytes: &[u8]) -> String {

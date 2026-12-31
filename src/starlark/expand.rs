@@ -6,7 +6,7 @@ use starlark::values::ValueLike;
 use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
 
-use crate::exec::local::is_abs_host_path;
+use crate::fs_util::is_abs_host_path;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;

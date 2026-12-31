@@ -29,7 +29,6 @@ use anyhow::ensure;
 use clap::Parser;
 use serde_json::json;
 
-use crate::changes::find_repo_root;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::RepoCommand;
@@ -48,6 +47,7 @@ use crate::cli::ui::resolve_ui_context;
 use crate::fs_util::atomic_write_from;
 use crate::model::BuiltOutput;
 use crate::model::CommandOutput;
+use crate::repo::find_repo_root;
 use crate::repo::find_workspace_manifest;
 use crate::repo::inspect_repo;
 use crate::repo::inspect_workspace;
@@ -163,7 +163,12 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     let progress = ProgressReporter::with_renderer(renderer);
     let stream_events = matches!(ui_ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci);
     let repo_root = match &parsed.command {
-        Command::Clean | Command::Lock => None,
+        Command::Lock => None,
+        Command::Clean => {
+            let clean_repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
+            daemon::stop_if_running(&clean_repo)?;
+            Some(clean_repo)
+        }
         _ => Some(find_repo_root(parsed.repo_override.as_deref(), &cwd)?),
     };
     let show_outputs = matches!(

@@ -10,11 +10,50 @@ use std::thread;
 
 use anyhow::Result;
 
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::fs_util::FileStamp;
 use crate::fs_util::sha256_bytes;
 use crate::model::Baseline;
 use crate::model::label::BUILTIN_IGNORED_DIRS;
 use crate::model::label::normalize_rel_path;
-use crate::repo::FileStamp;
+
+pub(crate) const VCS_KIND_GIT: &str = "git";
+
+/// Git-specific baseline metadata persisted inside `Baseline::vcs_state`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GitBaseline {
+    pub(crate) git_head: Option<String>,
+    pub(crate) is_shallow: bool,
+    pub(crate) dirty_paths: BTreeSet<String>,
+    pub(crate) untracked_paths: BTreeSet<String>,
+    pub(crate) ignored_inputs: BTreeSet<String>,
+    pub(crate) ignore_rules_digest: Option<String>,
+}
+
+/// Decodes `GitBaseline` from a generic `Baseline`, returning `None` for non-Git or corrupt payloads.
+pub(crate) fn decode_git_baseline(baseline: &Baseline) -> Option<GitBaseline> {
+    if baseline.vcs_kind != VCS_KIND_GIT {
+        return None;
+    }
+    postcard::from_bytes(&baseline.vcs_state).ok()
+}
+
+/// Wraps `GitBaseline` into a generic VCS-agnostic `Baseline`.
+pub(crate) fn encode_git_baseline(
+    repo_root: &Path,
+    checkout_rev: Option<&str>,
+    git_state: &GitBaseline,
+) -> Baseline {
+    Baseline {
+        repo_root: repo_root.to_path_buf(),
+        checkout_rev: checkout_rev.map(str::to_string),
+        vcs_kind: VCS_KIND_GIT.to_string(),
+        vcs_state: postcard::to_allocvec(git_state)
+            .expect("git baseline serialization is infallible"),
+    }
+}
 
 pub(super) struct GitSnapshot {
     pub(super) head: String,
@@ -86,7 +125,7 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
 /// falling back to `None` only when `saved_head` is unreachable or ignore/gitlink state shifts.
 pub(super) fn compute_git_candidates(
     repo_root: &Path,
-    saved: &Baseline,
+    saved: &GitBaseline,
     snap: &GitSnapshot,
 ) -> Result<Option<BTreeSet<String>>> {
     let Some(saved_head) = saved.git_head.as_deref() else {
@@ -225,30 +264,26 @@ fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -
 }
 
 pub(super) fn build_baseline(
-    repo_root: &str,
+    repo_root: &Path,
     git: Option<&GitSnapshot>,
     ignored_inputs: BTreeSet<String>,
     checkout_rev: Option<&str>,
 ) -> Baseline {
-    let checkout_rev = checkout_rev.map(str::to_string);
-    match git {
-        Some(snap) => Baseline {
-            repo_root: repo_root.to_string(),
+    let git_state = match git {
+        Some(snap) => GitBaseline {
             git_head: Some(snap.head.clone()),
             is_shallow: snap.is_shallow,
             dirty_paths: snap.dirty_paths.clone(),
             untracked_paths: snap.untracked_paths.clone(),
             ignored_inputs,
             ignore_rules_digest: snap.ignore_rules_digest.clone(),
-            checkout_rev,
         },
-        None => Baseline {
-            repo_root: repo_root.to_string(),
+        None => GitBaseline {
             ignored_inputs,
-            checkout_rev,
-            ..Baseline::default()
+            ..GitBaseline::default()
         },
-    }
+    };
+    encode_git_baseline(repo_root, checkout_rev, &git_state)
 }
 
 pub(super) fn parse_porcelain_z(

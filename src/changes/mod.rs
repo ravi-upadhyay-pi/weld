@@ -4,31 +4,26 @@ pub mod watch;
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::path::PathBuf;
 
 use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
-use serde::Deserialize;
-use serde::Serialize;
 
+use crate::changes::git::GitBaseline;
 use crate::changes::git::build_baseline;
 use crate::changes::git::compute_git_candidates;
+use crate::changes::git::decode_git_baseline;
+use crate::changes::git::encode_git_baseline;
 use crate::changes::git::inspect_git;
 #[cfg(test)]
 use crate::changes::git::parse_porcelain_z;
-use crate::model::Baseline;
 use crate::model::DirObservation;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::KeyKind;
+use crate::model::MANIFEST_FILE;
 use crate::model::RepoId;
 use crate::model::Stats;
 use crate::model::Value;
 use crate::model::label::parent_rel_dir;
-use crate::repo::classify_manifest;
-use crate::repo::manifest::MANIFEST_FILE;
-use crate::repo::manifest::ParsedManifest;
 use crate::store::GraphStore;
 
 pub use crate::changes::git::filter_git_ignored;
@@ -40,43 +35,9 @@ pub use crate::changes::observe::observe_dirs_batch;
 pub use crate::changes::observe::observe_file;
 pub use crate::changes::observe::observe_host_file;
 pub use crate::changes::watch::WatchChangeSource;
-
-/// Controls whether repository change detection prefers an OS watcher or pure Git delta checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WatcherMode {
-    #[default]
-    Auto,
-    Os,
-    Vcs,
-}
-
-/// Parses a watcher mode string (`auto`, `os`, or `vcs`).
-pub fn parse_watcher_mode(raw: &str) -> Result<WatcherMode> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(WatcherMode::Auto),
-        "os" => Ok(WatcherMode::Os),
-        "vcs" => Ok(WatcherMode::Vcs),
-        _ => bail!("invalid watcher mode '{raw}': expected auto, os, or vcs"),
-    }
-}
-
-/// Resolves effective watcher mode using precedence: CLI flag > `WELD_WATCHER` > manifest > `Auto`.
-pub fn resolve_watcher_mode(
-    cli: Option<WatcherMode>,
-    env_val: Option<&str>,
-    manifest: Option<WatcherMode>,
-) -> Result<WatcherMode> {
-    if let Some(mode) = cli {
-        return Ok(mode);
-    }
-    if let Some(raw) = env_val
-        && !raw.trim().is_empty()
-    {
-        return parse_watcher_mode(raw);
-    }
-    Ok(manifest.unwrap_or(WatcherMode::Auto))
-}
+pub use crate::model::WatcherMode;
+pub use crate::model::parse_watcher_mode;
+pub use crate::model::resolve_watcher_mode;
 
 /// Result of reconciling one repository's persisted baseline against live disk state.
 pub struct ReconcileOutcome {
@@ -112,6 +73,19 @@ pub trait ChangeSource: Send + Sync {
             .collect()
     }
     fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>>;
+    /// Returns the subset of `paths` ignored by VCS rules (even if currently tracked).
+    fn filter_ignored_paths(&self, _repo_root: &Path, _paths: &[String]) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+    /// Updates persisted baseline ignore state for newly observed source paths.
+    fn record_new_sources(
+        &self,
+        _repo_id: &RepoId,
+        _repo_root: &Path,
+        _paths: &[String],
+        _store: &dyn GraphStore,
+    ) {
+    }
     /// Marks any resident OS-watcher state as needing a full rescan on the next reconcile.
     fn invalidate_watch_state(&self) {}
 }
@@ -119,37 +93,6 @@ pub trait ChangeSource: Send + Sync {
 /// Default Git-accelerated filesystem change source.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultChangeSource;
-
-/// Discovers the repository root from explicit override or walking up for a repo `WELD` manifest or `.git`.
-pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
-    if let Some(path) = explicit {
-        return path
-            .canonicalize()
-            .map_err(|err| anyhow!("invalid --repo '{}': {err}", path.display()));
-    }
-    let mut cursor = cwd;
-    loop {
-        let manifest_path = cursor.join(MANIFEST_FILE);
-        if manifest_path.is_file() {
-            if !matches!(
-                classify_manifest(&manifest_path)?,
-                ParsedManifest::Workspace(_)
-            ) {
-                return cursor.canonicalize().map_err(Into::into);
-            }
-        } else if cursor.join(".git").exists() {
-            return cursor.canonicalize().map_err(Into::into);
-        }
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        cursor = parent;
-    }
-    bail!(
-        "could not locate repository root (no {MANIFEST_FILE} or .git found above '{}'); pass --repo",
-        cwd.display()
-    );
-}
 
 /// Reconciles changes for `repo_id` using the default Git-accelerated change source.
 pub fn reconcile_repo(
@@ -162,7 +105,7 @@ pub fn reconcile_repo(
     DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
 }
 
-/// Updates `baseline.ignored_inputs` incrementally for newly observed `paths` without scanning the full graph.
+/// Updates `GitBaseline::ignored_inputs` incrementally for newly observed `paths` without scanning the full graph.
 pub fn record_ignored_inputs_delta(
     repo_id: &RepoId,
     repo_root: &Path,
@@ -172,40 +115,60 @@ pub fn record_ignored_inputs_delta(
     if paths.is_empty() {
         return;
     }
-    let Some(mut baseline) = store.get_baseline(repo_id) else {
+    let Some(baseline) = store.get_baseline(repo_id) else {
         return;
     };
-    if baseline.git_head.is_none() {
+    let Some(mut git_state) = decode_git_baseline(&baseline) else {
+        return;
+    };
+    if git_state.git_head.is_none() {
         return;
     }
     let ignored = filter_git_ignored(repo_root, paths);
     let mut changed = false;
     for path in paths {
         if ignored.contains(path) {
-            changed |= baseline.ignored_inputs.insert(path.clone());
+            changed |= git_state.ignored_inputs.insert(path.clone());
         } else {
-            changed |= baseline.ignored_inputs.remove(path);
+            changed |= git_state.ignored_inputs.remove(path);
         }
     }
     if changed {
-        store.set_baseline(repo_id.clone(), baseline);
+        store.set_baseline(
+            repo_id.clone(),
+            encode_git_baseline(
+                &baseline.repo_root,
+                baseline.checkout_rev.as_deref(),
+                &git_state,
+            ),
+        );
     }
 }
 
-/// Refreshes `baseline.ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
+/// Refreshes `GitBaseline::ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
 pub fn refresh_ignored_inputs(
     repo_id: &RepoId,
     repo_root: &Path,
     store: &dyn GraphStore,
 ) -> Result<()> {
-    let Some(mut baseline) = store.get_baseline(repo_id) else {
+    let Some(baseline) = store.get_baseline(repo_id) else {
         return Ok(());
     };
-    if baseline.git_head.is_none() {
+    let Some(mut git_state) = decode_git_baseline(&baseline) else {
+        return Ok(());
+    };
+    if git_state.git_head.is_none() {
         return Ok(());
     }
-    baseline.ignored_inputs = collect_ignored_source_inputs(repo_id, repo_root, store)?;
-    store.set_baseline(repo_id.clone(), baseline);
+    git_state.ignored_inputs = collect_ignored_source_inputs(repo_id, repo_root, store)?;
+    store.set_baseline(
+        repo_id.clone(),
+        encode_git_baseline(
+            &baseline.repo_root,
+            baseline.checkout_rev.as_deref(),
+            &git_state,
+        ),
+    );
     Ok(())
 }
 
@@ -218,12 +181,11 @@ impl ChangeSource for DefaultChangeSource {
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome> {
-        let repo_root_str = repo_root.to_string_lossy().to_string();
         let saved = store.get_baseline(repo_id);
         if let Some(rev) = checkout_rev
             && let Some(saved_baseline) = saved.as_ref()
             && saved_baseline.checkout_rev.as_deref() == Some(rev)
-            && saved_baseline.repo_root == repo_root_str
+            && saved_baseline.repo_root == repo_root
             && repo_root.is_dir()
         {
             return Ok(ReconcileOutcome {
@@ -232,7 +194,7 @@ impl ChangeSource for DefaultChangeSource {
             });
         }
         let git = inspect_git(repo_root);
-        let (outcome, ignored) = match saved {
+        let (outcome, ignored) = match saved.as_ref().and_then(decode_git_baseline) {
             None => (
                 ReconcileOutcome {
                     mode: "cold",
@@ -244,9 +206,9 @@ impl ChangeSource for DefaultChangeSource {
                     BTreeSet::new()
                 },
             ),
-            Some(saved_baseline) => {
+            Some(saved_git) => {
                 let candidates = match git.as_ref() {
-                    Some(snap) => compute_git_candidates(repo_root, &saved_baseline, snap)?,
+                    Some(snap) => compute_git_candidates(repo_root, &saved_git, snap)?,
                     None => None,
                 };
                 match candidates {
@@ -254,7 +216,7 @@ impl ChangeSource for DefaultChangeSource {
                         repo_id,
                         repo_root,
                         git.is_some(),
-                        saved_baseline,
+                        saved_git,
                         paths,
                         store,
                         stats,
@@ -267,7 +229,7 @@ impl ChangeSource for DefaultChangeSource {
         };
         store.set_baseline(
             repo_id.clone(),
-            build_baseline(&repo_root_str, git.as_ref(), ignored, checkout_rev),
+            build_baseline(repo_root, git.as_ref(), ignored, checkout_rev),
         );
         Ok(outcome)
     }
@@ -296,13 +258,27 @@ impl ChangeSource for DefaultChangeSource {
     fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>> {
         observe::discover_repo_packages(repo_root)
     }
+
+    fn filter_ignored_paths(&self, repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+        filter_git_ignored_rules(repo_root, paths)
+    }
+
+    fn record_new_sources(
+        &self,
+        repo_id: &RepoId,
+        repo_root: &Path,
+        paths: &[String],
+        store: &dyn GraphStore,
+    ) {
+        record_ignored_inputs_delta(repo_id, repo_root, paths, store);
+    }
 }
 
 fn reconcile_git_delta(
     repo_id: &RepoId,
     repo_root: &Path,
     has_git: bool,
-    saved: Baseline,
+    saved: GitBaseline,
     mut paths: BTreeSet<String>,
     store: &dyn GraphStore,
     stats: &mut Stats,

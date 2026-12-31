@@ -59,10 +59,41 @@ A valid mixed test report can preserve passing verdicts locally. Retry failures 
 
 ## Module map
 
+Layer stack (strictly acyclic, top-to-bottom):
+
+```text
+fs_util
+  -> model
+    -> config
+      -> store, cache
+        -> exec, changes
+          -> starlark
+            -> repo
+              -> cli
+                -> engine
+                  -> daemon
+                    -> main
+```
+
+Extension traits:
+
+- `GraphStore` (`src/store/mod.rs`): graph reads/writes, `begin_run`, `rollback_uncommitted`, `commit`, and `commit_with_hook`.
+- `CasStore`, `ActionCache`, `ArtifactCache`, `RemoteCache` (`src/cache/mod.rs`): local and pluggable remote cache boundaries beneath `LayeredCache`.
+- `ChangeSource` (`src/changes/mod.rs`): delta reconciliation, file/dir observation, `filter_ignored_paths`, `record_new_sources`, and watcher invalidation; `WatchChangeSource` wraps any fallback `Arc<dyn ChangeSource>`.
+- `PersistenceTrigger` (`src/model/policy.rs`): pluggable flush policy implemented by `PersistencePolicy`.
+- `RepoResolver` (`src/repo/mod.rs`) and `ActionExecutor` (`src/exec/mod.rs`).
+
+Modules:
+
+- `src/fs_util.rs`: leaf filesystem, hashing, `FileStamp`, private cache dir, path, symlink validation, and glob helpers.
+- `src/model/`: core types (`label.rs` incl. `ConfigId`, `artifact.rs` incl. `validate_manifest_symlinks`, `decl.rs` incl. VCS-agnostic `Baseline`, `key.rs`, `policy.rs`, `action.rs`, `provider.rs`, `report.rs`).
+- `src/config/`: configuration resolution, `select()` evaluation (`select.rs`), and toolchain matching (`toolchain.rs`).
+- `src/store/`: `GraphStore` trait and `GraphSession` RAM overlay (`mod.rs`), reader pool & DB fingerprint (`pool.rs`), schema/SQLite helpers (`schema.rs`, `sqlite.rs`), and snapshot transfer (`snapshot.rs`).
+- `src/cache/`: layered CAS/AC and `RemoteCache` trait (`mod.rs`), local blob store (`local.rs`), binary action cache (`action_cache.rs`), persisted stat stamps (`stamps.rs`), immutable `TreeCache` (`tree.rs`), and cleartext `h2c` REAPI v2 client (`h2c.rs`, `hpack.rs`, `proto.rs`, `reapi.rs`, `reapi_codec.rs`, `reapi_transfer.rs`).
+- `src/changes/`: `ChangeSource` trait (`mod.rs`), Git delta & `GitBaseline` (`git.rs`), disk observers (`observe.rs`), and native OS watchers (`watch/mod.rs`, `watch/linux.rs`, `watch/macos.rs`).
+- `src/exec/`: action execution, staging, archive extraction, builtin ops, and mapped-test protocol.
+- `src/starlark/`: Starlark dialect, builtins, evaluator, and span-free per-export `.bzl` digest extractor (`bzl_exports.rs`).
+- `src/repo/`: `RepoGraph`, `RepoResolver`, and `find_repo_root` (`mod.rs`), resolver state machine (`resolve.rs`), manifest/lock parsing (`manifest.rs`), Git fetching (`git_fetch.rs`), and read-only inspection/conflict diagnostics (`inspect.rs`).
 - `src/cli/`: argument parsing (`mod.rs`), UI mode detection (`ui.rs`), client-side `UiEvent` renderer (`progress.rs`), and stdout/stderr formatters (`render.rs`).
-- `src/cache/`: layered CAS/AC (`mod.rs`), core local store (`local.rs`), persisted stat stamps (`stamps.rs`), immutable `TreeCache` (`tree.rs`), and cleartext `h2c` REAPI v2 client (`h2c.rs`, `hpack.rs`, `proto.rs`, `reapi.rs`, `reapi_codec.rs`).
-- `src/changes/`: `ChangeSource` trait and `WatcherMode` (`mod.rs`), Git delta (`git.rs`), disk observers (`observe.rs`), and native OS watchers (`watch.rs`: Linux `inotify`, macOS `FSEvents`).
-- `src/engine/`: runtime/session wiring and pluggable `PersistencePolicy` (`mod.rs`), DAG action execution (`action_dag.rs`, `exec_action.rs`), queries (`query.rs`: `uquery`, `cquery`, `aquery`), batched materialization (`materialize.rs`), testing (`testing.rs`, `mapped_test.rs`), and scheduler (`scheduler.rs`).
-- `src/repo/`: manifest/lock resolution (`mod.rs`, `manifest.rs`, `git_fetch.rs`) and read-only inspection/conflict diagnostics (`inspect.rs`).
-- `src/store/`: `GraphStore` trait, `GraphSession` RAM overlay, and `PersistencePolicy` (`mod.rs`), schema/SQLite helpers (`schema.rs`, `sqlite.rs`), and snapshot transfer (`snapshot.rs`).
-- `src/daemon/`: resident Unix-socket server streaming typed `UiEvent` frames and flushing overlays on `state flush`, `state save`, or graceful shutdown.
+- `src/engine/`: runtime/session wiring (`mod.rs`), DAG action execution (`action_dag.rs`, `exec_action.rs`), queries (`query/mod.rs`, `query/parser.rs`, `query/graph.rs`), batched materialization (`materialize.rs`), testing (`testing.rs`, `mapped_test.rs`), and bounded nested scheduler (`scheduler.rs`).
+- `src/daemon/`: Unix-socket facade (`mod.rs`), framed wire protocol (`protocol.rs`), thin client (`client.rs`), and resident server (`server.rs`).

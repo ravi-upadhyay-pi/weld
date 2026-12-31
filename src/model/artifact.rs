@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -15,8 +16,11 @@ use serde_json::json;
 
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::short_hash;
+use crate::fs_util::validate_symlink_map;
+use crate::fs_util::validate_tree_symlink;
 use crate::model::label::ConfiguredLabel;
 use crate::model::label::RepoId;
+use crate::model::label::normalize_rel_path;
 
 /// Content hash and byte length of a file or directory manifest.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -275,4 +279,17 @@ impl TreeManifest {
             tree_digest,
         })
     }
+}
+
+/// Validates every symlink and chained symlink traversal inside a directory manifest.
+pub fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
+    let mut symlinks = BTreeMap::new();
+    for entry in entries {
+        if let Some(target) = &entry.symlink_target {
+            let rel = normalize_rel_path(&entry.rel_path)?;
+            validate_tree_symlink(&rel, target)?;
+            symlinks.insert(rel, target.clone());
+        }
+    }
+    validate_symlink_map(&symlinks)
 }

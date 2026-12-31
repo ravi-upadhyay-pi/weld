@@ -1,21 +1,7 @@
 use std::env;
 use std::fs;
-#[cfg(unix)]
-use std::fs::DirBuilder;
 use std::fs::File;
-#[cfg(unix)]
-use std::fs::Metadata;
 use std::fs::OpenOptions;
-#[cfg(unix)]
-use std::fs::Permissions;
-#[cfg(unix)]
-use std::io::ErrorKind;
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,6 +14,8 @@ use anyhow::bail;
 use tar::Archive;
 use tempfile::TempDir;
 use url::Url;
+
+use crate::fs_util::ensure_private_cache_dir;
 
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::sha256_bytes;
@@ -235,49 +223,6 @@ fn temp_fallback_cache_dir(base: PathBuf) -> Result<PathBuf> {
     let dir = base.join("weld-cache");
     ensure_private_cache_dir(&dir)?;
     Ok(dir)
-}
-
-#[cfg(unix)]
-pub(crate) fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
-    let uid = unsafe { libc::geteuid() };
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => verify_private_cache_dir(dir, &meta, uid),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut builder = DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder
-                .create(dir)
-                .with_context(|| format!("create temp cache dir {}", dir.display()))?;
-            let meta = fs::symlink_metadata(dir)
-                .with_context(|| format!("stat temp cache dir {}", dir.display()))?;
-            verify_private_cache_dir(dir, &meta, uid)
-        }
-        Err(err) => Err(err).with_context(|| format!("stat temp cache dir {}", dir.display())),
-    }
-}
-
-#[cfg(unix)]
-fn verify_private_cache_dir(dir: &Path, meta: &Metadata, uid: u32) -> Result<()> {
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        bail!("temp cache dir {} is not a real directory", dir.display());
-    }
-    if meta.uid() != uid {
-        bail!(
-            "temp cache dir {} is owned by uid {}, expected {uid}",
-            dir.display(),
-            meta.uid()
-        );
-    }
-    if (meta.permissions().mode() & 0o077) != 0 {
-        fs::set_permissions(dir, Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("create temp cache dir {}", dir.display()))
 }
 
 fn install_dir_atomic(tmp: TempDir, dest: &Path, label: &str) -> Result<PathBuf> {

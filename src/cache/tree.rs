@@ -14,17 +14,17 @@ use tempfile::tempdir_in;
 
 use crate::cache::local::LocalCache;
 use crate::cache::local::copy_and_hash;
-use crate::cache::local::validate_manifest_symlinks;
 use crate::cache::local::validate_sha256;
-use crate::cache::local::validate_tree_symlink;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_readonly_mode;
+use crate::fs_util::validate_tree_symlink;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
+use crate::model::validate_manifest_symlinks;
 
 impl LocalCache {
     /// Returns the already-materialized immutable tree directory when present on disk.

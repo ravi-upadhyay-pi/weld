@@ -442,16 +442,18 @@ fn session_concurrent_writes_and_baselines_commit_atomically() {
     session.set_baseline(
         RepoId::root(),
         Baseline {
-            repo_root: "/repo".to_string(),
-            git_head: Some("abc".to_string()),
+            repo_root: "/repo".into(),
+            vcs_kind: "git".to_string(),
+            vcs_state: b"abc".to_vec(),
             ..Baseline::default()
         },
     );
     session.set_baseline(
         RepoId("ext".to_string()),
         Baseline {
-            repo_root: "/ext".to_string(),
-            git_head: Some("def".to_string()),
+            repo_root: "/ext".into(),
+            vcs_kind: "git".to_string(),
+            vcs_state: b"def".to_vec(),
             ..Baseline::default()
         },
     );
@@ -474,17 +476,17 @@ fn session_concurrent_writes_and_baselines_commit_atomically() {
         reopened
             .get_baseline(&RepoId::root())
             .unwrap()
-            .git_head
-            .as_deref(),
-        Some("abc")
+            .vcs_state
+            .as_slice(),
+        b"abc"
     );
     assert_eq!(
         reopened
             .get_baseline(&RepoId("ext".to_string()))
             .unwrap()
-            .git_head
-            .as_deref(),
-        Some("def")
+            .vcs_state
+            .as_slice(),
+        b"def"
     );
 }
 

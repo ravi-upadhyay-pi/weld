@@ -12,7 +12,8 @@ use tempfile::tempdir;
 #[cfg(target_os = "linux")]
 use super::ChangeSource;
 use super::discover_repo_packages;
-use super::find_repo_root;
+use super::git::decode_git_baseline;
+use super::git::encode_git_baseline;
 use super::observe_dir;
 use super::observe_file;
 use super::observe_host_file;
@@ -25,6 +26,7 @@ use crate::model::Key;
 use crate::model::RepoId;
 use crate::model::Stats;
 use crate::model::Value;
+use crate::repo::find_repo_root;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
 
@@ -591,9 +593,17 @@ fn reconcile_repo_unreachable_saved_head_falls_back_to_rehash() {
         let mut stats = Stats::default();
         reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "a.txt");
-        let mut baseline = store.get_baseline(&RepoId::root()).unwrap();
-        baseline.git_head = Some("0".repeat(40));
-        store.set_baseline(RepoId::root(), baseline);
+        let baseline = store.get_baseline(&RepoId::root()).unwrap();
+        let mut git_state = decode_git_baseline(&baseline).unwrap();
+        git_state.git_head = Some("0".repeat(40));
+        store.set_baseline(
+            RepoId::root(),
+            encode_git_baseline(
+                &baseline.repo_root,
+                baseline.checkout_rev.as_deref(),
+                &git_state,
+            ),
+        );
         store.commit().unwrap();
         k
     };

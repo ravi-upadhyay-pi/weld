@@ -16,8 +16,8 @@ use starlark::values::none::NoneType;
 use starlark::values::structs::StructRef;
 use starlark::values::tuple::TupleRef;
 
-use crate::exec::local::is_abs_host_path;
-use crate::exec::local::relative_path_from;
+use crate::fs_util::is_abs_host_path;
+use crate::fs_util::relative_path_from;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;

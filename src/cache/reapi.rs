@@ -6,15 +6,11 @@ use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
-use std::mem;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process;
 use std::slice;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -22,12 +18,12 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
-use anyhow::Error;
 use anyhow::Result;
 use anyhow::bail;
 use dashmap::DashSet;
 use parking_lot::Mutex;
 
+use crate::cache::RemoteCache;
 use crate::cache::h2c::GrpcResponse;
 use crate::cache::h2c::H2cPool;
 use crate::cache::local::LocalCache;
@@ -47,9 +43,10 @@ use crate::cache::reapi_codec::decode_reapi_tree;
 use crate::cache::reapi_codec::decode_server_capabilities;
 use crate::cache::reapi_codec::encode_action_result;
 use crate::cache::reapi_codec::encode_digest_field;
-use crate::cache::reapi_codec::encode_reapi_tree;
 use crate::cache::reapi_codec::ensure_grpc_ok;
 use crate::cache::reapi_codec::verify_batch_update_response;
+use crate::cache::reapi_transfer;
+use crate::cache::reapi_transfer::batch_entry_cost;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
@@ -59,9 +56,7 @@ pub use crate::cache::reapi_codec::ServerCapabilities;
 
 const BYTESTREAM_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 const BYTESTREAM_CHUNK_BYTES: usize = 256 * 1024;
-const BATCH_ENTRY_OVERHEAD_BYTES: u64 = 128;
 const FIND_MISSING_CHUNK_SIZE: usize = 2_000;
-const MAX_CONCURRENT_TRANSFERS: usize = 6;
 const MAX_KNOWN_REMOTE_BLOBS: usize = 16_384;
 const UNAVAILABLE_BACKOFF_MS: &[u64] = &[100, 300, 900, 2000];
 
@@ -90,19 +85,47 @@ pub struct ReapiClient {
     known_remote_blobs: DashSet<String>,
 }
 
-enum UploadTask {
-    Batch(Vec<(Digest, UploadSource)>),
-    Stream(Digest, UploadSource),
-}
+impl RemoteCache for ReapiClient {
+    fn clear_known_remote_blobs(&self) {
+        self.clear_known_remote_blobs();
+    }
 
-enum UploadSource {
-    Memory(Vec<u8>),
-    File(PathBuf),
-}
+    fn find_missing_blobs(&self, digests: &[Digest]) -> Result<Vec<Digest>> {
+        self.find_missing_blobs(digests)
+    }
 
-enum DownloadTask {
-    Batch(Vec<Digest>),
-    Stream(Digest),
+    fn get_blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        self.get_blob(digest)
+    }
+
+    fn get_blob_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool> {
+        self.get_blob_to_local(digest, local)
+    }
+
+    fn batch_download_to_local(&self, digests: &[Digest], local: &LocalCache) -> Result<bool> {
+        self.batch_download_to_local(digests, local)
+    }
+
+    fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
+        self.get_action_result(action_digest)
+    }
+
+    fn get_action_result_with_local(
+        &self,
+        action_digest: &Digest,
+        local: Option<&LocalCache>,
+    ) -> Result<Option<ActionResultValue>> {
+        self.get_action_result_with_local(action_digest, local)
+    }
+
+    fn upload_action_result(
+        &self,
+        action_digest: &Digest,
+        result: &ActionResultValue,
+        local: &LocalCache,
+    ) -> Result<()> {
+        self.upload_action_result(action_digest, result, local)
+    }
 }
 
 impl ReapiClient {
@@ -128,7 +151,7 @@ impl ReapiClient {
         Ok(caps)
     }
 
-    fn ensure_capabilities(&self) -> Result<()> {
+    pub(super) fn ensure_capabilities(&self) -> Result<()> {
         let mut slot = self.capabilities_lock.lock();
         if slot.is_some() {
             return Ok(());
@@ -158,6 +181,10 @@ impl ReapiClient {
     /// Clears cached remote blob presence markers at command boundaries to avoid stale eviction assumptions.
     pub fn clear_known_remote_blobs(&self) {
         self.known_remote_blobs.clear();
+    }
+
+    pub(super) fn is_known_remote(&self, sha256: &str) -> bool {
+        self.known_remote_blobs.contains(sha256)
     }
 
     fn remember_remote_blob(&self, sha256: &str) {
@@ -234,70 +261,7 @@ impl ReapiClient {
         result: &ActionResultValue,
         local: &LocalCache,
     ) -> Result<()> {
-        self.ensure_capabilities()?;
-        let candidates = collect_upload_candidates(result)?;
-        let unverified: Vec<Digest> = candidates
-            .all_digests
-            .iter()
-            .filter(|digest| !self.known_remote_blobs.contains(&digest.sha256))
-            .cloned()
-            .collect();
-        let missing = if unverified.is_empty() {
-            Vec::new()
-        } else {
-            self.find_missing_blobs(&unverified)?
-        };
-        let threshold = self.stream_threshold();
-        let max_batch = self.max_batch_limit();
-        let mut tasks = Vec::new();
-        let mut small_batch: Vec<(Digest, UploadSource)> = Vec::new();
-        let mut batch_bytes = 0u64;
-        for digest in missing {
-            let entry_cost = batch_entry_cost(&digest);
-            let source = match candidates.tree_by_hash.get(&digest.sha256) {
-                Some(bytes) => UploadSource::Memory(bytes.clone()),
-                None => {
-                    let Some(blob_path) = local.verified_blob_path(&digest.sha256)? else {
-                        // Skip remote AC upload for metadata-only outputs evicted remotely and absent locally.
-                        return Ok(());
-                    };
-                    UploadSource::File(blob_path)
-                }
-            };
-            if digest.size_bytes >= threshold || entry_cost > max_batch {
-                tasks.push(UploadTask::Stream(digest, source));
-                continue;
-            }
-            if !small_batch.is_empty() && batch_bytes.saturating_add(entry_cost) > max_batch {
-                tasks.push(UploadTask::Batch(mem::take(&mut small_batch)));
-                batch_bytes = 0;
-            }
-            batch_bytes = batch_bytes.saturating_add(entry_cost);
-            small_batch.push((digest, source));
-        }
-        if !small_batch.is_empty() {
-            tasks.push(UploadTask::Batch(small_batch));
-        }
-        run_bounded_parallel(&tasks, |task| match task {
-            UploadTask::Stream(digest, UploadSource::Memory(bytes)) => {
-                self.put_blob_stream(digest, bytes)
-            }
-            UploadTask::Stream(digest, UploadSource::File(path)) => {
-                self.put_blob_from_file(digest, path)
-            }
-            UploadTask::Batch(items) => {
-                let mut payload = Vec::with_capacity(items.len());
-                for (digest, source) in items {
-                    let bytes = match source {
-                        UploadSource::Memory(raw) => raw.clone(),
-                        UploadSource::File(path) => fs::read(path)?,
-                    };
-                    payload.push((digest.clone(), bytes));
-                }
-                self.batch_update_blobs(&payload)
-            }
-        })?;
-        self.update_action_result(action_digest, result, &candidates.tree_digests)
+        reapi_transfer::upload_action_result(self, action_digest, result, local)
     }
 
     /// Sends `ActionCache/UpdateActionResult` using pre-computed `tree_digests` for directories.
@@ -371,58 +335,12 @@ impl ReapiClient {
 
     /// Fetches blobs concurrently via `BatchReadBlobs` and `ByteStream/Read`.
     pub fn batch_get_blobs(&self, digests: &[Digest]) -> Result<BTreeMap<String, Vec<u8>>> {
-        if digests.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        self.ensure_capabilities()?;
-        let tasks = self.plan_download_tasks(digests);
-        let results = Mutex::new(BTreeMap::new());
-        run_bounded_parallel(&tasks, |task| match task {
-            DownloadTask::Stream(digest) => {
-                if let Some(bytes) = self.get_blob_stream(digest)? {
-                    results.lock().insert(digest.sha256.clone(), bytes);
-                }
-                Ok(())
-            }
-            DownloadTask::Batch(batch) => {
-                let mut local_map = BTreeMap::new();
-                self.read_small_batch(batch, &mut local_map)?;
-                results.lock().extend(local_map);
-                Ok(())
-            }
-        })?;
-        Ok(results.into_inner())
+        reapi_transfer::batch_get_blobs(self, digests)
     }
 
     /// Downloads missing blobs concurrently into `local`, streaming large blobs directly to disk.
     pub fn batch_download_to_local(&self, digests: &[Digest], local: &LocalCache) -> Result<bool> {
-        if digests.is_empty() {
-            return Ok(true);
-        }
-        self.ensure_capabilities()?;
-        let tasks = self.plan_download_tasks(digests);
-        let all_found = AtomicBool::new(true);
-        run_bounded_parallel(&tasks, |task| match task {
-            DownloadTask::Stream(digest) => {
-                if !self.get_blob_stream_to_local(digest, local)? {
-                    all_found.store(false, Ordering::Release);
-                }
-                Ok(())
-            }
-            DownloadTask::Batch(batch) => {
-                let mut local_map = BTreeMap::new();
-                self.read_small_batch(batch, &mut local_map)?;
-                for digest in batch {
-                    let Some(bytes) = local_map.get(&digest.sha256) else {
-                        all_found.store(false, Ordering::Release);
-                        continue;
-                    };
-                    local.put_bytes(bytes)?;
-                }
-                Ok(())
-            }
-        })?;
-        Ok(all_found.load(Ordering::Acquire))
+        reapi_transfer::batch_download_to_local(self, digests, local)
     }
 
     /// Fetches a single blob directly into `local`, streaming large blobs without full-RAM buffering.
@@ -536,40 +454,19 @@ impl ReapiClient {
         Ok(())
     }
 
-    fn max_batch_limit(&self) -> u64 {
+    pub(super) fn max_batch_limit(&self) -> u64 {
         self.max_batch_bytes.load(Ordering::Relaxed)
     }
 
-    fn stream_threshold(&self) -> u64 {
+    pub(super) fn stream_threshold(&self) -> u64 {
         BYTESTREAM_THRESHOLD_BYTES.min(self.max_batch_limit())
     }
 
-    fn plan_download_tasks(&self, digests: &[Digest]) -> Vec<DownloadTask> {
-        let threshold = self.stream_threshold();
-        let max_batch = self.max_batch_limit();
-        let mut tasks = Vec::new();
-        let mut small = Vec::new();
-        let mut small_bytes = 0u64;
-        for digest in digests {
-            let entry_cost = batch_entry_cost(digest);
-            if digest.size_bytes >= threshold || entry_cost > max_batch {
-                tasks.push(DownloadTask::Stream(digest.clone()));
-                continue;
-            }
-            if !small.is_empty() && small_bytes.saturating_add(entry_cost) > max_batch {
-                tasks.push(DownloadTask::Batch(mem::take(&mut small)));
-                small_bytes = 0;
-            }
-            small_bytes = small_bytes.saturating_add(entry_cost);
-            small.push(digest.clone());
-        }
-        if !small.is_empty() {
-            tasks.push(DownloadTask::Batch(small));
-        }
-        tasks
-    }
-
-    fn get_blob_stream_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool> {
+    pub(super) fn get_blob_stream_to_local(
+        &self,
+        digest: &Digest,
+        local: &LocalCache,
+    ) -> Result<bool> {
         let resource = self.read_resource_name(digest);
         let mut req = Vec::new();
         encode_string_field(&mut req, 1, &resource);
@@ -599,7 +496,7 @@ impl ReapiClient {
         Ok(true)
     }
 
-    fn read_small_batch(
+    pub(super) fn read_small_batch(
         &self,
         digests: &[Digest],
         out: &mut BTreeMap<String, Vec<u8>>,
@@ -630,7 +527,7 @@ impl ReapiClient {
         Ok(())
     }
 
-    fn get_blob_stream(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+    pub(super) fn get_blob_stream(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
         let resource = self.read_resource_name(digest);
         let mut req = Vec::new();
         encode_string_field(&mut req, 1, &resource);
@@ -670,7 +567,7 @@ impl ReapiClient {
         Ok(Some(bytes))
     }
 
-    fn put_blob_stream(&self, digest: &Digest, data: &[u8]) -> Result<()> {
+    pub(super) fn put_blob_stream(&self, digest: &Digest, data: &[u8]) -> Result<()> {
         let resource = RefCell::new(self.upload_resource_name(digest));
         let state = RefCell::new((0usize, false));
         let resp = retry_unavailable(
@@ -783,41 +680,6 @@ fn process_upload_nonce() -> &'static str {
     })
 }
 
-struct UploadCandidates {
-    tree_digests: BTreeMap<String, Digest>,
-    tree_by_hash: BTreeMap<String, Vec<u8>>,
-    all_digests: Vec<Digest>,
-}
-
-fn collect_upload_candidates(result: &ActionResultValue) -> Result<UploadCandidates> {
-    let mut tree_digests = BTreeMap::new();
-    let mut tree_by_hash = BTreeMap::new();
-    let mut candidates: BTreeMap<String, Digest> = BTreeMap::new();
-    for (path, value) in &result.outputs {
-        match value {
-            ArtifactValue::File { digest, .. } => {
-                candidates.insert(digest.sha256.clone(), digest.clone());
-            }
-            ArtifactValue::Directory { manifest } => {
-                let (tree_bytes, tree_digest) = encode_reapi_tree(manifest)?;
-                candidates.insert(tree_digest.sha256.clone(), tree_digest.clone());
-                tree_digests.insert(path.clone(), tree_digest.clone());
-                tree_by_hash.insert(tree_digest.sha256, tree_bytes);
-                for entry in manifest.entries.iter() {
-                    if entry.symlink_target.is_none() {
-                        candidates.insert(entry.digest.sha256.clone(), entry.digest.clone());
-                    }
-                }
-            }
-        }
-    }
-    Ok(UploadCandidates {
-        tree_digests,
-        tree_by_hash,
-        all_digests: candidates.into_values().collect(),
-    })
-}
-
 fn encode_write_request(resource: &str, offset: u64, finish: bool, chunk: &[u8]) -> Vec<u8> {
     let mut req = Vec::new();
     encode_string_field(&mut req, 1, resource);
@@ -825,10 +687,6 @@ fn encode_write_request(resource: &str, offset: u64, finish: bool, chunk: &[u8])
     encode_bool_field(&mut req, 3, finish);
     encode_bytes_field(&mut req, 10, chunk);
     req
-}
-
-fn batch_entry_cost(digest: &Digest) -> u64 {
-    digest.size_bytes.saturating_add(BATCH_ENTRY_OVERHEAD_BYTES)
 }
 
 fn verify_blob_integrity(digest: &Digest, data: &[u8]) -> Result<()> {
@@ -839,46 +697,6 @@ fn verify_blob_integrity(digest: &Digest, data: &[u8]) -> Result<()> {
             digest.size_bytes,
             data.len()
         );
-    }
-    Ok(())
-}
-
-fn run_bounded_parallel<T: Sync>(
-    tasks: &[T],
-    worker: impl Fn(&T) -> Result<()> + Sync,
-) -> Result<()> {
-    if tasks.len() <= 1 {
-        for task in tasks {
-            worker(task)?;
-        }
-        return Ok(());
-    }
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let first_err: Mutex<Option<Error>> = Mutex::new(None);
-    let worker_count = MAX_CONCURRENT_TRANSFERS.min(tasks.len());
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                while !failed.load(Ordering::Acquire) {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(task) = tasks.get(idx) else {
-                        break;
-                    };
-                    if let Err(err) = worker(task) {
-                        failed.store(true, Ordering::Release);
-                        let mut guard = first_err.lock();
-                        if guard.is_none() {
-                            *guard = Some(err);
-                        }
-                        break;
-                    }
-                }
-            });
-        }
-    });
-    if let Some(err) = first_err.into_inner() {
-        return Err(err);
     }
     Ok(())
 }

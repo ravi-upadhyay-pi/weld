@@ -22,10 +22,7 @@ pub type ConfigValues = BTreeMap<String, BTreeMap<String, String>>;
 
 const CONFIG_ID_HEX_LEN: usize = 16;
 
-/// Deterministic identifier representing a resolved build configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ConfigId(pub String);
+pub use crate::model::ConfigId;
 
 /// Supported operating systems for host and platform specifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -66,13 +63,6 @@ pub struct ConfigContext {
     pub exec_platform: PlatformSpec,
     pub target_platform: PlatformSpec,
     pub values: ConfigValues,
-}
-
-impl ConfigId {
-    /// Returns the raw configuration identifier string.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl Display for ConfigId {

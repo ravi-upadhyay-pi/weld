@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -190,14 +190,10 @@ pub struct Edge {
 /// Persisted repository baseline used for delta tracking and fallback verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
-    pub repo_root: String,
-    pub git_head: Option<String>,
-    pub is_shallow: bool,
-    pub dirty_paths: BTreeSet<String>,
-    pub untracked_paths: BTreeSet<String>,
-    pub ignored_inputs: BTreeSet<String>,
-    pub ignore_rules_digest: Option<String>,
+    pub repo_root: PathBuf,
     pub checkout_rev: Option<String>,
+    pub vcs_kind: String,
+    pub vcs_state: Vec<u8>,
 }
 
 impl Visibility {

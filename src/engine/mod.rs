@@ -33,16 +33,12 @@ use parking_lot::Mutex;
 use starlark::environment::FrozenModule;
 
 use crate::cache::LayeredCache;
+use crate::cache::RemoteCache;
 use crate::cache::local::LocalCache;
 use crate::cache::reapi::ReapiClient;
 use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::WatchChangeSource;
-use crate::changes::WatcherMode;
-use crate::changes::filter_git_ignored_rules;
-use crate::changes::find_repo_root;
-use crate::changes::record_ignored_inputs_delta;
-use crate::changes::resolve_watcher_mode;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::BuildPhase;
@@ -61,24 +57,29 @@ use crate::engine::scheduler::DemandStatus;
 use crate::engine::scheduler::Scheduler;
 use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
+use crate::fs_util::FileStamp;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::NodeRecord;
+use crate::model::PersistenceEvent;
+use crate::model::PersistencePolicy;
+use crate::model::PersistenceTrigger;
 use crate::model::RepoId;
 use crate::model::Stats;
 use crate::model::Value;
+use crate::model::WatcherMode;
 use crate::model::label::infer_current_package;
+use crate::model::resolve_watcher_mode;
 use crate::repo::DefaultRepoResolver;
-use crate::repo::FileStamp;
 use crate::repo::RepoGraph;
 use crate::repo::ResolveOptions;
+use crate::repo::find_repo_root;
 use crate::repo::git_fetch::GitCache;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
-use crate::store::PersistencePolicy;
 
 /// Atomic counters incremented safely across parallel worker threads.
 #[derive(Default)]
@@ -152,18 +153,18 @@ pub struct WorkspaceRuntime {
     pub root_repo_dir: PathBuf,
     pub out_dir: PathBuf,
     pub exec_tmp_root: PathBuf,
-    pub store: Arc<GraphSession>,
+    pub store: Arc<dyn GraphStore>,
     pub local_cache: Arc<LocalCache>,
     pub scheduler: Arc<Scheduler>,
     pub change_source: Arc<dyn ChangeSource>,
-    pub persistence_policy: PersistencePolicy,
+    pub persistence_trigger: Arc<dyn PersistenceTrigger>,
     pub bzl_cache: DashMap<(RepoId, String), (String, CachedBzlModule)>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub pruned_dirs: DashMap<PathBuf, (u64, FileStamp)>,
     repo_graph_cache: Mutex<Option<CachedRepoGraph>>,
     last_config_snapshot: Mutex<Option<ConfigSnapshot>>,
-    remote_cache_slot: Mutex<Option<((String, bool), Arc<ReapiClient>)>>,
-    default_remote: Option<(Arc<ReapiClient>, bool)>,
+    remote_cache_slot: Mutex<Option<((String, bool), Arc<dyn RemoteCache>)>>,
+    default_remote: Option<(Arc<dyn RemoteCache>, bool)>,
 }
 
 /// Per-command build/test/run/query session borrowing a `WorkspaceRuntime`.
@@ -173,7 +174,7 @@ pub struct CommandSession<'rt> {
     pub cache: LayeredCache,
     pub scheduler: Arc<Scheduler>,
     pub change_source: Arc<dyn ChangeSource>,
-    pub persistence_policy: PersistencePolicy,
+    pub persistence_trigger: Arc<dyn PersistenceTrigger>,
     pub repo_graph: RepoGraph,
     pub config: ConfigContext,
     pub target_config_id: ConfigId,
@@ -330,7 +331,7 @@ fn execute_on_runtime_with_policy(
     Ok(output)
 }
 
-/// Flushes ignored inputs into the overlay and persists to SQLite per `session.persistence_policy`.
+/// Flushes ignored inputs into the overlay and persists to SQLite per `session.persistence_trigger`.
 pub fn commit_session_state(
     session: &CommandSession<'_>,
     command: &Command,
@@ -357,23 +358,21 @@ fn commit_session_state_with_policy(
     }
     for (repo_id, paths) in by_repo {
         if let Some(entry) = session.repo_graph.get(&repo_id) {
-            record_ignored_inputs_delta(&repo_id, &entry.root_dir, &paths, session.store.as_ref());
+            session.change_source.record_new_sources(
+                &repo_id,
+                &entry.root_dir,
+                &paths,
+                session.store.as_ref(),
+            );
         }
     }
-    if force_persist {
+    let event = PersistenceEvent {
+        command_ok: output.ok,
+        force_persist,
+        command_name: commands::command_name(command),
+    };
+    if session.persistence_trigger.should_flush(event) {
         session.runtime.flush_state()?;
-        return Ok(());
-    }
-    match session.persistence_policy {
-        PersistencePolicy::Always => {
-            session.runtime.flush_state()?;
-        }
-        PersistencePolicy::OnSuccess => {
-            if output.ok {
-                session.runtime.flush_state()?;
-            }
-        }
-        PersistencePolicy::OnDemand => {}
     }
     Ok(())
 }
@@ -383,7 +382,7 @@ impl WorkspaceRuntime {
     pub fn open(repo_root: &Path, use_watcher: bool, jobs: Option<usize>) -> Result<Self> {
         let canonical_root = fs::canonicalize(repo_root)?;
         let out_dir = canonical_root.join("weld-out");
-        let store = Arc::new(GraphSession::open(
+        let store: Arc<dyn GraphStore> = Arc::new(GraphSession::open(
             &out_dir.join("graph.db"),
             &canonical_root.to_string_lossy(),
         )?);
@@ -398,7 +397,7 @@ impl WorkspaceRuntime {
             store,
             LayeredCache::local_only(local_cache),
             change_source,
-            PersistencePolicy::Always,
+            Arc::new(PersistencePolicy::Always),
             jobs,
         )
     }
@@ -406,10 +405,10 @@ impl WorkspaceRuntime {
     /// Constructs a runtime from pluggable graph, cache, change-source, and persistence components.
     pub fn with_components(
         root_repo_dir: PathBuf,
-        store: Arc<GraphSession>,
+        store: Arc<dyn GraphStore>,
         cache: LayeredCache,
         change_source: Arc<dyn ChangeSource>,
-        persistence_policy: PersistencePolicy,
+        persistence_trigger: Arc<dyn PersistenceTrigger>,
         jobs: Option<usize>,
     ) -> Result<Self> {
         let canonical_root = fs::canonicalize(&root_repo_dir).unwrap_or(root_repo_dir);
@@ -431,7 +430,7 @@ impl WorkspaceRuntime {
             local_cache,
             scheduler,
             change_source,
-            persistence_policy,
+            persistence_trigger,
             bzl_cache: DashMap::new(),
             materialize_locks: DashMap::new(),
             pruned_dirs: DashMap::new(),
@@ -445,7 +444,7 @@ impl WorkspaceRuntime {
     /// Flushes any dirty graph overlay and CAS stamps to SQLite atomically.
     pub fn flush_state(&self) -> Result<bool> {
         self.store
-            .commit_with_hook(|| self.local_cache.flush_stamps())
+            .commit_with_hook(&mut || self.local_cache.flush_stamps())
     }
 
     /// Starts a fresh per-command session reusing this runtime's hot store, caches, and watcher.
@@ -469,11 +468,12 @@ impl WorkspaceRuntime {
         let config_values = root_manifest
             .map(|manifest| manifest.config.clone())
             .unwrap_or_default();
-        let persistence_policy = args
+        let persistence_trigger: Arc<dyn PersistenceTrigger> = args
             .persistence
             .map(PersistencePolicy::from)
             .or_else(|| root_manifest.and_then(|manifest| manifest.persistence))
-            .unwrap_or(self.persistence_policy);
+            .map(|policy| Arc::new(policy) as Arc<dyn PersistenceTrigger>)
+            .unwrap_or_else(|| Arc::clone(&self.persistence_trigger));
         let watcher_env = env::var("WELD_WATCHER").ok();
         let watcher_mode = resolve_watcher_mode(
             args.watcher.map(WatcherMode::from),
@@ -502,11 +502,11 @@ impl WorkspaceRuntime {
         };
         let session = CommandSession {
             runtime: self,
-            store: Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            store: Arc::clone(&self.store),
             cache,
             scheduler,
             change_source,
-            persistence_policy,
+            persistence_trigger,
             repo_graph,
             config,
             target_config_id,
@@ -711,7 +711,8 @@ impl WorkspaceRuntime {
                 Arc::clone(existing)
             }
             _ => {
-                let connected = Arc::new(ReapiClient::connect(addr, "", tls)?);
+                let connected: Arc<dyn RemoteCache> =
+                    Arc::new(ReapiClient::connect(addr, "", tls)?);
                 *slot = Some((key, Arc::clone(&connected)));
                 connected
             }
@@ -747,7 +748,10 @@ impl CommandSession<'_> {
             *cached
         } else {
             let root = self.repo_root_of(repo_id)?;
-            let found = filter_git_ignored_rules(&root, &[path.to_string()]).contains(path);
+            let found = self
+                .change_source
+                .filter_ignored_paths(&root, &[path.to_string()])
+                .contains(path);
             self.git_ignored_checks.insert(key, found);
             found
         };

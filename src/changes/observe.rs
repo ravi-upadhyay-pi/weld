@@ -10,11 +10,11 @@ use crate::fs_util::sha256_file;
 use crate::model::DirEntryInfo;
 use crate::model::DirObservation;
 use crate::model::FileObservation;
+use crate::model::MANIFEST_FILE;
 use crate::model::Stats;
 use crate::model::label::is_ignored_repo_entry;
 use crate::model::label::join_repo_rel;
 use crate::model::label::normalize_rel_path;
-use crate::repo::manifest::MANIFEST_FILE;
 
 struct RawEntry {
     name: String,

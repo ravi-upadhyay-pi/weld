@@ -15,16 +15,15 @@ use tempfile::TempDir;
 
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
-use crate::cache::local::file_matches;
-use crate::cache::local::validate_manifest_symlinks;
-use crate::cache::local::validate_tree_symlink;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
+use crate::fs_util::file_matches;
 use crate::fs_util::is_executable;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_file_mode;
 use crate::fs_util::sha256_bytes;
+use crate::fs_util::validate_tree_symlink;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::BuiltOutput;
@@ -35,6 +34,7 @@ use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
+use crate::model::validate_manifest_symlinks;
 
 /// Isolated execution directory with separate non-hidden `root` and `tmp` subdirectories.
 pub struct ExecSandbox {

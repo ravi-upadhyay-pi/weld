@@ -4,7 +4,6 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
-use crate::cache::local::validate_manifest_symlinks;
 use crate::cache::proto::ProtoReader;
 use crate::cache::proto::WireValue;
 use crate::cache::proto::encode_bool_field;
@@ -19,6 +18,7 @@ use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::join_repo_rel;
 use crate::model::label::normalize_rel_path;
+use crate::model::validate_manifest_symlinks;
 
 pub(crate) const GRPC_OK: i32 = 0;
 pub(crate) const GRPC_NOT_FOUND: i32 = 5;

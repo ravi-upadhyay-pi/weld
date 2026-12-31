@@ -1,6 +1,5 @@
 mod archive;
 pub mod builtin_ops;
-pub mod glob;
 pub mod local;
 pub mod map_protocol;
 pub mod staging;

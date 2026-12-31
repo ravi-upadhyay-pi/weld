@@ -28,14 +28,14 @@ use starlark::values::list::ListRef;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 
-use crate::changes::WatcherMode;
-use crate::changes::parse_watcher_mode;
+use crate::model::PersistencePolicy;
+use crate::model::WatcherMode;
+use crate::model::parse_persistence_policy;
+use crate::model::parse_watcher_mode;
 use crate::starlark::impl_simple_alloc;
-use crate::store::PersistencePolicy;
-use crate::store::parse_persistence_policy;
 
 pub const LOCK_VERSION: u32 = 1;
-pub const MANIFEST_FILE: &str = "WELD";
+pub use crate::model::MANIFEST_FILE;
 pub const LOCAL_CONFIG_FILE: &str = ".weld.local";
 pub const LOCK_FILE_NAME: &str = "WELD.lock";
 

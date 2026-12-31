@@ -12,10 +12,10 @@ use tempfile::NamedTempFile;
 
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
-use crate::cache::local::validate_manifest_symlinks;
-use crate::cache::local::validate_tree_symlink;
 use crate::exec::archive::extract_archive_to_manifest;
-pub(crate) use crate::exec::glob::glob_matches;
+pub(crate) use crate::fs_util::glob_matches;
+use crate::fs_util::validate_tree_symlink;
+use crate::model::validate_manifest_symlinks;
 use std::sync::Arc;
 
 use crate::exec::local::render_cmd_string_with_tsets;

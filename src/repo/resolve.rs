@@ -1,0 +1,710 @@
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+
+use crate::fs_util::FileStamp;
+use crate::fs_util::check_no_symlinks;
+use crate::fs_util::short_hash;
+use crate::model::MANIFEST_FILE;
+use crate::model::format_cycle;
+use crate::model::label::RepoId;
+use crate::model::label::normalize_rel_path;
+use crate::repo::RepoEntry;
+use crate::repo::RepoGraph;
+use crate::repo::RepoResolver;
+use crate::repo::ResolveOptions;
+use crate::repo::canonical_origin_with_subdir;
+use crate::repo::find_workspace_manifest_tracked;
+use crate::repo::git_fetch::GitCache;
+use crate::repo::git_fetch::current_branch;
+use crate::repo::git_fetch::normalize_git_origin;
+use crate::repo::load_required_file;
+use crate::repo::manifest::BranchPolicy;
+use crate::repo::manifest::DepSpec;
+use crate::repo::manifest::LOCAL_CONFIG_FILE;
+use crate::repo::manifest::LOCK_FILE_NAME;
+use crate::repo::manifest::LocalConfig;
+use crate::repo::manifest::LockFile;
+use crate::repo::manifest::LockedRepo;
+use crate::repo::manifest::PathOverride;
+use crate::repo::manifest::RepoManifest;
+use crate::repo::manifest::WorkspaceManifest;
+use crate::repo::manifest::parse_local_config;
+use crate::repo::manifest::parse_lock_file;
+use crate::repo::manifest::parse_repo_manifest;
+use crate::repo::manifest::parse_workspace_manifest;
+use crate::repo::resolve_relative_dir;
+
+/// Default filesystem + Git repository resolver implementing diamond unification and overrides.
+#[derive(Debug, Clone)]
+pub struct DefaultRepoResolver {
+    pub git_cache: GitCache,
+}
+
+impl DefaultRepoResolver {
+    /// Constructs a resolver backed by `git_cache`.
+    pub fn new(git_cache: GitCache) -> Self {
+        Self { git_cache }
+    }
+
+    /// Resolves `root_dir` and returns the exact manifest/config/lock paths inspected with their stamps.
+    pub fn resolve_tracked(
+        &self,
+        root_dir: &Path,
+        options: &ResolveOptions,
+    ) -> Result<(RepoGraph, Vec<(PathBuf, Option<FileStamp>)>)> {
+        let canonical_root = fs::canonicalize(root_dir)
+            .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
+        let mut stamped = Vec::new();
+        let mut root_manifest = load_optional_file_tracked(
+            &canonical_root,
+            MANIFEST_FILE,
+            parse_repo_manifest,
+            &mut stamped,
+        )?;
+        let workspace_dir_opt = match canonical_root.parent() {
+            Some(parent) => find_workspace_manifest_tracked(parent, &mut stamped)?,
+            None => None,
+        };
+        let (workspace_dir, workspace) = match workspace_dir_opt {
+            Some(dir) => {
+                let manifest =
+                    load_required_file(&dir.join(MANIFEST_FILE), parse_workspace_manifest)?;
+                (dir, manifest)
+            }
+            None => (canonical_root.clone(), WorkspaceManifest::default()),
+        };
+        let local_cfg = load_optional_file_tracked(
+            &canonical_root,
+            LOCAL_CONFIG_FILE,
+            parse_local_config,
+            &mut stamped,
+        )?;
+        merge_local_config(&mut root_manifest, &local_cfg);
+        let lock_file = load_optional_file_tracked(
+            &canonical_root,
+            LOCK_FILE_NAME,
+            parse_lock_file,
+            &mut stamped,
+        )?;
+        let branch_cell = OnceLock::new();
+        if let Some(explicit) = &options.current_branch {
+            let _ = branch_cell.set(Some(explicit.clone()));
+        }
+        let root_override_origins =
+            collect_root_override_origins(&root_manifest, options, &local_cfg, &workspace)?;
+        let mut ctx = ResolverState {
+            git_cache: &self.git_cache,
+            root_dir: canonical_root.clone(),
+            workspace_dir,
+            options,
+            current_branch: branch_cell,
+            workspace,
+            local_cfg,
+            lock_file,
+            root_override_origins,
+            repos: BTreeMap::new(),
+            origin_to_id: BTreeMap::new(),
+            allocated_ids: HashSet::from([RepoId::root()]),
+            resolved_refs: BTreeMap::new(),
+            active_stack: Vec::new(),
+            stamped: &mut stamped,
+        };
+        let root_origin = canonical_origin_with_subdir(&canonical_root.to_string_lossy(), None)?;
+        let root_scope = CheckoutScope {
+            root_dir: canonical_root.clone(),
+            is_remote: false,
+        };
+        ctx.resolve_entry(
+            RepoId::root(),
+            canonical_root,
+            root_origin,
+            None,
+            root_manifest,
+            &root_scope,
+        )?;
+        Ok((
+            RepoGraph {
+                root: RepoId::root(),
+                repos: ctx.repos,
+            },
+            stamped,
+        ))
+    }
+}
+
+impl RepoResolver for DefaultRepoResolver {
+    fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph> {
+        Ok(self.resolve_tracked(root_dir, options)?.0)
+    }
+}
+
+struct ResolverState<'a> {
+    git_cache: &'a GitCache,
+    root_dir: PathBuf,
+    workspace_dir: PathBuf,
+    options: &'a ResolveOptions,
+    current_branch: OnceLock<Option<String>>,
+    workspace: WorkspaceManifest,
+    local_cfg: LocalConfig,
+    lock_file: LockFile,
+    root_override_origins: BTreeMap<String, String>,
+    repos: BTreeMap<RepoId, RepoEntry>,
+    origin_to_id: BTreeMap<String, RepoId>,
+    allocated_ids: HashSet<RepoId>,
+    resolved_refs: BTreeMap<(String, String), String>,
+    active_stack: Vec<String>,
+    stamped: &'a mut Vec<(PathBuf, Option<FileStamp>)>,
+}
+
+struct CheckoutScope {
+    root_dir: PathBuf,
+    is_remote: bool,
+}
+
+enum DepResolution {
+    Existing(RepoId),
+    Fetched(Box<ResolvedDep>),
+}
+
+struct ResolvedDep {
+    root_dir: PathBuf,
+    origin: String,
+    alias_origin: Option<String>,
+    rev: Option<String>,
+    manifest: RepoManifest,
+    scope: CheckoutScope,
+}
+
+impl ResolverState<'_> {
+    fn resolve_entry(
+        &mut self,
+        repo_id: RepoId,
+        root_dir: PathBuf,
+        canonical_origin: String,
+        rev: Option<String>,
+        manifest: RepoManifest,
+        scope: &CheckoutScope,
+    ) -> Result<()> {
+        self.check_not_cyclic(&canonical_origin)?;
+        self.active_stack.push(canonical_origin.clone());
+        self.origin_to_id
+            .insert(canonical_origin.clone(), repo_id.clone());
+        let mut alias_map = BTreeMap::new();
+        for (alias, dep_spec) in &manifest.deps {
+            let dep_id = self.resolve_dependency(&repo_id, &root_dir, scope, alias, dep_spec)?;
+            alias_map.insert(alias.clone(), dep_id);
+        }
+        self.active_stack.pop();
+        self.repos.insert(
+            repo_id.clone(),
+            RepoEntry {
+                id: repo_id,
+                root_dir,
+                canonical_origin,
+                rev,
+                alias_map,
+                manifest,
+            },
+        );
+        Ok(())
+    }
+
+    fn resolve_dependency(
+        &mut self,
+        owner_id: &RepoId,
+        owner_dir: &Path,
+        owner_scope: &CheckoutScope,
+        alias: &str,
+        dep_spec: &DepSpec,
+    ) -> Result<RepoId> {
+        let resolved =
+            match self.fetch_dependency(owner_id, owner_dir, owner_scope, alias, dep_spec)? {
+                DepResolution::Existing(existing_id) => return Ok(existing_id),
+                DepResolution::Fetched(dep) => *dep,
+            };
+        self.check_not_cyclic(&resolved.origin)?;
+        if let Some(existing_id) = self.origin_to_id.get(&resolved.origin).cloned() {
+            self.verify_unified_rev(&existing_id, &resolved)?;
+            if let Some(alias_origin) = resolved.alias_origin {
+                self.origin_to_id.insert(alias_origin, existing_id.clone());
+            }
+            return Ok(existing_id);
+        }
+        let repo_id = self.allocate_repo_id(alias, &resolved.manifest.name, &resolved.origin)?;
+        // Reserve before recursing so same-named nested dependencies never collide.
+        self.allocated_ids.insert(repo_id.clone());
+        if let Some(alias_origin) = resolved.alias_origin {
+            self.origin_to_id.insert(alias_origin, repo_id.clone());
+        }
+        self.resolve_entry(
+            repo_id.clone(),
+            resolved.root_dir,
+            resolved.origin,
+            resolved.rev,
+            resolved.manifest,
+            &resolved.scope,
+        )?;
+        Ok(repo_id)
+    }
+
+    fn fetch_dependency(
+        &mut self,
+        owner_id: &RepoId,
+        owner_dir: &Path,
+        owner_scope: &CheckoutScope,
+        alias: &str,
+        dep_spec: &DepSpec,
+    ) -> Result<DepResolution> {
+        if owner_id.is_root()
+            && let Some(mut dep) = self.resolve_root_override(alias)?
+        {
+            dep.alias_origin = git_origin_of(dep_spec)?;
+            return Ok(DepResolution::Fetched(Box::new(dep)));
+        }
+        match dep_spec {
+            DepSpec::Path { path, subdir } => {
+                let dep = load_scoped_path_dep(
+                    owner_id,
+                    owner_dir,
+                    owner_scope,
+                    path,
+                    subdir.as_deref(),
+                    self.stamped,
+                )?;
+                Ok(DepResolution::Fetched(Box::new(dep)))
+            }
+            DepSpec::Git {
+                url,
+                rev,
+                branch,
+                branches,
+                subdir,
+            } => self.fetch_git_dep(
+                alias,
+                url,
+                rev.as_deref(),
+                branch.as_deref(),
+                branches.as_ref(),
+                subdir.as_deref(),
+            ),
+        }
+    }
+
+    fn resolve_root_override(&mut self, alias: &str) -> Result<Option<ResolvedDep>> {
+        if let Some(override_dir) = self.options.overrides.get(alias) {
+            return load_local_dep(override_dir, None, self.stamped).map(Some);
+        }
+        if let Some(local_override) = self.local_cfg.repos.get(alias) {
+            return load_path_override(&self.root_dir, local_override, self.stamped).map(Some);
+        }
+        if let Some(ws_override) = self.workspace.repos.get(alias) {
+            return load_path_override(&self.workspace_dir, ws_override, self.stamped).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn fetch_git_dep(
+        &mut self,
+        alias: &str,
+        url: &str,
+        pinned_rev: Option<&str>,
+        branch: Option<&str>,
+        branches: Option<&BranchPolicy>,
+        subdir: Option<&str>,
+    ) -> Result<DepResolution> {
+        let base_origin = normalize_git_origin(url);
+        let origin = canonical_origin_with_subdir(&base_origin, subdir)?;
+        self.check_not_cyclic(&origin)?;
+        if let Some(existing_id) = self.origin_to_id.get(&origin).cloned() {
+            if let Some(pinned) = pinned_rev {
+                self.verify_existing_rev(&existing_id, &origin, pinned)?;
+            }
+            return Ok(DepResolution::Existing(existing_id));
+        }
+        if let Some(root_alias) = self.root_override_origins.get(&origin).cloned()
+            && let Some(mut dep) = self.resolve_root_override(&root_alias)?
+        {
+            dep.alias_origin = Some(origin);
+            return Ok(DepResolution::Fetched(Box::new(dep)));
+        }
+        let selected_rev = self.select_git_rev(
+            alias,
+            url,
+            &base_origin,
+            pinned_rev,
+            branch,
+            branches,
+            subdir,
+        )?;
+        let checkout_root =
+            self.git_cache
+                .checkout_rev(url, &selected_rev, self.options.offline)?;
+        let canonical_checkout = fs::canonicalize(&checkout_root)
+            .with_context(|| format!("canonicalize checkout {}", checkout_root.display()))?;
+        let root_dir = apply_subdir(&canonical_checkout, subdir)?;
+        let manifest = load_optional_file_tracked(
+            &root_dir,
+            MANIFEST_FILE,
+            parse_repo_manifest,
+            self.stamped,
+        )?;
+        Ok(DepResolution::Fetched(Box::new(ResolvedDep {
+            root_dir,
+            origin,
+            alias_origin: None,
+            rev: Some(selected_rev),
+            manifest,
+            scope: CheckoutScope {
+                root_dir: canonical_checkout,
+                is_remote: true,
+            },
+        })))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_git_rev(
+        &mut self,
+        alias: &str,
+        url: &str,
+        base_origin: &str,
+        pinned_rev: Option<&str>,
+        branch: Option<&str>,
+        branches: Option<&BranchPolicy>,
+        subdir: Option<&str>,
+    ) -> Result<String> {
+        let locked = self.find_locked(base_origin, subdir)?;
+        if self.options.locked {
+            if let (Some(entry), Some(pinned)) = (locked, pinned_rev)
+                && entry.rev != pinned
+            {
+                bail!(
+                    "locked revision drift for '{alias}': {LOCK_FILE_NAME} has '{}', {MANIFEST_FILE} pins '{pinned}'",
+                    entry.rev
+                );
+            }
+            return locked
+                .map(|entry| entry.rev.clone())
+                .or_else(|| pinned_rev.map(ToString::to_string))
+                .ok_or_else(|| {
+                    anyhow!("dependency '{alias}' has no locked revision in locked mode")
+                });
+        }
+        if let Some(rev) = pinned_rev {
+            return Ok(rev.to_string());
+        }
+        if let Some(entry) = locked {
+            return Ok(entry.rev.clone());
+        }
+        let candidates = self.branch_candidates(branch, branches)?;
+        if candidates.is_empty() {
+            bail!("dependency '{alias}' must specify 'rev', 'branch', 'branches', or a lock entry");
+        }
+        if !self.options.trusted_branch_fetch {
+            bail!(
+                "dependency '{alias}' tracks branch '{}' without a lock entry; pass trusted mode or pin 'rev'",
+                candidates[0]
+            );
+        }
+        self.resolve_branch_candidates(alias, url, base_origin, &candidates)
+    }
+
+    fn branch_candidates(
+        &self,
+        branch: Option<&str>,
+        branches: Option<&BranchPolicy>,
+    ) -> Result<Vec<String>> {
+        if let Some(policy) = branches {
+            let current = self
+                .current_branch
+                .get_or_init(|| current_branch(&self.root_dir))
+                .as_deref();
+            return policy.resolve_candidates(current);
+        }
+        Ok(branch
+            .map(|name| vec![name.to_string()])
+            .unwrap_or_default())
+    }
+
+    fn resolve_branch_candidates(
+        &mut self,
+        alias: &str,
+        url: &str,
+        base_origin: &str,
+        candidates: &[String],
+    ) -> Result<String> {
+        for candidate in candidates {
+            let cache_key = (base_origin.to_string(), candidate.clone());
+            if let Some(cached) = self.resolved_refs.get(&cache_key) {
+                return Ok(cached.clone());
+            }
+            if self.options.offline {
+                bail!("cannot resolve remote branch '{candidate}' for '{alias}' in offline mode");
+            }
+            if let Some(sha) = self.git_cache.resolve_remote_ref(url, candidate)? {
+                self.resolved_refs.insert(cache_key, sha.clone());
+                return Ok(sha);
+            }
+        }
+        bail!(
+            "remote branch not found for '{alias}' in '{url}' (tried: {})",
+            candidates.join(", ")
+        )
+    }
+
+    fn find_locked(&self, base_origin: &str, subdir: Option<&str>) -> Result<Option<&LockedRepo>> {
+        let norm_subdir = normalize_opt_subdir(subdir)?;
+        for entry in &self.lock_file.repos {
+            let entry_origin = normalize_git_origin(&entry.origin);
+            let entry_subdir = normalize_opt_subdir(entry.subdir.as_deref())?;
+            if entry_origin == base_origin && entry_subdir == norm_subdir {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    fn check_not_cyclic(&self, origin: &str) -> Result<()> {
+        if self.active_stack.iter().any(|item| item == origin) {
+            bail!(
+                "repository dependency cycle detected: {}",
+                format_cycle(&self.active_stack, &origin.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_unified_rev(&self, existing_id: &RepoId, candidate: &ResolvedDep) -> Result<()> {
+        let Some(new_rev) = &candidate.rev else {
+            return Ok(());
+        };
+        self.verify_existing_rev(existing_id, &candidate.origin, new_rev)
+    }
+
+    fn verify_existing_rev(&self, existing_id: &RepoId, origin: &str, new_rev: &str) -> Result<()> {
+        let Some(existing_rev) = self
+            .repos
+            .get(existing_id)
+            .and_then(|entry| entry.rev.as_deref())
+        else {
+            return Ok(());
+        };
+        if existing_rev != new_rev {
+            bail!("conflicting revisions for '{origin}': '{existing_rev}' vs '{new_rev}'");
+        }
+        Ok(())
+    }
+
+    fn allocate_repo_id(&self, alias: &str, manifest_name: &str, origin: &str) -> Result<RepoId> {
+        let preferred = if manifest_name.is_empty() {
+            alias
+        } else {
+            manifest_name
+        };
+        let candidate = RepoId::parse(preferred)?;
+        if !candidate.is_root() && !self.allocated_ids.contains(&candidate) {
+            return Ok(candidate);
+        }
+        RepoId::parse(&format!("{preferred}-{}", short_hash(origin)))
+    }
+}
+
+fn merge_local_config(manifest: &mut RepoManifest, local_cfg: &LocalConfig) {
+    if let Some(remote_cache) = &local_cfg.remote_cache {
+        manifest.remote_cache = Some(remote_cache.clone());
+    }
+    if let Some(persistence) = local_cfg.persistence {
+        manifest.persistence = Some(persistence);
+    }
+    if let Some(watcher) = local_cfg.watcher {
+        manifest.watcher = Some(watcher);
+    }
+    for (section, entries) in &local_cfg.config {
+        let target = manifest.config.entry(section.clone()).or_default();
+        for (key, value) in entries {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn git_origin_of(dep_spec: &DepSpec) -> Result<Option<String>> {
+    match dep_spec {
+        DepSpec::Git { url, subdir, .. } => {
+            Ok(Some(canonical_origin_with_subdir(url, subdir.as_deref())?))
+        }
+        DepSpec::Path { .. } => Ok(None),
+    }
+}
+
+fn load_scoped_path_dep(
+    owner_id: &RepoId,
+    owner_dir: &Path,
+    owner_scope: &CheckoutScope,
+    raw_path: &str,
+    subdir: Option<&str>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<ResolvedDep> {
+    if !owner_scope.is_remote {
+        return load_local_dep(&resolve_relative_dir(owner_dir, raw_path), subdir, stamped);
+    }
+    let joined = resolve_within_root(owner_id, &owner_scope.root_dir, owner_dir, raw_path)?;
+    let canonical = fs::canonicalize(&joined)
+        .with_context(|| format!("canonicalize dependency dir {}", joined.display()))?;
+    if !canonical.starts_with(&owner_scope.root_dir) {
+        bail!("remote repository '{owner_id}' path dependency '{raw_path}' escapes checkout root");
+    }
+    finish_local_dep(
+        canonical,
+        subdir,
+        CheckoutScope {
+            root_dir: owner_scope.root_dir.clone(),
+            is_remote: true,
+        },
+        stamped,
+    )
+}
+
+fn resolve_within_root(
+    owner_id: &RepoId,
+    checkout_root: &Path,
+    owner_dir: &Path,
+    raw_path: &str,
+) -> Result<PathBuf> {
+    if Path::new(raw_path).is_absolute() {
+        bail!("remote repository '{owner_id}' cannot declare absolute path dep '{raw_path}'");
+    }
+    let rel_owner = owner_dir
+        .strip_prefix(checkout_root)
+        .with_context(|| format!("owner dir {} outside checkout root", owner_dir.display()))?;
+    let mut parts: Vec<_> = rel_owner
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(seg) => Some(seg.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for component in Path::new(raw_path).components() {
+        match component {
+            Component::Normal(seg) => parts.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir if parts.pop().is_some() => {}
+            _ => bail!(
+                "remote repository '{owner_id}' path dependency '{raw_path}' escapes checkout root"
+            ),
+        }
+    }
+    Ok(parts
+        .into_iter()
+        .fold(checkout_root.to_path_buf(), |acc, seg| acc.join(seg)))
+}
+
+fn load_local_dep(
+    base_dir: &Path,
+    subdir: Option<&str>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<ResolvedDep> {
+    let canonical = fs::canonicalize(base_dir)
+        .with_context(|| format!("canonicalize dependency dir {}", base_dir.display()))?;
+    let scope = CheckoutScope {
+        root_dir: canonical.clone(),
+        is_remote: false,
+    };
+    finish_local_dep(canonical, subdir, scope, stamped)
+}
+
+fn finish_local_dep(
+    canonical: PathBuf,
+    subdir: Option<&str>,
+    mut scope: CheckoutScope,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<ResolvedDep> {
+    if !canonical.is_dir() {
+        bail!(
+            "dependency path is not a directory: {}",
+            canonical.display()
+        );
+    }
+    let root_dir = apply_subdir(&canonical, subdir)?;
+    if !scope.is_remote {
+        scope.root_dir = root_dir.clone();
+    }
+    let origin = canonical_origin_with_subdir(&root_dir.to_string_lossy(), None)?;
+    let manifest =
+        load_optional_file_tracked(&root_dir, MANIFEST_FILE, parse_repo_manifest, stamped)?;
+    Ok(ResolvedDep {
+        root_dir,
+        origin,
+        alias_origin: None,
+        rev: None,
+        manifest,
+        scope,
+    })
+}
+
+fn load_path_override(
+    owner_dir: &Path,
+    entry: &PathOverride,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<ResolvedDep> {
+    let resolved = resolve_relative_dir(owner_dir, &entry.path);
+    load_local_dep(&resolved, entry.subdir.as_deref(), stamped)
+}
+
+pub(super) fn apply_subdir(base_dir: &Path, subdir: Option<&str>) -> Result<PathBuf> {
+    let Some(raw) = subdir else {
+        return Ok(base_dir.to_path_buf());
+    };
+    let norm = normalize_rel_path(raw)?;
+    let joined = check_no_symlinks(base_dir, &norm)?;
+    if !joined.is_dir() {
+        bail!("repository subdir is not a directory: {}", joined.display());
+    }
+    Ok(joined)
+}
+
+fn normalize_opt_subdir(subdir: Option<&str>) -> Result<Option<String>> {
+    subdir.map(normalize_rel_path).transpose()
+}
+
+fn collect_root_override_origins(
+    root_manifest: &RepoManifest,
+    options: &ResolveOptions,
+    local_cfg: &LocalConfig,
+    workspace: &WorkspaceManifest,
+) -> Result<BTreeMap<String, String>> {
+    let mut origins = BTreeMap::new();
+    for (alias, dep_spec) in &root_manifest.deps {
+        let has_override = options.overrides.contains_key(alias)
+            || local_cfg.repos.contains_key(alias)
+            || workspace.repos.contains_key(alias);
+        if has_override && let Some(origin) = git_origin_of(dep_spec)? {
+            origins.entry(origin).or_insert_with(|| alias.clone());
+        }
+    }
+    Ok(origins)
+}
+
+fn load_optional_file_tracked<T: Default>(
+    dir: &Path,
+    filename: &str,
+    parse: fn(&str) -> Result<T>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<T> {
+    let path = dir.join(filename);
+    let stamp = FileStamp::from_path(&path);
+    let exists = stamp.is_some() && path.is_file();
+    stamped.push((path.clone(), stamp));
+    if !exists {
+        return Ok(T::default());
+    }
+    load_required_file(&path, parse)
+}

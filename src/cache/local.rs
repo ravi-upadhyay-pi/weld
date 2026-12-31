@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::fs::File;
@@ -8,7 +6,6 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
-use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -20,8 +17,6 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::DashMap;
-use serde::Deserialize;
-use serde::Serialize;
 use sha2::Digest as Sha2Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
@@ -39,31 +34,9 @@ use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_readonly_mode;
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::sha256_file;
-use crate::model::ActionResultValue;
-use crate::model::ArtifactValue;
 use crate::model::Digest;
-use crate::model::TreeEntry;
-use crate::model::TreeManifest;
-use crate::model::label::normalize_rel_path;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_SYMLINK_HOPS: usize = 40;
-const AC_CACHE_VERSION: u32 = 1;
-
-#[derive(Serialize, Deserialize)]
-enum CachedArtifactValue {
-    File { digest: Digest, executable: bool },
-    Directory { tree_digest: Digest },
-}
-
-#[derive(Serialize, Deserialize)]
-struct ActionCacheEntry {
-    version: u32,
-    action_digest: String,
-    duration_ms: u64,
-    outputs: BTreeMap<String, CachedArtifactValue>,
-    tree_manifests: BTreeMap<String, TreeManifest>,
-}
 
 pub(super) struct StampTables {
     pub(super) verified_blobs: DashMap<PathBuf, BlobStamp>,
@@ -78,7 +51,7 @@ pub struct LocalCache {
     exec_cas_root: PathBuf,
     tmp_dir: PathBuf,
     pub(super) trees_root: PathBuf,
-    ac_root: PathBuf,
+    pub(super) ac_root: PathBuf,
     pub(super) stamps_path: PathBuf,
     download_cache_dir: Option<PathBuf>,
     pub(super) stamps: OnceLock<StampTables>,
@@ -537,89 +510,6 @@ impl LocalCache {
         Ok(blob_path.to_path_buf())
     }
 
-    /// Loads a local action cache entry keyed strictly by `action_digest.sha256`.
-    pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
-        let path = self.ac_path(&action_digest.sha256)?;
-        let Ok(bytes) = fs::read(&path) else {
-            return Ok(None);
-        };
-        let Ok(entry) = postcard::from_bytes::<ActionCacheEntry>(&bytes) else {
-            let _ = remove_if_exists(&path);
-            return Ok(None);
-        };
-        if entry.version != AC_CACHE_VERSION {
-            let _ = remove_if_exists(&path);
-            return Ok(None);
-        }
-        let mut outputs = BTreeMap::new();
-        for (name, val) in entry.outputs {
-            let hydrated = match val {
-                CachedArtifactValue::File { digest, executable } => {
-                    ArtifactValue::File { digest, executable }
-                }
-                CachedArtifactValue::Directory { tree_digest } => {
-                    let Some(manifest) = entry.tree_manifests.get(&tree_digest.sha256) else {
-                        let _ = remove_if_exists(&path);
-                        return Ok(None);
-                    };
-                    ArtifactValue::Directory {
-                        manifest: manifest.clone(),
-                    }
-                }
-            };
-            outputs.insert(name, hydrated);
-        }
-        Ok(Some(ActionResultValue {
-            action_digest: entry.action_digest,
-            outputs,
-            duration_ms: entry.duration_ms,
-        }))
-    }
-
-    /// Stores a self-contained binary action cache entry keyed strictly by `action_digest.sha256`.
-    pub fn put_action_result(
-        &self,
-        action_digest: &Digest,
-        result: &ActionResultValue,
-    ) -> Result<()> {
-        let path = self.ac_path(&action_digest.sha256)?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow!("AC entry has no parent: {}", path.display()))?;
-        fs::create_dir_all(parent)?;
-        let mut outputs = BTreeMap::new();
-        let mut tree_manifests = BTreeMap::new();
-        for (name, val) in &result.outputs {
-            let cached = match val {
-                ArtifactValue::File { digest, executable } => CachedArtifactValue::File {
-                    digest: digest.clone(),
-                    executable: *executable,
-                },
-                ArtifactValue::Directory { manifest } => {
-                    tree_manifests
-                        .entry(manifest.tree_digest.sha256.clone())
-                        .or_insert_with(|| manifest.clone());
-                    CachedArtifactValue::Directory {
-                        tree_digest: manifest.tree_digest.clone(),
-                    }
-                }
-            };
-            outputs.insert(name.clone(), cached);
-        }
-        let bytes = postcard::to_allocvec(&ActionCacheEntry {
-            version: AC_CACHE_VERSION,
-            action_digest: result.action_digest.clone(),
-            duration_ms: result.duration_ms,
-            outputs,
-            tree_manifests,
-        })?;
-        let mut tmp = NamedTempFile::new_in(parent)?;
-        tmp.write_all(&bytes)?;
-        tmp.persist(&path)
-            .map_err(|err| anyhow!("persist AC entry {}: {}", path.display(), err.error))?;
-        Ok(())
-    }
-
     /// Checks the shared download cache for `sha256` and ingests matching bytes into local CAS.
     pub fn ingest_from_download_cache(
         &self,
@@ -659,14 +549,6 @@ impl LocalCache {
         set_readonly_mode(tmp.path(), false)?;
         let _ = tmp.persist(&dest);
         Ok(())
-    }
-
-    fn ac_path(&self, sha256: &str) -> Result<PathBuf> {
-        validate_sha256(sha256)?;
-        Ok(self
-            .ac_root
-            .join(&sha256[..2])
-            .join(format!("{sha256}.bin")))
     }
 }
 
@@ -717,17 +599,6 @@ impl BlobStreamWriter<'_> {
     }
 }
 
-/// Checks whether `path` already exists as a regular file with matching SHA-256 and executable bit.
-pub fn file_matches(path: &Path, expected_sha256: &str, expected_exec: bool) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || is_executable(&meta) != expected_exec {
-        return false;
-    }
-    sha256_file(path).is_ok_and(|(actual, _)| actual == expected_sha256)
-}
-
 /// Validates that `sha256` is a 64-character lowercase hexadecimal string.
 pub(crate) fn validate_sha256(sha256: &str) -> Result<()> {
     if sha256.len() != 64
@@ -736,87 +607,6 @@ pub(crate) fn validate_sha256(sha256: &str) -> Result<()> {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         bail!("invalid sha256 digest '{sha256}'");
-    }
-    Ok(())
-}
-
-/// Ensures a symlink inside an immutable tree stays relative and cannot escape the tree root.
-pub(crate) fn validate_tree_symlink(entry_rel: &str, target: &str) -> Result<()> {
-    if target.is_empty()
-        || target.starts_with('/')
-        || target.contains('\\')
-        || target.contains('\0')
-    {
-        bail!("unsafe symlink target '{target}' at '{entry_rel}'");
-    }
-    let mut depth: isize = entry_rel
-        .rsplit_once('/')
-        .map_or(0, |(parent, _)| parent.split('/').count() as isize);
-    for component in Path::new(target).components() {
-        match component {
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    bail!("symlink target '{target}' at '{entry_rel}' escapes directory root");
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                bail!("absolute symlink target '{target}' rejected at '{entry_rel}'");
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Validates every symlink and chained symlink traversal inside a directory manifest.
-pub(crate) fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
-    let mut symlinks = BTreeMap::new();
-    for entry in entries {
-        if let Some(target) = &entry.symlink_target {
-            let rel = normalize_rel_path(&entry.rel_path)?;
-            validate_tree_symlink(&rel, target)?;
-            symlinks.insert(rel, target.clone());
-        }
-    }
-    validate_symlink_map(&symlinks)
-}
-
-/// Validates chained symlink paths from `(entry_rel, target)` pairs without constructing `TreeEntry`s.
-pub(crate) fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Result<()> {
-    for (entry_rel, target) in symlinks {
-        let mut current: Vec<String> = entry_rel
-            .rsplit_once('/')
-            .map_or(Vec::new(), |(parent, _)| {
-                parent.split('/').map(ToString::to_string).collect()
-            });
-        let mut remaining: VecDeque<String> = target.split('/').map(ToString::to_string).collect();
-        let mut hops = 0usize;
-        while let Some(segment) = remaining.pop_front() {
-            if segment.is_empty() || segment == "." {
-                continue;
-            }
-            if segment == ".." {
-                if current.pop().is_none() {
-                    bail!("chained symlink '{entry_rel}' -> '{target}' escapes directory root");
-                }
-                continue;
-            }
-            current.push(segment);
-            let candidate = current.join("/");
-            if let Some(next_target) = symlinks.get(&candidate) {
-                hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    bail!("symlink cycle or excessive chain depth at '{entry_rel}'");
-                }
-                validate_tree_symlink(&candidate, next_target)?;
-                current.pop();
-                for part in next_target.split('/').rev() {
-                    remaining.push_front(part.to_string());
-                }
-            }
-        }
     }
     Ok(())
 }

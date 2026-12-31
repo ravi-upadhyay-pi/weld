@@ -637,7 +637,6 @@ pub(super) fn parse_repo_overrides(raw: &[String]) -> Result<BTreeMap<String, Pa
 }
 
 pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutput> {
-    crate::daemon::stop_if_running(repo_root)?;
     let out_dir = repo_root.join("weld-out");
     if out_dir.is_symlink() {
         bail!(

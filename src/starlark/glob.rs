@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::changes::observe_dirs_batch;
-use crate::exec::builtin_ops::glob_matches;
+use crate::fs_util::glob_matches;
 use crate::model::DirObservation;
 use crate::model::label::join_repo_rel;
 

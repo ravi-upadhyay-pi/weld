@@ -1,3 +1,4 @@
+mod pool;
 mod schema;
 pub mod snapshot;
 mod sqlite;
@@ -5,9 +6,6 @@ mod sqlite;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +35,11 @@ use crate::model::Stats;
 use crate::model::TSetNode;
 use crate::model::TreeManifest;
 use crate::model::Value;
+use crate::store::pool::DbFingerprint;
+use crate::store::pool::ReaderPool;
+use crate::store::pool::fingerprints_match;
+use crate::store::pool::read_db_fingerprint;
+use crate::store::pool::read_initial_fingerprint;
 use crate::store::schema::lock_state;
 use crate::store::schema::maybe_checkpoint_and_vacuum;
 use crate::store::schema::open_or_init_db;
@@ -63,36 +66,16 @@ use crate::store::sqlite::upsert_node;
 use crate::store::sqlite::upsert_tree_manifest;
 use crate::store::sqlite::upsert_tset_node;
 
-use serde::Deserialize;
-use serde::Serialize;
-
-/// Controls when dirty graph mutations and CAS stamps are flushed to SQLite.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersistencePolicy {
-    #[default]
-    Always,
-    OnDemand,
-    OnSuccess,
-}
-
-/// Parses a persistence policy string (`always`, `on_demand`/`on-demand`, `on_success`/`on-success`).
-pub fn parse_persistence_policy(raw: &str) -> Result<PersistencePolicy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "always" => Ok(PersistencePolicy::Always),
-        "on_demand" | "on-demand" => Ok(PersistencePolicy::OnDemand),
-        "on_success" | "on-success" => Ok(PersistencePolicy::OnSuccess),
-        _ => bail!("invalid persistence mode '{raw}': expected always, on_demand, or on_success"),
-    }
-}
-
-const MAX_READER_POOL: usize = 8;
+pub use crate::model::PersistencePolicy;
+pub use crate::model::parse_persistence_policy;
 
 /// Boundary trait for reading, mutating, and committing the persisted dependency graph.
 pub trait GraphStore: Send + Sync {
     fn run_id(&self) -> u64;
     fn is_cold_start(&self) -> bool;
     fn is_rehomed(&self) -> bool;
+    fn begin_run(&self) -> Result<(u64, bool)>;
+    fn rollback_uncommitted(&self) -> Result<()>;
     fn get_node(&self, key: &[u8]) -> Result<Option<NodeRecord>>;
     fn get_node_state(&self, key: &[u8]) -> Result<Option<NodeState>>;
     fn get_forward_edges(&self, node_key: &[u8]) -> Result<Arc<[Edge]>>;
@@ -115,73 +98,8 @@ pub trait GraphStore: Send + Sync {
         new_value: Value,
     ) -> Result<Option<NodeRecord>>;
     fn commit(&self) -> Result<bool>;
+    fn commit_with_hook(&self, before_commit: &mut dyn FnMut() -> Result<()>) -> Result<bool>;
     fn apply_stats(&self, stats: &mut Stats);
-}
-
-struct ReaderPool {
-    db_path: PathBuf,
-    idle: Mutex<Vec<Connection>>,
-    max_idle: usize,
-}
-
-struct PooledReader<'a> {
-    pool: &'a ReaderPool,
-    conn: Option<Connection>,
-}
-
-impl ReaderPool {
-    fn new(db_path: PathBuf, max_idle: usize, initial: Option<Connection>) -> Result<Self> {
-        let conn = match initial {
-            Some(existing) => existing,
-            None => open_read_conn(&db_path)?,
-        };
-        Ok(Self {
-            db_path,
-            idle: Mutex::new(vec![conn]),
-            max_idle: max_idle.clamp(1, MAX_READER_POOL),
-        })
-    }
-
-    fn checkout(&self) -> Result<PooledReader<'_>> {
-        let conn = match self.idle.lock().pop() {
-            Some(existing) => existing,
-            None => open_read_conn(&self.db_path)?,
-        };
-        Ok(PooledReader {
-            pool: self,
-            conn: Some(conn),
-        })
-    }
-}
-
-impl PooledReader<'_> {
-    fn conn(&self) -> &Connection {
-        self.conn.as_ref().expect("pooled reader active")
-    }
-}
-
-impl Drop for PooledReader<'_> {
-    fn drop(&mut self) {
-        let Some(conn) = self.conn.take() else {
-            return;
-        };
-        let mut idle = self.pool.idle.lock();
-        if idle.len() < self.pool.max_idle {
-            idle.push(conn);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DbFingerprint {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    next_run_id: u64,
-    next_rev: u64,
-    data_version: i64,
-    from_monitor: bool,
 }
 
 #[derive(Default)]
@@ -791,6 +709,14 @@ impl GraphStore for GraphSession {
         self.rehomed
     }
 
+    fn begin_run(&self) -> Result<(u64, bool)> {
+        GraphSession::begin_run(self)
+    }
+
+    fn rollback_uncommitted(&self) -> Result<()> {
+        GraphSession::rollback_uncommitted(self)
+    }
+
     fn get_node(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
         self.counters.nodes_read.fetch_add(1, Ordering::Relaxed);
         if let Some(cached) = self.nodes.get(key) {
@@ -1108,6 +1034,10 @@ impl GraphStore for GraphSession {
         self.commit_with_hook(|| Ok(()))
     }
 
+    fn commit_with_hook(&self, before_commit: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
+        GraphSession::commit_with_hook(self, || before_commit())
+    }
+
     fn apply_stats(&self, stats: &mut Stats) {
         stats.nodes_read += self.counters.nodes_read.load(Ordering::Relaxed);
         stats.nodes_written += self.counters.nodes_written.load(Ordering::Relaxed);
@@ -1116,62 +1046,6 @@ impl GraphStore for GraphSession {
         stats.reverse_edges_read += self.counters.reverse_edges_read.load(Ordering::Relaxed);
         stats.checkpoint_written |= self.counters.checkpoint_written.load(Ordering::Relaxed);
     }
-}
-
-fn read_initial_fingerprint(
-    db_path: &Path,
-    conn: &Connection,
-    next_run_id: u64,
-    next_rev: u64,
-) -> Result<DbFingerprint> {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        let meta = fs::metadata(db_path)?;
-        (meta.dev(), meta.ino())
-    };
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
-    Ok(DbFingerprint {
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-        next_run_id,
-        next_rev,
-        data_version,
-        from_monitor: false,
-    })
-}
-
-fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) -> bool {
-    #[cfg(unix)]
-    if prev.dev != current.dev || prev.ino != current.ino {
-        return false;
-    }
-    if prev.next_run_id != current.next_run_id || prev.next_rev != current.next_rev {
-        return false;
-    }
-    !prev.from_monitor || prev.data_version == current.data_version
-}
-
-fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        let meta = fs::metadata(db_path)?;
-        (meta.dev(), meta.ino())
-    };
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
-    let next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
-    let next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
-    Ok(DbFingerprint {
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-        next_run_id,
-        next_rev,
-        data_version,
-        from_monitor: true,
-    })
 }
 
 #[cfg(test)]
