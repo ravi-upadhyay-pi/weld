@@ -16,7 +16,9 @@ use crate::cache::local::validate_manifest_symlinks;
 use crate::cache::local::validate_tree_symlink;
 use crate::exec::archive::extract_archive_to_manifest;
 pub(crate) use crate::exec::glob::glob_matches;
-use crate::exec::local::render_cmd_string;
+use std::sync::Arc;
+
+use crate::exec::local::render_cmd_string_with_tsets;
 use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::sha256_file;
 use crate::model::ActionKind;
@@ -26,6 +28,7 @@ use crate::model::ArtifactValue;
 use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
 use crate::model::Digest;
+use crate::model::TSetNode;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::WriteContent;
@@ -33,12 +36,26 @@ use crate::model::label::normalize_rel_path;
 
 /// Executes any built-in in-process `ActionKind` (everything except `ActionKind::Run`).
 pub fn execute_builtin_action(
+    owner: &ConfiguredLabel,
+    action: &ActionSpec,
+    inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+    exec_root: &Path,
+    cache: &LayeredCache,
+    offline: bool,
+) -> Result<BTreeMap<String, ArtifactValue>> {
+    execute_builtin_action_with_tsets(owner, action, inputs, exec_root, cache, offline, &|_| None)
+}
+
+/// Executes any built-in in-process `ActionKind`, lazily expanding `TSetProjection` nodes.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_builtin_action_with_tsets(
     _owner: &ConfiguredLabel,
     action: &ActionSpec,
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     exec_root: &Path,
     cache: &LayeredCache,
     offline: bool,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<BTreeMap<String, ArtifactValue>> {
     match &action.kind {
         ActionKind::Write {
@@ -50,7 +67,9 @@ pub fn execute_builtin_action(
             let output = require_output(&action.outputs, *output_idx)?;
             let text = match content {
                 WriteContent::Text(raw) => raw.clone(),
-                WriteContent::CmdArgs(spec) => render_cmd_string(spec, exec_root)?,
+                WriteContent::CmdArgs(spec) => {
+                    render_cmd_string_with_tsets(spec, exec_root, resolve_tset)?
+                }
             };
             let digest = cache.put_bytes(text.as_bytes())?;
             Ok(single_output(

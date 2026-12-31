@@ -1990,3 +1990,78 @@ fn daemon_handles_repo_path_longer_than_sun_len() {
     assert_eq!(j2["stats"]["baseline_mode"], "watcher_clean");
     assert_eq!(status["running"], true);
 }
+
+#[test]
+fn build_out_copies_single_executable_file_and_rejects_multi_or_dir_outputs() {
+    // Arrange: repo exposing one executable file, one multi-output target, and one directory target.
+    let dir = create_weld_repo();
+    let tool_rel = install_repo_fixture(dir.path());
+    write_file(
+        &dir.path().join("defs.bzl"),
+        r#"
+def _multi_impl(ctx):
+    a = ctx.actions.declare_output("a.txt")
+    b = ctx.actions.declare_output("b.txt")
+    ctx.actions.write(a, "a")
+    ctx.actions.write(b, "b")
+    return [DefaultInfo(default_outputs = [a, b])]
+
+def _dir_impl(ctx):
+    d = ctx.actions.declare_output("bundle", dir = True)
+    ctx.actions.copied_dir(d, {})
+    return [DefaultInfo(default_output = d)]
+
+multi = rule(impl = _multi_impl, attrs = {})
+bundle = rule(impl = _dir_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &dir.path().join("BUILD"),
+        &format!(
+            "load(\":defs.bzl\", \"multi\", \"bundle\")\n\
+export_file(name = \"tool\", src = \"{tool_rel}\", executable = True)\n\
+multi(name = \"two\")\n\
+bundle(name = \"dir\")\n"
+        ),
+    );
+    let out_file = dir.path().join("copied/tool-bin");
+
+    // Act: build single executable with --out, then try multi-output and directory targets with --out.
+    let (ok_cmd, ok_json) = run_weld(
+        dir.path(),
+        &["build", "//:tool", "--out", out_file.to_str().unwrap()],
+    );
+    let (multi_cmd, multi_json) = run_weld(
+        dir.path(),
+        &["build", "//:two", "--out", out_file.to_str().unwrap()],
+    );
+    let (dir_cmd, dir_json) = run_weld(
+        dir.path(),
+        &["build", "//:dir", "--out", out_file.to_str().unwrap()],
+    );
+
+    // Assert: single file copied preserving executable bit; multi and dir targets rejected clearly.
+    assert!(ok_cmd.status.success(), "{ok_json}");
+    assert!(out_file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(fs::metadata(&out_file).unwrap().permissions().mode() & 0o111 != 0);
+    }
+    assert!(!multi_cmd.status.success());
+    assert!(
+        multi_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("exactly 1 materialized file output"),
+        "{multi_json}"
+    );
+    assert!(!dir_cmd.status.success());
+    assert!(
+        dir_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("single file output"),
+        "{dir_json}"
+    );
+}

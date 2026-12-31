@@ -9,6 +9,7 @@ pub mod query;
 pub mod scheduler;
 pub mod testing;
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
@@ -68,8 +69,8 @@ use crate::model::Stats;
 use crate::model::Value;
 use crate::model::label::infer_current_package;
 use crate::repo::DefaultRepoResolver;
+use crate::repo::FileStamp;
 use crate::repo::RepoGraph;
-use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
 use crate::store::GraphSession;
@@ -127,6 +128,19 @@ pub struct CachedBzlModule {
     pub names: Arc<[String]>,
 }
 
+struct CachedRepoGraph {
+    locked: bool,
+    offline: bool,
+    overrides: BTreeMap<String, PathBuf>,
+    stamped: Vec<(PathBuf, Option<FileStamp>)>,
+    graph: RepoGraph,
+}
+
+type ConfigSnapshot = (
+    BTreeMap<RepoId, BTreeMap<String, BTreeMap<String, String>>>,
+    BTreeMap<String, BTreeMap<String, String>>,
+);
+
 /// Long-lived workspace state reused across commands in daemon mode and created once in one-shot mode.
 pub struct WorkspaceRuntime {
     pub root_repo_dir: PathBuf,
@@ -138,6 +152,9 @@ pub struct WorkspaceRuntime {
     pub change_source: Arc<dyn ChangeSource>,
     pub bzl_cache: DashMap<(RepoId, String), (String, CachedBzlModule)>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
+    pub pruned_dirs: DashMap<PathBuf, (u64, FileStamp)>,
+    repo_graph_cache: Mutex<Option<CachedRepoGraph>>,
+    last_config_snapshot: Mutex<Option<ConfigSnapshot>>,
     remote_cache_slot: Mutex<Option<((String, bool), Arc<ReapiClient>)>>,
 }
 
@@ -289,6 +306,9 @@ impl WorkspaceRuntime {
             change_source,
             bzl_cache: DashMap::new(),
             materialize_locks: DashMap::new(),
+            pruned_dirs: DashMap::new(),
+            repo_graph_cache: Mutex::new(None),
+            last_config_snapshot: Mutex::new(None),
             remote_cache_slot: Mutex::new(None),
         })
     }
@@ -302,20 +322,11 @@ impl WorkspaceRuntime {
         let (_, db_reloaded) = self.store.begin_run()?;
         if db_reloaded {
             self.change_source.invalidate_watch_state();
+            self.pruned_dirs.clear();
+            *self.last_config_snapshot.lock() = None;
         }
         let overrides = parse_repo_overrides(&args.repo_overrides)?;
-        let git_cache = GitCache::default_location()?;
-        let resolver = DefaultRepoResolver::new(git_cache);
-        let repo_graph = resolver.resolve(
-            &self.root_repo_dir,
-            &ResolveOptions {
-                locked: args.locked,
-                offline: args.offline,
-                trusted_branch_fetch: false,
-                current_branch: None,
-                overrides,
-            },
-        )?;
+        let repo_graph = self.resolve_repo_graph_cached(args.locked, args.offline, overrides)?;
         let toolchain_candidates = repo_graph.toolchain_order()?;
         let config_values = repo_graph
             .get(&repo_graph.root)
@@ -356,7 +367,7 @@ impl WorkspaceRuntime {
             offline: args.offline,
             progress,
         };
-        match self.reconcile_session_inputs(&session) {
+        match self.reconcile_session_inputs(&session, db_reloaded) {
             Ok(mode) => Ok(CommandSession {
                 baseline_mode: mode,
                 ..session
@@ -369,7 +380,63 @@ impl WorkspaceRuntime {
         }
     }
 
-    fn reconcile_session_inputs(&self, session: &CommandSession<'_>) -> Result<String> {
+    fn resolve_repo_graph_cached(
+        &self,
+        locked: bool,
+        offline: bool,
+        overrides: BTreeMap<String, PathBuf>,
+    ) -> Result<RepoGraph> {
+        {
+            let guard = self.repo_graph_cache.lock();
+            if let Some(cached) = guard.as_ref()
+                && cached.locked == locked
+                && cached.offline == offline
+                && cached.overrides == overrides
+                && cached
+                    .stamped
+                    .iter()
+                    .all(|(path, expected)| FileStamp::from_path(path) == *expected)
+            {
+                return Ok(cached.graph.clone());
+            }
+        }
+        let git_cache = GitCache::default_location()?;
+        let resolver = DefaultRepoResolver::new(git_cache);
+        let (graph, stamped) = resolver.resolve_tracked(
+            &self.root_repo_dir,
+            &ResolveOptions {
+                locked,
+                offline,
+                trusted_branch_fetch: false,
+                current_branch: None,
+                overrides: overrides.clone(),
+            },
+        )?;
+        *self.repo_graph_cache.lock() = Some(CachedRepoGraph {
+            locked,
+            offline,
+            overrides,
+            stamped,
+            graph: graph.clone(),
+        });
+        Ok(graph)
+    }
+
+    fn current_config_snapshot(session: &CommandSession<'_>) -> ConfigSnapshot {
+        let repo_configs = session
+            .repo_graph
+            .repos
+            .iter()
+            .map(|(repo_id, entry)| (repo_id.clone(), entry.manifest.config.clone()))
+            .collect();
+        (repo_configs, session.config.values.clone())
+    }
+
+    fn reconcile_session_inputs(
+        &self,
+        session: &CommandSession<'_>,
+        db_reloaded: bool,
+    ) -> Result<String> {
         let repo_entries: Vec<(RepoId, PathBuf, Option<String>)> = session
             .repo_graph
             .repos
@@ -422,9 +489,19 @@ impl WorkspaceRuntime {
                 .dirty_rechecked_paths
                 .fetch_add(local_stats.dirty_rechecked_paths, Ordering::Relaxed);
         }
-        let changed_configs = session.reconcile_config_values()?;
-        if !changed_configs.is_empty() {
-            session.store.mark_downstream_suspect(&changed_configs)?;
+        let config_snapshot = Self::current_config_snapshot(session);
+        let config_unchanged = !db_reloaded
+            && self
+                .last_config_snapshot
+                .lock()
+                .as_ref()
+                .is_some_and(|prev| *prev == config_snapshot);
+        if !config_unchanged {
+            let changed_configs = session.reconcile_config_values()?;
+            if !changed_configs.is_empty() {
+                session.store.mark_downstream_suspect(&changed_configs)?;
+            }
+            *self.last_config_snapshot.lock() = Some(config_snapshot);
         }
         let changed_host_files = session.reconcile_host_files()?;
         if !changed_host_files.is_empty() {

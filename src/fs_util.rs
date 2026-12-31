@@ -142,7 +142,10 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     if !src_meta.is_file() {
         bail!("source is not a regular file: {}", src.display());
     }
-    if is_same_path(src, dest) || is_same_inode_and_mode(&src_meta, dest, executable) {
+    if is_same_path(src, dest)
+        || fs::symlink_metadata(dest)
+            .is_ok_and(|dest_meta| is_same_inode_and_mode(&src_meta, &dest_meta, executable))
+    {
         return Ok(());
     }
     let parent = require_parent(dest)?;
@@ -263,7 +266,7 @@ pub fn create_symlink(_target: impl AsRef<Path>, dest: &Path) -> Result<()> {
     )
 }
 
-fn atomic_write_from(
+pub(crate) fn atomic_write_from(
     dest: &Path,
     executable: bool,
     write_fn: impl FnOnce(&mut NamedTempFile) -> Result<()>,
@@ -349,20 +352,21 @@ fn rename_over_dest(tmp_path: &Path, dest: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn is_same_inode_and_mode(src_meta: &Metadata, dest: &Path, executable: bool) -> bool {
-    let Ok(dest_meta) = fs::symlink_metadata(dest) else {
-        return false;
-    };
+pub(crate) fn is_same_inode_and_mode(
+    src_meta: &Metadata,
+    dest_meta: &Metadata,
+    executable: bool,
+) -> bool {
     dest_meta.is_file()
         && dest_meta.dev() == src_meta.dev()
         && dest_meta.ino() == src_meta.ino()
-        && is_executable(&dest_meta) == executable
+        && is_executable(dest_meta) == executable
 }
 
 #[cfg(not(unix))]
 pub(crate) fn is_same_inode_and_mode(
     _src_meta: &Metadata,
-    _dest: &Path,
+    _dest_meta: &Metadata,
     _executable: bool,
 ) -> bool {
     false

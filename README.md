@@ -26,8 +26,11 @@ weld uquery 'deps(//:app)'
 Useful flags:
 
 - `--show-output` / `--show-outputs`: print materialized output paths per built target.
+- `--out PATH`: copy a single materialized file output atomically to `PATH` (preserving executable permissions).
 - `--override REPO=PATH`: override a `git_dep` with a local checkout.
 - `-c SECTION.KEY=VALUE`: override a repository configuration key.
+- `--no-daemon`: run directly in the current process instead of reusing the resident workspace daemon (`weld daemon start|stop|status`).
+- `--progress auto|plain|none`: control live build progress output on stderr.
 - `--json` / `--stats-json FILE`: emit machine-readable results and incremental counters (`baseline_mode`, `starlark_build_evals`, `actions_executed`, `action_cache_hits`).
 - `--remote-cache HOST:PORT` / `--remote-cache-upload`: read/write REAPI v2 action cache and CAS.
 - `--locked` / `--offline`: enforce `WELD.lock` and disable network fetches.

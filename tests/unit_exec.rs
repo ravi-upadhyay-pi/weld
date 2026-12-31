@@ -868,14 +868,15 @@ fn render_cmd_args_applies_relative_to_with_dotdot_format_delimiter_and_prepend(
         format: Some("file={}".to_string()),
         prepend: Some("--inputs".to_string()),
         relative_to: Some("other/../src".to_string()),
+        absolute_suffix: Some(".map".to_string()),
         absolute: false,
     };
 
     // Act: render arguments against a temporary exec root.
     let argv = render_cmd_args(&spec, Path::new("/exec")).unwrap();
 
-    // Assert: normalized relative_to resolves cleanly with all transforms applied.
-    assert_eq!(argv, vec!["--inputs", "file=a.rs,file=b.rs"]);
+    // Assert: normalized relative_to resolves cleanly with suffix and all transforms applied.
+    assert_eq!(argv, vec!["--inputs", "file=a.rs.map,file=b.rs.map"]);
 }
 
 #[test]

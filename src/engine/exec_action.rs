@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -18,7 +17,7 @@ use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::make_edge;
 use crate::exec::ActionContext;
 use crate::exec::LocalExecutor;
-use crate::exec::compute_action_digest;
+use crate::exec::compute_action_digest_with_tsets;
 use crate::exec::staging::ExecSandbox;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionKind;
@@ -36,8 +35,8 @@ use crate::model::RuleId;
 use crate::model::Value;
 use crate::model::WriteContent;
 use crate::model::canonical_output_prefix;
-use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::eval_dynamic_callback;
 use crate::starlark::lookup_bzl_callable;
@@ -80,7 +79,13 @@ impl CommandSession<'_> {
             }
             edges.push(make_edge(edges.len(), &rec));
         }
-        let base_digest = compute_action_digest(&action, &inputs, &self.config.exec_platform)?;
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        let base_digest = compute_action_digest_with_tsets(
+            &action,
+            &inputs,
+            &self.config.exec_platform,
+            &resolve_tset,
+        )?;
         let digest = if host_obs.is_empty() {
             base_digest
         } else {
@@ -137,7 +142,7 @@ impl CommandSession<'_> {
             let tmp_dir = sandbox
                 .as_ref()
                 .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::tmp_dir);
-            let executed = LocalExecutor.execute_uncached(
+            let executed = LocalExecutor.execute_uncached_with_tsets(
                 &ActionContext {
                     owner,
                     action: &action,
@@ -149,6 +154,7 @@ impl CommandSession<'_> {
                     offline: self.offline,
                 },
                 digest,
+                &resolve_tset,
             )?;
             if uses_cache && allow_cache_upload {
                 self.cache
@@ -457,12 +463,13 @@ impl CommandSession<'_> {
             }
         };
         let mut extra_inputs = Vec::new();
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         match &action.kind {
             ActionKind::Write {
                 with_inputs: true,
                 content: WriteContent::CmdArgs(spec),
                 ..
-            } => collect_cmd_inputs(spec, &mut extra_inputs),
+            } => collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut extra_inputs),
             ActionKind::WriteJson { inputs, .. } if !inputs.is_empty() => {
                 extra_inputs.extend(inputs.iter().cloned());
             }
@@ -487,14 +494,15 @@ impl CommandSession<'_> {
     ) -> Result<(BTreeMap<ArtifactId, ArtifactValue>, Vec<String>)> {
         let mut needed = Vec::new();
         let mut host_paths = Vec::new();
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         match kind {
             ActionKind::Run { cmd, env, cwd, .. } => {
-                collect_cmd_inputs(cmd, &mut needed);
-                collect_cmd_host_paths(cmd, &mut host_paths);
+                collect_cmd_inputs_with_tsets(cmd, &resolve_tset, &mut needed);
+                collect_cmd_host_paths_with_tsets(cmd, &resolve_tset, &mut host_paths);
                 for (env_key, spec) in env {
-                    collect_cmd_inputs(spec, &mut needed);
+                    collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut needed);
                     if is_host_env_tracked(env_key) {
-                        collect_cmd_host_paths(spec, &mut host_paths);
+                        collect_cmd_host_paths_with_tsets(spec, &resolve_tset, &mut host_paths);
                     }
                 }
                 if let Some(dir) = cwd {
@@ -605,12 +613,15 @@ impl CommandSession<'_> {
     }
 
     fn ensure_source_blob(&self, full_path: &Path, expected_sha256: &str) -> Result<Digest> {
-        let Some(blob_path) = self.cache.local().verified_blob_path(expected_sha256)? else {
+        let Some((_, meta)) = self
+            .cache
+            .local()
+            .verified_blob_with_meta(expected_sha256)?
+        else {
             return self.cache.put_file(full_path);
         };
-        let expected_size = fs::metadata(&blob_path)?.len();
         self.cache
-            .put_file_with_known_digest(full_path, expected_sha256, expected_size)
+            .put_file_with_known_digest(full_path, expected_sha256, meta.len())
     }
 }
 

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -12,11 +13,13 @@ use serde_json::Value as JsonValue;
 use serde_json::json;
 
 use crate::config::PlatformSpec;
+use crate::exec::canonical_cmd_args;
 use crate::exec::local::run_subprocess;
 use crate::fs_util::sha256_bytes;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::MapSpec;
+use crate::model::TSetNode;
 use crate::model::TestCaseSpec;
 use crate::model::TestOutcome;
 use crate::model::TestVerdict;
@@ -232,6 +235,17 @@ pub fn compute_map_item_digest(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     platform: &PlatformSpec,
 ) -> Result<String> {
+    compute_map_item_digest_with_tsets(spec, case, inputs, platform, &|_| None)
+}
+
+/// Computes the cache digest for one discovered map item, lazily expanding `TSetProjection` nodes.
+pub fn compute_map_item_digest_with_tsets(
+    spec: &MapSpec,
+    case: &TestCaseSpec,
+    inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+    platform: &PlatformSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<String> {
     let covered: BTreeSet<&ArtifactId> = spec.fingerprint_covered_inputs.iter().collect();
     let by_path: BTreeMap<String, &ArtifactValue> = inputs
         .iter()
@@ -263,10 +277,15 @@ pub fn compute_map_item_digest(
         };
         uncovered.insert(id.canonical_rel_path(), val.digest_summary());
     }
+    let env_canon: BTreeMap<&str, JsonValue> = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), canonical_cmd_args(v, resolve_tset)))
+        .collect();
     let payload = json!({
         "map_name": spec.map_name,
-        "run_cmd": spec.run_cmd,
-        "env": spec.env,
+        "run_cmd": canonical_cmd_args(&spec.run_cmd, resolve_tset),
+        "env": env_canon,
         "case_id": case.id,
         "fingerprint": case.fingerprint,
         "case_inputs": case_inputs,

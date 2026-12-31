@@ -27,8 +27,12 @@ use anyhow::bail;
 
 use crate::fs_util::is_executable;
 use crate::fs_util::lock_exec_spawn;
+use std::sync::Arc;
+
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
+use crate::model::TSet;
+use crate::model::TSetNode;
 use crate::model::label::normalize_rel_path;
 
 /// Captured stdout, stderr, exit code, and elapsed runtime for one subprocess invocation.
@@ -69,12 +73,30 @@ impl Drop for ProcessGroupGuard {
 
 /// Evaluates a `CmdArgsSpec` into an argument list using canonical paths relative to `exec_root`.
 pub fn render_cmd_args(spec: &CmdArgsSpec, exec_root: &Path) -> Result<Vec<String>> {
-    render_cmd_args_with_base(spec, exec_root, false, None)
+    render_cmd_args_with_tsets(spec, exec_root, &|_| None)
+}
+
+/// Evaluates a `CmdArgsSpec` into an argument list, lazily expanding `TSetProjection` nodes.
+pub fn render_cmd_args_with_tsets(
+    spec: &CmdArgsSpec,
+    exec_root: &Path,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<Vec<String>> {
+    render_cmd_args_with_base(spec, exec_root, false, None, None, resolve_tset)
 }
 
 /// Renders a `CmdArgsSpec` into a single string suitable for environment variables or text files.
 pub fn render_cmd_string(spec: &CmdArgsSpec, exec_root: &Path) -> Result<String> {
-    let args = render_cmd_args(spec, exec_root)?;
+    render_cmd_string_with_tsets(spec, exec_root, &|_| None)
+}
+
+/// Renders a `CmdArgsSpec` into a single string, lazily expanding `TSetProjection` nodes.
+pub fn render_cmd_string_with_tsets(
+    spec: &CmdArgsSpec,
+    exec_root: &Path,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<String> {
+    let args = render_cmd_args_with_tsets(spec, exec_root, resolve_tset)?;
     if spec.delimiter.is_some() {
         return Ok(args.join(""));
     }
@@ -161,9 +183,15 @@ fn render_cmd_args_with_base(
     exec_root: &Path,
     inherited_absolute: bool,
     inherited_relative_to: Option<&str>,
+    inherited_absolute_suffix: Option<&str>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<Vec<String>> {
     let absolute = spec.absolute || inherited_absolute;
     let relative_to = spec.relative_to.as_deref().or(inherited_relative_to);
+    let absolute_suffix = spec
+        .absolute_suffix
+        .as_deref()
+        .or(inherited_absolute_suffix);
     let mut rendered = Vec::new();
     for part in &spec.parts {
         match part {
@@ -176,11 +204,42 @@ fn render_cmd_args_with_base(
                     exec_root,
                     absolute,
                     relative_to,
+                    absolute_suffix,
                 )?);
             }
             CmdArgPart::Nested(inner) => {
-                for item in render_cmd_args_with_base(inner, exec_root, absolute, relative_to)? {
+                for item in render_cmd_args_with_base(
+                    inner,
+                    exec_root,
+                    absolute,
+                    relative_to,
+                    absolute_suffix,
+                    resolve_tset,
+                )? {
                     rendered.push(apply_transforms(&item, spec)?);
+                }
+            }
+            CmdArgPart::TSetProjection {
+                root_id,
+                name,
+                order,
+            } => {
+                let tset = TSet {
+                    root_id: root_id.clone(),
+                };
+                for (_, node) in tset.traverse(*order, resolve_tset) {
+                    if let Some(projected) = node.args_projections.get(name) {
+                        for item in render_cmd_args_with_base(
+                            projected,
+                            exec_root,
+                            absolute,
+                            relative_to,
+                            absolute_suffix,
+                            resolve_tset,
+                        )? {
+                            rendered.push(apply_transforms(&item, spec)?);
+                        }
+                    }
                 }
             }
         }
@@ -248,14 +307,18 @@ fn apply_path_transforms(
     exec_root: &Path,
     absolute: bool,
     relative_to: Option<&str>,
+    absolute_suffix: Option<&str>,
 ) -> Result<String> {
-    let adjusted = if absolute {
+    let mut adjusted = if absolute {
         exec_root.join(rel).to_string_lossy().to_string()
     } else if let Some(base) = relative_to {
         relative_path_from(rel, base)
     } else {
         rel.to_string()
     };
+    if let Some(suffix) = absolute_suffix {
+        adjusted.push_str(suffix);
+    }
     apply_transforms(&adjusted, spec)
 }
 

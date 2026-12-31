@@ -20,7 +20,7 @@ use crate::engine::materialize::collect_default_artifacts;
 use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
-use crate::exec::local::render_cmd_args;
+use crate::exec::local::render_cmd_args_with_tsets;
 use crate::fs_util::remove_if_exists;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
@@ -35,6 +35,7 @@ use crate::model::ProviderValue;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
+use crate::model::TSet;
 use crate::model::Value;
 use crate::repo::DefaultRepoResolver;
 use crate::repo::RepoResolver;
@@ -45,7 +46,7 @@ use crate::repo::manifest::LOCK_VERSION;
 use crate::repo::manifest::LockFile;
 use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 
 impl CommandSession<'_> {
     pub(super) fn run_build(
@@ -257,8 +258,9 @@ impl CommandSession<'_> {
         let Some(ProviderValue::CmdArgs(cmd_spec)) = run_info.get("args") else {
             bail!("target '{}' has invalid RunInfo.args", label.canonical());
         };
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         let mut run_inputs = Vec::new();
-        collect_cmd_inputs(cmd_spec, &mut run_inputs);
+        collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut run_inputs);
         let mut prefetch_roots = run_inputs.clone();
         self.collect_transitive_validation_artifacts(&configured, &mut prefetch_roots)?;
         collect_default_artifacts(&providers, &mut prefetch_roots);
@@ -274,7 +276,8 @@ impl CommandSession<'_> {
             Ok((built, false))
         })?;
         let resolved_cmd = self.rewrite_external_sources(cmd_spec)?.with_absolute();
-        let argv = render_cmd_args(&resolved_cmd, &self.runtime.root_repo_dir)?;
+        let argv =
+            render_cmd_args_with_tsets(&resolved_cmd, &self.runtime.root_repo_dir, &resolve_tset)?;
         let (program, fixed_args) = argv.split_first().ok_or_else(|| {
             anyhow!(
                 "executable '{}' expanded to empty command",
@@ -431,6 +434,29 @@ impl CommandSession<'_> {
                 }
                 CmdArgPart::Nested(inner) => {
                     CmdArgPart::Nested(self.rewrite_external_sources(inner)?)
+                }
+                CmdArgPart::TSetProjection {
+                    root_id,
+                    name,
+                    order,
+                } => {
+                    let tset = TSet {
+                        root_id: root_id.clone(),
+                    };
+                    let mut expanded = Vec::new();
+                    for (_, node) in
+                        tset.traverse(*order, &|id| self.store.get_tset_node(id).ok().flatten())
+                    {
+                        if let Some(projected) = node.args_projections.get(name) {
+                            expanded.push(CmdArgPart::Nested(
+                                self.rewrite_external_sources(projected)?,
+                            ));
+                        }
+                    }
+                    CmdArgPart::Nested(CmdArgsSpec {
+                        parts: expanded,
+                        ..CmdArgsSpec::default()
+                    })
                 }
                 CmdArgPart::Literal(_) => part.clone(),
             });

@@ -41,8 +41,15 @@ pub fn print_human_output(output: &CommandOutput, show_outputs: bool, suppress_e
             }
         }
         let hit_pct = cache_hit_percent(output);
+        let baseline_suffix = match output.stats.baseline_mode.as_str() {
+            mode @ ("cold" | "rehash_fallback" | "git_delta" | "watcher_clean"
+            | "watcher_delta") => {
+                format!(", baseline: {mode}")
+            }
+            _ => String::new(),
+        };
         println!(
-            "Built {} target(s) in {} ms (actions: {}, cache hit: {}%, skipped clean: {}, early cutoff: {})",
+            "Built {} target(s) in {} ms (actions: {}, cache hit: {}%, skipped clean: {}, early cutoff: {}{baseline_suffix})",
             output.targets.len(),
             output.stats.duration_ms,
             output.stats.actions_executed,

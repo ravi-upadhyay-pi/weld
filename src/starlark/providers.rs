@@ -25,6 +25,8 @@ use starlark::values::starlark_value;
 
 use crate::model::ArtifactId;
 use crate::model::CanonicalProviderId;
+use crate::model::CmdArgPart;
+use crate::model::CmdArgsSpec;
 use crate::model::JsonData;
 use crate::model::ProviderValue;
 use crate::model::TSet;
@@ -35,7 +37,6 @@ use crate::starlark::conv_attr::provider_value_to_starlark;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_cmd_json::json_to_starlark;
 use crate::starlark::conv_cmd_json::parse_traversal_order;
-use crate::starlark::conv_cmd_json::project_tset_args;
 use crate::starlark::conv_cmd_json::project_tset_json_with_inputs;
 use crate::starlark::conv_cmd_json::provider_value_to_cmd_args_spec;
 use crate::starlark::conv_cmd_json::starlark_to_json;
@@ -376,17 +377,18 @@ fn tset_methods(builder: &mut MethodsBuilder) {
         this: Value<'v>,
         name: &str,
         #[starlark(default = "preorder")] ordering: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
+        heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
         let tset = this.downcast_ref::<TSetValue>().expect("receiver is tset");
         let order = parse_traversal_order(ordering).map_err(starlark::Error::new_other)?;
-        let extra = require_eval_extra(eval)?;
-        Ok(eval.heap().alloc(CmdArgsValue::from_spec(project_tset_args(
-            &tset.data,
-            name,
-            order,
-            &|id| extra.resolve_tset_node(id),
-        ))))
+        Ok(heap.alloc(CmdArgsValue::from_spec(CmdArgsSpec {
+            parts: vec![CmdArgPart::TSetProjection {
+                root_id: tset.data.root_id.clone(),
+                name: name.to_string(),
+                order,
+            }],
+            ..CmdArgsSpec::default()
+        })))
     }
 
     fn project_as_json<'v>(

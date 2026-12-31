@@ -25,6 +25,7 @@ use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ProviderMap;
 use crate::model::label::normalize_rel_path;
+use crate::model::label::parent_rel_dir;
 use crate::starlark::conv_cmd_json::json_to_starlark;
 use crate::starlark::impl_simple_alloc;
 use crate::starlark::providers::ProviderInstance;
@@ -78,6 +79,14 @@ impl StarlarkArtifact {
     fn basename(&self) -> &str {
         let path = self.short_path();
         path.rsplit('/').next().unwrap_or(path)
+    }
+
+    fn dirname(&self) -> String {
+        parent_rel_dir(self.short_path())
+    }
+
+    fn is_dir(&self) -> bool {
+        matches!(self.id, ArtifactId::Declared { is_dir: true, .. })
     }
 
     fn extension(&self) -> &str {
@@ -200,7 +209,9 @@ impl<'v> StarlarkValue<'v> for StarlarkArtifact {
         match attribute {
             "short_path" => Some(heap.alloc(self.short_path())),
             "basename" => Some(heap.alloc(self.basename())),
+            "dirname" => Some(heap.alloc(self.dirname())),
             "extension" => Some(heap.alloc(self.extension())),
+            "is_dir" => Some(Value::new_bool(self.is_dir())),
             "is_source" => Some(Value::new_bool(matches!(
                 self.id,
                 ArtifactId::Source { .. }
@@ -218,7 +229,7 @@ impl<'v> StarlarkValue<'v> for StarlarkArtifact {
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
         matches!(
             attribute,
-            "short_path" | "basename" | "extension" | "is_source" | "owner"
+            "short_path" | "basename" | "dirname" | "extension" | "is_dir" | "is_source" | "owner"
         )
     }
 

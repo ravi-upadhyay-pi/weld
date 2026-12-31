@@ -156,17 +156,22 @@ impl CommandSession<'_> {
                     let Some(Value::RepoPackages { packages }) = repos_rec.value.as_deref() else {
                         bail!("missing repo packages for '{resolved_repo}'");
                     };
-                    for pkg in packages {
-                        if !prefix_matches(pkg, &prefix) {
-                            continue;
-                        }
-                        let pkg_rec = self.demand_node(
+                    let matched_pkgs: Vec<String> = packages
+                        .iter()
+                        .filter(|pkg| prefix_matches(pkg, &prefix))
+                        .cloned()
+                        .collect();
+                    let loaded = self.scheduler.map_parallel(matched_pkgs, |pkg| {
+                        self.demand_node(
                             &Key::BuildPackage {
                                 repo: resolved_repo.clone(),
-                                pkg: pkg.clone(),
+                                pkg,
                             },
                             stack,
-                        )?;
+                        )
+                    });
+                    for item in loaded {
+                        let pkg_rec = item?;
                         collect_package_targets(&pkg_rec.value, &mut seen, &mut out)?;
                     }
                 }

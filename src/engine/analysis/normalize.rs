@@ -45,10 +45,10 @@ pub fn normalize_declared_action_indices(
         for id in &mut map.fingerprint_covered_inputs {
             rewrite(id);
         }
-        rewrite_cmd_artifacts(&mut map.discover_cmd, &rewrite);
-        rewrite_cmd_artifacts(&mut map.run_cmd, &rewrite);
+        rewrite_cmd_artifacts(&mut map.discover_cmd, &rewrite, &id_remap);
+        rewrite_cmd_artifacts(&mut map.run_cmd, &rewrite, &id_remap);
         for spec in map.env.values_mut() {
-            rewrite_cmd_artifacts(spec, &rewrite);
+            rewrite_cmd_artifacts(spec, &rewrite, &id_remap);
         }
     }
     for dyn_spec in &mut analysis.dynamics {
@@ -60,17 +60,21 @@ pub fn normalize_declared_action_indices(
         }
     }
     for action in &mut analysis.actions {
-        rewrite_action_artifacts(&mut action.kind, &rewrite);
+        rewrite_action_artifacts(&mut action.kind, &rewrite, &id_remap);
     }
     retain_reachable_tset_nodes(analysis, tset_nodes);
 }
 
-fn rewrite_action_artifacts(kind: &mut ActionKind, rewrite: &impl Fn(&mut ArtifactId)) {
+fn rewrite_action_artifacts(
+    kind: &mut ActionKind,
+    rewrite: &impl Fn(&mut ArtifactId),
+    id_remap: &BTreeMap<String, String>,
+) {
     match kind {
         ActionKind::Run { cmd, env, cwd, .. } => {
-            rewrite_cmd_artifacts(cmd, rewrite);
+            rewrite_cmd_artifacts(cmd, rewrite, id_remap);
             for spec in env.values_mut() {
-                rewrite_cmd_artifacts(spec, rewrite);
+                rewrite_cmd_artifacts(spec, rewrite, id_remap);
             }
             if let Some(id) = cwd {
                 rewrite(id);
@@ -78,7 +82,7 @@ fn rewrite_action_artifacts(kind: &mut ActionKind, rewrite: &impl Fn(&mut Artifa
         }
         ActionKind::Write { content, .. } => {
             if let WriteContent::CmdArgs(spec) = content {
-                rewrite_cmd_artifacts(spec, rewrite);
+                rewrite_cmd_artifacts(spec, rewrite, id_remap);
             }
         }
         ActionKind::WriteJson { inputs, .. } => {
@@ -126,11 +130,20 @@ fn rewrite_artifact_owner_idx(
     }
 }
 
-fn rewrite_cmd_artifacts(spec: &mut CmdArgsSpec, rewrite: &impl Fn(&mut ArtifactId)) {
+fn rewrite_cmd_artifacts(
+    spec: &mut CmdArgsSpec,
+    rewrite: &impl Fn(&mut ArtifactId),
+    id_remap: &BTreeMap<String, String>,
+) {
     for part in &mut spec.parts {
         match part {
             CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => rewrite(id),
-            CmdArgPart::Nested(inner) => rewrite_cmd_artifacts(inner, rewrite),
+            CmdArgPart::Nested(inner) => rewrite_cmd_artifacts(inner, rewrite, id_remap),
+            CmdArgPart::TSetProjection { root_id, .. } => {
+                if let Some(new_id) = id_remap.get(root_id.as_str()) {
+                    *root_id = new_id.clone();
+                }
+            }
             CmdArgPart::Literal(_) => {}
         }
     }
@@ -146,7 +159,7 @@ fn rewrite_provider_artifacts(
 ) {
     match value {
         ProviderValue::Artifact(id) => rewrite(id),
-        ProviderValue::CmdArgs(spec) => rewrite_cmd_artifacts(spec, rewrite),
+        ProviderValue::CmdArgs(spec) => rewrite_cmd_artifacts(spec, rewrite, id_remap),
         ProviderValue::TSet(tset) => {
             if let Some(new_id) = id_remap.get(&tset.root_id) {
                 tset.root_id = new_id.clone();
@@ -187,7 +200,7 @@ fn normalize_tset_nodes(
             rewrite_provider_artifacts(val, rewrite, &id_remap);
         }
         for spec in updated.args_projections.values_mut() {
-            rewrite_cmd_artifacts(spec, rewrite);
+            rewrite_cmd_artifacts(spec, rewrite, &id_remap);
         }
         for inputs in updated.json_projection_inputs.values_mut() {
             for id in inputs {
@@ -226,6 +239,16 @@ fn retain_reachable_tset_nodes(
             collect_provider_tset_roots(val, &mut stack);
         }
     }
+    for action in &analysis.actions {
+        collect_action_tset_roots(&action.kind, &mut stack);
+    }
+    for map in &analysis.maps {
+        collect_cmd_tset_roots(&map.discover_cmd, &mut stack);
+        collect_cmd_tset_roots(&map.run_cmd, &mut stack);
+        for spec in map.env.values() {
+            collect_cmd_tset_roots(spec, &mut stack);
+        }
+    }
     let mut keep = BTreeSet::new();
     while let Some(id) = stack.pop() {
         if !keep.insert(id.clone()) {
@@ -238,14 +261,44 @@ fn retain_reachable_tset_nodes(
             if let Some(val) = node.value.as_deref() {
                 collect_provider_tset_roots(val, &mut stack);
             }
+            for spec in node.args_projections.values() {
+                collect_cmd_tset_roots(spec, &mut stack);
+            }
         }
     }
     tset_nodes.retain(|(id, _)| keep.contains(id));
 }
 
+fn collect_action_tset_roots(kind: &ActionKind, out: &mut Vec<String>) {
+    match kind {
+        ActionKind::Run { cmd, env, .. } => {
+            collect_cmd_tset_roots(cmd, out);
+            for spec in env.values() {
+                collect_cmd_tset_roots(spec, out);
+            }
+        }
+        ActionKind::Write {
+            content: WriteContent::CmdArgs(spec),
+            ..
+        } => collect_cmd_tset_roots(spec, out),
+        _ => {}
+    }
+}
+
+fn collect_cmd_tset_roots(spec: &CmdArgsSpec, out: &mut Vec<String>) {
+    for part in &spec.parts {
+        match part {
+            CmdArgPart::Nested(inner) => collect_cmd_tset_roots(inner, out),
+            CmdArgPart::TSetProjection { root_id, .. } => out.push(root_id.clone()),
+            CmdArgPart::Literal(_) | CmdArgPart::Artifact(_) | CmdArgPart::Output(_) => {}
+        }
+    }
+}
+
 fn collect_provider_tset_roots(value: &ProviderValue, out: &mut Vec<String>) {
     match value {
         ProviderValue::TSet(tset) => out.push(tset.root_id.clone()),
+        ProviderValue::CmdArgs(spec) => collect_cmd_tset_roots(spec, out),
         ProviderValue::List(items) | ProviderValue::Tuple(items) => {
             for item in items {
                 collect_provider_tset_roots(item, out);

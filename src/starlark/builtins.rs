@@ -35,6 +35,7 @@ use crate::model::ProviderValue;
 use crate::starlark::attr_schema::AttrSpec;
 use crate::starlark::attr_schema::AttrsNamespace;
 use crate::starlark::cmd_args::CmdArgsValue;
+use crate::starlark::cmd_args::unpack_relative_to;
 use crate::starlark::conv_attr::build_select_expr;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_attr::starlark_to_raw_attr;
@@ -244,14 +245,19 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] format: NoneOr<String>,
         #[starlark(default = NoneOr::None)] hidden: NoneOr<Value<'_>>,
         #[starlark(default = NoneOr::None)] prepend: NoneOr<String>,
-        #[starlark(default = NoneOr::None)] relative_to: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] relative_to: NoneOr<Value<'_>>,
         #[starlark(default = false)] absolute: bool,
     ) -> starlark::Result<CmdArgsValue> {
+        let relative_base = relative_to
+            .into_option()
+            .map(unpack_relative_to)
+            .transpose()
+            .map_err(starlark::Error::new_other)?;
         let mut spec = CmdArgsSpec {
             delimiter: delimiter.into_option(),
             format: format.into_option(),
             prepend: prepend.into_option(),
-            relative_to: relative_to.into_option(),
+            relative_to: relative_base,
             absolute,
             ..CmdArgsSpec::default()
         };

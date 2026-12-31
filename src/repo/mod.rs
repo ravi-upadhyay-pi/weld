@@ -6,10 +6,13 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -53,6 +56,45 @@ pub struct ResolveOptions {
     pub trusted_branch_fetch: bool,
     pub current_branch: Option<String>,
     pub overrides: BTreeMap<String, PathBuf>,
+}
+
+/// Lightweight filesystem stamp used to validate cached manifests and output directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
+impl FileStamp {
+    /// Captures metadata for `path`, returning `None` if missing or inaccessible.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self::from_meta(&meta))
+    }
+
+    /// Captures metadata from an already-fetched `fs::Metadata`.
+    pub fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime_sec: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        }
+    }
 }
 
 /// Resolved repository node inside a `RepoGraph`.
@@ -148,6 +190,23 @@ pub fn find_workspace_manifest(start_dir: &Path) -> Option<PathBuf> {
     loop {
         let candidate = cursor.join(MANIFEST_FILE);
         if candidate.is_file() && is_workspace_only_manifest(&candidate) {
+            return cursor.canonicalize().ok();
+        }
+        cursor = cursor.parent()?;
+    }
+}
+
+fn find_workspace_manifest_tracked(
+    start_dir: &Path,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Option<PathBuf> {
+    let mut cursor = start_dir;
+    loop {
+        let candidate = cursor.join(MANIFEST_FILE);
+        let stamp = FileStamp::from_path(&candidate);
+        let found = stamp.is_some() && is_workspace_only_manifest(&candidate);
+        stamped.push((candidate, stamp));
+        if found {
             return cursor.canonicalize().ok();
         }
         cursor = cursor.parent()?;
@@ -311,26 +370,46 @@ impl DefaultRepoResolver {
     pub fn new(git_cache: GitCache) -> Self {
         Self { git_cache }
     }
-}
 
-impl RepoResolver for DefaultRepoResolver {
-    fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph> {
+    /// Resolves `root_dir` and returns the exact manifest/config/lock paths inspected with their stamps.
+    pub fn resolve_tracked(
+        &self,
+        root_dir: &Path,
+        options: &ResolveOptions,
+    ) -> Result<(RepoGraph, Vec<(PathBuf, Option<FileStamp>)>)> {
         let canonical_root = fs::canonicalize(root_dir)
             .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
-        let mut root_manifest =
-            load_optional_file(&canonical_root, MANIFEST_FILE, parse_repo_manifest)?;
-        let (workspace_dir, workspace) =
-            match canonical_root.parent().and_then(find_workspace_manifest) {
-                Some(dir) => {
-                    let manifest =
-                        load_required_file(&dir.join(MANIFEST_FILE), parse_workspace_manifest)?;
-                    (dir, manifest)
-                }
-                None => (canonical_root.clone(), WorkspaceManifest::default()),
-            };
-        let local_cfg = load_optional_file(&canonical_root, LOCAL_CONFIG_FILE, parse_local_config)?;
+        let mut stamped = Vec::new();
+        let mut root_manifest = load_optional_file_tracked(
+            &canonical_root,
+            MANIFEST_FILE,
+            parse_repo_manifest,
+            &mut stamped,
+        )?;
+        let (workspace_dir, workspace) = match canonical_root
+            .parent()
+            .and_then(|parent| find_workspace_manifest_tracked(parent, &mut stamped))
+        {
+            Some(dir) => {
+                let manifest =
+                    load_required_file(&dir.join(MANIFEST_FILE), parse_workspace_manifest)?;
+                (dir, manifest)
+            }
+            None => (canonical_root.clone(), WorkspaceManifest::default()),
+        };
+        let local_cfg = load_optional_file_tracked(
+            &canonical_root,
+            LOCAL_CONFIG_FILE,
+            parse_local_config,
+            &mut stamped,
+        )?;
         merge_local_config(&mut root_manifest, &local_cfg);
-        let lock_file = load_optional_file(&canonical_root, LOCK_FILE_NAME, parse_lock_file)?;
+        let lock_file = load_optional_file_tracked(
+            &canonical_root,
+            LOCK_FILE_NAME,
+            parse_lock_file,
+            &mut stamped,
+        )?;
         let branch_cell = OnceLock::new();
         if let Some(explicit) = &options.current_branch {
             let _ = branch_cell.set(Some(explicit.clone()));
@@ -352,6 +431,7 @@ impl RepoResolver for DefaultRepoResolver {
             allocated_ids: HashSet::from([RepoId::root()]),
             resolved_refs: BTreeMap::new(),
             active_stack: Vec::new(),
+            stamped: &mut stamped,
         };
         let root_origin = canonical_origin_with_subdir(&canonical_root.to_string_lossy(), None)?;
         let root_scope = CheckoutScope {
@@ -366,10 +446,19 @@ impl RepoResolver for DefaultRepoResolver {
             root_manifest,
             &root_scope,
         )?;
-        Ok(RepoGraph {
-            root: RepoId::root(),
-            repos: ctx.repos,
-        })
+        Ok((
+            RepoGraph {
+                root: RepoId::root(),
+                repos: ctx.repos,
+            },
+            stamped,
+        ))
+    }
+}
+
+impl RepoResolver for DefaultRepoResolver {
+    fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph> {
+        Ok(self.resolve_tracked(root_dir, options)?.0)
     }
 }
 
@@ -388,6 +477,7 @@ struct ResolverState<'a> {
     allocated_ids: HashSet<RepoId>,
     resolved_refs: BTreeMap<(String, String), String>,
     active_stack: Vec<String>,
+    stamped: &'a mut Vec<(PathBuf, Option<FileStamp>)>,
 }
 
 struct CheckoutScope {
@@ -503,6 +593,7 @@ impl<'a> ResolverState<'a> {
                     owner_scope,
                     path,
                     subdir.as_deref(),
+                    self.stamped,
                 )?;
                 Ok(DepResolution::Fetched(Box::new(dep)))
             }
@@ -523,15 +614,15 @@ impl<'a> ResolverState<'a> {
         }
     }
 
-    fn resolve_root_override(&self, alias: &str) -> Result<Option<ResolvedDep>> {
+    fn resolve_root_override(&mut self, alias: &str) -> Result<Option<ResolvedDep>> {
         if let Some(override_dir) = self.options.overrides.get(alias) {
-            return load_local_dep(override_dir, None).map(Some);
+            return load_local_dep(override_dir, None, self.stamped).map(Some);
         }
         if let Some(local_override) = self.local_cfg.repos.get(alias) {
-            return load_path_override(&self.root_dir, local_override).map(Some);
+            return load_path_override(&self.root_dir, local_override, self.stamped).map(Some);
         }
         if let Some(ws_override) = self.workspace.repos.get(alias) {
-            return load_path_override(&self.workspace_dir, ws_override).map(Some);
+            return load_path_override(&self.workspace_dir, ws_override, self.stamped).map(Some);
         }
         Ok(None)
     }
@@ -575,7 +666,12 @@ impl<'a> ResolverState<'a> {
         let canonical_checkout = fs::canonicalize(&checkout_root)
             .with_context(|| format!("canonicalize checkout {}", checkout_root.display()))?;
         let root_dir = apply_subdir(&canonical_checkout, subdir)?;
-        let manifest = load_optional_file(&root_dir, MANIFEST_FILE, parse_repo_manifest)?;
+        let manifest = load_optional_file_tracked(
+            &root_dir,
+            MANIFEST_FILE,
+            parse_repo_manifest,
+            self.stamped,
+        )?;
         Ok(DepResolution::Fetched(Box::new(ResolvedDep {
             root_dir,
             origin,
@@ -775,9 +871,10 @@ fn load_scoped_path_dep(
     owner_scope: &CheckoutScope,
     raw_path: &str,
     subdir: Option<&str>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
 ) -> Result<ResolvedDep> {
     if !owner_scope.is_remote {
-        return load_local_dep(&resolve_relative_dir(owner_dir, raw_path), subdir);
+        return load_local_dep(&resolve_relative_dir(owner_dir, raw_path), subdir, stamped);
     }
     let joined = resolve_within_root(owner_id, &owner_scope.root_dir, owner_dir, raw_path)?;
     let canonical = fs::canonicalize(&joined)
@@ -792,6 +889,7 @@ fn load_scoped_path_dep(
             root_dir: owner_scope.root_dir.clone(),
             is_remote: true,
         },
+        stamped,
     )
 }
 
@@ -829,20 +927,25 @@ fn resolve_within_root(
         .fold(checkout_root.to_path_buf(), |acc, seg| acc.join(seg)))
 }
 
-fn load_local_dep(base_dir: &Path, subdir: Option<&str>) -> Result<ResolvedDep> {
+fn load_local_dep(
+    base_dir: &Path,
+    subdir: Option<&str>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<ResolvedDep> {
     let canonical = fs::canonicalize(base_dir)
         .with_context(|| format!("canonicalize dependency dir {}", base_dir.display()))?;
     let scope = CheckoutScope {
         root_dir: canonical.clone(),
         is_remote: false,
     };
-    finish_local_dep(canonical, subdir, scope)
+    finish_local_dep(canonical, subdir, scope, stamped)
 }
 
 fn finish_local_dep(
     canonical: PathBuf,
     subdir: Option<&str>,
     mut scope: CheckoutScope,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
 ) -> Result<ResolvedDep> {
     if !canonical.is_dir() {
         bail!(
@@ -855,7 +958,8 @@ fn finish_local_dep(
         scope.root_dir = root_dir.clone();
     }
     let origin = canonical_origin_with_subdir(&root_dir.to_string_lossy(), None)?;
-    let manifest = load_optional_file(&root_dir, MANIFEST_FILE, parse_repo_manifest)?;
+    let manifest =
+        load_optional_file_tracked(&root_dir, MANIFEST_FILE, parse_repo_manifest, stamped)?;
     Ok(ResolvedDep {
         root_dir,
         origin,
@@ -866,9 +970,13 @@ fn finish_local_dep(
     })
 }
 
-fn load_path_override(owner_dir: &Path, entry: &PathOverride) -> Result<ResolvedDep> {
+fn load_path_override(
+    owner_dir: &Path,
+    entry: &PathOverride,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<ResolvedDep> {
     let resolved = resolve_relative_dir(owner_dir, &entry.path);
-    load_local_dep(&resolved, entry.subdir.as_deref())
+    load_local_dep(&resolved, entry.subdir.as_deref(), stamped)
 }
 
 fn resolve_relative_dir(base_dir: &Path, raw_path: &str) -> PathBuf {
@@ -983,13 +1091,17 @@ fn load_required_file<T>(path: &Path, parse: fn(&str) -> Result<T>) -> Result<T>
     parse(&content).with_context(|| format!("parse {}", path.display()))
 }
 
-fn load_optional_file<T: Default>(
+fn load_optional_file_tracked<T: Default>(
     dir: &Path,
     filename: &str,
     parse: fn(&str) -> Result<T>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
 ) -> Result<T> {
     let path = dir.join(filename);
-    if !path.is_file() {
+    let stamp = FileStamp::from_path(&path);
+    let exists = stamp.is_some() && path.is_file();
+    stamped.push((path.clone(), stamp));
+    if !exists {
         return Ok(T::default());
     }
     load_required_file(&path, parse)

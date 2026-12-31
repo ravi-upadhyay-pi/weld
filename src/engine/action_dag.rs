@@ -35,9 +35,10 @@ use crate::model::Key;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderValue;
+use crate::model::TSetNode;
 use crate::model::Value;
 use crate::model::WriteContent;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 
 type ActionNode = (ConfiguredLabel, u32);
 
@@ -200,20 +201,21 @@ impl CommandSession<'_> {
             let Some(test_info) = analysis.providers.get(&CanonicalProviderId::test_info()) else {
                 continue;
             };
+            let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
             if let Some(map_spec) = analysis.maps.iter().find(|spec| spec.is_test) {
-                collect_cmd_inputs(&map_spec.discover_cmd, &mut roots);
-                collect_cmd_inputs(&map_spec.run_cmd, &mut roots);
+                collect_cmd_inputs_with_tsets(&map_spec.discover_cmd, &resolve_tset, &mut roots);
+                collect_cmd_inputs_with_tsets(&map_spec.run_cmd, &resolve_tset, &mut roots);
                 roots.extend(map_spec.inputs.iter().cloned());
                 for spec in map_spec.env.values() {
-                    collect_cmd_inputs(spec, &mut roots);
+                    collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut roots);
                 }
                 continue;
             }
             if let Some(ProviderValue::CmdArgs(cmd_spec)) = test_info.get("command") {
-                collect_cmd_inputs(cmd_spec, &mut roots);
+                collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut roots);
             }
             for spec in extract_env_specs(test_info).values() {
-                collect_cmd_inputs(spec, &mut roots);
+                collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut roots);
             }
         }
         self.prefetch_actions_for_artifacts(&roots, stack)
@@ -452,7 +454,8 @@ impl CommandSession<'_> {
         out: &mut HashSet<ActionNode>,
     ) -> Result<()> {
         let mut inputs = Vec::new();
-        collect_kind_inputs(kind, &mut inputs);
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        collect_kind_inputs(kind, &resolve_tset, &mut inputs);
         let mut stack_ids = inputs;
         while let Some(id) = stack_ids.pop() {
             let Some(dep_node) = artifact_action_node(&id) else {
@@ -476,7 +479,7 @@ impl CommandSession<'_> {
                     with_inputs: true,
                     content: WriteContent::CmdArgs(spec),
                     ..
-                } => collect_cmd_inputs(spec, &mut stack_ids),
+                } => collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut stack_ids),
                 ActionKind::WriteJson { inputs, .. } if !inputs.is_empty() => {
                     stack_ids.extend(inputs.iter().cloned());
                 }
@@ -600,12 +603,16 @@ fn find_dynamic_spec(analysis: &AnalysisResult, action_idx: u32) -> Option<&Dyna
     })
 }
 
-fn collect_kind_inputs(kind: &ActionKind, out: &mut Vec<ArtifactId>) {
+fn collect_kind_inputs(
+    kind: &ActionKind,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    out: &mut Vec<ArtifactId>,
+) {
     match kind {
         ActionKind::Run { cmd, env, cwd, .. } => {
-            collect_cmd_inputs(cmd, out);
+            collect_cmd_inputs_with_tsets(cmd, resolve_tset, out);
             for spec in env.values() {
-                collect_cmd_inputs(spec, out);
+                collect_cmd_inputs_with_tsets(spec, resolve_tset, out);
             }
             if let Some(dir) = cwd {
                 out.push(dir.clone());

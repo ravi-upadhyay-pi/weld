@@ -67,12 +67,14 @@ fn build_with_flags_captures_jobs_config_overrides_and_remote_cache() {
     let Command::Build {
         targets,
         show_outputs,
+        out,
     } = cli.command
     else {
         panic!("expected Build command");
     };
     assert_eq!(targets, ["//..."]);
     assert!(show_outputs);
+    assert!(out.is_none());
 }
 
 #[test]
@@ -135,6 +137,7 @@ fn build_show_output_alias_sets_show_outputs_flag() {
     let Command::Build {
         targets,
         show_outputs,
+        ..
     } = cli.command
     else {
         panic!("expected Build command");

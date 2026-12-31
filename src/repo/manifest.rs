@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -160,10 +161,7 @@ impl BranchPolicy {
 /// Parses a unified declarative Starlark `WELD` document as a repo or workspace manifest.
 pub fn parse_manifest(input: &str) -> Result<ParsedManifest> {
     let state = ManifestEvalState::default();
-    let globals = GlobalsBuilder::standard()
-        .with(register_manifest_globals)
-        .build();
-    eval_manifest(MANIFEST_FILE, input, &globals, &state)?;
+    eval_manifest(MANIFEST_FILE, input, manifest_globals(), &state)?;
     let has_repo = *state.has_repo_decls.borrow();
     let has_workspace = *state.has_workspace_decls.borrow();
     if has_repo && has_workspace {
@@ -178,6 +176,24 @@ pub fn parse_manifest(input: &str) -> Result<ParsedManifest> {
         return Ok(ParsedManifest::Workspace(state.workspace.into_inner()));
     }
     Ok(ParsedManifest::Empty)
+}
+
+fn manifest_globals() -> &'static Globals {
+    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    GLOBALS.get_or_init(|| {
+        GlobalsBuilder::standard()
+            .with(register_manifest_globals)
+            .build()
+    })
+}
+
+fn local_globals() -> &'static Globals {
+    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    GLOBALS.get_or_init(|| {
+        GlobalsBuilder::standard()
+            .with(register_local_globals)
+            .build()
+    })
 }
 
 /// Parses a repository `WELD` manifest, rejecting workspace-only manifests.
@@ -205,10 +221,7 @@ pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
 /// Parses a declarative Starlark `.weld.local` document.
 pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
     let state = LocalEvalState::default();
-    let globals = GlobalsBuilder::standard()
-        .with(register_local_globals)
-        .build();
-    eval_manifest(LOCAL_CONFIG_FILE, input, &globals, &state)?;
+    eval_manifest(LOCAL_CONFIG_FILE, input, local_globals(), &state)?;
     Ok(state.config.into_inner())
 }
 

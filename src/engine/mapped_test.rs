@@ -17,9 +17,9 @@ use crate::engine::testing::case_report_from_verdict;
 use crate::engine::testing::render_env_map;
 use crate::engine::testing::reusable_pass_verdict;
 use crate::engine::testing::target_test_report;
-use crate::exec::local::render_cmd_args;
+use crate::exec::local::render_cmd_args_with_tsets;
 use crate::exec::map_protocol::BatchReportEntry;
-use crate::exec::map_protocol::compute_map_item_digest;
+use crate::exec::map_protocol::compute_map_item_digest_with_tsets;
 use crate::exec::map_protocol::run_discover;
 use crate::exec::map_protocol::run_test_batch;
 use crate::exec::map_protocol::verdict_from_batch_entry;
@@ -43,8 +43,8 @@ use crate::model::TestCaseReport;
 use crate::model::TestCaseSpec;
 use crate::model::TestOutcome;
 use crate::model::Value;
-use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 
 impl CommandSession<'_> {
@@ -76,7 +76,8 @@ impl CommandSession<'_> {
         }
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
-        let argv = render_cmd_args(&spec.discover_cmd, sandbox.root())?;
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        let argv = render_cmd_args_with_tsets(&spec.discover_cmd, sandbox.root(), &resolve_tset)?;
         let env_map = render_env_map(&spec.env, sandbox.root())?;
         let known_inputs: BTreeSet<String> =
             inputs.keys().map(ArtifactId::canonical_rel_path).collect();
@@ -146,9 +147,15 @@ impl CommandSession<'_> {
         }
         let mut reports = BTreeMap::new();
         let mut misses = Vec::new();
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         for case in selected {
-            let base_digest =
-                compute_map_item_digest(spec, &case, &inputs, &self.config.exec_platform)?;
+            let base_digest = compute_map_item_digest_with_tsets(
+                spec,
+                &case,
+                &inputs,
+                &self.config.exec_platform,
+                &resolve_tset,
+            )?;
             let input_digest = if host_obs.is_empty() {
                 base_digest
             } else {
@@ -201,10 +208,11 @@ impl CommandSession<'_> {
         } else {
             spec.max_batch_size
         };
-        for chunk in misses.chunks(chunk_size) {
+        let chunk_slices: Vec<&[MappedCaseMiss]> = misses.chunks(chunk_size).collect();
+        let chunk_results = self.scheduler.map_parallel(chunk_slices, |chunk| {
             let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
             stage_inputs(sandbox.root(), &inputs, &self.cache)?;
-            let argv = render_cmd_args(&spec.run_cmd, sandbox.root())?;
+            let argv = render_cmd_args_with_tsets(&spec.run_cmd, sandbox.root(), &resolve_tset)?;
             let env_map = render_env_map(&spec.env, sandbox.root())?;
             let batch_specs: Vec<TestCaseSpec> = chunk.iter().map(|m| m.case.clone()).collect();
             let results = run_test_batch(
@@ -217,6 +225,10 @@ impl CommandSession<'_> {
             self.counters
                 .map_batches_executed
                 .fetch_add(1, Ordering::Relaxed);
+            Ok((chunk, results))
+        });
+        for item in chunk_results {
+            let (chunk, results) = item?;
             self.record_batch_results(
                 configured,
                 &spec.map_name,
@@ -328,13 +340,14 @@ impl CommandSession<'_> {
         edges: &mut Vec<Edge>,
     ) -> Result<(BTreeMap<ArtifactId, ArtifactValue>, Vec<String>)> {
         let mut needed = spec.inputs.clone();
-        collect_cmd_inputs(cmd, &mut needed);
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        collect_cmd_inputs_with_tsets(cmd, &resolve_tset, &mut needed);
         let mut host_paths = Vec::new();
-        collect_cmd_host_paths(cmd, &mut host_paths);
+        collect_cmd_host_paths_with_tsets(cmd, &resolve_tset, &mut host_paths);
         for (env_key, env_spec) in &spec.env {
-            collect_cmd_inputs(env_spec, &mut needed);
+            collect_cmd_inputs_with_tsets(env_spec, &resolve_tset, &mut needed);
             if is_host_env_tracked(env_key) {
-                collect_cmd_host_paths(env_spec, &mut host_paths);
+                collect_cmd_host_paths_with_tsets(env_spec, &resolve_tset, &mut host_paths);
             }
         }
         let mut resolved = BTreeMap::new();

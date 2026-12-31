@@ -280,6 +280,11 @@ impl LocalCache {
 
     /// Returns the canonical path of an existing verified CAS blob, if present.
     pub fn verified_blob_path(&self, sha256: &str) -> Result<Option<PathBuf>> {
+        Ok(self.verified_blob_with_meta(sha256)?.map(|(path, _)| path))
+    }
+
+    /// Returns the canonical path and metadata of an existing verified CAS blob in a single `stat`.
+    pub fn verified_blob_with_meta(&self, sha256: &str) -> Result<Option<(PathBuf, Metadata)>> {
         let path = self.blob_path(sha256)?;
         self.verify_blob_at(
             path,
@@ -294,7 +299,7 @@ impl LocalCache {
         path: PathBuf,
         sha256: &str,
         #[cfg(unix)] require_exec: bool,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<(PathBuf, Metadata)>> {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             self.remove_verified_stamp(&path);
             return Ok(None);
@@ -317,7 +322,7 @@ impl LocalCache {
             && stamp.mtime.is_some()
             && self.verified_blobs.get(&path).is_some_and(|s| *s == stamp)
         {
-            return Ok(Some(path));
+            return Ok(Some((path, meta)));
         }
         let Ok((actual_hash, _)) = sha256_file(&path) else {
             self.remove_verified_stamp(&path);
@@ -330,7 +335,7 @@ impl LocalCache {
             return Ok(None);
         }
         self.insert_verified_stamp(path.clone(), stamp);
-        Ok(Some(path))
+        Ok(Some((path, meta)))
     }
 
     fn insert_verified_stamp(&self, path: PathBuf, stamp: BlobStamp) {
@@ -409,7 +414,7 @@ impl LocalCache {
     fn ensure_exec_blob(&self, sha256: &str, ro_blob: &Path) -> Result<PathBuf> {
         let exec_path = self.exec_blob_path(sha256)?;
         // Cache hits return without taking EXEC_FILE_LOCK; only slow-path creation opens a writable fd.
-        if let Some(existing) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
+        if let Some((existing, _)) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
             return Ok(existing);
         }
         let parent = exec_path
@@ -418,7 +423,7 @@ impl LocalCache {
         fs::create_dir_all(parent)?;
         // Linux fork() inherits open writable fds before execve, so sibling spawns can hit ETXTBSY until close.
         let _exec_guard = lock_exec_write();
-        if let Some(existing) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
+        if let Some((existing, _)) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
             return Ok(existing);
         }
         for attempt in 0..2 {
@@ -449,10 +454,10 @@ impl LocalCache {
 
     /// Returns true if a verified blob with `digest.sha256` and matching size exists locally.
     pub fn contains_blob(&self, digest: &Digest) -> Result<bool> {
-        let Some(path) = self.verified_blob_path(&digest.sha256)? else {
+        let Some((_, meta)) = self.verified_blob_with_meta(&digest.sha256)? else {
             return Ok(false);
         };
-        Ok(fs::metadata(path)?.len() == digest.size_bytes)
+        Ok(meta.len() == digest.size_bytes)
     }
 
     /// Stores `bytes` as a read-only CAS blob without per-blob `fsync`.
@@ -495,10 +500,7 @@ impl LocalCache {
         if !dest_meta.is_file() || is_executable(&dest_meta) != executable {
             return false;
         }
-        let Ok(Some(blob_path)) = self.verified_blob_path(&digest.sha256) else {
-            return false;
-        };
-        let Ok(blob_meta) = fs::symlink_metadata(&blob_path) else {
+        let Ok(Some((_, blob_meta))) = self.verified_blob_with_meta(&digest.sha256) else {
             return false;
         };
         if blob_meta.len() != digest.size_bytes {
@@ -509,16 +511,13 @@ impl LocalCache {
             let Ok(exec_path) = self.exec_blob_path(&digest.sha256) else {
                 return false;
             };
-            let Ok(Some(verified_exec)) = self.verify_blob_at(exec_path, &digest.sha256, true)
+            let Ok(Some((_, exec_meta))) = self.verify_blob_at(exec_path, &digest.sha256, true)
             else {
                 return false;
             };
-            let Ok(exec_meta) = fs::symlink_metadata(&verified_exec) else {
-                return false;
-            };
-            return is_same_inode_and_mode(&exec_meta, dest, true);
+            return is_same_inode_and_mode(&exec_meta, &dest_meta, true);
         }
-        is_same_inode_and_mode(&blob_meta, dest, executable)
+        is_same_inode_and_mode(&blob_meta, &dest_meta, executable)
     }
 
     /// Ingests `src_path`, avoiding a temp copy when the verified blob for `expected_sha256` already exists.

@@ -2675,3 +2675,77 @@ mode_tc(name = "slow", tag = "slow", visibility = ["PUBLIC"])
     assert_eq!(c2, "fast");
     assert_eq!(c3, "slow");
 }
+
+#[test]
+fn build_tset_projection_keeps_target_analysis_blob_constant_size() {
+    // Arrange: 10-target tset chain passing project_as_args into ctx.actions.run.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"lazytset\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+FlagsTSet = transitive_set(args_projections = {"flags": lambda v: cmd_args(v)})
+FlagsInfo = provider(fields = ["tset"])
+
+def _chain_impl(ctx):
+    children = [d[FlagsInfo].tset for d in ctx.attrs.deps]
+    ts = ctx.actions.tset(FlagsTSet, value = ctx.attrs.flag, children = children)
+    out = ctx.actions.declare_output("out.txt")
+    cmd = cmd_args("/bin/sh", "-c", "out=\"$1\"; shift; printf '%s\\n' \"$@\" > \"$out\"", "sh", out.as_output())
+    cmd.add(ts.project_as_args("flags", ordering = "postorder"))
+    ctx.actions.run(cmd)
+    return [DefaultInfo(default_output = out), FlagsInfo(tset = ts)]
+
+chain = rule(impl = _chain_impl, attrs = {"flag": attrs.string(), "deps": attrs.list(attrs.dep(), default = [])})
+"#,
+    );
+    let mut build_src = String::from("load(\":defs.bzl\", \"chain\")\n");
+    for idx in 0..10 {
+        let deps = if idx == 0 {
+            "[]".to_string()
+        } else {
+            format!("[\":t{}\"]", idx - 1)
+        };
+        build_src.push_str(&format!(
+            "chain(name = \"t{idx}\", flag = \"--f{idx}\", deps = {deps})\n"
+        ));
+    }
+    write_text(&repo.join("BUILD"), &build_src);
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:t9"])
+            .unwrap();
+
+    // Act: build top of the 10-target chain and compare serialized TargetAnalysis sizes.
+    let out = execute(&args, repo).unwrap();
+    let cfg = ConfigContext::from_host_and_values(Default::default()).config_id();
+    let runtime = WorkspaceRuntime::open(repo, false, Some(1)).unwrap();
+    let size_of = |name: &str| -> usize {
+        let key = Key::TargetAnalysis {
+            label: ConfiguredLabel {
+                target: CanonicalLabel::new(RepoId::root(), "", name).unwrap(),
+                config: cfg.clone(),
+            },
+        }
+        .encode();
+        let rec = runtime.store.get_node(&key).unwrap().unwrap();
+        let val = rec.value.as_deref().unwrap();
+        postcard::to_allocvec(val).unwrap().len()
+    };
+    let size_t1 = size_of("t1");
+    let size_t9 = size_of("t9");
+
+    // Assert: analysis blob stays O(1) across depth and action receives all 10 transitive flags in order.
+    assert!(out.ok, "{:?}", out.error);
+    assert!(
+        size_t9 <= size_t1 + 64,
+        "expected O(1) TargetAnalysis blob size, got t1={size_t1} t9={size_t9}"
+    );
+    let rendered = fs::read_to_string(&out.materialized[0].path).unwrap();
+    let expected = (0..10)
+        .map(|i| format!("--f{i}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_eq!(rendered, expected);
+}

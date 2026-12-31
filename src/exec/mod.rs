@@ -7,6 +7,7 @@ pub mod staging;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -17,9 +18,9 @@ use serde_json::json;
 use crate::cache::ActionCache;
 use crate::cache::LayeredCache;
 use crate::config::PlatformSpec;
-use crate::exec::builtin_ops::execute_builtin_action;
-use crate::exec::local::render_cmd_args;
-use crate::exec::local::render_cmd_string;
+use crate::exec::builtin_ops::execute_builtin_action_with_tsets;
+use crate::exec::local::render_cmd_args_with_tsets;
+use crate::exec::local::render_cmd_string_with_tsets;
 use crate::exec::local::run_subprocess;
 use crate::exec::staging::capture_outputs;
 use crate::exec::staging::prepare_output_dirs;
@@ -34,6 +35,8 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Digest;
+use crate::model::TSet;
+use crate::model::TSetNode;
 use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
 
@@ -65,6 +68,16 @@ impl LocalExecutor {
         ctx: &ActionContext<'_>,
         action_digest: String,
     ) -> Result<ActionResultValue> {
+        self.execute_uncached_with_tsets(ctx, action_digest, &|_| None)
+    }
+
+    /// Executes an action directly, lazily expanding `TSetProjection` nodes via `resolve_tset`.
+    pub fn execute_uncached_with_tsets(
+        &self,
+        ctx: &ActionContext<'_>,
+        action_digest: String,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<ActionResultValue> {
         let start = Instant::now();
         let outputs = match &ctx.action.kind {
             ActionKind::Run { cmd, env, cwd, .. } => {
@@ -75,10 +88,13 @@ impl LocalExecutor {
                     ctx.action.idx,
                     &ctx.action.outputs,
                 )?;
-                let argv = render_cmd_args(cmd, ctx.exec_root)?;
+                let argv = render_cmd_args_with_tsets(cmd, ctx.exec_root, resolve_tset)?;
                 let mut env_map = BTreeMap::new();
                 for (key, spec) in env {
-                    env_map.insert(key.clone(), render_cmd_string(spec, ctx.exec_root)?);
+                    env_map.insert(
+                        key.clone(),
+                        render_cmd_string_with_tsets(spec, ctx.exec_root, resolve_tset)?,
+                    );
                 }
                 let run_cwd = match cwd {
                     Some(id) => ctx
@@ -119,13 +135,14 @@ impl LocalExecutor {
                     ctx.cache,
                 )?
             }
-            _ => execute_builtin_action(
+            _ => execute_builtin_action_with_tsets(
                 ctx.owner,
                 ctx.action,
                 ctx.inputs,
                 ctx.exec_root,
                 ctx.cache,
                 ctx.offline,
+                resolve_tset,
             )?,
         };
         Ok(ActionResultValue {
@@ -177,12 +194,22 @@ pub fn compute_action_digest(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     platform: &PlatformSpec,
 ) -> Result<String> {
+    compute_action_digest_with_tsets(action, inputs, platform, &|_| None)
+}
+
+/// Computes a deterministic action digest, lazily expanding `TSetProjection` nodes via `resolve_tset`.
+pub fn compute_action_digest_with_tsets(
+    action: &ActionSpec,
+    inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+    platform: &PlatformSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<String> {
     let input_summaries: BTreeMap<String, JsonValue> = inputs
         .iter()
         .map(|(id, value)| (id.canonical_rel_path(), value.digest_summary()))
         .collect();
     let payload = json!({
-        "kind": canonical_action_kind(&action.kind),
+        "kind": canonical_action_kind(&action.kind, resolve_tset),
         "outputs": action.outputs,
         "inputs": input_summaries,
         "platform": platform,
@@ -190,16 +217,19 @@ pub fn compute_action_digest(
     Ok(sha256_bytes(&serde_json::to_vec(&payload)?))
 }
 
-fn canonical_action_kind(kind: &ActionKind) -> JsonValue {
+fn canonical_action_kind(
+    kind: &ActionKind,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> JsonValue {
     match kind {
         ActionKind::Run { cmd, env, cwd, .. } => {
             let env_canon: BTreeMap<&str, JsonValue> = env
                 .iter()
-                .map(|(k, spec)| (k.as_str(), canonical_cmd_args(spec)))
+                .map(|(k, spec)| (k.as_str(), canonical_cmd_args(spec, resolve_tset)))
                 .collect();
             json!({
                 "kind": "run",
-                "cmd": canonical_cmd_args(cmd),
+                "cmd": canonical_cmd_args(cmd, resolve_tset),
                 "env": env_canon,
                 "cwd": cwd.as_ref().map(ArtifactId::canonical_rel_path),
             })
@@ -213,7 +243,7 @@ fn canonical_action_kind(kind: &ActionKind) -> JsonValue {
             let content_canon = match content {
                 WriteContent::Text(raw) => json!({ "kind": "text", "val": raw }),
                 WriteContent::CmdArgs(spec) => {
-                    json!({ "kind": "cmd_args", "val": canonical_cmd_args(spec) })
+                    json!({ "kind": "cmd_args", "val": canonical_cmd_args(spec, resolve_tset) })
                 }
             };
             json!({
@@ -317,7 +347,11 @@ fn canonical_artifact_map(entries: &BTreeMap<String, ArtifactId>) -> BTreeMap<&s
         .collect()
 }
 
-fn canonical_cmd_args(spec: &CmdArgsSpec) -> JsonValue {
+/// Serializes `spec` canonically for action and test digests, expanding `TSetProjection` nodes.
+pub(crate) fn canonical_cmd_args(
+    spec: &CmdArgsSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> JsonValue {
     let parts: Vec<JsonValue> = spec
         .parts
         .iter()
@@ -328,7 +362,26 @@ fn canonical_cmd_args(spec: &CmdArgsSpec) -> JsonValue {
             }
             CmdArgPart::Output(id) => json!({ "kind": "output", "val": id.canonical_rel_path() }),
             CmdArgPart::Nested(inner) => {
-                json!({ "kind": "nested", "val": canonical_cmd_args(inner) })
+                json!({ "kind": "nested", "val": canonical_cmd_args(inner, resolve_tset) })
+            }
+            CmdArgPart::TSetProjection {
+                root_id,
+                name,
+                order,
+            } => {
+                let tset = TSet {
+                    root_id: root_id.clone(),
+                };
+                let expanded: Vec<JsonValue> = tset
+                    .traverse(*order, resolve_tset)
+                    .into_iter()
+                    .filter_map(|(_, node)| {
+                        node.args_projections
+                            .get(name)
+                            .map(|proj| canonical_cmd_args(proj, resolve_tset))
+                    })
+                    .collect();
+                json!({ "kind": "tset_projection", "val": expanded })
             }
         })
         .collect();
@@ -339,6 +392,7 @@ fn canonical_cmd_args(spec: &CmdArgsSpec) -> JsonValue {
         "format": spec.format,
         "prepend": spec.prepend,
         "relative_to": spec.relative_to,
+        "absolute_suffix": spec.absolute_suffix,
         "absolute": spec.absolute,
     })
 }

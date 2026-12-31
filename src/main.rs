@@ -12,12 +12,15 @@ pub mod starlark;
 pub mod store;
 
 use std::env;
+use std::fs::File;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::process::ExitCode;
 
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use clap::Parser;
 use serde_json::json;
@@ -33,6 +36,9 @@ use crate::cli::render::print_human_output;
 use crate::cli::render::print_repo_inspect;
 use crate::cli::render::print_workspace_status;
 use crate::cli::render::write_stats_json;
+use crate::fs_util::atomic_write_from;
+use crate::model::BuiltOutput;
+use crate::model::CommandOutput;
 use crate::repo::find_workspace_manifest;
 use crate::repo::inspect_repo;
 use crate::repo::inspect_workspace;
@@ -152,6 +158,13 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
             if let Some(stats_path) = &parsed.stats_json {
                 write_stats_json(stats_path, &output)?;
             }
+            if output.ok
+                && let Command::Build {
+                    out: Some(dest), ..
+                } = &parsed.command
+            {
+                copy_single_output(&output, dest)?;
+            }
             if parsed.json {
                 println!("{}", serde_json::to_string_pretty(&output)?);
             } else {
@@ -182,6 +195,13 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     if let Some(stats_path) = &parsed.stats_json {
         write_stats_json(stats_path, &output)?;
     }
+    if output.ok
+        && let Command::Build {
+            out: Some(dest), ..
+        } = &parsed.command
+    {
+        copy_single_output(&output, dest)?;
+    }
     if parsed.json {
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
@@ -200,6 +220,27 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         ExitCode::from(code.clamp(1, 255) as u8)
     } else {
         ExitCode::FAILURE
+    })
+}
+
+fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
+    let [single]: &[BuiltOutput] = output.materialized.as_slice() else {
+        bail!(
+            "--out requires exactly 1 materialized file output, got {}",
+            output.materialized.len()
+        );
+    };
+    let src_path = Path::new(&single.path);
+    if single.is_dir || src_path.is_dir() {
+        bail!(
+            "--out requires a single file output, but '{}' is a directory",
+            single.path
+        );
+    }
+    atomic_write_from(dest, single.executable, |tmp| {
+        let mut reader = File::open(src_path)?;
+        io::copy(&mut reader, tmp)?;
+        Ok(())
     })
 }
 

@@ -4,7 +4,9 @@ use std::fmt::Formatter;
 
 use allocative::Allocative;
 use allocative::Visitor;
+use anyhow::Result;
 use anyhow::anyhow;
+use anyhow::bail;
 use parking_lot::Mutex;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::Methods;
@@ -25,6 +27,7 @@ use starlark::values::Trace;
 use starlark::values::Tracer;
 use starlark::values::Value;
 use starlark::values::ValueLike;
+use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 use starlark::values::tuple::UnpackTuple;
 
@@ -120,19 +123,48 @@ unsafe impl<'v> Trace<'v> for CmdArgsValue {
     fn trace(&mut self, _tracer: &Tracer<'v>) {}
 }
 
+/// Extracts a normalized `relative_to` base path from a string or `StarlarkArtifact`.
+pub fn unpack_relative_to(dir: Value<'_>) -> Result<String> {
+    if let Some(text) = dir.unpack_str() {
+        return Ok(text.to_string());
+    }
+    if let Some(art) = dir.downcast_ref::<StarlarkArtifact>() {
+        return Ok(art.id.canonical_rel_path());
+    }
+    bail!("relative_to expects string or artifact")
+}
+
 #[starlark_module]
 fn cmd_args_methods(builder: &mut MethodsBuilder) {
     fn add<'v>(
         this: Value<'v>,
         #[starlark(args)] items: UnpackTuple<Value<'v>>,
+        #[starlark(default = NoneOr::None)] format: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] prepend: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] delimiter: NoneOr<String>,
     ) -> starlark::Result<Value<'v>> {
         let cmd = this
             .downcast_ref::<CmdArgsValue>()
             .expect("receiver is cmd_args");
         cmd.check_mutable()?;
-        let mut spec = cmd.spec.lock();
+        let format = format.into_option();
+        let prepend = prepend.into_option();
+        let delimiter = delimiter.into_option();
+        let mut added = Vec::with_capacity(items.items.len());
         for item in items.items {
-            append_cmd_arg(item, &mut spec.parts).map_err(starlark::Error::new_other)?;
+            append_cmd_arg(item, &mut added).map_err(starlark::Error::new_other)?;
+        }
+        let mut spec = cmd.spec.lock();
+        if format.is_some() || prepend.is_some() || delimiter.is_some() {
+            spec.parts.push(CmdArgPart::Nested(CmdArgsSpec {
+                parts: added,
+                format,
+                prepend,
+                delimiter,
+                ..CmdArgsSpec::default()
+            }));
+        } else {
+            spec.parts.extend(added);
         }
         drop(spec);
         Ok(this)
@@ -159,15 +191,7 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
             .downcast_ref::<CmdArgsValue>()
             .expect("receiver is cmd_args");
         cmd.check_mutable()?;
-        let base = if let Some(text) = dir.unpack_str() {
-            text.to_string()
-        } else if let Some(art) = dir.downcast_ref::<StarlarkArtifact>() {
-            art.id.canonical_rel_path()
-        } else {
-            return Err(starlark::Error::new_other(anyhow!(
-                "relative_to expects string or artifact"
-            )));
-        };
+        let base = unpack_relative_to(dir).map_err(starlark::Error::new_other)?;
         cmd.spec.lock().relative_to = Some(base);
         Ok(this)
     }
@@ -182,7 +206,10 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
             .expect("receiver is cmd_args");
         let mut spec = cmd.spec.lock().clone();
         if !suffix.is_empty() {
-            spec.parts.push(CmdArgPart::Literal(suffix.to_string()));
+            spec.absolute_suffix = Some(match spec.absolute_suffix {
+                Some(existing) => format!("{existing}{suffix}"),
+                None => suffix.to_string(),
+            });
         }
         Ok(heap.alloc(CmdArgsValue::from_spec(spec)))
     }

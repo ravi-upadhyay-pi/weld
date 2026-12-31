@@ -36,7 +36,7 @@ pub struct CanonicalProviderId {
 }
 
 /// Traversal order supported when linearizing a `TSet` DAG.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TraversalOrder {
     Preorder,
     Postorder,
@@ -179,6 +179,7 @@ pub struct CmdArgsSpec {
     pub format: Option<String>,
     pub prepend: Option<String>,
     pub relative_to: Option<String>,
+    pub absolute_suffix: Option<String>,
     pub absolute: bool,
 }
 
@@ -189,6 +190,11 @@ pub enum CmdArgPart {
     Artifact(ArtifactId),
     Output(ArtifactId),
     Nested(CmdArgsSpec),
+    TSetProjection {
+        root_id: String,
+        name: String,
+        order: TraversalOrder,
+    },
 }
 
 impl ProviderValue {

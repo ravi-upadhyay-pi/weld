@@ -554,8 +554,9 @@ demo = rule(impl = _impl, attrs = {"src": attrs.source()})
         panic!("expected CmdArgs");
     };
     assert!(!spec.absolute);
+    assert_eq!(spec.absolute_suffix.as_deref(), Some(".ext"));
     assert_eq!(spec.hidden.len(), 1);
-    assert_eq!(spec.parts.len(), 2);
+    assert_eq!(spec.parts.len(), 1);
 }
 
 #[test]
@@ -1168,4 +1169,83 @@ fn glob_matches_double_star_across_nested_and_zero_segments() {
 
     // Assert: zero-segment and nested matches are kept while excluded and subpackage files are omitted.
     assert_eq!(res.files, vec!["a.rs", "sub/b.rs"]);
+}
+
+#[test]
+fn cmd_args_add_kwargs_relative_to_artifact_and_artifact_dirname_is_dir_work() {
+    // Arrange: rule exercising add(format/prepend/delimiter), cmd_args(relative_to=artifact), dirname, and is_dir.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    src = ctx.attrs.src
+    out_dir = ctx.actions.declare_output("bundle", dir = True)
+    ctx.actions.copied_dir(out_dir, {})
+    cmd = cmd_args(src, relative_to = src)
+    cmd.add(src, format = "-I{}", prepend = "--flag", delimiter = ",")
+    return [
+        DefaultInfo(default_output = out_dir),
+        RunInfo(args = cmd),
+        ExtraInfo(dirname = src.dirname, src_is_dir = src.is_dir, out_is_dir = out_dir.is_dir),
+    ]
+
+ExtraInfo = provider(fields = ["dirname", "src_is_dir", "out_is_dir"])
+demo = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("ergo.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "ergo.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let rule = lookup_bzl_rule(&frozen, "demo").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "x").unwrap(),
+        config: crate::config::ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let out = eval_rule_impl(
+        &rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(starlark::values::structs::AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: repo.clone(),
+                    path: "pkg/sub/file.txt".to_string(),
+                    package: "pkg".to_string(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+
+    // Assert: relative_to accepted artifact, add kwargs created nested transformed spec, and dirname/is_dir match.
+    let run_info = out
+        .analysis
+        .providers
+        .get(&CanonicalProviderId::run_info())
+        .unwrap();
+    let Some(ProviderValue::CmdArgs(spec)) = run_info.get("args") else {
+        panic!("expected CmdArgs");
+    };
+    assert_eq!(spec.relative_to.as_deref(), Some("pkg/sub/file.txt"));
+    let Some(crate::model::CmdArgPart::Nested(added)) = spec.parts.get(1) else {
+        panic!("expected nested CmdArgPart for add kwargs");
+    };
+    assert_eq!(added.format.as_deref(), Some("-I{}"));
+    assert_eq!(added.prepend.as_deref(), Some("--flag"));
+    assert_eq!(added.delimiter.as_deref(), Some(","));
+    let extra_id = CanonicalProviderId {
+        repo,
+        bzl_path: "ergo.bzl".to_string(),
+        name: "ExtraInfo".to_string(),
+    };
+    let extra = out.analysis.providers.get(&extra_id).unwrap();
+    assert_eq!(
+        extra.get("dirname"),
+        Some(&ProviderValue::Str("sub".to_string()))
+    );
+    assert_eq!(extra.get("src_is_dir"), Some(&ProviderValue::Bool(false)));
+    assert_eq!(extra.get("out_is_dir"), Some(&ProviderValue::Bool(true)));
 }

@@ -63,8 +63,8 @@ pub fn starlark_to_json(
     }
     if let Some(cmd) = value.downcast_ref::<CmdArgsValue>() {
         let spec = cmd.to_spec();
-        collect_cmd_inputs(&spec, inputs);
-        let rendered = render_json_cmd_args(&spec);
+        collect_cmd_inputs_with_tsets(&spec, resolve_tset, inputs);
+        let rendered = render_json_cmd_args_with_tsets(&spec, resolve_tset);
         return Ok(JsonValue::Array(
             rendered.into_iter().map(JsonValue::String).collect(),
         ));
@@ -164,7 +164,7 @@ pub fn provider_value_to_json(
             sub_target.as_deref(),
         ))),
         ProviderValue::CmdArgs(spec) => Ok(JsonValue::Array(
-            render_json_cmd_args(spec)
+            render_json_cmd_args_with_tsets(spec, resolve_tset)
                 .into_iter()
                 .map(JsonValue::String)
                 .collect(),
@@ -325,13 +325,36 @@ pub fn collect_hidden_artifacts(value: Value<'_>, out: &mut Vec<ArtifactId>) -> 
     )
 }
 
-/// Collects every artifact referenced inside `spec` (direct and hidden).
+/// Collects every artifact referenced inside `spec` (direct and hidden), without expanding `TSetProjection`.
 pub fn collect_cmd_inputs(spec: &CmdArgsSpec, out: &mut Vec<ArtifactId>) {
+    collect_cmd_inputs_with_tsets(spec, &|_| None, out);
+}
+
+/// Collects every artifact referenced inside `spec`, lazily expanding `TSetProjection` nodes via `resolve_tset`.
+pub fn collect_cmd_inputs_with_tsets(
+    spec: &CmdArgsSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    out: &mut Vec<ArtifactId>,
+) {
     for part in &spec.parts {
         match part {
             CmdArgPart::Artifact(id) => out.push(id.clone()),
             CmdArgPart::Output(_) | CmdArgPart::Literal(_) => {}
-            CmdArgPart::Nested(inner) => collect_cmd_inputs(inner, out),
+            CmdArgPart::Nested(inner) => collect_cmd_inputs_with_tsets(inner, resolve_tset, out),
+            CmdArgPart::TSetProjection {
+                root_id,
+                name,
+                order,
+            } => {
+                let tset = TSet {
+                    root_id: root_id.clone(),
+                };
+                for (_, node) in tset.traverse(*order, resolve_tset) {
+                    if let Some(projected) = node.args_projections.get(name) {
+                        collect_cmd_inputs_with_tsets(projected, resolve_tset, out);
+                    }
+                }
+            }
         }
     }
     for hidden in &spec.hidden {
@@ -344,7 +367,9 @@ pub fn collect_cmd_outputs(spec: &CmdArgsSpec, out: &mut Vec<ArtifactId>) {
     for part in &spec.parts {
         match part {
             CmdArgPart::Output(id) => out.push(id.clone()),
-            CmdArgPart::Artifact(_) | CmdArgPart::Literal(_) => {}
+            CmdArgPart::Artifact(_)
+            | CmdArgPart::Literal(_)
+            | CmdArgPart::TSetProjection { .. } => {}
             CmdArgPart::Nested(inner) => collect_cmd_outputs(inner, out),
         }
     }
@@ -355,8 +380,17 @@ pub fn is_host_env_tracked(env_key: &str) -> bool {
     env_key != "PATH"
 }
 
-/// Collects deduplicated absolute host paths referenced inside `spec`.
+/// Collects deduplicated absolute host paths referenced inside `spec`, without expanding `TSetProjection`.
 pub fn collect_cmd_host_paths(spec: &CmdArgsSpec, out: &mut Vec<String>) {
+    collect_cmd_host_paths_with_tsets(spec, &|_| None, out);
+}
+
+/// Collects deduplicated absolute host paths referenced inside `spec`, expanding `TSetProjection` via `resolve_tset`.
+pub fn collect_cmd_host_paths_with_tsets(
+    spec: &CmdArgsSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    out: &mut Vec<String>,
+) {
     for part in &spec.parts {
         match part {
             CmdArgPart::Literal(text) if is_abs_host_path(text) => {
@@ -364,7 +398,23 @@ pub fn collect_cmd_host_paths(spec: &CmdArgsSpec, out: &mut Vec<String>) {
                     out.push(text.clone());
                 }
             }
-            CmdArgPart::Nested(inner) => collect_cmd_host_paths(inner, out),
+            CmdArgPart::Nested(inner) => {
+                collect_cmd_host_paths_with_tsets(inner, resolve_tset, out);
+            }
+            CmdArgPart::TSetProjection {
+                root_id,
+                name,
+                order,
+            } => {
+                let tset = TSet {
+                    root_id: root_id.clone(),
+                };
+                for (_, node) in tset.traverse(*order, resolve_tset) {
+                    if let Some(projected) = node.args_projections.get(name) {
+                        collect_cmd_host_paths_with_tsets(projected, resolve_tset, out);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -488,30 +538,68 @@ fn format_provider_label(label: &CanonicalLabel, sub_target: Option<&str>) -> St
     }
 }
 
-fn render_json_cmd_args(spec: &CmdArgsSpec) -> Vec<String> {
-    render_json_cmd_args_with_base(spec, None)
+fn render_json_cmd_args_with_tsets(
+    spec: &CmdArgsSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Vec<String> {
+    render_json_cmd_args_with_base(spec, None, None, resolve_tset)
 }
 
 fn render_json_cmd_args_with_base(
     spec: &CmdArgsSpec,
     inherited_relative_to: Option<&str>,
+    inherited_absolute_suffix: Option<&str>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Vec<String> {
     let relative_to = spec.relative_to.as_deref().or(inherited_relative_to);
+    let absolute_suffix = spec
+        .absolute_suffix
+        .as_deref()
+        .or(inherited_absolute_suffix);
     let mut items = Vec::new();
     for part in &spec.parts {
         match part {
             CmdArgPart::Literal(text) => items.push(apply_format(text, spec.format.as_deref())),
             CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
                 let rel = id.canonical_rel_path();
-                let adjusted = match relative_to {
+                let mut adjusted = match relative_to {
                     Some(base) => relative_path_from(&rel, base),
                     None => rel,
                 };
+                if let Some(suffix) = absolute_suffix {
+                    adjusted.push_str(suffix);
+                }
                 items.push(apply_format(&adjusted, spec.format.as_deref()));
             }
             CmdArgPart::Nested(inner) => {
-                for item in render_json_cmd_args_with_base(inner, relative_to) {
+                for item in render_json_cmd_args_with_base(
+                    inner,
+                    relative_to,
+                    absolute_suffix,
+                    resolve_tset,
+                ) {
                     items.push(apply_format(&item, spec.format.as_deref()));
+                }
+            }
+            CmdArgPart::TSetProjection {
+                root_id,
+                name,
+                order,
+            } => {
+                let tset = TSet {
+                    root_id: root_id.clone(),
+                };
+                for (_, node) in tset.traverse(*order, resolve_tset) {
+                    if let Some(projected) = node.args_projections.get(name) {
+                        for item in render_json_cmd_args_with_base(
+                            projected,
+                            relative_to,
+                            absolute_suffix,
+                            resolve_tset,
+                        ) {
+                            items.push(apply_format(&item, spec.format.as_deref()));
+                        }
+                    }
                 }
             }
         }
@@ -563,7 +651,7 @@ fn collect_provider_artifacts(
 ) {
     match value {
         ProviderValue::Artifact(id) => out.push(id.clone()),
-        ProviderValue::CmdArgs(spec) => collect_cmd_inputs(spec, out),
+        ProviderValue::CmdArgs(spec) => collect_cmd_inputs_with_tsets(spec, resolve_tset, out),
         ProviderValue::TSet(tset) => {
             for (_, node) in tset.traverse(TraversalOrder::Preorder, resolve_tset) {
                 if let Some(item) = &node.value {

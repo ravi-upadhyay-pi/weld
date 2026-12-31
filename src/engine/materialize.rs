@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -38,6 +41,7 @@ use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::model::canonical_output_prefix;
 use crate::model::label::normalize_rel_path;
+use crate::repo::FileStamp;
 
 type GroupedActionOutputs = BTreeMap<(ConfiguredLabel, u32), BTreeMap<String, ArtifactValue>>;
 
@@ -80,13 +84,25 @@ impl CommandSession<'_> {
         }
         let lock_arcs = self.lock_output_dirs(&locked_dirs);
         let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
-        for rel_dir in all_dirs {
-            let target_dir = self.runtime.root_repo_dir.join(&rel_dir);
+        let mut pruned_hashes = Vec::with_capacity(all_dirs.len());
+        for rel_dir in &all_dirs {
+            let target_dir = self.runtime.root_repo_dir.join(rel_dir);
             check_no_redirected_ancestors(&target_dir, &self.runtime.root_repo_dir)?;
             let empty = BTreeSet::new();
-            let files = expected_files_by_dir.get(&rel_dir).unwrap_or(&empty);
-            let dirs = expected_dirs_by_dir.get(&rel_dir).unwrap_or(&empty);
-            prune_stale_outputs(&target_dir, files, dirs)?;
+            let files = expected_files_by_dir.get(rel_dir).unwrap_or(&empty);
+            let dirs = expected_dirs_by_dir.get(rel_dir).unwrap_or(&empty);
+            let expected_hash = hash_expected_outputs(files, dirs);
+            let current_stamp = FileStamp::from_path(&target_dir);
+            let is_clean = current_stamp.as_ref().is_some_and(|stamp| {
+                self.runtime
+                    .pruned_dirs
+                    .get(&target_dir)
+                    .is_some_and(|entry| entry.0 == expected_hash && entry.1 == *stamp)
+            });
+            if !is_clean {
+                prune_stale_outputs(&target_dir, files, dirs)?;
+            }
+            pruned_hashes.push((target_dir, expected_hash));
         }
         let mut out = materialized;
         let mut stats_delta = Stats::default();
@@ -100,6 +116,15 @@ impl CommandSession<'_> {
                 &mut stats_delta,
             )?;
             out.append(&mut built);
+        }
+        for (target_dir, expected_hash) in pruned_hashes {
+            if let Some(stamp) = FileStamp::from_path(&target_dir) {
+                self.runtime
+                    .pruned_dirs
+                    .insert(target_dir, (expected_hash, stamp));
+            } else {
+                self.runtime.pruned_dirs.remove(&target_dir);
+            }
         }
         self.counters
             .artifacts_materialized
@@ -441,6 +466,13 @@ pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Res
     Ok(ArtifactValue::Directory {
         manifest: TreeManifest::from_entries(entries)?,
     })
+}
+
+fn hash_expected_outputs(files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    files.hash(&mut hasher);
+    dirs.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn collect_expected_outputs(

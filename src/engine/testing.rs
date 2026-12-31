@@ -14,7 +14,8 @@ use crate::config::PlatformSpec;
 use crate::engine::CommandSession;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::make_edge;
-use crate::exec::local::render_cmd_args;
+use crate::exec::canonical_cmd_args;
+use crate::exec::local::render_cmd_args_with_tsets;
 use crate::exec::local::render_cmd_string;
 use crate::exec::local::run_subprocess;
 use crate::exec::staging::ExecSandbox;
@@ -33,13 +34,14 @@ use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderValue;
+use crate::model::TSetNode;
 use crate::model::TargetTestReport;
 use crate::model::TestCaseReport;
 use crate::model::TestOutcome;
 use crate::model::TestVerdict;
 use crate::model::Value;
-use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 
 /// Options controlling `weld test` execution.
@@ -158,12 +160,13 @@ impl CommandSession<'_> {
         let mut edges = Vec::new();
         let mut needed_artifacts = Vec::new();
         let mut host_paths = Vec::new();
-        collect_cmd_inputs(cmd_spec, &mut needed_artifacts);
-        collect_cmd_host_paths(cmd_spec, &mut host_paths);
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut needed_artifacts);
+        collect_cmd_host_paths_with_tsets(cmd_spec, &resolve_tset, &mut host_paths);
         for (env_key, spec) in &env_specs {
-            collect_cmd_inputs(spec, &mut needed_artifacts);
+            collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut needed_artifacts);
             if is_host_env_tracked(env_key) {
-                collect_cmd_host_paths(spec, &mut host_paths);
+                collect_cmd_host_paths_with_tsets(spec, &resolve_tset, &mut host_paths);
             }
         }
         let (_, analysis_rec) = self.demand_target_analysis(configured, stack)?;
@@ -197,6 +200,7 @@ impl CommandSession<'_> {
             &inputs,
             &host_obs,
             &self.config.exec_platform,
+            &resolve_tset,
         )?;
         if !rerun
             && let Some(prev) = self.store.get_node(&encoded)?
@@ -225,7 +229,7 @@ impl CommandSession<'_> {
         }
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
-        let argv = render_cmd_args(cmd_spec, sandbox.root())?;
+        let argv = render_cmd_args_with_tsets(cmd_spec, sandbox.root(), &resolve_tset)?;
         let env_map = render_env_map(&env_specs, sandbox.root())?;
         let output = run_subprocess(
             sandbox.root(),
@@ -410,14 +414,19 @@ fn compute_single_test_digest(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     host_obs: &BTreeMap<String, FileObservation>,
     platform: &PlatformSpec,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<String> {
     let input_summaries: BTreeMap<String, JsonValue> = inputs
         .iter()
         .map(|(id, val)| (id.canonical_rel_path(), val.digest_summary()))
         .collect();
+    let env_canon: BTreeMap<&str, JsonValue> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), canonical_cmd_args(v, resolve_tset)))
+        .collect();
     let payload = json!({
-        "cmd": cmd,
-        "env": env,
+        "cmd": canonical_cmd_args(cmd, resolve_tset),
+        "env": env_canon,
         "inputs": input_summaries,
         "host": host_obs,
         "platform": platform,

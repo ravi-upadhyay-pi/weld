@@ -81,6 +81,9 @@ pub enum Command {
         /// Print `<label> <path>` lines for materialized outputs.
         #[arg(long = "show-outputs", alias = "show-output")]
         show_outputs: bool,
+        /// Copy a single materialized file output atomically to `PATH`.
+        #[arg(long = "out", value_name = "PATH")]
+        out: Option<PathBuf>,
     },
     /// Run the selected tests and report cached and fresh results.
     Test {
