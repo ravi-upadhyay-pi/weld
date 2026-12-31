@@ -1926,3 +1926,72 @@ emit = rule(impl = _impl, attrs = {})
     assert_eq!(c1, "v1");
     assert_eq!(c2, "v2");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_detects_no_daemon_external_build_and_sees_fresh_state() {
+    // Arrange: git repo with a live daemon serving v1.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    write_file(&repo.join("msg.txt"), "v1");
+    write_file(
+        &repo.join("BUILD"),
+        "export_file(name = \"msg\", src = \"msg.txt\")\n",
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: build v1 via daemon, edit and build v2 via --no-daemon, then build via daemon again.
+    let (o1, j1) = run_weld_daemon(repo, &["build", "//:msg"]);
+    let c1 = fs::read_to_string(first_materialized_path(&j1)).unwrap();
+    write_file(&repo.join("msg.txt"), "v2");
+    let (o_ext, j_ext) = run_weld_daemon(repo, &["--no-daemon", "build", "//:msg"]);
+    let c_ext = fs::read_to_string(first_materialized_path(&j_ext)).unwrap();
+    let (o2, j2) = run_weld_daemon(repo, &["build", "//:msg"]);
+    let c2 = fs::read_to_string(first_materialized_path(&j2)).unwrap();
+
+    // Assert: daemon detects external graph.db commit and serves v2 without stale overlay state.
+    assert!(o1.status.success(), "{j1}");
+    assert!(o_ext.status.success(), "{j_ext}");
+    assert!(o2.status.success(), "{j2}");
+    assert_eq!(c1, "v1");
+    assert_eq!(c_ext, "v2");
+    assert_eq!(c2, "v2");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn daemon_handles_repo_path_longer_than_sun_len() {
+    // Arrange: nested repository whose canonical path exceeds 110 bytes (SUN_LEN).
+    let base = create_weld_repo();
+    let long_repo = base
+        .path()
+        .join("segment_one_1234567890")
+        .join("segment_two_1234567890")
+        .join("segment_three_1234567890")
+        .join("segment_four_1234567890")
+        .join("segment_five_1234567890");
+    fs::create_dir_all(&long_repo).unwrap();
+    assert!(long_repo.to_string_lossy().len() > 110);
+    let _guard = DaemonGuard(long_repo.clone());
+    write_file(&long_repo.join("REPO.weld"), "repo(name = \"longpath\")\n");
+    write_file(&long_repo.join("a.txt"), "long-ok");
+    write_file(
+        &long_repo.join("BUILD"),
+        "export_file(name = \"a\", src = \"a.txt\")\n",
+    );
+    init_git_repo(&long_repo);
+    git_commit_all(&long_repo, "init");
+
+    // Act: run cold and warm builds through the daemon.
+    let (o1, j1) = run_weld_daemon(&long_repo, &["build", "//:a"]);
+    let (o2, j2) = run_weld_daemon(&long_repo, &["build", "//:a"]);
+    let (_, status) = run_weld_daemon(&long_repo, &["daemon", "status"]);
+
+    // Assert: daemon binds a short runtime socket and reuses warm state cleanly.
+    assert!(o1.status.success(), "{j1}");
+    assert!(o2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["baseline_mode"], "watcher_clean");
+    assert_eq!(status["running"], true);
+}

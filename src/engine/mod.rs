@@ -132,7 +132,7 @@ pub struct WorkspaceRuntime {
     pub local_cache: Arc<LocalCache>,
     pub scheduler: Arc<Scheduler>,
     pub change_source: Arc<dyn ChangeSource>,
-    pub bzl_cache: DashMap<(RepoId, String, String), CachedBzlModule>,
+    pub bzl_cache: DashMap<(RepoId, String), (String, CachedBzlModule)>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     remote_cache_slot: Mutex<Option<((String, bool), Arc<ReapiClient>)>>,
 }
@@ -224,17 +224,30 @@ pub fn execute_on_runtime(
         Ok(res) => res,
         Err(err) => failed_output(commands::command_name(&args.command), format!("{err:#}")),
     };
-    if should_commit(&args.command, &output) {
-        for (repo_id, entry) in &session.repo_graph.repos {
-            if session.dirty_or_new_source_repos.contains(repo_id) {
-                refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
-            }
-        }
-        session.cache.local().flush_stamps()?;
-        session.store.commit()?;
-    }
+    commit_session_state(&session, &args.command, &output)?;
     session.finalize_stats(&mut output.stats, start);
     Ok(output)
+}
+
+/// Flushes ignored inputs, CAS stamps, and graph mutations inside one commit boundary when appropriate.
+pub fn commit_session_state(
+    session: &CommandSession<'_>,
+    command: &Command,
+    output: &CommandOutput,
+) -> Result<()> {
+    if !should_commit(command, output) {
+        return Ok(());
+    }
+    for (repo_id, entry) in &session.repo_graph.repos {
+        if session.dirty_or_new_source_repos.contains(repo_id) {
+            refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
+        }
+    }
+    session
+        .runtime
+        .store
+        .commit_with_hook(|| session.cache.local().flush_stamps())?;
+    Ok(())
 }
 
 impl WorkspaceRuntime {
@@ -281,7 +294,10 @@ impl WorkspaceRuntime {
         args: &CliArgs,
         progress: ProgressReporter,
     ) -> Result<CommandSession<'rt>> {
-        self.store.begin_run()?;
+        let (_, db_reloaded) = self.store.begin_run()?;
+        if db_reloaded {
+            self.change_source.invalidate_watch_state();
+        }
         let overrides = parse_repo_overrides(&args.repo_overrides)?;
         let git_cache = GitCache::default_location()?;
         let resolver = DefaultRepoResolver::new(git_cache);
@@ -334,6 +350,20 @@ impl WorkspaceRuntime {
             offline: args.offline,
             progress,
         };
+        match self.reconcile_session_inputs(&session) {
+            Ok(mode) => Ok(CommandSession {
+                baseline_mode: mode,
+                ..session
+            }),
+            Err(err) => {
+                self.change_source.invalidate_watch_state();
+                let _ = self.store.rollback_uncommitted();
+                Err(err)
+            }
+        }
+    }
+
+    fn reconcile_session_inputs(&self, session: &CommandSession<'_>) -> Result<String> {
         let repo_entries: Vec<(RepoId, PathBuf, Option<String>, Vec<String>)> = session
             .repo_graph
             .repos
@@ -363,7 +393,6 @@ impl WorkspaceRuntime {
             },
         );
         let mut mode = String::from("cold");
-        let mut changed_keys = Vec::new();
         for item in reconcile_results {
             let (repo_id, outcome, local_stats) = item?;
             if repo_id == session.repo_graph.root {
@@ -374,7 +403,11 @@ impl WorkspaceRuntime {
             {
                 session.dirty_or_new_source_repos.insert(repo_id);
             }
-            changed_keys.extend(outcome.changed_keys);
+            if !outcome.changed_keys.is_empty() {
+                session
+                    .store
+                    .mark_downstream_suspect(&outcome.changed_keys)?;
+            }
             session
                 .counters
                 .files_hashed
@@ -388,15 +421,15 @@ impl WorkspaceRuntime {
                 .dirty_rechecked_paths
                 .fetch_add(local_stats.dirty_rechecked_paths, Ordering::Relaxed);
         }
-        changed_keys.extend(session.reconcile_config_values()?);
-        changed_keys.extend(session.reconcile_host_files()?);
-        if !changed_keys.is_empty() {
-            session.store.mark_downstream_suspect(&changed_keys)?;
+        let changed_configs = session.reconcile_config_values()?;
+        if !changed_configs.is_empty() {
+            session.store.mark_downstream_suspect(&changed_configs)?;
         }
-        Ok(CommandSession {
-            baseline_mode: mode,
-            ..session
-        })
+        let changed_host_files = session.reconcile_host_files()?;
+        if !changed_host_files.is_empty() {
+            session.store.mark_downstream_suspect(&changed_host_files)?;
+        }
+        Ok(mode)
     }
 
     fn layered_cache(&self, repo_graph: &RepoGraph, args: &CliArgs) -> Result<LayeredCache> {

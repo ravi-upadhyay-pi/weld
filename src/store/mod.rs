@@ -5,6 +5,9 @@ mod sqlite;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -140,6 +143,17 @@ impl Drop for PooledReader<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbFingerprint {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    next_run_id: u64,
+    next_rev: u64,
+    data_version: i64,
+}
+
 #[derive(Default)]
 struct StoreCounters {
     nodes_read: AtomicU64,
@@ -165,6 +179,8 @@ pub struct GraphSession {
     // Serializes `commit()` against concurrent overlay mutations without blocking parallel workers.
     commit_lock: RwLock<()>,
     reader_pool: ReaderPool,
+    monitor_conn: Mutex<Connection>,
+    last_fingerprint: Mutex<DbFingerprint>,
     node_ids: DashMap<Vec<u8>, i64>,
     nodes: DashMap<Vec<u8>, NodeRecord>,
     dirty_node_keys: DashMap<Vec<u8>, ()>,
@@ -197,6 +213,8 @@ impl GraphSession {
             .map(usize::from)
             .unwrap_or(4);
         let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size)?;
+        let monitor_conn = open_read_conn(db_path)?;
+        let last_fingerprint = read_db_fingerprint(db_path, &monitor_conn)?;
         let baselines = DashMap::new();
         for (repo, baseline) in opened.baselines {
             baselines.insert(repo, baseline);
@@ -213,6 +231,8 @@ impl GraphSession {
             dirty: AtomicBool::new(opened.cold_start),
             commit_lock: RwLock::new(()),
             reader_pool,
+            monitor_conn: Mutex::new(monitor_conn),
+            last_fingerprint: Mutex::new(last_fingerprint),
             node_ids: DashMap::new(),
             nodes: DashMap::new(),
             dirty_node_keys: DashMap::new(),
@@ -230,8 +250,9 @@ impl GraphSession {
         })
     }
 
-    /// Starts a new logical run against the warm in-memory overlay, resetting per-run counters.
-    pub fn begin_run(&self) -> Result<u64> {
+    /// Starts a new logical run against the warm overlay, reloading if `graph.db` changed externally.
+    /// Returns `(run_id, db_reloaded)`.
+    pub fn begin_run(&self) -> Result<(u64, bool)> {
         let _guard = self.commit_lock.write();
         self.counters.nodes_read.store(0, Ordering::Relaxed);
         self.counters.nodes_written.store(0, Ordering::Relaxed);
@@ -244,10 +265,88 @@ impl GraphSession {
             .checkpoint_written
             .store(false, Ordering::Relaxed);
         if !self.has_run.swap(true, Ordering::AcqRel) {
-            return Ok(self.run_id.load(Ordering::Acquire));
+            return Ok((self.run_id.load(Ordering::Acquire), false));
+        }
+        if self.external_modification_detected() {
+            let run_id = self.reload_from_disk_locked()?;
+            return Ok((run_id, true));
         }
         self.cold_start.store(false, Ordering::Release);
-        Ok(self.run_id.fetch_add(1, Ordering::AcqRel) + 1)
+        Ok((self.run_id.fetch_add(1, Ordering::AcqRel) + 1, false))
+    }
+
+    /// Discards any uncommitted overlay changes and reloads the committed database state.
+    pub fn rollback_uncommitted(&self) -> Result<()> {
+        let _guard = self.commit_lock.write();
+        let _ = self.reload_from_disk_locked()?;
+        Ok(())
+    }
+
+    /// Commits pending graph mutations while running `before_commit` inside the commit lock boundary.
+    pub fn commit_with_hook<F>(&self, before_commit: F) -> Result<bool>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let _guard = self.commit_lock.write();
+        if !self.dirty.load(Ordering::Acquire) {
+            before_commit()?;
+            return Ok(false);
+        }
+        let _lock = lock_state(&self.state_dir)?;
+        before_commit()?;
+        let conn = open_write_conn(&self.db_path)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let flush = self.flush_to_db(&conn);
+        if let Err(err) = flush {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(err);
+        }
+        conn.execute_batch("COMMIT;")
+            .with_context(|| format!("commit graph {}", self.db_path.display()))?;
+        maybe_checkpoint_and_vacuum(&conn, &self.db_path)?;
+        if let Ok(fingerprint) = read_db_fingerprint(&self.db_path, &self.monitor_conn.lock()) {
+            *self.last_fingerprint.lock() = fingerprint;
+        }
+        self.clear_dirty();
+        self.counters
+            .checkpoint_written
+            .store(true, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    fn external_modification_detected(&self) -> bool {
+        let monitor = self.monitor_conn.lock();
+        let Ok(current) = read_db_fingerprint(&self.db_path, &monitor) else {
+            return true;
+        };
+        current != *self.last_fingerprint.lock()
+    }
+
+    fn reload_from_disk_locked(&self) -> Result<u64> {
+        let opened = {
+            let _lock = lock_state(&self.state_dir)?;
+            open_or_init_db(&self.db_path, &self.repo_root)?
+        };
+        self.reader_pool.idle.lock().clear();
+        let fresh_monitor = open_read_conn(&self.db_path)?;
+        let fingerprint = read_db_fingerprint(&self.db_path, &fresh_monitor)?;
+        *self.monitor_conn.lock() = fresh_monitor;
+        *self.last_fingerprint.lock() = fingerprint;
+        self.node_ids.clear();
+        self.nodes.clear();
+        self.edges.clear();
+        self.tree_manifests.clear();
+        self.tset_nodes.clear();
+        self.baselines.clear();
+        self.clear_dirty();
+        for (repo, baseline) in opened.baselines {
+            self.baselines.insert(repo, baseline);
+        }
+        self.run_id.store(opened.run_id, Ordering::Release);
+        self.next_rev.store(opened.next_rev, Ordering::Release);
+        self.cold_start.store(opened.cold_start, Ordering::Release);
+        self.dirty.store(opened.cold_start, Ordering::Release);
+        Ok(opened.run_id)
     }
 
     fn get_node_unlocked(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
@@ -580,6 +679,7 @@ impl GraphStore for GraphSession {
     }
 
     fn get_node_state(&self, key: &[u8]) -> Result<Option<NodeState>> {
+        let _guard = self.commit_lock.read();
         if let Some(cached) = self.nodes.get(key) {
             return Ok(cached.value.is_some().then_some(cached.state));
         }
@@ -595,6 +695,7 @@ impl GraphStore for GraphSession {
     }
 
     fn get_forward_edges(&self, node_key: &[u8]) -> Result<Arc<[Edge]>> {
+        let _guard = self.commit_lock.read();
         if let Some(cached) = self.edges.get(node_key) {
             self.counters
                 .forward_edges_read
@@ -616,6 +717,7 @@ impl GraphStore for GraphSession {
     }
 
     fn list_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<Vec<u8>>> {
+        let _guard = self.commit_lock.read();
         let mut keys: BTreeSet<Vec<u8>> = {
             let reader = self.reader_pool.checkout()?;
             list_keys_by_kind(reader.conn(), kind)?
@@ -653,6 +755,7 @@ impl GraphStore for GraphSession {
     }
 
     fn get_tree_manifest(&self, tree_sha256: &str) -> Result<Option<Arc<TreeManifest>>> {
+        let _guard = self.commit_lock.read();
         if let Some(cached) = self.tree_manifests.get(tree_sha256) {
             return Ok(Some(Arc::clone(&cached)));
         }
@@ -684,6 +787,7 @@ impl GraphStore for GraphSession {
     }
 
     fn get_tset_node(&self, node_id: &str) -> Result<Option<Arc<TSetNode>>> {
+        let _guard = self.commit_lock.read();
         if let Some(cached) = self.tset_nodes.get(node_id) {
             return Ok(Some(Arc::clone(&cached)));
         }
@@ -822,26 +926,7 @@ impl GraphStore for GraphSession {
     }
 
     fn commit(&self) -> Result<bool> {
-        let _guard = self.commit_lock.write();
-        if !self.dirty.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let _lock = lock_state(&self.state_dir)?;
-        let conn = open_write_conn(&self.db_path)?;
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let flush = self.flush_to_db(&conn);
-        if let Err(err) = flush {
-            let _ = conn.execute_batch("ROLLBACK;");
-            return Err(err);
-        }
-        conn.execute_batch("COMMIT;")
-            .with_context(|| format!("commit graph {}", self.db_path.display()))?;
-        maybe_checkpoint_and_vacuum(&conn, &self.db_path)?;
-        self.clear_dirty();
-        self.counters
-            .checkpoint_written
-            .store(true, Ordering::Relaxed);
-        Ok(true)
+        self.commit_with_hook(|| Ok(()))
     }
 
     fn apply_stats(&self, stats: &mut Stats) {
@@ -852,6 +937,26 @@ impl GraphStore for GraphSession {
         stats.reverse_edges_read += self.counters.reverse_edges_read.load(Ordering::Relaxed);
         stats.checkpoint_written |= self.counters.checkpoint_written.load(Ordering::Relaxed);
     }
+}
+
+fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        let meta = fs::metadata(db_path)?;
+        (meta.dev(), meta.ino())
+    };
+    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
+    let next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
+    let next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
+    Ok(DbFingerprint {
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        next_run_id,
+        next_rev,
+        data_version,
+    })
 }
 
 #[cfg(test)]

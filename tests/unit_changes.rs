@@ -776,3 +776,54 @@ fn watch_change_source_reports_clean_delta_and_new_subdir_file() {
     assert_eq!(edited_sub.mode, "watcher_delta");
     assert!(edited_sub.changed_keys.contains(&sub_b_key));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_handles_dir_rename_delete_and_recreate() {
+    // Arrange: git repo with sub/item.txt observed by WatchChangeSource.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/item.txt"), "v1").unwrap();
+    commit_all(&repo, "init");
+    let db_path = repo.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    let item_key = record_source_file(&repo, &store, "sub/item.txt");
+    store.commit().unwrap();
+
+    // Act: rename dir -> dir2, delete dir2, recreate dir/item.txt, and edit it.
+    fs::rename(repo.join("sub"), repo.join("sub2")).unwrap();
+    let after_rename = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    let moved_key = record_source_file(&repo, &store, "sub2/item.txt");
+    store.commit().unwrap();
+    fs::remove_dir_all(repo.join("sub2")).unwrap();
+    let after_delete = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    store.commit().unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/item.txt"), "v2").unwrap();
+    let after_recreate = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+    let _ = record_source_file(&repo, &store, "sub/item.txt");
+    store.commit().unwrap();
+    fs::write(repo.join("sub/item.txt"), "v3").unwrap();
+    let after_edit = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .unwrap();
+
+    // Assert: rename, delete, recreate, and subsequent edit all invalidate cleanly.
+    assert!(after_rename.changed_keys.contains(&item_key));
+    assert!(after_delete.changed_keys.contains(&moved_key));
+    assert!(after_recreate.changed_keys.contains(&item_key));
+    assert!(after_edit.changed_keys.contains(&item_key));
+}

@@ -95,7 +95,10 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         let state_dir = repo.join("weld-out");
         let path = match command {
             StateCommand::Save { file } => save_snapshot(&state_dir, file)?,
-            StateCommand::Restore { file } => restore_snapshot(&state_dir, file)?,
+            StateCommand::Restore { file } => {
+                daemon::stop_if_running(&repo)?;
+                restore_snapshot(&state_dir, file)?
+            }
         };
         if parsed.json {
             println!("{}", json!({"command": "state", "ok": true, "path": path}));

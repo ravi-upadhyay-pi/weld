@@ -25,15 +25,30 @@ enum ActiveStyle {
     Plain,
 }
 
-#[derive(Default)]
 struct ProgressState {
     phase: String,
     done: usize,
     total: usize,
     active: BTreeMap<(String, u32), (String, String, Instant)>,
+    started_at: Instant,
     last_draw: Option<Instant>,
     line_visible: bool,
     last_phase_printed: String,
+}
+
+impl Default for ProgressState {
+    fn default() -> Self {
+        Self {
+            phase: String::new(),
+            done: 0,
+            total: 0,
+            active: BTreeMap::new(),
+            started_at: Instant::now(),
+            last_draw: None,
+            line_visible: false,
+            last_phase_printed: String::new(),
+        }
+    }
 }
 
 /// Thread-safe live build progress reporter writing throttled status lines to stderr or a callback.
@@ -90,6 +105,7 @@ impl ProgressReporter {
     pub fn with_stream(
         mode: ProgressMode,
         json: bool,
+        stderr_is_tty: bool,
         callback: ProgressCallback,
         error_callback: ErrorCallback,
     ) -> Self {
@@ -97,8 +113,10 @@ impl ProgressReporter {
             ActiveStyle::Silent
         } else if mode == ProgressMode::Plain {
             ActiveStyle::Plain
-        } else {
+        } else if stderr_is_tty {
             ActiveStyle::Interactive
+        } else {
+            ActiveStyle::Silent
         };
         Self {
             style,
@@ -278,6 +296,9 @@ impl ProgressReporter {
 
     fn draw_interactive(&self, state: &mut ProgressState, force: bool) {
         let now = Instant::now();
+        if state.last_draw.is_none() && now.duration_since(state.started_at) < THROTTLE_INTERVAL {
+            return;
+        }
         if !force
             && state
                 .last_draw

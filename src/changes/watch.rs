@@ -150,20 +150,26 @@ impl ChangeSource for WatchChangeSource {
             ) {
                 Ok(watcher) => {
                     state.watcher = Some(watcher);
-                    state.dirty.lock().initialized = true;
                 }
                 Err(_) => {
                     state.dirty.lock().overflowed = true;
                 }
             }
-            return DefaultChangeSource.reconcile_repo(
+            let outcome = DefaultChangeSource.reconcile_repo(
                 repo_id,
                 repo_root,
                 checkout_rev,
                 ignore,
                 store,
                 stats,
-            );
+            )?;
+            if state.watcher.is_some() {
+                let mut dirty = state.dirty.lock();
+                if !dirty.overflowed {
+                    dirty.initialized = true;
+                }
+            }
+            return Ok(outcome);
         }
         let paths = {
             let mut dirty = state.dirty.lock();
@@ -176,7 +182,13 @@ impl ChangeSource for WatchChangeSource {
             });
         }
         let mut changed =
-            recheck_candidate_paths(repo_id, repo_root, ignore, store, &paths, stats)?;
+            match recheck_candidate_paths(repo_id, repo_root, ignore, store, &paths, stats) {
+                Ok(keys) => keys,
+                Err(err) => {
+                    state.dirty.lock().overflowed = true;
+                    return Err(err);
+                }
+            };
         let mut direct_dirs = BTreeSet::new();
         for path in &paths {
             let key = Key::PackageDir {
@@ -184,19 +196,26 @@ impl ChangeSource for WatchChangeSource {
                 pkg: path.clone(),
             }
             .encode();
-            if store.get_node_state(&key)?.is_some() {
-                direct_dirs.insert(path.clone());
+            match store.get_node_state(&key) {
+                Ok(Some(_)) => {
+                    direct_dirs.insert(path.clone());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    state.dirty.lock().overflowed = true;
+                    return Err(err);
+                }
             }
         }
         if !direct_dirs.is_empty() {
-            changed.extend(recheck_dirs_and_packages(
-                repo_id,
-                repo_root,
-                ignore,
-                store,
-                &direct_dirs,
-                false,
-            )?);
+            match recheck_dirs_and_packages(repo_id, repo_root, ignore, store, &direct_dirs, false)
+            {
+                Ok(keys) => changed.extend(keys),
+                Err(err) => {
+                    state.dirty.lock().overflowed = true;
+                    return Err(err);
+                }
+            }
         }
         // Record watcher-observed paths into baseline dirty_paths so one-shot Git fallback stays sound.
         if let Some(mut baseline) = saved {
@@ -241,6 +260,13 @@ impl ChangeSource for WatchChangeSource {
     fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>> {
         DefaultChangeSource.discover_packages(repo_root, ignore)
     }
+
+    fn invalidate_watch_state(&self) {
+        for entry in self.repos.iter() {
+            let state = entry.value().lock();
+            state.dirty.lock().overflowed = true;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -267,6 +293,7 @@ mod linux {
     use libc::IN_CREATE;
     use libc::IN_DELETE;
     use libc::IN_DELETE_SELF;
+    use libc::IN_IGNORED;
     use libc::IN_ISDIR;
     use libc::IN_MODIFY;
     use libc::IN_MOVE_SELF;
@@ -305,6 +332,7 @@ mod linux {
         wd_to_rel: HashMap<c_int, String>,
         rel_to_wd: HashMap<String, c_int>,
         dirty: Arc<Mutex<DirtySet>>,
+        event_buf: Vec<u8>,
     }
 
     pub(super) struct InotifyWatcher {
@@ -338,6 +366,7 @@ mod linux {
                 wd_to_rel: HashMap::new(),
                 rel_to_wd: HashMap::new(),
                 dirty,
+                event_buf: vec![0u8; EVENT_BUF_LEN],
             };
             if let Err(err) = core.register_tree(&repo_root, "", false) {
                 unsafe {
@@ -432,6 +461,9 @@ mod linux {
             };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
+                if name == ".gitignore" {
+                    self.dirty.lock().overflowed = true;
+                }
                 let Ok(entry_rel) = join_repo_rel(rel, &name) else {
                     continue;
                 };
@@ -449,7 +481,7 @@ mod linux {
         }
 
         fn drain_events(&mut self) {
-            let mut buffer = vec![0u8; EVENT_BUF_LEN];
+            let mut buffer = mem::take(&mut self.event_buf);
             loop {
                 let read = unsafe {
                     libc::read(self.fd, buffer.as_mut_ptr().cast::<c_void>(), buffer.len())
@@ -459,6 +491,7 @@ mod linux {
                 }
                 self.process_buffer(&buffer[..read as usize]);
             }
+            self.event_buf = buffer;
         }
 
         fn process_buffer(&mut self, bytes: &[u8]) {
@@ -484,14 +517,24 @@ mod linux {
                     .ok()
                     .and_then(|c| c.to_str().ok())
                     .filter(|s| !s.is_empty());
-                if header.mask & (IN_DELETE_SELF | IN_MOVE_SELF) != 0 {
+                if header.mask & IN_DELETE_SELF != 0 {
                     self.wd_to_rel.remove(&header.wd);
-                    self.rel_to_wd.remove(&dir_rel);
+                    if self.rel_to_wd.get(&dir_rel) == Some(&header.wd) {
+                        self.rel_to_wd.remove(&dir_rel);
+                    }
                     if dir_rel.is_empty() {
                         self.dirty.lock().overflowed = true;
                     } else {
                         self.record_path(&dir_rel);
                     }
+                    continue;
+                }
+                if header.mask & (IN_MOVE_SELF | IN_IGNORED) != 0 {
+                    self.wd_to_rel.remove(&header.wd);
+                    if self.rel_to_wd.get(&dir_rel) == Some(&header.wd) {
+                        self.rel_to_wd.remove(&dir_rel);
+                    }
+                    self.dirty.lock().overflowed = true;
                     continue;
                 }
                 let Some(name) = entry_name else {
@@ -508,10 +551,18 @@ mod linux {
                     continue;
                 }
                 self.record_path(&rel_path);
-                if header.mask & IN_ISDIR != 0 && header.mask & (IN_CREATE | IN_MOVED_TO) != 0 {
-                    let full = self.repo_root.join(&rel_path);
-                    if self.register_tree(&full, &rel_path, true).is_err() {
+                if header.mask & IN_ISDIR != 0 {
+                    if header.mask & (IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE) != 0 {
                         self.dirty.lock().overflowed = true;
+                    }
+                    if header.mask & IN_CREATE != 0 {
+                        if let Some(old_wd) = self.rel_to_wd.remove(&rel_path) {
+                            self.wd_to_rel.remove(&old_wd);
+                        }
+                        let full = self.repo_root.join(&rel_path);
+                        if self.register_tree(&full, &rel_path, true).is_err() {
+                            self.dirty.lock().overflowed = true;
+                        }
                     }
                 }
             }

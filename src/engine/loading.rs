@@ -222,9 +222,11 @@ impl CommandSession<'_> {
         else {
             bail!("invalid BzlModule value for '{repo}//{path}'");
         };
-        let key = (repo.clone(), path.to_string(), transitive_sha256.clone());
-        if let Some(entry) = self.runtime.bzl_cache.get(&key) {
-            return Ok(entry.module.clone());
+        let key = (repo.clone(), path.to_string());
+        if let Some(entry) = self.runtime.bzl_cache.get(&key)
+            && entry.0 == *transitive_sha256
+        {
+            return Ok(entry.1.module.clone());
         }
         self.load_bzl_into_memory(repo, path, &mut Vec::new())
     }
@@ -238,12 +240,10 @@ impl CommandSession<'_> {
     ) -> Result<FrozenModule> {
         let pair = (repo.clone(), path.to_string());
         if let Some(sha) = self.bzl_transitive_sha256(repo, path)
-            && let Some(cached) = self
-                .runtime
-                .bzl_cache
-                .get(&(repo.clone(), path.to_string(), sha))
+            && let Some(cached) = self.runtime.bzl_cache.get(&pair)
+            && cached.0 == sha
         {
-            return Ok(cached.module.clone());
+            return Ok(cached.1.module.clone());
         }
         if let Some(pos) = visiting.iter().position(|item| item == &pair) {
             let mut cycle: Vec<String> = visiting[pos..]
@@ -295,11 +295,9 @@ impl CommandSession<'_> {
             else {
                 continue;
             };
-            if let Some(cached) =
-                self.runtime
-                    .bzl_cache
-                    .get(&(repo.clone(), path.clone(), transitive_sha256.clone()))
-                && let Some(name) = find_callable_name_in_module(&cached, func)
+            if let Some(cached) = self.runtime.bzl_cache.get(&(repo.clone(), path.clone()))
+                && cached.0 == *transitive_sha256
+                && let Some(name) = find_callable_name_in_module(&cached.1, func)
             {
                 return Some((repo, path, name));
             }
@@ -343,11 +341,14 @@ impl CommandSession<'_> {
         if is_json_load(path) {
             let frozen = self.load_json_uncached(repo, path)?;
             self.runtime.bzl_cache.insert(
-                (repo.clone(), path.to_string(), sha256.clone()),
-                CachedBzlModule {
-                    module: frozen,
-                    names: Arc::from(["value".to_string()]),
-                },
+                (repo.clone(), path.to_string()),
+                (
+                    sha256.clone(),
+                    CachedBzlModule {
+                        module: frozen,
+                        names: Arc::from(["value".to_string()]),
+                    },
+                ),
             );
             return Ok(ComputedNode {
                 value: Value::BzlModule {
@@ -391,11 +392,14 @@ impl CommandSession<'_> {
             "config": config_digest_entries,
         }))?);
         self.runtime.bzl_cache.insert(
-            (repo.clone(), path.to_string(), transitive_sha256.clone()),
-            CachedBzlModule {
-                module: frozen,
-                names: Arc::from(all_names),
-            },
+            (repo.clone(), path.to_string()),
+            (
+                transitive_sha256.clone(),
+                CachedBzlModule {
+                    module: frozen,
+                    names: Arc::from(all_names),
+                },
+            ),
         );
         Ok(ComputedNode {
             value: Value::BzlModule {
@@ -518,11 +522,14 @@ impl CommandSession<'_> {
             .bzl_transitive_sha256(repo, path)
             .unwrap_or_else(|| sha256_bytes(source.as_bytes()));
         self.runtime.bzl_cache.insert(
-            (repo.clone(), path.to_string(), sha),
-            CachedBzlModule {
-                module: frozen.clone(),
-                names: Arc::from(["value".to_string()]),
-            },
+            (repo.clone(), path.to_string()),
+            (
+                sha,
+                CachedBzlModule {
+                    module: frozen.clone(),
+                    names: Arc::from(["value".to_string()]),
+                },
+            ),
         );
         Ok(frozen)
     }
@@ -547,11 +554,14 @@ impl CommandSession<'_> {
             eval_bzl_module_with_names(repo, path, &parsed.package, parsed.ast, &modules, &host)?;
         if let Some(sha) = self.bzl_transitive_sha256(repo, path) {
             self.runtime.bzl_cache.insert(
-                (repo.clone(), path.to_string(), sha),
-                CachedBzlModule {
-                    module: frozen.clone(),
-                    names: Arc::from(all_names),
-                },
+                (repo.clone(), path.to_string()),
+                (
+                    sha,
+                    CachedBzlModule {
+                        module: frozen.clone(),
+                        names: Arc::from(all_names),
+                    },
+                ),
             );
         }
         Ok(frozen)

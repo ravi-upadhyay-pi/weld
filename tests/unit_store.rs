@@ -664,3 +664,49 @@ fn tset_nodes_deduplicate_across_deep_chain_in_store() {
     assert_eq!(count, 12);
     assert_eq!(loaded.json_projections["step"], JsonData::Int(11));
 }
+
+#[test]
+fn session_begin_run_reloads_after_external_db_commit_with_monotonic_rev() {
+    // Arrange: warm daemon session and a separate writer session modifying graph.db externally.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let daemon_store = GraphSession::open(&db_path, "/repo").unwrap();
+    let (r1, reloaded1) = daemon_store.begin_run().unwrap();
+    let key = b"obs:shared".to_vec();
+    let rev1 = daemon_store.alloc_rev();
+    daemon_store
+        .put_node(
+            valid_node(key.clone(), KeyKind::RepoPackages, rev1, r1),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    daemon_store.commit().unwrap();
+    let external = GraphSession::open(&db_path, "/repo").unwrap();
+    let (r_ext, _) = external.begin_run().unwrap();
+    let rev_ext = external.alloc_rev();
+    external
+        .put_node(
+            valid_node(key.clone(), KeyKind::RepoPackages, rev_ext, r_ext),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    external.commit().unwrap();
+
+    // Act: begin the next run on the warm daemon session.
+    let (r2, reloaded2) = daemon_store.begin_run().unwrap();
+    let rev2 = daemon_store.alloc_rev();
+    let loaded = daemon_store.get_node(&key).unwrap().unwrap();
+
+    // Assert: external commit triggers reload with strictly monotonic run_id and value_rev.
+    assert!(!reloaded1);
+    assert!(reloaded2);
+    assert!(r2 > r_ext, "r2={r2} r_ext={r_ext}");
+    assert!(rev2 > rev_ext, "rev2={rev2} rev_ext={rev_ext}");
+    assert_eq!(loaded.value_rev, rev_ext);
+    assert_eq!(
+        loaded.value.as_deref(),
+        Some(&Value::RepoPackages {
+            packages: vec![rev_ext.to_string()]
+        })
+    );
+}

@@ -81,6 +81,8 @@ pub trait ChangeSource: Send + Sync {
             .collect()
     }
     fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>>;
+    /// Marks any resident OS-watcher state as needing a full rescan on the next reconcile.
+    fn invalidate_watch_state(&self) {}
 }
 
 /// Default Git-accelerated filesystem change source.
