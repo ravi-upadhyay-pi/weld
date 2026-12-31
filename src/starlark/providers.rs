@@ -208,12 +208,16 @@ impl<'v> StarlarkValue<'v> for ProviderType {
                     "unexpected field '{key}' for {self}"
                 )));
             }
-            let converted = starlark_to_provider_value(val).map_err(starlark::Error::new_other)?;
+            let converted = starlark_to_provider_value(val).map_err(|err| {
+                starlark::Error::new_other(anyhow!("in field '{key}' of {self}: {err}"))
+            })?;
             fields.insert(key.to_string(), converted);
         }
         for required in &self.fields {
             if !fields.contains_key(required) {
-                fields.insert(required.clone(), ProviderValue::None);
+                return Err(starlark::Error::new_other(anyhow!(
+                    "missing required field '{required}' for {self}"
+                )));
             }
         }
         normalize_builtin_provider_fields(self, &mut fields).map_err(starlark::Error::new_other)?;

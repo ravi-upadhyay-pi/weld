@@ -600,10 +600,9 @@ pub(super) fn command_name(cmd: &Command) -> &'static str {
     }
 }
 
-pub(super) fn should_commit(cmd: &Command, output: &CommandOutput) -> bool {
+pub(super) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
     match cmd {
-        Command::Build { .. } | Command::Run { .. } => output.ok,
-        Command::Test { .. } => !output.test_reports.is_empty(),
+        Command::Build { .. } | Command::Run { .. } | Command::Test { .. } => true,
         Command::Uquery { .. }
         | Command::Clean
         | Command::Lock

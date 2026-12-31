@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::changes::observe_dirs_batch;
+use crate::changes::observe_dirs_batch_with_ignore;
 use crate::exec::builtin_ops::glob_matches;
 use crate::model::label::join_repo_rel;
 
@@ -20,6 +20,7 @@ pub fn run_glob(
     package: &str,
     include: &[String],
     exclude: &[String],
+    ignore: &[String],
 ) -> Result<GlobResult> {
     let mut files = BTreeSet::new();
     let mut observed_dirs = BTreeSet::new();
@@ -43,7 +44,7 @@ pub fn run_glob(
         if batch_repo.is_empty() {
             break;
         }
-        let observations = observe_dirs_batch(repo_root, &batch_repo)?;
+        let observations = observe_dirs_batch_with_ignore(repo_root, &batch_repo, ignore)?;
         let mut next_level = Vec::new();
         for ((rel_dir, repo_dir), observation) in
             batch_rel.into_iter().zip(batch_repo).zip(observations)

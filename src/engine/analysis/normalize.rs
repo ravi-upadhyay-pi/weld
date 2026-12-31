@@ -152,7 +152,7 @@ fn rewrite_provider_artifacts(
                 tset.root_id = new_id.clone();
             }
         }
-        ProviderValue::List(items) => {
+        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
             for item in items {
                 rewrite_provider_artifacts(item, rewrite, id_remap);
             }
@@ -246,7 +246,7 @@ fn retain_reachable_tset_nodes(
 fn collect_provider_tset_roots(value: &ProviderValue, out: &mut Vec<String>) {
     match value {
         ProviderValue::TSet(tset) => out.push(tset.root_id.clone()),
-        ProviderValue::List(items) => {
+        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
             for item in items {
                 collect_provider_tset_roots(item, out);
             }

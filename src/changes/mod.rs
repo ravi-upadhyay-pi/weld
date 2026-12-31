@@ -28,8 +28,12 @@ use crate::repo::manifest::REPO_MANIFEST_FILE;
 use crate::store::GraphStore;
 
 pub use crate::changes::observe::discover_repo_packages;
+pub use crate::changes::observe::discover_repo_packages_with_ignore;
+pub use crate::changes::observe::is_ignored_repo_path;
 pub use crate::changes::observe::observe_dir;
+pub use crate::changes::observe::observe_dir_with_ignore;
 pub use crate::changes::observe::observe_dirs_batch;
+pub use crate::changes::observe::observe_dirs_batch_with_ignore;
 pub use crate::changes::observe::observe_file;
 pub use crate::changes::observe::observe_host_file;
 
@@ -41,11 +45,13 @@ pub struct ReconcileOutcome {
 
 /// Boundary trait observing workspace files, directories, and repository deltas.
 pub trait ChangeSource: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_repo(
         &self,
         repo_id: &RepoId,
         repo_root: &Path,
         checkout_rev: Option<&str>,
+        ignore: &[String],
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome>;
@@ -55,8 +61,13 @@ pub trait ChangeSource: Send + Sync {
         rel_path: &str,
         stats: &mut Stats,
     ) -> Result<FileObservation>;
-    fn observe_dir(&self, repo_root: &Path, package: &str) -> Result<DirObservation>;
-    fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>>;
+    fn observe_dir(
+        &self,
+        repo_root: &Path,
+        package: &str,
+        ignore: &[String],
+    ) -> Result<DirObservation>;
+    fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>>;
 }
 
 /// Default Git-accelerated filesystem change source.
@@ -94,7 +105,7 @@ pub fn reconcile_repo(
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<ReconcileOutcome> {
-    DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
+    DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, &[], store, stats)
 }
 
 /// Refreshes `baseline.ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
@@ -120,6 +131,7 @@ impl ChangeSource for DefaultChangeSource {
         repo_id: &RepoId,
         repo_root: &Path,
         checkout_rev: Option<&str>,
+        ignore: &[String],
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome> {
@@ -136,7 +148,7 @@ impl ChangeSource for DefaultChangeSource {
                 changed_keys: Vec::new(),
             });
         }
-        let git = inspect_git(repo_root);
+        let git = inspect_git(repo_root, ignore);
         let (outcome, ignored) = match saved {
             None => (
                 ReconcileOutcome {
@@ -151,7 +163,7 @@ impl ChangeSource for DefaultChangeSource {
             ),
             Some(saved_baseline) => {
                 let candidates = match git.as_ref() {
-                    Some(snap) => compute_git_candidates(repo_root, &saved_baseline, snap)?,
+                    Some(snap) => compute_git_candidates(repo_root, &saved_baseline, snap, ignore)?,
                     None => None,
                 };
                 match candidates {
@@ -161,12 +173,18 @@ impl ChangeSource for DefaultChangeSource {
                         git.is_some(),
                         saved_baseline,
                         paths,
+                        ignore,
                         store,
                         stats,
                     )?,
-                    None => {
-                        reconcile_rehash_fallback(repo_id, repo_root, git.is_some(), store, stats)?
-                    }
+                    None => reconcile_rehash_fallback(
+                        repo_id,
+                        repo_root,
+                        git.is_some(),
+                        ignore,
+                        store,
+                        stats,
+                    )?,
                 }
             }
         };
@@ -186,21 +204,28 @@ impl ChangeSource for DefaultChangeSource {
         observe::observe_file(repo_root, rel_path, stats)
     }
 
-    fn observe_dir(&self, repo_root: &Path, package: &str) -> Result<DirObservation> {
-        observe::observe_dir(repo_root, package)
+    fn observe_dir(
+        &self,
+        repo_root: &Path,
+        package: &str,
+        ignore: &[String],
+    ) -> Result<DirObservation> {
+        observe::observe_dir_with_ignore(repo_root, package, ignore)
     }
 
-    fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>> {
-        observe::discover_repo_packages(repo_root)
+    fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>> {
+        observe::discover_repo_packages_with_ignore(repo_root, ignore)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_git_delta(
     repo_id: &RepoId,
     repo_root: &Path,
     has_git: bool,
     saved: Baseline,
     mut paths: BTreeSet<String>,
+    ignore: &[String],
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(ReconcileOutcome, BTreeSet<String>)> {
@@ -216,7 +241,7 @@ fn reconcile_git_delta(
     }
     stats.git_delta_paths += paths.len() as u64;
     stats.dirty_rechecked_paths += saved.dirty_paths.union(&saved.untracked_paths).count() as u64;
-    let mut changed = recheck_candidate_paths(repo_id, repo_root, store, &paths, stats)?;
+    let mut changed = recheck_candidate_paths(repo_id, repo_root, ignore, store, &paths, stats)?;
     let ignored_inputs = if has_git {
         collect_ignored_source_inputs(repo_id, repo_root, store)?
     } else {
@@ -233,6 +258,7 @@ fn reconcile_git_delta(
         changed.extend(recheck_dirs_and_packages(
             repo_id,
             repo_root,
+            ignore,
             store,
             &dirs,
             check_packages,
@@ -251,10 +277,12 @@ fn reconcile_rehash_fallback(
     repo_id: &RepoId,
     repo_root: &Path,
     has_git: bool,
+    ignore: &[String],
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(ReconcileOutcome, BTreeSet<String>)> {
-    let (changed, observed_files) = rehash_all_observations(repo_id, repo_root, store, stats)?;
+    let (changed, observed_files) =
+        rehash_all_observations(repo_id, repo_root, ignore, store, stats)?;
     let ignored_inputs = if has_git {
         filter_git_ignored(repo_root, &observed_files)
     } else {
@@ -272,6 +300,7 @@ fn reconcile_rehash_fallback(
 fn recheck_candidate_paths(
     repo_id: &RepoId,
     repo_root: &Path,
+    ignore: &[String],
     store: &dyn GraphStore,
     paths: &BTreeSet<String>,
     stats: &mut Stats,
@@ -280,16 +309,21 @@ fn recheck_candidate_paths(
     let mut dirs_to_check = BTreeSet::new();
     let mut check_repo_packages = false;
     for path in paths {
+        let name = path.rsplit('/').next().unwrap_or(path);
         let key = Key::SourceFile {
             repo: repo_id.clone(),
             path: path.clone(),
         };
         let encoded = key.encode();
+        let has_node = store.get_node_state(&encoded)?.is_some();
+        if !has_node && is_ignored_repo_path(path, name, ignore) {
+            continue;
+        }
         if affects_repo_packages(path) {
             check_repo_packages = true;
             insert_ancestor_dirs(path, &mut dirs_to_check);
         }
-        if store.get_node_state(&encoded)?.is_none() {
+        if !has_node {
             insert_ancestor_dirs(path, &mut dirs_to_check);
             continue;
         }
@@ -302,6 +336,7 @@ fn recheck_candidate_paths(
     changed.extend(recheck_dirs_and_packages(
         repo_id,
         repo_root,
+        ignore,
         store,
         &dirs_to_check,
         check_repo_packages,
@@ -312,6 +347,7 @@ fn recheck_candidate_paths(
 fn rehash_all_observations(
     repo_id: &RepoId,
     repo_root: &Path,
+    ignore: &[String],
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(Vec<Vec<u8>>, Vec<String>)> {
@@ -343,7 +379,7 @@ fn rehash_all_observations(
         }
     }
     changed.extend(recheck_dirs_and_packages(
-        repo_id, repo_root, store, &dirs, true,
+        repo_id, repo_root, ignore, store, &dirs, true,
     )?);
     Ok((changed, observed_files))
 }
@@ -351,6 +387,7 @@ fn rehash_all_observations(
 fn recheck_dirs_and_packages(
     repo_id: &RepoId,
     repo_root: &Path,
+    ignore: &[String],
     store: &dyn GraphStore,
     dirs: &BTreeSet<String>,
     check_repo_packages: bool,
@@ -372,7 +409,9 @@ fn recheck_dirs_and_packages(
     if !packages.is_empty() {
         for ((key, encoded), obs) in existing_dirs
             .into_iter()
-            .zip(observe_dirs_batch(repo_root, &packages)?)
+            .zip(observe_dirs_batch_with_ignore(
+                repo_root, &packages, ignore,
+            )?)
         {
             if store
                 .update_observation_if_changed(&key, Value::PackageDir(obs))?
@@ -389,7 +428,7 @@ fn recheck_dirs_and_packages(
         let encoded = pkg_key.encode();
         if store.get_node_state(&encoded)?.is_some() {
             let value = Value::RepoPackages {
-                packages: discover_repo_packages(repo_root)?,
+                packages: discover_repo_packages_with_ignore(repo_root, ignore)?,
             };
             if store
                 .update_observation_if_changed(&pkg_key, value)?

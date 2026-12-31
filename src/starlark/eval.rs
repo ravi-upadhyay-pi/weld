@@ -90,14 +90,28 @@ pub struct DynamicEvalOutput {
     pub config_reads: Vec<(String, String)>,
 }
 
-/// Callback trait resolving repo aliases, root repo display name, config values, and tset nodes.
+/// Callback trait resolving repo aliases, root repo display name, config values, ignores, and callbacks.
 pub trait EvalHost {
     fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId>;
     fn read_config(&self, section: &str, key: &str) -> Option<String>;
+    fn read_repo_config(&self, _repo: &RepoId, section: &str, key: &str) -> Option<String> {
+        self.read_config(section, key)
+    }
+    fn repo_ignore(&self, _repo: &RepoId) -> &[String] {
+        &[]
+    }
     fn root_repo_name(&self) -> &str {
         ""
     }
     fn get_tset_node(&self, _node_id: &str) -> Option<Arc<TSetNode>> {
+        None
+    }
+    fn resolve_callback(
+        &self,
+        _owner_repo: &RepoId,
+        _owner_bzl: &str,
+        _func: Value<'_>,
+    ) -> Option<(RepoId, String, String)> {
         None
     }
 }
@@ -215,8 +229,16 @@ impl<'a> EvalExtra<'a> {
         &self.package
     }
 
-    /// Reads a configuration value and records the `(section, key)` observation.
+    /// Reads a repo-scoped configuration value (root/CLI overrides take precedence) and records the edge.
     pub fn read_config(&self, section: &str, key: &str) -> Option<String> {
+        self.config_reads
+            .borrow_mut()
+            .insert((section.to_string(), key.to_string()));
+        self.host.read_repo_config(&self.repo, section, key)
+    }
+
+    /// Reads a root+CLI configuration value and records the `(section, key)` observation.
+    pub fn read_root_config(&self, section: &str, key: &str) -> Option<String> {
         self.config_reads
             .borrow_mut()
             .insert((section.to_string(), key.to_string()));
@@ -229,7 +251,13 @@ impl<'a> EvalExtra<'a> {
             .repo_root
             .as_deref()
             .ok_or_else(|| anyhow!("glob() is only available inside BUILD files"))?;
-        let res = run_glob(root, &self.package, include, exclude)?;
+        let res = run_glob(
+            root,
+            &self.package,
+            include,
+            exclude,
+            self.host.repo_ignore(&self.repo),
+        )?;
         self.observed_dirs.borrow_mut().extend(res.observed_dirs);
         Ok(res.files)
     }
@@ -272,6 +300,20 @@ pub fn eval_bzl_module(
     loaded_modules: &HashMap<(RepoId, String), FrozenModule>,
     host: &dyn EvalHost,
 ) -> Result<(FrozenModule, Vec<(String, String)>)> {
+    let (frozen, _, config_reads) =
+        eval_bzl_module_with_names(repo, bzl_path, package, ast, loaded_modules, host)?;
+    Ok((frozen, config_reads))
+}
+
+/// Evaluates and freezes a `.bzl` module, returning all top-level binding names (including private).
+pub fn eval_bzl_module_with_names(
+    repo: &RepoId,
+    bzl_path: &str,
+    package: &str,
+    ast: AstModule,
+    loaded_modules: &HashMap<(RepoId, String), FrozenModule>,
+    host: &dyn EvalHost,
+) -> Result<(FrozenModule, Vec<String>, Vec<(String, String)>)> {
     let loader = ResolvedFileLoader {
         current_repo: repo,
         current_package: package,
@@ -307,6 +349,7 @@ pub fn eval_bzl_module(
     );
     Ok((
         frozen,
+        all_names,
         extra.config_reads.into_inner().into_iter().collect(),
     ))
 }

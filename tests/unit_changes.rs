@@ -701,3 +701,25 @@ fn reconcile_repo_immutable_checkout_rev_skips_hashing_and_invalidates_on_rev_ch
     assert_eq!(bumped_out.changed_keys, vec![key]);
     assert_eq!(bumped_stats.files_hashed, 1);
 }
+
+#[test]
+fn is_ignored_repo_path_uses_configured_patterns_and_always_ignores_git_and_weld_out() {
+    // Arrange: configured ignore list covering scratch and nested cache dir.
+    let ignore = vec!["scratch".to_string(), "tmp/cache".to_string()];
+
+    // Act: classify representative paths.
+    let git_ignored = super::is_ignored_repo_path(".git/config", "config", &[]);
+    let out_ignored = super::is_ignored_repo_path("weld-out", "weld-out", &[]);
+    let buck_default = super::is_ignored_repo_path("buck-out", "buck-out", &[]);
+    let scratch_ignored = super::is_ignored_repo_path("scratch", "scratch", &ignore);
+    let nested_ignored = super::is_ignored_repo_path("tmp/cache/item", "item", &ignore);
+    let src_kept = super::is_ignored_repo_path("src/main.rs", "main.rs", &ignore);
+
+    // Assert: built-in ignores always apply, buck-out is no longer hardcoded, configured ignores match.
+    assert!(git_ignored);
+    assert!(out_ignored);
+    assert!(!buck_default);
+    assert!(scratch_ignored);
+    assert!(nested_ignored);
+    assert!(!src_kept);
+}

@@ -36,6 +36,7 @@ use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
 use crate::model::DynamicSpec;
 use crate::model::MapSpec;
+use crate::model::RepoId;
 use crate::model::RuleId;
 use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
@@ -530,13 +531,14 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         Ok(NoneType)
     }
 
-    fn dynamic_output(
-        this: Value<'_>,
-        #[starlark(require = named)] dynamic: Value<'_>,
-        #[starlark(require = named, default = NoneOr::None)] inputs: NoneOr<Value<'_>>,
-        #[starlark(require = named, default = NoneOr::None)] outputs: NoneOr<Value<'_>>,
-        #[starlark(require = named)] f: Value<'_>,
-        #[starlark(require = named, default = NoneOr::None)] args: NoneOr<Value<'_>>,
+    fn dynamic_output<'v>(
+        this: Value<'v>,
+        #[starlark(require = named)] dynamic: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] inputs: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] outputs: NoneOr<Value<'v>>,
+        #[starlark(require = named)] f: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] args: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
         let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
         let mut dyn_inputs = unpack_artifact_list(NoneOr::Other(dynamic), "dynamic_output dynamic")
@@ -559,7 +561,9 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             .collector
             .claim_outputs(&declared_outputs)
             .map_err(starlark::Error::new_other)?;
-        let callback_id = resolve_callback_name(&actions.collector, f);
+        let (callback_repo, callback_bzl_path, callback_id) =
+            resolve_callback_target(&actions.collector, f, eval)
+                .map_err(starlark::Error::new_other)?;
         let mut captured_args = BTreeMap::new();
         if let NoneOr::Other(raw_args) = args {
             let dict = DictRef::from_value(raw_args).ok_or_else(|| {
@@ -585,8 +589,8 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             outputs: declared_outputs,
             output_action_indices,
             callback_id,
-            bzl_path: actions.collector.rule_id.bzl_path.clone(),
-            repo: actions.collector.rule_id.repo.clone(),
+            bzl_path: callback_bzl_path,
+            repo: callback_repo,
             captured_args,
         });
         Ok(NoneType)
@@ -659,7 +663,11 @@ fn register_dir_action<'v>(
     push_single_output_action(this, output, true, category, kind, heap)
 }
 
-fn resolve_callback_name(collector: &AnalysisCollector, func: Value<'_>) -> String {
+fn resolve_callback_target<'v>(
+    collector: &AnalysisCollector,
+    func: Value<'v>,
+    eval: &Evaluator<'v, '_, '_>,
+) -> Result<(RepoId, String, String)> {
     if let Some(module) = &collector.bzl_module {
         for name in module.names() {
             let text = name.as_str();
@@ -669,15 +677,27 @@ fn resolve_callback_name(collector: &AnalysisCollector, func: Value<'_>) -> Stri
             if let Ok((owned, _)) = module.get_any_visibility(text)
                 && owned.value().ptr_eq(func)
             {
-                return text.to_string();
+                return Ok((
+                    collector.rule_id.repo.clone(),
+                    collector.rule_id.bzl_path.clone(),
+                    text.to_string(),
+                ));
             }
         }
     }
-    let raw = func.to_str();
-    let head = raw.split('(').next().unwrap_or(&raw).trim();
-    head.rsplit_once('.')
-        .map_or(head, |(_, name)| name)
-        .to_string()
+    if let Ok(extra) = require_eval_extra(eval)
+        && let Some(found) =
+            extra
+                .host
+                .resolve_callback(&collector.rule_id.repo, &collector.rule_id.bzl_path, func)
+    {
+        return Ok(found);
+    }
+    bail!(
+        "dynamic_output callback '{}' must be a top-level function exported by '{}' or a loaded .bzl module",
+        func.to_str(),
+        collector.rule_id.bzl_path
+    )
 }
 
 fn spec_uses_absolute(spec: &CmdArgsSpec) -> bool {

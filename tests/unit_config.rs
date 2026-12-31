@@ -55,22 +55,22 @@ fn os_macos_serde_round_trip_matches_as_str() {
 }
 
 #[test]
-fn config_id_override_changes_hash_deterministically() {
-    // Arrange: base context and parsed CLI override.
+fn config_id_ignores_config_values_and_hashes_platforms() {
+    // Arrange: base context, value override, and platform constraint change.
     let base = config_with(&["//os:linux"], &[("build", "mode", "debug")]);
     let parsed = ConfigContext::parse_override("build.mode=release").unwrap();
+    let other_platform = config_with(&["//os:macos"], &[("build", "mode", "debug")]);
 
-    // Act: apply override twice and round-trip via JSON.
-    let updated_a = base.with_overrides(std::slice::from_ref(&parsed));
-    let updated_b = base.with_overrides(&[parsed]);
+    // Act: apply value override and round-trip via JSON.
+    let updated = base.with_overrides(&[parsed]);
     let round_tripped: ConfigContext =
-        serde_json::from_str(&serde_json::to_string(&updated_a).unwrap()).unwrap();
+        serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
 
-    // Assert: identical overrides hash identically, differ from base, and JSON round-trips.
-    assert_eq!(round_tripped, updated_a);
-    assert_eq!(updated_a.config_id(), updated_b.config_id());
-    assert_ne!(base.config_id(), updated_a.config_id());
-    assert_eq!(updated_a.get("build", "mode"), Some("release"));
+    // Assert: value overrides preserve ConfigId while platform changes alter it.
+    assert_eq!(round_tripped, updated);
+    assert_eq!(base.config_id(), updated.config_id());
+    assert_ne!(base.config_id(), other_platform.config_id());
+    assert_eq!(updated.get("build", "mode"), Some("release"));
 }
 
 #[test]

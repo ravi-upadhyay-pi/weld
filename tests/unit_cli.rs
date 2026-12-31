@@ -168,3 +168,21 @@ fn repo_inspect_and_workspace_status_parse_dir_and_json() {
     assert!(repo_ok);
     assert!(ws_ok);
 }
+
+#[test]
+fn progress_flag_parses_auto_plain_and_none() {
+    // Arrange: command lines with default, plain, and none progress modes.
+    let default_args = ["weld", "build", "//:app"];
+    let plain_args = ["weld", "--progress", "plain", "build", "//:app"];
+    let none_args = ["weld", "--progress", "none", "build", "//:app"];
+
+    // Act: parse each invocation.
+    let default_cli = CliArgs::try_parse_from(default_args).unwrap();
+    let plain_cli = CliArgs::try_parse_from(plain_args).unwrap();
+    let none_cli = CliArgs::try_parse_from(none_args).unwrap();
+
+    // Assert: progress mode matches each explicit or default flag.
+    assert_eq!(default_cli.progress, ProgressMode::Auto);
+    assert_eq!(plain_cli.progress, ProgressMode::Plain);
+    assert_eq!(none_cli.progress, ProgressMode::None);
+}

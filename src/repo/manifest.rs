@@ -243,7 +243,7 @@ struct WorkspaceEvalState {
 
 #[derive(Default, ProvidesStaticType)]
 struct LocalEvalState {
-    remote_cache_called: RefCell<bool>,
+    cache_called: RefCell<bool>,
     config: RefCell<LocalConfig>,
 }
 
@@ -476,22 +476,22 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         Ok(NoneOr::None)
     }
 
-    fn remote_cache<'v>(
+    fn cache<'v>(
         address: &str,
         #[starlark(default = false)] upload: bool,
         #[starlark(default = NoneOr::None)] tls: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let state = require_state::<LocalEvalState>(eval)?;
-        if *state.remote_cache_called.borrow() {
+        if *state.cache_called.borrow() {
             return Err(starlark::Error::new_other(anyhow!(
-                "remote_cache() may only be called once in {LOCAL_CONFIG_FILE}"
+                "cache() may only be called once in {LOCAL_CONFIG_FILE}"
             )));
         }
         let parsed =
             build_remote_cache(address, upload, tls).map_err(starlark::Error::new_other)?;
         state.config.borrow_mut().remote_cache = Some(parsed);
-        *state.remote_cache_called.borrow_mut() = true;
+        *state.cache_called.borrow_mut() = true;
         Ok(NoneOr::None)
     }
 

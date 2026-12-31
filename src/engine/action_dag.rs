@@ -5,6 +5,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Error;
 use anyhow::Result;
@@ -12,6 +16,7 @@ use anyhow::anyhow;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+use crate::cli::progress::ProgressReporter;
 use crate::engine::Session;
 use crate::engine::exec_action::dynamic_action_matches;
 use crate::engine::exec_action::dynamic_next_action_idx;
@@ -64,6 +69,7 @@ struct ActionDagPlan {
     dependents: HashMap<ActionNode, Vec<ActionNode>>,
     in_degree: HashMap<ActionNode, usize>,
     priorities: HashMap<ActionNode, (u64, usize)>,
+    labels: HashMap<ActionNode, (String, String)>,
     has_dynamic_wave: bool,
 }
 
@@ -87,6 +93,7 @@ impl ActiveNodeGuard<'_> {
         outcome: Result<NodeRecord>,
         dependents: &HashMap<ActionNode, Vec<ActionNode>>,
         priorities: &HashMap<ActionNode, (u64, usize)>,
+        progress: &ProgressReporter,
     ) {
         self.disarmed = true;
         let mut guard = self.state.lock();
@@ -112,6 +119,7 @@ impl ActiveNodeGuard<'_> {
             }
             Err(err) => {
                 if guard.first_error.is_none() {
+                    progress.report_error(&err);
                     guard.first_error = Some(err);
                 }
             }
@@ -145,6 +153,7 @@ impl Session {
         targets: &[(ConfiguredLabel, Option<String>)],
         stack: &CallStack,
     ) -> Result<()> {
+        self.progress.set_phase("Analyzing");
         let analyzed = self
             .scheduler
             .map_parallel(targets.to_vec(), |(configured, subtarget)| {
@@ -175,6 +184,7 @@ impl Session {
         labels: &[CanonicalLabel],
         stack: &CallStack,
     ) -> Result<()> {
+        self.progress.set_phase("Analyzing");
         let config_id = self.target_config_id();
         let mut roots = Vec::new();
         for label in labels {
@@ -241,6 +251,7 @@ impl Session {
         let mut dependents: HashMap<ActionNode, Vec<ActionNode>> = HashMap::new();
         let mut in_degree: HashMap<ActionNode, usize> = HashMap::new();
         let mut weights: HashMap<ActionNode, u64> = HashMap::new();
+        let mut labels: HashMap<ActionNode, (String, String)> = HashMap::new();
         let mut visited: HashSet<ActionNode> = HashSet::new();
         let mut queue: VecDeque<ActionNode> = VecDeque::new();
         let mut has_dynamic_wave = false;
@@ -277,6 +288,12 @@ impl Session {
                 continue;
             };
             weights.insert(node.clone(), self.estimate_action_weight(&node, &action)?);
+            let identifier = if action.identifier.is_empty() {
+                node.0.target.canonical()
+            } else {
+                action.identifier.clone()
+            };
+            labels.insert(node.clone(), (action.category.clone(), identifier));
             let mut dep_nodes = HashSet::new();
             let mut visited_written = HashSet::new();
             self.collect_action_dep_nodes(
@@ -303,6 +320,7 @@ impl Session {
             dependents,
             in_degree,
             priorities,
+            labels,
             has_dynamic_wave,
         })
     }
@@ -332,6 +350,7 @@ impl Session {
             return Ok(false);
         }
         let worker_count = jobs.min(plan.in_degree.len()).max(1);
+        self.progress.start_build(plan.in_degree.len());
         let state = Mutex::new(DagRuntime {
             ready,
             in_degree: plan.in_degree,
@@ -341,6 +360,21 @@ impl Session {
         let condvar = Condvar::new();
         let dependents = &plan.dependents;
         let priorities = &plan.priorities;
+        let labels = &plan.labels;
+        let progress = &self.progress;
+        let ticker_stop = Arc::new(AtomicBool::new(false));
+        let ticker = progress.is_interactive().then(|| {
+            let stop = Arc::clone(&ticker_stop);
+            let reporter = progress.clone();
+            thread::spawn(move || {
+                while !stop.load(AtomicOrdering::Acquire) {
+                    thread::sleep(Duration::from_millis(100));
+                    if !stop.load(AtomicOrdering::Acquire) {
+                        reporter.tick();
+                    }
+                }
+            })
+        });
         self.scheduler.scope_workers(worker_count, || {
             loop {
                 let next_node = {
@@ -365,6 +399,12 @@ impl Session {
                     node: &next_node,
                     disarmed: false,
                 };
+                let owner_str = next_node.0.target.canonical();
+                let (category, identifier) = labels
+                    .get(&next_node)
+                    .map(|(cat, id)| (cat.as_str(), id.as_str()))
+                    .unwrap_or(("action", owner_str.as_str()));
+                progress.action_started(&owner_str, next_node.1, category, identifier);
                 let outcome = self.demand_node(
                     &Key::ActionExec {
                         owner: next_node.0.clone(),
@@ -372,9 +412,16 @@ impl Session {
                     },
                     stack,
                 );
-                active_guard.finish(outcome, dependents, priorities);
+                let failed = outcome.is_err();
+                active_guard.finish(outcome, dependents, priorities, progress);
+                progress.action_finished(&owner_str, next_node.1, category, identifier, failed);
             }
         });
+        ticker_stop.store(true, AtomicOrdering::Release);
+        if let Some(handle) = ticker {
+            let _ = handle.join();
+        }
+        progress.finish();
         if let Some(err) = state.into_inner().first_error {
             return Err(err);
         }

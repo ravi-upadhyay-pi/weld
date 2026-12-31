@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::changes::git::filter_git_ignored;
+use crate::exec::builtin_ops::glob_matches;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::is_executable;
 use crate::fs_util::sha256_file;
@@ -82,19 +83,57 @@ pub fn observe_host_file(path: &str, stats: &mut Stats) -> Result<FileObservatio
     })
 }
 
-/// Observes immediate entries of a package directory (excluding ignored and gitignored entries).
+/// Returns true if `rel_path` (with basename `name`) matches built-in or configured `ignore` rules.
+pub fn is_ignored_repo_path(rel_path: &str, name: &str, ignore: &[String]) -> bool {
+    if is_ignored_repo_entry(name) || rel_path.split('/').any(is_ignored_repo_entry) {
+        return true;
+    }
+    ignore.iter().any(|raw| {
+        let pattern = raw.trim_matches('/');
+        if pattern.is_empty() {
+            return false;
+        }
+        if !pattern.contains('/') {
+            return name == pattern || glob_matches(pattern, name);
+        }
+        rel_path == pattern
+            || rel_path
+                .strip_prefix(pattern)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || glob_matches(pattern, rel_path)
+    })
+}
+
+/// Observes immediate entries of a package directory (excluding default ignored and gitignored entries).
 pub fn observe_dir(repo_root: &Path, package: &str) -> Result<DirObservation> {
-    let mut results = observe_dirs_batch(repo_root, &[package.to_string()])?;
+    observe_dir_with_ignore(repo_root, package, &[])
+}
+
+/// Observes immediate entries of a package directory using configured `ignore` patterns.
+pub fn observe_dir_with_ignore(
+    repo_root: &Path,
+    package: &str,
+    ignore: &[String],
+) -> Result<DirObservation> {
+    let mut results = observe_dirs_batch_with_ignore(repo_root, &[package.to_string()], ignore)?;
     Ok(results.pop().unwrap_or_else(missing_dir))
 }
 
 /// Discovers all packages containing a non-ignored `BUILD` file inside `repo_root`.
 pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
+    discover_repo_packages_with_ignore(repo_root, &[])
+}
+
+/// Discovers all non-ignored packages containing a `BUILD` file using configured `ignore` patterns.
+pub fn discover_repo_packages_with_ignore(
+    repo_root: &Path,
+    ignore: &[String],
+) -> Result<Vec<String>> {
     let mut packages = Vec::new();
     let mut level = vec![String::new()];
     while !level.is_empty() {
         // Batch gitignore checks per tree depth rather than spawning Git once per directory.
-        let observations = observe_dirs_batch(repo_root, &level)?;
+        let observations = observe_dirs_batch_with_ignore(repo_root, &level, ignore)?;
         let mut next_level = Vec::new();
         for (pkg, obs) in level.into_iter().zip(observations) {
             if !obs.exists {
@@ -120,10 +159,19 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
 
 /// Observes multiple package directories using one batched `git check-ignore` invocation.
 pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<DirObservation>> {
+    observe_dirs_batch_with_ignore(repo_root, packages, &[])
+}
+
+/// Observes multiple package directories using configured `ignore` patterns and one `git check-ignore`.
+pub fn observe_dirs_batch_with_ignore(
+    repo_root: &Path,
+    packages: &[String],
+    ignore: &[String],
+) -> Result<Vec<DirObservation>> {
     let mut raw_dirs = Vec::with_capacity(packages.len());
     let mut check_paths = Vec::new();
     for package in packages {
-        let raw = read_raw_dir(repo_root, package)?;
+        let raw = read_raw_dir(repo_root, package, ignore)?;
         if let Some(entries) = &raw {
             for entry in entries {
                 check_paths.push(if entry.is_dir {
@@ -166,7 +214,11 @@ pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<D
     Ok(observations)
 }
 
-fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>> {
+fn read_raw_dir(
+    repo_root: &Path,
+    package: &str,
+    ignore: &[String],
+) -> Result<Option<Vec<RawEntry>>> {
     let full = if package.is_empty() {
         repo_root.to_path_buf()
     } else {
@@ -182,12 +234,13 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
     for entry in fs::read_dir(&full)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_ignored_repo_entry(&name) {
+        let rel = join_repo_rel(package, &name)?;
+        if is_ignored_repo_path(&rel, &name, ignore) {
             continue;
         }
         let file_type = entry.file_type()?;
         raw_entries.push(RawEntry {
-            rel: join_repo_rel(package, &name)?,
+            rel,
             name,
             is_dir: file_type.is_dir(),
             is_file: file_type.is_file(),

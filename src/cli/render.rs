@@ -20,8 +20,8 @@ pub fn write_stats_json(path: &Path, output: &CommandOutput) -> Result<()> {
 }
 
 /// Prints concise, CI-friendly human output for a completed command.
-pub fn print_human_output(output: &CommandOutput, show_outputs: bool) {
-    if let Some(err) = &output.error {
+pub fn print_human_output(output: &CommandOutput, show_outputs: bool, suppress_error: bool) {
+    if !suppress_error && let Some(err) = &output.error {
         eprintln!("error: {err}");
     }
     if output.command == "uquery" {

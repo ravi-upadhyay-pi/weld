@@ -361,6 +361,24 @@ impl Session {
             settings.insert(raw_cond, spec);
         }
         let effective_config = self.config_for(&configured.config);
+        let step_stack = make_stack(&state.active_order, &state.active_set);
+        let mut seen_config_keys = BTreeSet::new();
+        for spec in settings.values() {
+            for (section, entries) in &spec.config_values {
+                for key in entries.keys() {
+                    if seen_config_keys.insert((section.clone(), key.clone())) {
+                        let rec = self.demand_node(
+                            &Key::ConfigValue {
+                                section: section.clone(),
+                                key: key.clone(),
+                            },
+                            &step_stack,
+                        )?;
+                        edges.push(make_edge(edges.len(), &rec));
+                    }
+                }
+            }
+        }
         let target_compat_raw = decl
             .target_compatible_with
             .as_ref()

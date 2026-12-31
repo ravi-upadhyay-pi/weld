@@ -26,13 +26,14 @@ use crate::cli::Command;
 use crate::cli::RepoCommand;
 use crate::cli::StateCommand;
 use crate::cli::WorkspaceCommand;
+use crate::cli::progress::ProgressReporter;
 use crate::cli::render::print_human_output;
 use crate::cli::render::print_repo_inspect;
 use crate::cli::render::print_workspace_status;
 use crate::cli::render::write_stats_json;
+use crate::repo::find_workspace_manifest;
 use crate::repo::inspect_repo;
 use crate::repo::inspect_workspace;
-use crate::repo::manifest::WORKSPACE_MANIFEST_FILE;
 use crate::store::snapshot::restore_snapshot;
 use crate::store::snapshot::save_snapshot;
 
@@ -101,7 +102,9 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let output = engine::execute(parsed, &cwd)?;
+    let progress = ProgressReporter::new(parsed.progress, parsed.json);
+    let output = engine::execute_with_progress(parsed, &cwd, &progress)?;
+    progress.finish();
     if let Some(stats_path) = &parsed.stats_json {
         write_stats_json(stats_path, &output)?;
     }
@@ -115,7 +118,7 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
                 ..
             }
         );
-        print_human_output(&output, show_outputs);
+        print_human_output(&output, show_outputs, progress.error_reported());
     }
     Ok(if output.ok {
         ExitCode::SUCCESS
@@ -145,15 +148,5 @@ fn resolve_workspace_dir(
     if let Some(dir) = explicit_dir.or(repo_override) {
         return dir.canonicalize().map_err(Into::into);
     }
-    let mut cursor = cwd;
-    loop {
-        if cursor.join(WORKSPACE_MANIFEST_FILE).is_file() {
-            return cursor.canonicalize().map_err(Into::into);
-        }
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        cursor = parent;
-    }
-    Ok(cwd.to_path_buf())
+    Ok(find_workspace_manifest(cwd).unwrap_or_else(|| cwd.to_path_buf()))
 }

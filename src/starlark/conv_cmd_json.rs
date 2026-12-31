@@ -173,7 +173,7 @@ pub fn provider_value_to_json(
             let mut sink = Vec::new();
             Ok(tset_to_json(tset, &mut sink, resolve_tset))
         }
-        ProviderValue::List(items) => Ok(JsonValue::Array(
+        ProviderValue::List(items) | ProviderValue::Tuple(items) => Ok(JsonValue::Array(
             items
                 .iter()
                 .map(|item| provider_value_to_json(item, resolve_tset))
@@ -466,7 +466,7 @@ fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -
             parts.push(CmdArgPart::Nested(provider_value_to_cmd_args_spec(args)?));
             Ok(())
         }
-        ProviderValue::List(items) => {
+        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
             for item in items {
                 append_provider_cmd_arg(item, parts)?;
             }
@@ -566,7 +566,7 @@ fn collect_provider_artifacts(
                 }
             }
         }
-        ProviderValue::List(items) => {
+        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
             for item in items {
                 collect_provider_artifacts(item, out, resolve_tset);
             }

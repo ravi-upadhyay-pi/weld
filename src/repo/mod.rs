@@ -134,6 +134,18 @@ pub struct ConflictPin {
     pub rev: String,
 }
 
+/// Walks upward from `start_dir` to locate the nearest directory containing `WORKSPACE.weld`.
+pub fn find_workspace_manifest(start_dir: &Path) -> Option<PathBuf> {
+    let mut cursor = start_dir;
+    loop {
+        if cursor.join(WORKSPACE_MANIFEST_FILE).is_file() {
+            return cursor.canonicalize().ok();
+        }
+        let parent = cursor.parent()?;
+        cursor = parent;
+    }
+}
+
 /// Parses `<dir>/REPO.weld` into a machine-readable inspection report.
 pub fn inspect_repo(dir: &Path) -> Result<RepoInspectReport> {
     let manifest_path = dir.join(REPO_MANIFEST_FILE);
@@ -305,11 +317,16 @@ impl RepoResolver for DefaultRepoResolver {
             .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
         let mut root_manifest =
             load_optional_file(&canonical_root, REPO_MANIFEST_FILE, parse_repo_manifest)?;
-        let workspace = load_optional_file(
-            &canonical_root,
-            WORKSPACE_MANIFEST_FILE,
-            parse_workspace_manifest,
-        )?;
+        let (workspace_dir, workspace) = match find_workspace_manifest(&canonical_root) {
+            Some(dir) => {
+                let manifest = load_required_file(
+                    &dir.join(WORKSPACE_MANIFEST_FILE),
+                    parse_workspace_manifest,
+                )?;
+                (dir, manifest)
+            }
+            None => (canonical_root.clone(), WorkspaceManifest::default()),
+        };
         let local_cfg = load_optional_file(&canonical_root, LOCAL_CONFIG_FILE, parse_local_config)?;
         merge_local_config(&mut root_manifest, &local_cfg);
         let lock_file = load_optional_file(&canonical_root, LOCK_FILE_NAME, parse_lock_file)?;
@@ -322,6 +339,7 @@ impl RepoResolver for DefaultRepoResolver {
         let mut ctx = ResolverState {
             git_cache: &self.git_cache,
             root_dir: canonical_root.clone(),
+            workspace_dir,
             options,
             current_branch: branch_cell,
             workspace,
@@ -357,6 +375,7 @@ impl RepoResolver for DefaultRepoResolver {
 struct ResolverState<'a> {
     git_cache: &'a GitCache,
     root_dir: PathBuf,
+    workspace_dir: PathBuf,
     options: &'a ResolveOptions,
     current_branch: OnceLock<Option<String>>,
     workspace: WorkspaceManifest,
@@ -511,7 +530,7 @@ impl<'a> ResolverState<'a> {
             return load_path_override(&self.root_dir, local_override).map(Some);
         }
         if let Some(ws_override) = self.workspace.repos.get(alias) {
-            return load_path_override(&self.root_dir, ws_override).map(Some);
+            return load_path_override(&self.workspace_dir, ws_override).map(Some);
         }
         Ok(None)
     }

@@ -212,10 +212,10 @@ impl ConfigContext {
             .map(String::as_str)
     }
 
-    /// Computes a deterministic 16-hex-char `ConfigId` covering platforms and sorted values.
+    /// Computes a deterministic 16-hex-char `ConfigId` covering execution and target platforms only.
     pub fn config_id(&self) -> ConfigId {
-        let encoded =
-            postcard::to_allocvec(self).expect("config context serialization is infallible");
+        let encoded = postcard::to_allocvec(&(&self.exec_platform, &self.target_platform))
+            .expect("platform spec serialization is infallible");
         ConfigId(sha256_bytes(&encoded)[..CONFIG_ID_HEX_LEN].to_string())
     }
 

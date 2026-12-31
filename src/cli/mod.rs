@@ -1,9 +1,20 @@
+pub mod progress;
 pub mod render;
 
 use std::path::PathBuf;
 
 use clap::Parser;
 use clap::Subcommand;
+use clap::ValueEnum;
+
+/// Controls how live build progress is rendered on stderr.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ProgressMode {
+    #[default]
+    Auto,
+    Plain,
+    None,
+}
 
 /// Build, test, run, and query Starlark targets using a persistent local graph.
 #[derive(Debug, Parser)]
@@ -47,6 +58,9 @@ pub struct CliArgs {
     /// Print a machine-readable result on stdout.
     #[arg(long, global = true)]
     pub json: bool,
+    /// Control live build progress output on stderr.
+    #[arg(long, global = true, value_enum, default_value_t = ProgressMode::Auto)]
+    pub progress: ProgressMode,
     /// Write incremental build counters to a separate file.
     #[arg(long, global = true, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,

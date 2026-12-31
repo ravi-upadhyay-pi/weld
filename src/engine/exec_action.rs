@@ -193,7 +193,7 @@ impl Session {
         edges.push(make_edge(edges.len(), &bzl_rec));
         let bzl_key = (spec.repo.clone(), spec.bzl_path.clone());
         let frozen = match self.bzl_cache.get(&bzl_key) {
-            Some(entry) => entry.clone(),
+            Some(entry) => entry.module.clone(),
             None => self.load_bzl_into_memory(&spec.repo, &spec.bzl_path, &mut Vec::new())?,
         };
         let callback = lookup_bzl_callable(&frozen, &spec.callback_id).ok_or_else(|| {

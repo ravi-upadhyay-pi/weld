@@ -186,22 +186,37 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
 
     fn provider_field(
         #[starlark(default = NoneOr::None)] _typ: NoneOr<Value<'_>>,
-        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
-        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'_>>,
     ) -> starlark::Result<ProviderFieldSpec> {
-        let doc_text = doc.into_option().unwrap_or_default();
-        let NoneOr::Other(raw_default) = default else {
-            return Ok(ProviderFieldSpec {
-                default: None,
-                has_default: false,
-                doc: doc_text,
-            });
-        };
-        let converted =
-            starlark_to_provider_value(raw_default).map_err(starlark::Error::new_other)?;
+        let mut doc_text = String::new();
+        let mut default = None;
+        let mut has_default = false;
+        for (key, val) in kwargs {
+            match key.as_str() {
+                "default" => {
+                    has_default = true;
+                    default =
+                        Some(starlark_to_provider_value(val).map_err(starlark::Error::new_other)?);
+                }
+                "doc" => {
+                    if let Some(text) = val.unpack_str() {
+                        doc_text = text.to_string();
+                    } else if !val.is_none() {
+                        return Err(starlark::Error::new_other(anyhow!(
+                            "provider_field doc must be string or None"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(starlark::Error::new_other(anyhow!(
+                        "unexpected keyword argument '{other}' in provider_field()"
+                    )));
+                }
+            }
+        }
         Ok(ProviderFieldSpec {
-            default: Some(converted),
-            has_default: true,
+            default,
+            has_default,
             doc: doc_text,
         })
     }
@@ -293,7 +308,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        eval_read_config(section, key, default, eval)
+        eval_read_config(section, key, default, false, eval)
     }
 
     fn read_root_config<'v>(
@@ -302,7 +317,25 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        eval_read_config(section, key, default, eval)
+        eval_read_config(section, key, default, true, eval)
+    }
+
+    fn read_config_bool(
+        section: &str,
+        key: &str,
+        #[starlark(default = false)] default: bool,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<bool> {
+        eval_read_config_bool(section, key, default, eval)
+    }
+
+    fn read_config_int(
+        section: &str,
+        key: &str,
+        #[starlark(default = 0)] default: i64,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<i64> {
+        eval_read_config_int(section, key, default, eval)
     }
 
     fn r#struct<'v>(
@@ -373,6 +406,7 @@ pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
         ProviderType::builtin(CanonicalProviderId::run_info(), &["args"], BTreeMap::new()),
     );
     let mut test_defaults = BTreeMap::new();
+    test_defaults.insert("command".to_string(), ProviderValue::None);
     test_defaults.insert("env".to_string(), ProviderValue::Dict(BTreeMap::new()));
     test_defaults.insert("cases".to_string(), ProviderValue::List(Vec::new()));
     test_defaults.insert("discover".to_string(), ProviderValue::Bool(false));
@@ -477,7 +511,7 @@ fn native_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        eval_read_config(section, key, default, eval)
+        eval_read_config(section, key, default, false, eval)
     }
 
     fn read_root_config<'v>(
@@ -487,7 +521,27 @@ fn native_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        eval_read_config(section, key, default, eval)
+        eval_read_config(section, key, default, true, eval)
+    }
+
+    fn read_config_bool(
+        #[starlark(this)] _this: Value<'_>,
+        section: &str,
+        key: &str,
+        #[starlark(default = false)] default: bool,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<bool> {
+        eval_read_config_bool(section, key, default, eval)
+    }
+
+    fn read_config_int(
+        #[starlark(this)] _this: Value<'_>,
+        section: &str,
+        key: &str,
+        #[starlark(default = 0)] default: i64,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<i64> {
+        eval_read_config_int(section, key, default, eval)
     }
 }
 
@@ -514,11 +568,51 @@ fn eval_read_config<'v>(
     section: &str,
     key: &str,
     default: NoneOr<Value<'v>>,
+    root_only: bool,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
     let extra = require_eval_extra(eval)?;
-    match extra.read_config(section, key) {
+    let value = if root_only {
+        extra.read_root_config(section, key)
+    } else {
+        extra.read_config(section, key)
+    };
+    match value {
         Some(val) => Ok(eval.heap().alloc(val)),
         None => Ok(default.into_option().unwrap_or_else(Value::new_none)),
     }
+}
+
+fn eval_read_config_bool(
+    section: &str,
+    key: &str,
+    default: bool,
+    eval: &mut Evaluator<'_, '_, '_>,
+) -> starlark::Result<bool> {
+    let Some(raw) = require_eval_extra(eval)?.read_config(section, key) else {
+        return Ok(default);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(starlark::Error::new_other(anyhow!(
+            "invalid bool config value for '{section}.{key}': '{raw}' (expected true, false, 1, or 0)"
+        ))),
+    }
+}
+
+fn eval_read_config_int(
+    section: &str,
+    key: &str,
+    default: i64,
+    eval: &mut Evaluator<'_, '_, '_>,
+) -> starlark::Result<i64> {
+    let Some(raw) = require_eval_extra(eval)?.read_config(section, key) else {
+        return Ok(default);
+    };
+    raw.trim().parse::<i64>().map_err(|_| {
+        starlark::Error::new_other(anyhow!(
+            "invalid int config value for '{section}.{key}': '{raw}'"
+        ))
+    })
 }

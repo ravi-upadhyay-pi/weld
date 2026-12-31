@@ -38,6 +38,7 @@ use crate::changes::find_repo_root;
 use crate::changes::refresh_ignored_inputs;
 use crate::cli::CliArgs;
 use crate::cli::Command;
+use crate::cli::progress::ProgressReporter;
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::config::toolchain::ToolchainRegistry;
@@ -114,6 +115,13 @@ impl Error for EvictionDigestChanged {}
 /// Single-flight coordination slot for CAS eviction recovery of one producer action.
 pub type RecoverySlot = Arc<(Mutex<Option<Result<Arc<Value>, SlotError>>>, Condvar)>;
 
+/// Frozen `.bzl` or `.json` module paired with all top-level binding names (including private).
+#[derive(Debug, Clone)]
+pub struct CachedBzlModule {
+    pub module: FrozenModule,
+    pub names: Arc<[String]>,
+}
+
 /// Active Weld build/test/run/query session owning the scheduler, graph store, and caches.
 pub struct Session {
     pub root_repo_dir: PathBuf,
@@ -129,17 +137,27 @@ pub struct Session {
     pub cache: LayeredCache,
     pub change_source: Arc<dyn ChangeSource>,
     pub scheduler: Scheduler,
-    pub bzl_cache: DashMap<(RepoId, String), FrozenModule>,
+    pub bzl_cache: DashMap<(RepoId, String), CachedBzlModule>,
     pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub dirty_or_new_source_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<Vec<u8>>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
+    pub progress: ProgressReporter,
 }
 
-/// Executes a parsed CLI command against a fresh `Session`.
+/// Executes a parsed CLI command against a fresh `Session` without terminal progress output.
 pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
+    execute_with_progress(args, cwd, &ProgressReporter::disabled())
+}
+
+/// Executes a parsed CLI command against a fresh `Session`, reporting progress to `progress`.
+pub fn execute_with_progress(
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+) -> Result<CommandOutput> {
     let start = Instant::now();
     let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
     if matches!(args.command, Command::Clean) {
@@ -148,7 +166,8 @@ pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
     if matches!(args.command, Command::Lock) {
         return run_lock(&repo_root, args, start);
     }
-    let session = Session::open(&repo_root, args)?;
+    progress.set_phase("Resolving");
+    let session = Session::open_with_progress(&repo_root, args, progress.clone())?;
     let current_pkg = infer_current_package(&repo_root, cwd);
     let outcome = match &args.command {
         Command::Build { targets, .. } => session.run_build(targets, &current_pkg),
@@ -195,8 +214,17 @@ pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
 }
 
 impl Session {
-    /// Opens a session rooted at `repo_root`, reconciling filesystem, config, and host file deltas.
+    /// Opens a session rooted at `repo_root` without terminal progress output.
     pub fn open(repo_root: &Path, args: &CliArgs) -> Result<Self> {
+        Self::open_with_progress(repo_root, args, ProgressReporter::disabled())
+    }
+
+    /// Opens a session rooted at `repo_root`, reconciling filesystem, config, and host file deltas.
+    pub fn open_with_progress(
+        repo_root: &Path,
+        args: &CliArgs,
+        progress: ProgressReporter,
+    ) -> Result<Self> {
         let canonical_root = fs::canonicalize(repo_root)?;
         let out_dir = canonical_root.join("weld-out");
         let exec_tmp_root = out_dir.join("exec");
@@ -262,27 +290,36 @@ impl Session {
             counted_clean_targets: DashSet::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
+            progress,
         };
-        let repo_entries: Vec<(RepoId, PathBuf, Option<String>)> = session
+        let repo_entries: Vec<(RepoId, PathBuf, Option<String>, Vec<String>)> = session
             .repo_graph
             .repos
             .iter()
-            .map(|(repo_id, entry)| (repo_id.clone(), entry.root_dir.clone(), entry.rev.clone()))
+            .map(|(repo_id, entry)| {
+                (
+                    repo_id.clone(),
+                    entry.root_dir.clone(),
+                    entry.rev.clone(),
+                    entry.manifest.ignore.clone(),
+                )
+            })
             .collect();
-        let reconcile_results =
-            session
-                .scheduler
-                .map_parallel(repo_entries, |(repo_id, root_dir, checkout_rev)| {
-                    let mut local_stats = Stats::default();
-                    let outcome = session.change_source.reconcile_repo(
-                        &repo_id,
-                        &root_dir,
-                        checkout_rev.as_deref(),
-                        session.store.as_ref(),
-                        &mut local_stats,
-                    )?;
-                    Ok((repo_id, outcome, local_stats))
-                });
+        let reconcile_results = session.scheduler.map_parallel(
+            repo_entries,
+            |(repo_id, root_dir, checkout_rev, ignore)| {
+                let mut local_stats = Stats::default();
+                let outcome = session.change_source.reconcile_repo(
+                    &repo_id,
+                    &root_dir,
+                    checkout_rev.as_deref(),
+                    &ignore,
+                    session.store.as_ref(),
+                    &mut local_stats,
+                )?;
+                Ok((repo_id, outcome, local_stats))
+            },
+        );
         let mut mode = String::from("cold");
         let mut changed_keys = Vec::new();
         for item in reconcile_results {
@@ -336,6 +373,30 @@ impl Session {
             .unwrap_or("")
     }
 
+    /// Returns the configured `repo(ignore = ...)` patterns for `repo_id`.
+    pub fn repo_ignore(&self, repo_id: &RepoId) -> &[String] {
+        self.repo_graph
+            .get(repo_id)
+            .map(|entry| entry.manifest.ignore.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Reads a repo-scoped config key where root and CLI overrides take precedence over repo defaults.
+    pub fn read_repo_config(&self, repo_id: &RepoId, section: &str, key: &str) -> Option<String> {
+        self.config
+            .get(section, key)
+            .map(str::to_string)
+            .or_else(|| {
+                self.repo_graph
+                    .get(repo_id)?
+                    .manifest
+                    .config
+                    .get(section)?
+                    .get(key)
+                    .cloned()
+            })
+    }
+
     /// Demands `key` with exact DICE verification (`Valid` O(1), single-flight `Suspect` check, early cutoff).
     pub fn demand_node(&self, key: &Key, stack: &CallStack) -> Result<NodeRecord> {
         if let Key::TargetAnalysis { label } = key {
@@ -384,7 +445,9 @@ impl Session {
             }
             Key::PackageDir { repo, pkg } => {
                 let root = self.repo_root_of(repo)?;
-                let obs = self.change_source.observe_dir(&root, pkg)?;
+                let obs = self
+                    .change_source
+                    .observe_dir(&root, pkg, self.repo_ignore(repo))?;
                 Ok(ComputedNode {
                     value: Value::PackageDir(obs),
                     edges: Vec::new(),

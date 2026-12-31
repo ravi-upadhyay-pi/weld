@@ -2044,3 +2044,279 @@ chain(name = "n4", dep = ":n3")
     assert_eq!(short_path, "m2.txt");
     assert_eq!(*action_idx, 0);
 }
+
+#[test]
+fn build_repo_ignore_hides_scratch_files_from_glob_and_package_discovery() {
+    // Arrange: repo declaring ignore = ["scratch"] with a BUILD and text file inside scratch/.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(
+        &repo.join("REPO.weld"),
+        "repo(name = \"ign\", ignore = [\"scratch\"])\n",
+    );
+    write_text(&repo.join("keep.txt"), "kept");
+    write_text(&repo.join("scratch/hidden.txt"), "hidden");
+    write_text(
+        &repo.join("scratch/BUILD"),
+        "export_file(name = \"bad\", src = \"hidden.txt\")\n",
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "filegroup(name = \"all\", srcs = glob([\"**/*.txt\"]))\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//..."])
+            .unwrap();
+
+    // Act: build all discovered targets in the repo.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: only root target built and scratch/hidden.txt was excluded from glob().
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.targets, vec!["//:all"]);
+    assert_eq!(out.materialized.len(), 1);
+    assert!(out.materialized[0].path.ends_with("keep.txt"));
+}
+
+#[test]
+fn build_unrelated_config_flag_skips_all_target_analysis() {
+    // Arrange: two targets where only :reader calls read_config("app", "mode").
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"cfgfine\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _plain_impl(ctx):
+    out = ctx.actions.declare_output("plain.txt")
+    ctx.actions.write(out, "constant")
+    return [DefaultInfo(default_output = out)]
+
+def _reader_impl(ctx):
+    out = ctx.actions.declare_output("reader.txt")
+    ctx.actions.write(out, read_config("app", "mode", "dev"))
+    return [DefaultInfo(default_output = out)]
+
+plain = rule(impl = _plain_impl, attrs = {})
+reader = rule(impl = _reader_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"plain\", \"reader\")\nplain(name = \"plain\")\nreader(name = \"reader\")\n",
+    );
+    let base_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//:plain",
+        "//:reader",
+    ])
+    .unwrap();
+    let unrelated_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-c",
+        "unrelated.flag=1",
+        "build",
+        "//:plain",
+        "//:reader",
+    ])
+    .unwrap();
+    let used_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-c",
+        "app.mode=prod",
+        "build",
+        "//:plain",
+        "//:reader",
+    ])
+    .unwrap();
+
+    // Act: initial build, rebuild with unrelated -c flag, then rebuild with used -c flag.
+    let o1 = execute(&base_args, repo).unwrap();
+    let o2 = execute(&unrelated_args, repo).unwrap();
+    let o3 = execute(&used_args, repo).unwrap();
+    let reader_path = o3
+        .materialized
+        .iter()
+        .find(|m| m.label == "//:reader")
+        .unwrap()
+        .path
+        .clone();
+
+    // Assert: unrelated flag re-analyzes 0 targets; used flag re-analyzes only :reader.
+    assert!(o1.ok && o2.ok && o3.ok);
+    assert_eq!(o2.stats.targets_analyzed, 0);
+    assert_eq!(o2.stats.actions_executed, 0);
+    assert_eq!(o3.stats.targets_analyzed, 1);
+    assert_eq!(fs::read_to_string(reader_path).unwrap(), "prod");
+}
+
+#[test]
+fn build_select_on_config_value_invalidates_only_on_used_key() {
+    // Arrange: target using select() against config_setting(values = {"sel.mode": "fast"}).
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"selcfg\")\n");
+    write_text(&repo.join("slow.txt"), "slow");
+    write_text(&repo.join("fast.txt"), "fast");
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+config_setting(name = "is_fast", values = {"sel.mode": "fast"})
+export_file(
+    name = "chosen",
+    src = select({
+        ":is_fast": "fast.txt",
+        "DEFAULT": "slow.txt",
+    }),
+)
+"#,
+    );
+    let base_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//:chosen",
+    ])
+    .unwrap();
+    let fast_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-c",
+        "sel.mode=fast",
+        "build",
+        "//:chosen",
+    ])
+    .unwrap();
+
+    // Act: build default branch, then flip sel.mode to fast.
+    let o1 = execute(&base_args, repo).unwrap();
+    let c1 = fs::read_to_string(&o1.materialized[0].path).unwrap();
+    let o2 = execute(&fast_args, repo).unwrap();
+    let c2 = fs::read_to_string(&o2.materialized[0].path).unwrap();
+
+    // Assert: select() updates output when sel.mode changes even though ConfigId is unchanged.
+    assert!(o1.ok && o2.ok);
+    assert_eq!(c1, "slow");
+    assert_eq!(c2, "fast");
+}
+
+#[test]
+fn build_cross_module_dynamic_output_callback_executes_and_invalidates() {
+    // Arrange: rule in rules.bzl passing dynamic_output callback defined in helper.bzl.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"xdyn\")\n");
+    write_text(&repo.join("in.txt"), "world");
+    write_text(
+        &repo.join("helper.bzl"),
+        r#"
+def emit_greeting(ctx, artifacts, outputs, inp, out):
+    text = artifacts[inp].read_string()
+    ctx.actions.write(outputs[out], "v1:" + text)
+"#,
+    );
+    write_text(
+        &repo.join("rules.bzl"),
+        r#"
+load(":helper.bzl", "emit_greeting")
+
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.src],
+        outputs = [out],
+        f = emit_greeting,
+        args = {"inp": ctx.attrs.src, "out": out},
+    )
+    return [DefaultInfo(default_output = out)]
+
+dyn_greet = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":rules.bzl\", \"dyn_greet\")\ndyn_greet(name = \"app\", src = \"in.txt\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+
+    // Act: build initial output, then edit helper.bzl and rebuild.
+    let o1 = execute(&args, repo).unwrap();
+    let c1 = fs::read_to_string(&o1.materialized[0].path).unwrap();
+    write_text(
+        &repo.join("helper.bzl"),
+        r#"
+def emit_greeting(ctx, artifacts, outputs, inp, out):
+    text = artifacts[inp].read_string()
+    ctx.actions.write(outputs[out], "v2:" + text)
+"#,
+    );
+    let o2 = execute(&args, repo).unwrap();
+    let c2 = fs::read_to_string(&o2.materialized[0].path).unwrap();
+
+    // Assert: cross-module callback runs initially and invalidates cleanly on helper.bzl edit.
+    assert!(o1.ok && o2.ok, "{:?} {:?}", o1.error, o2.error);
+    assert_eq!(c1, "v1:world");
+    assert_eq!(c2, "v2:world");
+}
+
+#[test]
+#[cfg(unix)]
+fn build_partial_failure_commits_successful_sibling_and_reuses_on_retry() {
+    // Arrange: independent targets :good and :bad where :bad emits both stdout and stderr before failing.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"partial\")\n");
+    write_text(&repo.join("flag.txt"), "fail");
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+genrule(
+    name = "good",
+    out = "good.txt",
+    cmd = ["/bin/sh", "-c", "echo ok > \"$1\"", "_", "$(OUT good.txt)"],
+)
+genrule(
+    name = "bad",
+    srcs = ["flag.txt"],
+    out = "bad.txt",
+    cmd = ["/bin/sh", "-c", "if [ \"$(cat flag.txt)\" = fail ]; then echo out-msg; echo err-msg >&2; exit 7; fi; echo fixed > \"$1\"", "_", "$(OUT bad.txt)"],
+)
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-j",
+        "1",
+        "build",
+        "//:good",
+        "//:bad",
+    ])
+    .unwrap();
+
+    // Act: fail on first build, fix flag.txt, then retry both targets.
+    let o1 = execute(&args, repo).unwrap();
+    write_text(&repo.join("flag.txt"), "pass");
+    let o2 = execute(&args, repo).unwrap();
+
+    // Assert: first error reports target label plus stdout/stderr; retry runs only :bad.
+    assert!(!o1.ok);
+    let err = o1.error.unwrap();
+    assert!(err.contains("//:bad"), "{err}");
+    assert!(err.contains("out-msg"), "{err}");
+    assert!(err.contains("err-msg"), "{err}");
+    assert!(o2.ok, "{:?}", o2.error);
+    assert_eq!(o2.stats.actions_executed, 1);
+}

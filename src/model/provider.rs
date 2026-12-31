@@ -123,6 +123,7 @@ pub enum ProviderValue {
         id: CanonicalProviderId,
         fields: BTreeMap<String, ProviderValue>,
     },
+    Tuple(Vec<ProviderValue>),
 }
 
 /// Map from canonical provider identity to its field values.

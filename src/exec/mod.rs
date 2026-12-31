@@ -88,13 +88,23 @@ impl LocalExecutor {
                 let outcome =
                     run_subprocess(ctx.exec_root, ctx.tmp_dir, &argv, &env_map, &run_cwd)?;
                 if outcome.exit_code != 0 {
-                    let detail = if outcome.stderr.trim().is_empty() {
-                        outcome.stdout.trim()
+                    let mut details = Vec::new();
+                    let stderr = outcome.stderr.trim();
+                    let stdout = outcome.stdout.trim();
+                    if !stderr.is_empty() {
+                        details.push(format!("stderr:\n{stderr}"));
+                    }
+                    if !stdout.is_empty() {
+                        details.push(format!("stdout:\n{stdout}"));
+                    }
+                    let suffix = if details.is_empty() {
+                        String::new()
                     } else {
-                        outcome.stderr.trim()
+                        format!(":\n{}", details.join("\n"))
                     };
                     bail!(
-                        "action '{}' ({}) failed (exit {}): {detail}",
+                        "target '{}' action '{}' ({}) failed (exit {}){suffix}",
+                        ctx.owner.target.canonical(),
                         ctx.action.category,
                         ctx.action.identifier,
                         outcome.exit_code

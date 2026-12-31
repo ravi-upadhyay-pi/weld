@@ -12,6 +12,7 @@ use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
 use starlark::values::structs::AllocStruct;
 use starlark::values::structs::StructRef;
+use starlark::values::tuple::AllocTuple;
 use starlark::values::tuple::TupleRef;
 
 use crate::model::ProviderValue;
@@ -150,7 +151,7 @@ pub fn starlark_to_provider_value(value: Value<'_>) -> Result<ProviderValue> {
         ));
     }
     if let Some(tuple) = TupleRef::from_value(value) {
-        return Ok(ProviderValue::List(
+        return Ok(ProviderValue::Tuple(
             tuple
                 .iter()
                 .map(starlark_to_provider_value)
@@ -215,6 +216,12 @@ pub fn provider_value_to_starlark<'v>(value: &ProviderValue, heap: Heap<'v>) -> 
                 .map(|item| provider_value_to_starlark(item, heap))
                 .collect::<Vec<_>>(),
         ),
+        ProviderValue::Tuple(items) => heap.alloc(AllocTuple(
+            items
+                .iter()
+                .map(|item| provider_value_to_starlark(item, heap))
+                .collect::<Vec<_>>(),
+        )),
         ProviderValue::Dict(entries) => {
             let mut dict = Dict::default();
             for (key, val) in entries {

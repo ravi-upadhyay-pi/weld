@@ -108,6 +108,7 @@ fn glob_skips_subpackages_and_records_observed_dirs() {
         "",
         &["**/*.txt".to_string()],
         &["*.log".to_string()],
+        &[],
     )
     .unwrap();
 
@@ -627,7 +628,7 @@ fn glob_static_prefix_prunes_unrelated_directories() {
     write_text(&dir.path().join("other/sub/b.rs"), "b");
 
     // Act: evaluate glob with a static prefix before `**`.
-    let result = run_glob(dir.path(), "", &["src/**/*.rs".to_string()], &[]).unwrap();
+    let result = run_glob(dir.path(), "", &["src/**/*.rs".to_string()], &[], &[]).unwrap();
 
     // Assert: only `src` subtree was traversed and matched.
     assert_eq!(result.files, vec!["src/sub/a.rs"]);
@@ -747,6 +748,161 @@ demo = rule(
     // Assert: evaluation succeeds cleanly with all 3 actions recorded.
     let out = out.unwrap();
     assert_eq!(out.analysis.actions.len(), 3);
+}
+
+#[test]
+fn read_config_typed_builtins_parse_bool_and_int_and_reject_invalid() {
+    // Arrange: a host providing valid and invalid bool/int config values.
+    let mut host = TestHost::empty();
+    host.config
+        .insert(("flags".to_string(), "on".to_string()), "true".to_string());
+    host.config
+        .insert(("flags".to_string(), "off".to_string()), "0".to_string());
+    host.config
+        .insert(("flags".to_string(), "bad".to_string()), "yes".to_string());
+    host.config
+        .insert(("nums".to_string(), "count".to_string()), "42".to_string());
+    host.config
+        .insert(("nums".to_string(), "bad".to_string()), "abc".to_string());
+    let repo = RepoId::root();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "cfg").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let eval_bzl = |bzl: &str| {
+        let (ast, _) = parse_module("defs.bzl", bzl, &repo, "", true, &host).unwrap();
+        let (frozen, _) =
+            eval_bzl_module(&repo, "defs.bzl", "", ast, &HashMap::new(), &host).unwrap();
+        let rule = lookup_bzl_rule(&frozen, "check").unwrap();
+        eval_rule_impl(
+            &rule,
+            &owner,
+            Some(frozen),
+            |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+            &host,
+        )
+    };
+
+    // Act: evaluate valid typed config reads plus invalid bool and int reads.
+    let ok_res = eval_bzl(
+        r#"
+def _impl(ctx):
+    if read_config_bool("flags", "on") != True:
+        fail("expected True")
+    if read_config_bool("flags", "off", default = True) != False:
+        fail("expected False")
+    if read_config_bool("flags", "missing", default = True) != True:
+        fail("expected default True")
+    if read_config_int("nums", "count") != 42:
+        fail("expected 42")
+    if read_config_int("nums", "missing", default = 7) != 7:
+        fail("expected default 7")
+    return [DefaultInfo()]
+check = rule(impl = _impl, attrs = {})
+"#,
+    );
+    let bad_bool = eval_bzl(
+        r#"
+def _impl(ctx):
+    read_config_bool("flags", "bad")
+    return [DefaultInfo()]
+check = rule(impl = _impl, attrs = {})
+"#,
+    );
+    let bad_int = eval_bzl(
+        r#"
+def _impl(ctx):
+    read_config_int("nums", "bad")
+    return [DefaultInfo()]
+check = rule(impl = _impl, attrs = {})
+"#,
+    );
+
+    // Assert: valid parses match expected types and invalid strings error explicitly.
+    assert!(ok_res.is_ok(), "{:?}", ok_res.err());
+    assert!(bad_bool.err().unwrap().to_string().contains("flags.bad"));
+    assert!(bad_int.err().unwrap().to_string().contains("nums.bad"));
+}
+
+#[test]
+fn provider_validation_enforces_required_fields_names_bad_field_and_preserves_tuples() {
+    // Arrange: custom provider with one required field, one defaulted field, and tuple conversion.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+PairInfo = provider(fields = {"pair": provider_field(), "note": provider_field(default = "ok")})
+
+def _missing(ctx):
+    return [DefaultInfo(), PairInfo()]
+
+def _bad_type(ctx):
+    return [DefaultInfo(), PairInfo(pair = lambda x: x)]
+
+def _tuple_ok(ctx):
+    return [DefaultInfo(), PairInfo(pair = ("a", 1))]
+
+missing_rule = rule(impl = _missing, attrs = {})
+bad_rule = rule(impl = _bad_type, attrs = {})
+tuple_rule = rule(impl = _tuple_ok, attrs = {})
+"#;
+    let (ast, _) = parse_module("defs.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "defs.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "prov").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let invoke = |name: &str| {
+        let rule = lookup_bzl_rule(&frozen, name).unwrap();
+        eval_rule_impl(
+            &rule,
+            &owner,
+            Some(frozen.clone()),
+            |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+            &host,
+        )
+    };
+
+    // Act: evaluate missing required field, invalid field value, and tuple round-trip.
+    let missing_err = invoke("missing_rule").err().unwrap().to_string();
+    let bad_err = invoke("bad_rule").err().unwrap().to_string();
+    let ok_out = invoke("tuple_rule").unwrap();
+    let pair_id = CanonicalProviderId {
+        repo,
+        bzl_path: "defs.bzl".to_string(),
+        name: "PairInfo".to_string(),
+    };
+    let stored = ok_out
+        .analysis
+        .providers
+        .get(&pair_id)
+        .unwrap()
+        .get("pair")
+        .unwrap();
+    let encoded = postcard::to_allocvec(stored).unwrap();
+    let decoded: ProviderValue = postcard::from_bytes(&encoded).unwrap();
+    let starlark_type = Module::with_temp_heap(|module| {
+        let val = crate::starlark::conv_attr::provider_value_to_starlark(&decoded, module.heap());
+        val.get_type().to_string()
+    });
+
+    // Assert: missing field fails, bad field names field & provider, and tuple stays tuple.
+    assert!(
+        missing_err.contains("missing required field 'pair'"),
+        "{missing_err}"
+    );
+    assert!(
+        bad_err.contains("in field 'pair' of provider("),
+        "{bad_err}"
+    );
+    assert!(bad_err.contains("PairInfo"), "{bad_err}");
+    assert_eq!(
+        decoded,
+        ProviderValue::Tuple(vec![
+            ProviderValue::Str("a".to_string()),
+            ProviderValue::Int(1),
+        ])
+    );
+    assert_eq!(starlark_type, "tuple");
 }
 
 #[test]
@@ -1008,6 +1164,7 @@ fn glob_matches_double_star_across_nested_and_zero_segments() {
         "pkg",
         &["**/*.rs".to_string()],
         &["**/c.rs".to_string()],
+        &[],
     )
     .unwrap();
 

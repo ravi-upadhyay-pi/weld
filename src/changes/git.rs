@@ -29,7 +29,7 @@ enum MappedGitPath {
     Invalid,
 }
 
-pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
+pub(super) fn inspect_git(repo_root: &Path, ignore: &[String]) -> Option<GitSnapshot> {
     if !has_git_context(repo_root) {
         return None;
     }
@@ -51,7 +51,7 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
         return None;
     };
     let prefix = normalize_git_prefix(prefix_raw)?;
-    let pathspecs = git_pathspecs(&prefix);
+    let pathspecs = git_pathspecs(&prefix, ignore);
     let status_args: Vec<&str> = [
         "-c",
         "core.fileMode=true",
@@ -76,7 +76,7 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
         prefix,
         dirty_paths,
         untracked_paths,
-        ignore_rules_digest: compute_ignore_rules_digest(repo_root, exclude_path),
+        ignore_rules_digest: compute_ignore_rules_digest(repo_root, exclude_path, ignore),
     })
 }
 
@@ -86,6 +86,7 @@ pub(super) fn compute_git_candidates(
     repo_root: &Path,
     saved: &Baseline,
     snap: &GitSnapshot,
+    ignore: &[String],
 ) -> Result<Option<BTreeSet<String>>> {
     let Some(saved_head) = saved.git_head.as_deref() else {
         return Ok(None);
@@ -105,7 +106,7 @@ pub(super) fn compute_git_candidates(
         if !commit_exists(repo_root, saved_head) {
             return Ok(None);
         }
-        let pathspecs = git_pathspecs(&snap.prefix);
+        let pathspecs = git_pathspecs(&snap.prefix, ignore);
         let diff_args: Vec<&str> = [
             "-c",
             "diff.relative=false",
@@ -380,7 +381,11 @@ fn insert_mapped_path(
     }
 }
 
-fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<String> {
+fn compute_ignore_rules_digest(
+    repo_root: &Path,
+    exclude_path: &str,
+    ignore: &[String],
+) -> Option<String> {
     let global_path = run_git_stdout(
         repo_root,
         &["config", "--path", "--get", "core.excludesFile"],
@@ -406,6 +411,11 @@ fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<S
             None => payload.push(0),
         }
         payload.push(0);
+    }
+    payload.extend_from_slice(b"repo_ignore");
+    for entry in ignore {
+        payload.push(0);
+        payload.extend_from_slice(entry.trim_matches('/').as_bytes());
     }
     Some(sha256_bytes(&payload))
 }
@@ -444,8 +454,19 @@ fn normalize_git_prefix(raw: &str) -> Option<String> {
     Some(format!("{norm}/"))
 }
 
-fn git_pathspecs(prefix: &str) -> Vec<String> {
+fn git_pathspecs(prefix: &str, ignore: &[String]) -> Vec<String> {
     let mut specs = vec![".".to_string(), ":!weld-out".to_string()];
+    for raw in ignore {
+        let pattern = raw.trim_matches('/');
+        if pattern.is_empty() || matches!(pattern, ".git" | "weld-out") {
+            continue;
+        }
+        if pattern.contains(['*', '?']) {
+            specs.push(format!(":(exclude,glob){pattern}"));
+        } else {
+            specs.push(format!(":!{pattern}"));
+        }
+    }
     if prefix.is_empty() {
         return specs;
     }

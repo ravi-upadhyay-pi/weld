@@ -414,9 +414,9 @@ pub fn infer_current_package(repo_root: &Path, cwd: &Path) -> String {
     if text == "." { String::new() } else { text }
 }
 
-/// Returns true if an entry name is excluded from repository discovery and globs.
+/// Returns true if an entry name is always excluded from repository discovery and globs.
 pub fn is_ignored_repo_entry(name: &str) -> bool {
-    matches!(name, ".git" | "weld-out" | "buck-out")
+    matches!(name, ".git" | "weld-out")
 }
 
 /// Validates a target name segment, rejecting separators, brackets, whitespace, and dot segments.

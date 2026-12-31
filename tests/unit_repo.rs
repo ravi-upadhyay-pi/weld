@@ -168,7 +168,7 @@ fn parse_local_config_parses_repos_remote_cache_and_config_kwargs() {
     // Arrange: .weld.local using local_repo, remote_cache, and config(**kwargs).
     let doc = r#"
 local_repo("core", "../core-local")
-remote_cache("127.0.0.1:9090", upload = True, tls = False)
+cache("127.0.0.1:9090", upload = True, tls = False)
 config(build = {"profile": "release", "jobs": 4}, extra = {"flag": True})
 "#;
 
@@ -717,7 +717,7 @@ fn resolve_local_config_overrides_remote_cache_and_layers_config_sections() {
     .unwrap();
     fs::write(
         root.join(".weld.local"),
-        r#"remote_cache("127.0.0.1:9999", upload = True, tls = False)
+        r#"cache("127.0.0.1:9999", upload = True, tls = False)
 config(build = {"profile": "release"}, extra = {"flag": "on"})
 "#,
     )
@@ -772,4 +772,49 @@ fn parse_manifest_top_level_for_and_if_are_rejected() {
     assert!(err_if.is_err());
     assert!(err_ws.is_err());
     assert!(ok.is_ok(), "{:?}", ok.err());
+}
+
+#[test]
+fn parse_local_config_rejects_legacy_remote_cache_alias() {
+    // Arrange: a .weld.local snippet using the removed remote_cache() builtin.
+    let doc = r#"remote_cache("127.0.0.1:9090", upload = True, tls = False)"#;
+
+    // Act: parse the local configuration.
+    let err = parse_local_config(doc).unwrap_err();
+
+    // Assert: legacy alias is rejected cleanly.
+    assert!(err.to_string().contains("remote_cache"), "{err}");
+}
+
+#[test]
+fn resolve_workspace_manifest_in_parent_dir_resolves_relative_to_workspace_dir() {
+    // Arrange: parent workspace holding WORKSPACE.weld with a sibling lib and nested member app.
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    let app = ws.join("app");
+    let lib = ws.join("lib");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(
+        ws.join("WORKSPACE.weld"),
+        r#"workspace(members = ["app"], repos = {"lib": "lib"})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("REPO.weld"),
+        r#"repo(name = "app")
+git_dep(name = "lib", url = "https://example.invalid/lib.git", rev = "0123456789012345678901234567890123456789")
+"#,
+    )
+    .unwrap();
+    fs::write(lib.join("REPO.weld"), "repo(name = \"lib\")\n").unwrap();
+    let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
+
+    // Act: resolve from inside the nested member repo directory.
+    let graph = resolver.resolve(&app, &ResolveOptions::default()).unwrap();
+
+    // Assert: workspace repo path resolved relative to WORKSPACE.weld directory, not app/.
+    let lib_id = graph.resolve_alias(&RepoId::root(), "lib").unwrap();
+    assert_eq!(graph.get(&lib_id).unwrap().root_dir, lib);
 }

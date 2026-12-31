@@ -29,6 +29,7 @@ pub use eval::DynamicEvalOutput;
 pub use eval::EvalHost;
 pub use eval::eval_build_file;
 pub use eval::eval_bzl_module;
+pub use eval::eval_bzl_module_with_names;
 pub use eval::eval_dynamic_callback;
 pub use eval::eval_json_module;
 pub use eval::eval_rule_impl;
