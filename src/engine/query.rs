@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::mem;
+use std::slice;
 
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::config::select::DEFAULT_SELECT_KEY;
 use crate::engine::Session;
+use crate::engine::analysis::WELD_VIRTUAL_REPO;
 use crate::engine::scheduler::CallStack;
 use crate::exec::builtin_ops::glob_matches;
 use crate::model::CanonicalLabel;
@@ -59,26 +63,31 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn parse_expr(&mut self) -> Result<QueryExpr> {
-        let mut left = self.parse_primary()?;
+        let mut left = self.parse_intersect()?;
         while let Some(op) = self.peek().map(String::as_str) {
             match op {
                 "+" => {
                     self.pos += 1;
-                    let right = self.parse_primary()?;
+                    let right = self.parse_intersect()?;
                     left = QueryExpr::Union(Box::new(left), Box::new(right));
                 }
                 "-" => {
                     self.pos += 1;
-                    let right = self.parse_primary()?;
+                    let right = self.parse_intersect()?;
                     left = QueryExpr::Diff(Box::new(left), Box::new(right));
-                }
-                "^" => {
-                    self.pos += 1;
-                    let right = self.parse_primary()?;
-                    left = QueryExpr::Intersect(Box::new(left), Box::new(right));
                 }
                 _ => break,
             }
+        }
+        Ok(left)
+    }
+
+    fn parse_intersect(&mut self) -> Result<QueryExpr> {
+        let mut left = self.parse_primary()?;
+        while self.peek().map(String::as_str) == Some("^") {
+            self.pos += 1;
+            let right = self.parse_primary()?;
+            left = QueryExpr::Intersect(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -100,7 +109,14 @@ impl Parser<'_> {
         match token.as_str() {
             "set" => {
                 let mut items = Vec::new();
-                while self.peek().map(String::as_str) != Some(")") {
+                while let Some(tok) = self.peek().map(String::as_str) {
+                    if tok == ")" {
+                        break;
+                    }
+                    if tok == "," {
+                        self.pos += 1;
+                        continue;
+                    }
                     items.push(
                         self.next()
                             .ok_or_else(|| anyhow!("unterminated set(...)"))?
@@ -185,7 +201,7 @@ fn eval_expr(
     match expr {
         QueryExpr::Pattern(pattern) => {
             let expanded = session.expand_patterns(
-                std::slice::from_ref(pattern),
+                slice::from_ref(pattern),
                 current_repo,
                 current_pkg,
                 stack,
@@ -267,10 +283,11 @@ fn collect_deps(
             continue;
         }
         let label = CanonicalLabel::parse(&raw, current_repo, "")?;
-        let Ok((decl, _)) = session.demand_target_decl(&label, stack) else {
+        if label.repo.as_str() == WELD_VIRTUAL_REPO {
             continue;
-        };
-        for dep in direct_declared_deps(session, &decl)? {
+        }
+        let (decl, _) = session.demand_target_decl(&label, stack)?;
+        for dep in direct_declared_deps(session, &decl) {
             if visited.insert(dep.clone()) {
                 queue.push_back((dep, depth + 1));
             }
@@ -287,24 +304,30 @@ fn collect_rdeps(
     current_repo: &RepoId,
     stack: &CallStack,
 ) -> Result<BTreeSet<String>> {
+    let search_space = collect_deps(session, universe, None, current_repo, stack)?;
     let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for raw in universe {
+    for raw in &search_space {
         let label = CanonicalLabel::parse(raw, current_repo, "")?;
-        let Ok((decl, _)) = session.demand_target_decl(&label, stack) else {
+        if label.repo.as_str() == WELD_VIRTUAL_REPO {
             continue;
-        };
-        for dep in direct_declared_deps(session, &decl)? {
+        }
+        let (decl, _) = session.demand_target_decl(&label, stack)?;
+        for dep in direct_declared_deps(session, &decl) {
             reverse.entry(dep).or_default().push(raw.clone());
         }
     }
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for target in targets {
-        if universe.contains(target) && visited.insert(target.clone()) {
+        if visited.insert(target.clone()) {
             queue.push_back((target.clone(), 0usize));
         }
     }
+    let mut matched = BTreeSet::new();
     while let Some((node, depth)) = queue.pop_front() {
+        if universe.contains(&node) {
+            matched.insert(node.clone());
+        }
         if max_depth.is_some_and(|limit| depth >= limit) {
             continue;
         }
@@ -316,15 +339,21 @@ fn collect_rdeps(
             }
         }
     }
-    Ok(visited)
+    Ok(matched)
 }
 
-fn direct_declared_deps(session: &Session, decl: &TargetDecl) -> Result<BTreeSet<String>> {
+fn direct_declared_deps(session: &Session, decl: &TargetDecl) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     for raw in decl.attrs.values() {
         collect_label_strings(session, &decl.label, raw, &mut deps);
     }
-    Ok(deps)
+    if let Some(compat) = &decl.target_compatible_with {
+        collect_label_strings(session, &decl.label, compat, &mut deps);
+    }
+    if let Some(exec_compat) = &decl.exec_compatible_with {
+        collect_label_strings(session, &decl.label, exec_compat, &mut deps);
+    }
+    deps
 }
 
 fn collect_label_strings(
@@ -334,31 +363,23 @@ fn collect_label_strings(
     out: &mut BTreeSet<String>,
 ) {
     match raw {
-        RawAttrValue::Str(text) => {
-            if let Some(inner) = unwrap_location_ref(text) {
-                if let Ok(resolved) = session.resolve_dep_label(owner, inner) {
-                    out.insert(resolved.target.canonical());
-                }
-                return;
-            }
-            if (text.starts_with(':') || text.starts_with("//") || text.starts_with('@'))
-                && let Ok(resolved) = session.resolve_dep_label(owner, text)
-            {
-                out.insert(resolved.target.canonical());
-            }
-        }
+        RawAttrValue::Str(text) => record_if_label(session, owner, text, out),
         RawAttrValue::List(items) | RawAttrValue::Concat(items) => {
             for item in items {
                 collect_label_strings(session, owner, item, out);
             }
         }
         RawAttrValue::Dict(entries) => {
-            for val in entries.values() {
+            for (key, val) in entries {
+                record_if_label(session, owner, key, out);
                 collect_label_strings(session, owner, val, out);
             }
         }
         RawAttrValue::Select(SelectExpr { branches }) => {
-            for (_, val) in branches {
+            for (cond, val) in branches {
+                if cond != DEFAULT_SELECT_KEY {
+                    record_if_label(session, owner, cond, out);
+                }
                 collect_label_strings(session, owner, val, out);
             }
         }
@@ -366,15 +387,36 @@ fn collect_label_strings(
     }
 }
 
+fn record_if_label(
+    session: &Session,
+    owner: &CanonicalLabel,
+    text: &str,
+    out: &mut BTreeSet<String>,
+) {
+    if let Some(inner) = unwrap_location_ref(text) {
+        if let Ok(resolved) = session.resolve_dep_label(owner, inner) {
+            out.insert(resolved.target.canonical());
+        }
+        return;
+    }
+    if (text.starts_with(':') || text.starts_with("//") || text.starts_with('@'))
+        && let Ok(resolved) = session.resolve_dep_label(owner, text)
+    {
+        out.insert(resolved.target.canonical());
+    }
+}
+
 fn tokenize(input: &str) -> Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
-    for ch in input.chars() {
+    let chars: Vec<char> = input.chars().collect();
+    for idx in 0..chars.len() {
+        let ch = chars[idx];
         if let Some(active) = quote {
             if ch == active {
                 quote = None;
-                tokens.push(std::mem::take(&mut current));
+                tokens.push(mem::take(&mut current));
             } else {
                 current.push(ch);
             }
@@ -382,23 +424,31 @@ fn tokenize(input: &str) -> Result<Vec<String>> {
         }
         if ch == '\'' || ch == '"' {
             if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
+                tokens.push(mem::take(&mut current));
             }
             quote = Some(ch);
             continue;
         }
         if ch.is_whitespace() {
             if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
+                tokens.push(mem::take(&mut current));
             }
             continue;
         }
-        if matches!(ch, '(' | ')' | ',' | '+' | '-' | '^') {
+        if matches!(ch, '(' | ')' | ',') {
             if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
+                tokens.push(mem::take(&mut current));
             }
             tokens.push(ch.to_string());
             continue;
+        }
+        if matches!(ch, '+' | '-' | '^') {
+            let prev_delim = current.is_empty() && (idx == 0 || is_operator_delim(chars[idx - 1]));
+            let next_delim = idx + 1 == chars.len() || is_operator_delim(chars[idx + 1]);
+            if prev_delim && next_delim {
+                tokens.push(ch.to_string());
+                continue;
+            }
         }
         current.push(ch);
     }
@@ -409,4 +459,8 @@ fn tokenize(input: &str) -> Result<Vec<String>> {
         tokens.push(current);
     }
     Ok(tokens)
+}
+
+fn is_operator_delim(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '(' | ')' | ',')
 }

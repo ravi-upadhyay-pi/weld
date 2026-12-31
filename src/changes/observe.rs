@@ -62,6 +62,25 @@ pub fn observe_file(
     })
 }
 
+/// Observes a single host file path by following symlinks so `/bin/cp` hashes its real target.
+pub fn observe_host_file(path: &str, stats: &mut Stats) -> Result<FileObservation> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(FileObservation::Missing);
+    };
+    if meta.is_dir() {
+        return Ok(FileObservation::Directory);
+    }
+    if !meta.is_file() {
+        return Ok(FileObservation::Missing);
+    }
+    let (sha256, _size) = sha256_file(Path::new(path))?;
+    stats.files_hashed += 1;
+    Ok(FileObservation::File {
+        sha256,
+        executable: is_executable(&meta),
+    })
+}
+
 /// Observes immediate entries of a package directory (excluding ignored and gitignored entries).
 pub fn observe_dir(repo_root: &Path, package: &str) -> Result<DirObservation> {
     let mut results = observe_dirs_batch(repo_root, &[package.to_string()])?;
@@ -78,6 +97,9 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
         let mut next_level = Vec::new();
         for (pkg, obs) in level.into_iter().zip(observations) {
             if !obs.exists {
+                continue;
+            }
+            if !pkg.is_empty() && repo_root.join(&pkg).join("REPO.toml").exists() {
                 continue;
             }
             if obs.has_build_file {

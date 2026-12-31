@@ -1,0 +1,433 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+
+use anyhow::Result;
+use anyhow::bail;
+
+use crate::cache::CasStore;
+use crate::engine::EvictionDigestChanged;
+use crate::engine::Session;
+use crate::engine::scheduler::CallStack;
+use crate::exec::staging::check_no_redirected_ancestors;
+use crate::exec::staging::materialize_outputs;
+use crate::exec::staging::prune_stale_outputs;
+use crate::model::ActionResultValue;
+use crate::model::AnalysisResult;
+use crate::model::ArtifactId;
+use crate::model::ArtifactValue;
+use crate::model::BuiltOutput;
+use crate::model::CanonicalLabel;
+use crate::model::CanonicalProviderId;
+use crate::model::ConfiguredLabel;
+use crate::model::Key;
+use crate::model::ProviderMap;
+use crate::model::ProviderValue;
+use crate::model::Stats;
+use crate::model::TreeEntry;
+use crate::model::TreeManifest;
+use crate::model::Value;
+use crate::model::canonical_output_prefix;
+use crate::model::label::normalize_rel_path;
+
+type GroupedActionOutputs = BTreeMap<(ConfiguredLabel, u32), BTreeMap<String, ArtifactValue>>;
+
+impl Session {
+    /// Ensures all transitive `ValidationInfo` actions succeed and materializes selected outputs.
+    pub fn build_and_materialize_target(
+        &self,
+        configured: &ConfiguredLabel,
+        subtarget: Option<&str>,
+        stack: &CallStack,
+    ) -> Result<(Vec<BuiltOutput>, bool)> {
+        let (analysis, _) = self.demand_target_analysis(configured, stack)?;
+        if analysis.incompatible {
+            return Ok((Vec::new(), true));
+        }
+        self.enforce_validations_transitive(configured, stack)?;
+        let providers =
+            self.select_subtarget_providers(&configured.target, subtarget, &analysis)?;
+        let mut requested = Vec::new();
+        collect_default_artifacts(&providers, &mut requested);
+        let (expected_files_by_dir, expected_dirs_by_dir) =
+            collect_expected_outputs(&analysis.providers);
+        let (materialized, action_groups) =
+            self.resolve_and_group_artifacts(&configured.target, &requested, stack)?;
+        let all_dirs: BTreeSet<String> = expected_files_by_dir
+            .keys()
+            .chain(expected_dirs_by_dir.keys())
+            .cloned()
+            .collect();
+        for rel_dir in all_dirs {
+            let target_dir = self.root_repo_dir.join(&rel_dir);
+            check_no_redirected_ancestors(&target_dir, &self.root_repo_dir)?;
+            let empty = BTreeSet::new();
+            let files = expected_files_by_dir.get(&rel_dir).unwrap_or(&empty);
+            let dirs = expected_dirs_by_dir.get(&rel_dir).unwrap_or(&empty);
+            prune_stale_outputs(&target_dir, files, dirs)?;
+        }
+        let mut out = materialized;
+        let mut stats_delta = Stats::default();
+        for ((owner, action_idx), outputs) in action_groups {
+            let mut built = materialize_outputs(
+                &self.root_repo_dir,
+                &owner,
+                action_idx,
+                &outputs,
+                &self.cache,
+                &mut stats_delta,
+            )?;
+            out.append(&mut built);
+        }
+        self.counters
+            .artifacts_materialized
+            .fetch_add(stats_delta.artifacts_materialized, Ordering::Relaxed);
+        Ok((out, false))
+    }
+
+    /// Resolves and materializes an arbitrary list of artifacts (including transitive `with_inputs`).
+    pub(super) fn materialize_artifact_list(
+        &self,
+        display_label: &CanonicalLabel,
+        ids: &[ArtifactId],
+        stack: &CallStack,
+    ) -> Result<Vec<BuiltOutput>> {
+        let mut expanded = Vec::new();
+        let mut visited_written = BTreeSet::new();
+        let mut resolved_written = BTreeMap::new();
+        let mut sink = Vec::new();
+        for id in ids {
+            expanded.push(id.clone());
+            self.collect_transitive_written_inputs(
+                id,
+                stack,
+                &mut visited_written,
+                &mut sink,
+                &mut resolved_written,
+            )?;
+        }
+        for id in resolved_written.into_keys() {
+            expanded.push(id);
+        }
+        let (mut out, action_groups) =
+            self.resolve_and_group_artifacts(display_label, &expanded, stack)?;
+        let mut stats_delta = Stats::default();
+        for ((owner, action_idx), outputs) in action_groups {
+            let mut built = materialize_outputs(
+                &self.root_repo_dir,
+                &owner,
+                action_idx,
+                &outputs,
+                &self.cache,
+                &mut stats_delta,
+            )?;
+            out.append(&mut built);
+        }
+        self.counters
+            .artifacts_materialized
+            .fetch_add(stats_delta.artifacts_materialized, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    /// Ensures every `ValidationInfo` artifact on `root` and all reachable `TargetAnalysis` deps succeeds.
+    pub(super) fn enforce_validations_transitive(
+        &self,
+        root: &ConfiguredLabel,
+        stack: &CallStack,
+    ) -> Result<()> {
+        let root_encoded = Key::TargetAnalysis {
+            label: root.clone(),
+        }
+        .encode();
+        let Some(root_node) = self.store.get_node(&root_encoded)? else {
+            return Ok(());
+        };
+        let Some(Value::TargetAnalysis(root_analysis)) = root_node.value.as_ref() else {
+            return Ok(());
+        };
+        if !root_analysis.has_transitive_validations {
+            return Ok(());
+        }
+        let mut queue = VecDeque::from([root_encoded]);
+        let mut visited = BTreeSet::new();
+        while let Some(encoded) = queue.pop_front() {
+            if !visited.insert(encoded.clone()) {
+                continue;
+            }
+            let Some(node) = self.store.get_node(&encoded)? else {
+                continue;
+            };
+            let Some(Value::TargetAnalysis(analysis)) = node.value.as_ref() else {
+                continue;
+            };
+            if !analysis.has_transitive_validations {
+                continue;
+            }
+            self.enforce_single_validations(analysis, stack)?;
+            for edge in self.store.get_forward_edges(&encoded)? {
+                if matches!(Key::decode(&edge.dep_key), Ok(Key::TargetAnalysis { .. })) {
+                    queue.push_back(edge.dep_key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_artifact_present_or_recover(
+        &self,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        short_path: &str,
+        sub_path: &str,
+        value: &ArtifactValue,
+        stack: &CallStack,
+    ) -> Result<()> {
+        if self.artifact_blobs_exist(value)? {
+            return Ok(());
+        }
+        let producer_key = Key::ActionExec {
+            owner: owner.clone(),
+            action_idx,
+        };
+        let encoded = producer_key.encode();
+        if !self.recovered_producers.insert(encoded.clone()) {
+            bail!("CAS blob for '{short_path}' remained missing after recovery");
+        }
+        self.counters
+            .cas_evictions_recovered
+            .fetch_add(1, Ordering::Relaxed);
+        let rebuilt = self.recompute_node(&producer_key, stack)?;
+        let Some(Value::ActionExec(ActionResultValue { outputs, .. })) = rebuilt.value else {
+            bail!("recovery rebuild missing ActionExec value for '{encoded}'");
+        };
+        if let Some(new_val) = outputs.get(short_path) {
+            let compared = if sub_path.is_empty() {
+                new_val.clone()
+            } else {
+                project_tree_subpath(new_val, sub_path)?
+            };
+            if !compared.semantic_eq(value) {
+                return Err(EvictionDigestChanged {
+                    producer_key: encoded,
+                    rel_path: if sub_path.is_empty() {
+                        short_path.to_string()
+                    } else {
+                        format!("{short_path}/{sub_path}")
+                    },
+                }
+                .into());
+            }
+        }
+        if !self.artifact_blobs_exist(value)? {
+            bail!("recovery rebuild did not restore CAS blob for '{short_path}'");
+        }
+        Ok(())
+    }
+
+    fn enforce_single_validations(
+        &self,
+        analysis: &AnalysisResult,
+        stack: &CallStack,
+    ) -> Result<()> {
+        let Some(validation_info) = analysis
+            .providers
+            .get(&CanonicalProviderId::validation_info())
+        else {
+            return Ok(());
+        };
+        let Some(ProviderValue::List(specs)) = validation_info.get("validations") else {
+            return Ok(());
+        };
+        for spec in specs {
+            if let ProviderValue::Struct(fields) = spec
+                && let Some(ProviderValue::Artifact(id)) = fields.get("validation_result")
+            {
+                let mut sink = Vec::new();
+                let _ = self.resolve_artifact_value(id, stack, &mut sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_and_group_artifacts(
+        &self,
+        display_label: &CanonicalLabel,
+        requested: &[ArtifactId],
+        stack: &CallStack,
+    ) -> Result<(Vec<BuiltOutput>, GroupedActionOutputs)> {
+        let mut materialized = Vec::new();
+        let mut action_groups: GroupedActionOutputs = BTreeMap::new();
+        for artifact_id in requested {
+            let mut sink = Vec::new();
+            let val = self.resolve_artifact_value(artifact_id, stack, &mut sink)?;
+            match artifact_id {
+                ArtifactId::Declared {
+                    owner,
+                    action_idx,
+                    short_path,
+                    ..
+                } => {
+                    action_groups
+                        .entry((owner.clone(), *action_idx))
+                        .or_default()
+                        .insert(short_path.clone(), val);
+                }
+                ArtifactId::Source { repo, path, .. } => {
+                    let full = self.repo_root_of(repo)?.join(path);
+                    let (digest, executable) = match val {
+                        ArtifactValue::File { digest, executable } => (digest, executable),
+                        ArtifactValue::Directory { manifest } => (manifest.tree_digest, false),
+                    };
+                    materialized.push(BuiltOutput {
+                        label: display_label.canonical(),
+                        path: full.to_string_lossy().to_string(),
+                        sha256: digest.sha256,
+                        size_bytes: digest.size_bytes,
+                        executable,
+                        is_dir: false,
+                    });
+                }
+                ArtifactId::Projected { base, sub_path } => {
+                    if let ArtifactId::Declared {
+                        owner,
+                        action_idx,
+                        short_path,
+                        ..
+                    } = base.as_ref()
+                    {
+                        action_groups
+                            .entry((owner.clone(), *action_idx))
+                            .or_default()
+                            .insert(format!("{short_path}/{sub_path}"), val);
+                    }
+                }
+            }
+        }
+        Ok((materialized, action_groups))
+    }
+
+    fn artifact_blobs_exist(&self, value: &ArtifactValue) -> Result<bool> {
+        match value {
+            ArtifactValue::File { digest, .. } => self.cache.contains(digest),
+            ArtifactValue::Directory { manifest } => {
+                for entry in &manifest.entries {
+                    if entry.symlink_target.is_none() && !self.cache.contains(&entry.digest)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Projects a single file or subdirectory manifest out of a directory `ArtifactValue`.
+pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Result<ArtifactValue> {
+    let ArtifactValue::Directory { manifest } = value else {
+        bail!("cannot project subpath '{sub_path}' from a non-directory artifact");
+    };
+    let norm = normalize_rel_path(sub_path)?;
+    if let Some(exact) = manifest.entries.iter().find(|entry| entry.rel_path == norm) {
+        return Ok(ArtifactValue::File {
+            digest: exact.digest.clone(),
+            executable: exact.executable,
+        });
+    }
+    let prefix = format!("{norm}/");
+    let mut entries = Vec::new();
+    for entry in &manifest.entries {
+        if let Some(tail) = entry.rel_path.strip_prefix(&prefix) {
+            entries.push(TreeEntry {
+                rel_path: tail.to_string(),
+                digest: entry.digest.clone(),
+                executable: entry.executable,
+                symlink_target: entry.symlink_target.clone(),
+            });
+        }
+    }
+    if entries.is_empty() {
+        bail!("subpath '{norm}' not found in directory artifact");
+    }
+    Ok(ArtifactValue::Directory {
+        manifest: TreeManifest::from_entries(entries)?,
+    })
+}
+
+fn collect_expected_outputs(
+    providers: &ProviderMap,
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut files_by_dir: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dirs_by_dir: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Some(default_info) = providers.get(&CanonicalProviderId::default_info()) else {
+        return (files_by_dir, dirs_by_dir);
+    };
+    let mut all_outputs = Vec::new();
+    collect_default_outputs_from_fields(default_info, &mut all_outputs);
+    if let Some(ProviderValue::List(items)) = default_info.get("other_outputs") {
+        for item in items {
+            if let ProviderValue::Artifact(id) = item {
+                all_outputs.push(id.clone());
+            }
+        }
+    }
+    if let Some(ProviderValue::Dict(sub_targets)) = default_info.get("sub_targets") {
+        for entry in sub_targets.values() {
+            if let ProviderValue::List(prov_list) = entry {
+                for prov in prov_list {
+                    if let ProviderValue::Provider { id, fields } = prov
+                        && *id == CanonicalProviderId::default_info()
+                    {
+                        collect_default_outputs_from_fields(fields, &mut all_outputs);
+                    }
+                }
+            }
+        }
+    }
+    for id in all_outputs {
+        if let ArtifactId::Declared {
+            owner,
+            short_path,
+            is_dir,
+            ..
+        } = id
+        {
+            let dir_key = canonical_output_prefix(&owner);
+            if is_dir {
+                dirs_by_dir.entry(dir_key).or_default().insert(short_path);
+            } else {
+                files_by_dir.entry(dir_key).or_default().insert(short_path);
+            }
+        }
+    }
+    (files_by_dir, dirs_by_dir)
+}
+
+fn collect_default_artifacts(providers: &ProviderMap, out: &mut Vec<ArtifactId>) {
+    let Some(default_info) = providers.get(&CanonicalProviderId::default_info()) else {
+        return;
+    };
+    collect_default_outputs_from_fields(default_info, out);
+}
+
+fn collect_default_outputs_from_fields(
+    fields: &BTreeMap<String, ProviderValue>,
+    out: &mut Vec<ArtifactId>,
+) {
+    if let Some(ProviderValue::List(items)) = fields.get("default_outputs")
+        && !items.is_empty()
+    {
+        for item in items {
+            if let ProviderValue::Artifact(id) = item {
+                out.push(id.clone());
+            }
+        }
+        return;
+    }
+    if let Some(ProviderValue::Artifact(id)) = fields.get("default_output") {
+        out.push(id.clone());
+    }
+}

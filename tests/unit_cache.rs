@@ -12,6 +12,8 @@ use super::LayeredCache;
 use super::local::LocalCache;
 use super::local::file_matches;
 use super::local::validate_sha256;
+use super::prefix_action_outputs;
+use super::remap_remote_outputs;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
@@ -216,4 +218,39 @@ fn layered_cache_action_cache_and_download_cache_hit_without_network() {
     assert_eq!(resolved, Some(digest.clone()));
     assert!(layered.contains(&digest).unwrap());
     assert_eq!(cached, Some(result));
+}
+
+#[test]
+fn layered_cache_prefix_and_remap_canonical_outputs_round_trip() {
+    // Arrange: an action result stored with short_path keys and a canonical owner prefix.
+    let digest = Digest {
+        sha256: sha256_bytes(b"payload"),
+        size_bytes: 7,
+    };
+    let raw = ActionResultValue {
+        action_digest: sha256_bytes(b"act"),
+        outputs: BTreeMap::from([(
+            "out.bin".to_string(),
+            ArtifactValue::File {
+                digest: digest.clone(),
+                executable: true,
+            },
+        )]),
+    };
+
+    // Act: prefix outputs for REAPI upload and remap back for another target owner.
+    let prefixed = prefix_action_outputs(&raw, "weld-out/gen/cfg1/pkg/a");
+    let remapped = remap_remote_outputs(
+        prefixed.clone(),
+        "weld-out/gen/cfg2/pkg/b",
+        &["out.bin".to_string()],
+    );
+
+    // Assert: upload keys use canonical workspace paths and download remaps back to short_path.
+    assert!(
+        prefixed
+            .outputs
+            .contains_key("weld-out/gen/cfg1/pkg/a/out.bin")
+    );
+    assert_eq!(remapped, raw);
 }

@@ -36,6 +36,7 @@ fn empty_tset_node(deps: Vec<String>) -> TSetNode {
         deps,
         args_projections: BTreeMap::new(),
         json_projections: BTreeMap::new(),
+        json_projection_inputs: BTreeMap::new(),
     }
 }
 
@@ -143,10 +144,12 @@ fn artifact_id_canonical_rel_path_separates_source_ext_declared_and_projected() 
     let root_src = ArtifactId::Source {
         repo: RepoId::root(),
         path: "src/main.rs".to_string(),
+        package: String::new(),
     };
     let ext_src = ArtifactId::Source {
         repo: RepoId::parse("dep").unwrap(),
         path: "lib.rs".to_string(),
+        package: String::new(),
     };
     let declared = ArtifactId::Declared {
         owner: sample_configured("", "pkg/sub", "bin", "abcdef0123456789"),

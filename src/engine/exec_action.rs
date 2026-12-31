@@ -1,0 +1,597 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+use serde_json::json;
+use tempfile::TempDir;
+
+use crate::cache::CasStore;
+use crate::engine::Session;
+use crate::engine::loading::SessionEvalHost;
+use crate::engine::materialize::project_tree_subpath;
+use crate::engine::scheduler::CallStack;
+use crate::engine::scheduler::ComputedNode;
+use crate::engine::scheduler::make_edge;
+use crate::exec::ActionContext;
+use crate::exec::LocalExecutor;
+use crate::exec::compute_action_digest;
+use crate::fs_util::sha256_bytes;
+use crate::model::ActionKind;
+use crate::model::ActionSpec;
+use crate::model::ArtifactId;
+use crate::model::ArtifactValue;
+use crate::model::ConfiguredLabel;
+use crate::model::Digest;
+use crate::model::Edge;
+use crate::model::FileObservation;
+use crate::model::Key;
+use crate::model::RuleId;
+use crate::model::Value;
+use crate::model::WriteContent;
+use crate::model::canonical_output_prefix;
+use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::eval_dynamic_callback;
+use crate::starlark::lookup_bzl_callable;
+
+impl Session {
+    /// Computes `Key::ActionExec` for `(owner, action_idx)`, resolving static or dynamic actions.
+    pub(super) fn compute_action_exec(
+        &self,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
+        let mut edges = vec![make_edge(0, &analysis_rec)];
+        let action =
+            if let Some(found) = analysis.actions.iter().find(|item| item.idx == action_idx) {
+                found.clone()
+            } else {
+                let dyn_spec = analysis
+                    .dynamics
+                    .iter()
+                    .find(|spec| {
+                        spec.output_action_indices
+                            .values()
+                            .any(|idx| *idx == action_idx)
+                    })
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "action #{action_idx} not found on '{}'",
+                            owner.target.canonical()
+                        )
+                    })?;
+                let plan_rec = self.demand_node(
+                    &Key::DynamicPlan {
+                        owner: owner.clone(),
+                        dynamic_idx: dyn_spec.dynamic_idx,
+                    },
+                    stack,
+                )?;
+                edges.push(make_edge(edges.len(), &plan_rec));
+                let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
+                    bail!(
+                        "missing DynamicPlan #{} on '{}'",
+                        dyn_spec.dynamic_idx,
+                        owner.target.canonical()
+                    );
+                };
+                actions
+                    .iter()
+                    .find(|item| item.idx == action_idx)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "dynamic plan #{} produced no action #{action_idx} on '{}'",
+                            dyn_spec.dynamic_idx,
+                            owner.target.canonical()
+                        )
+                    })?
+            };
+        let (inputs, host_paths) = self.collect_action_inputs(&action.kind, stack, &mut edges)?;
+        let mut host_obs = BTreeMap::new();
+        for host_path in host_paths {
+            let rec = self.demand_node(
+                &Key::HostFile {
+                    path: host_path.clone(),
+                },
+                stack,
+            )?;
+            if let Some(Value::HostFile(obs)) = rec.value.as_ref() {
+                host_obs.insert(host_path, obs.clone());
+            }
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        let exec_root = TempDir::new_in(&self.exec_tmp_root)?;
+        self.counters
+            .action_cache_lookups
+            .fetch_add(1, Ordering::Relaxed);
+        let base_digest = compute_action_digest(&action, &inputs, &self.config.exec_platform)?;
+        let digest = if host_obs.is_empty() {
+            base_digest
+        } else {
+            sha256_bytes(&serde_json::to_vec(&json!({
+                "base": base_digest,
+                "host": host_obs,
+            }))?)
+        };
+        let (local_only, allow_cache_upload) = match &action.kind {
+            ActionKind::Run {
+                local_only,
+                allow_cache_upload,
+                ..
+            } => (*local_only, *allow_cache_upload),
+            _ => (false, true),
+        };
+        let owner_prefix = canonical_output_prefix(owner);
+        let expected_short_paths: Vec<String> = action
+            .outputs
+            .iter()
+            .map(|out| out.short_path.clone())
+            .collect();
+        let digest_obj = Digest {
+            sha256: digest.clone(),
+            size_bytes: 0,
+        };
+        let cached = if local_only {
+            None
+        } else {
+            self.cache.get_action_result_canonical(
+                &digest_obj,
+                &owner_prefix,
+                &expected_short_paths,
+            )?
+        };
+        let action_result = if let Some(hit) = cached {
+            self.counters
+                .action_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            hit
+        } else {
+            let executed = LocalExecutor.execute_uncached(
+                &ActionContext {
+                    owner,
+                    action: &action,
+                    inputs: &inputs,
+                    exec_root: exec_root.path(),
+                    cache: &self.cache,
+                    platform: &self.config.exec_platform,
+                },
+                digest,
+            )?;
+            if !local_only && allow_cache_upload {
+                self.cache
+                    .put_action_result_canonical(&digest_obj, &owner_prefix, &executed)?;
+            }
+            self.counters
+                .actions_executed
+                .fetch_add(1, Ordering::Relaxed);
+            executed
+        };
+        Ok(ComputedNode {
+            value: Value::ActionExec(action_result),
+            edges,
+        })
+    }
+
+    /// Computes `Key::DynamicPlan` by materializing declared inputs and executing the `.bzl` callback.
+    pub(super) fn compute_dynamic_plan(
+        &self,
+        owner: &ConfiguredLabel,
+        dynamic_idx: u32,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
+        let spec = analysis
+            .dynamics
+            .iter()
+            .find(|item| item.dynamic_idx == dynamic_idx)
+            .ok_or_else(|| {
+                anyhow!(
+                    "dynamic_output #{dynamic_idx} not found on '{}'",
+                    owner.target.canonical()
+                )
+            })?
+            .clone();
+        let mut edges = vec![make_edge(0, &analysis_rec)];
+        let bzl_rec = self.demand_node(
+            &Key::BzlModule {
+                repo: spec.repo.clone(),
+                path: spec.bzl_path.clone(),
+            },
+            stack,
+        )?;
+        edges.push(make_edge(edges.len(), &bzl_rec));
+        let bzl_key = (spec.repo.clone(), spec.bzl_path.clone());
+        let frozen = match self.bzl_cache.get(&bzl_key) {
+            Some(entry) => entry.clone(),
+            None => self.load_bzl_into_memory(&spec.repo, &spec.bzl_path, &mut Vec::new())?,
+        };
+        let callback = lookup_bzl_callable(&frozen, &spec.callback_id).ok_or_else(|| {
+            anyhow!(
+                "dynamic_output callback '{}' not found in '{}'",
+                spec.callback_id,
+                spec.bzl_path
+            )
+        })?;
+        let mut input_handles = Vec::with_capacity(spec.inputs.len());
+        let mut visited = BTreeSet::new();
+        for id in &spec.inputs {
+            let val = self.resolve_artifact_value(id, stack, &mut edges)?;
+            self.collect_transitive_written_inputs(
+                id,
+                stack,
+                &mut visited,
+                &mut edges,
+                &mut BTreeMap::new(),
+            )?;
+            let ArtifactValue::File { digest, .. } = val else {
+                bail!(
+                    "dynamic_output input '{}' must be a file artifact",
+                    id.canonical_rel_path()
+                );
+            };
+            let bytes = self.cache.get_bytes(&digest)?.ok_or_else(|| {
+                anyhow!(
+                    "missing CAS blob '{}' for dynamic_output input",
+                    digest.sha256
+                )
+            })?;
+            let content = String::from_utf8(bytes).map_err(|err| {
+                anyhow!(
+                    "dynamic_output input '{}' is not valid UTF-8: {err}",
+                    id.canonical_rel_path()
+                )
+            })?;
+            input_handles.push((id.clone(), content));
+        }
+        let outputs: Vec<ArtifactId> = spec
+            .outputs
+            .iter()
+            .filter_map(|declared| {
+                let idx = *spec.output_action_indices.get(&declared.short_path)?;
+                Some(ArtifactId::Declared {
+                    owner: owner.clone(),
+                    action_idx: idx,
+                    short_path: declared.short_path.clone(),
+                    is_dir: declared.is_dir,
+                })
+            })
+            .collect();
+        let next_idx = analysis
+            .actions
+            .iter()
+            .map(|a| a.idx)
+            .chain(
+                analysis
+                    .dynamics
+                    .iter()
+                    .flat_map(|d| d.output_action_indices.values().copied()),
+            )
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let rule_id = RuleId {
+            repo: spec.repo.clone(),
+            bzl_path: spec.bzl_path.clone(),
+            name: spec.callback_id.clone(),
+        };
+        let host = SessionEvalHost { session: self };
+        let eval_out = eval_dynamic_callback(
+            owner,
+            rule_id,
+            frozen,
+            callback,
+            &input_handles,
+            &outputs,
+            &spec.captured_args,
+            next_idx,
+            &host,
+        )?;
+        let mut actions = eval_out.actions;
+        remap_dynamic_action_indices(&mut actions, &spec.output_action_indices, owner)?;
+        for host_path in eval_out.host_files {
+            let rec = self.demand_node(&Key::HostFile { path: host_path }, stack)?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        for (section, key) in eval_out.config_reads {
+            let rec = self.demand_node(&Key::ConfigValue { section, key }, stack)?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        Ok(ComputedNode {
+            value: Value::DynamicPlan { actions },
+            edges,
+        })
+    }
+
+    /// Computes `Key::ArtifactProjection` for a single declared output or directory subpath.
+    pub(super) fn compute_artifact_projection(
+        &self,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        output_short_path: &str,
+        sub_path: &str,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let exec_key = Key::ActionExec {
+            owner: owner.clone(),
+            action_idx,
+        };
+        let exec_rec = self.demand_node(&exec_key, stack)?;
+        let Some(Value::ActionExec(action_result)) = exec_rec.value.as_ref() else {
+            bail!("missing ActionExec result for '{}'", exec_key.encode());
+        };
+        let Some(output_val) = action_result.outputs.get(output_short_path) else {
+            bail!(
+                "action #{action_idx} on '{}' produced no output '{output_short_path}'",
+                owner.target.canonical()
+            );
+        };
+        let projected = if sub_path.is_empty() {
+            output_val.clone()
+        } else {
+            project_tree_subpath(output_val, sub_path)?
+        };
+        Ok(ComputedNode {
+            value: Value::ArtifactProjection(projected),
+            edges: vec![make_edge(0, &exec_rec)],
+        })
+    }
+
+    /// Resolves an `ArtifactId` to its `ArtifactValue`, recording graph edges as needed.
+    pub(super) fn resolve_artifact_value(
+        &self,
+        id: &ArtifactId,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<ArtifactValue> {
+        match id {
+            ArtifactId::Source { repo, path, .. } => {
+                let rec = self.demand_node(
+                    &Key::SourceFile {
+                        repo: repo.clone(),
+                        path: path.clone(),
+                    },
+                    stack,
+                )?;
+                edges.push(make_edge(edges.len(), &rec));
+                let Some(Value::SourceFile(FileObservation::File { sha256, executable })) =
+                    rec.value.as_ref()
+                else {
+                    bail!("missing source file '{repo}//{path}'");
+                };
+                let full_path = self.repo_root_of(repo)?.join(path);
+                let digest = self.cache.put_file(&full_path)?;
+                if digest.sha256 != *sha256 {
+                    bail!(
+                        "source file '{repo}//{path}' changed during build (expected {sha256}, got {})",
+                        digest.sha256
+                    );
+                }
+                Ok(ArtifactValue::File {
+                    digest,
+                    executable: *executable,
+                })
+            }
+            ArtifactId::Declared {
+                owner,
+                action_idx,
+                short_path,
+                ..
+            } => {
+                let proj_rec = self.demand_node(
+                    &Key::ArtifactProjection {
+                        owner: owner.clone(),
+                        action_idx: *action_idx,
+                        output_short_path: short_path.clone(),
+                        sub_path: String::new(),
+                    },
+                    stack,
+                )?;
+                edges.push(make_edge(edges.len(), &proj_rec));
+                let Some(Value::ArtifactProjection(value)) = proj_rec.value else {
+                    bail!("missing ArtifactProjection for '{short_path}'");
+                };
+                self.ensure_artifact_present_or_recover(
+                    owner,
+                    *action_idx,
+                    short_path,
+                    "",
+                    &value,
+                    stack,
+                )?;
+                Ok(value)
+            }
+            ArtifactId::Projected { base, sub_path } => match base.as_ref() {
+                ArtifactId::Declared {
+                    owner,
+                    action_idx,
+                    short_path,
+                    ..
+                } => {
+                    let proj_rec = self.demand_node(
+                        &Key::ArtifactProjection {
+                            owner: owner.clone(),
+                            action_idx: *action_idx,
+                            output_short_path: short_path.clone(),
+                            sub_path: sub_path.clone(),
+                        },
+                        stack,
+                    )?;
+                    edges.push(make_edge(edges.len(), &proj_rec));
+                    let Some(Value::ArtifactProjection(value)) = proj_rec.value else {
+                        bail!("missing projected artifact '{short_path}/{sub_path}'");
+                    };
+                    self.ensure_artifact_present_or_recover(
+                        owner,
+                        *action_idx,
+                        short_path,
+                        sub_path,
+                        &value,
+                        stack,
+                    )?;
+                    Ok(value)
+                }
+                _ => {
+                    let base_val = self.resolve_artifact_value(base, stack, edges)?;
+                    project_tree_subpath(&base_val, sub_path)
+                }
+            },
+        }
+    }
+
+    /// Recursively collects transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)`.
+    pub(super) fn collect_transitive_written_inputs(
+        &self,
+        id: &ArtifactId,
+        stack: &CallStack,
+        visited: &mut BTreeSet<ArtifactId>,
+        edges: &mut Vec<Edge>,
+        resolved: &mut BTreeMap<ArtifactId, ArtifactValue>,
+    ) -> Result<()> {
+        let declared = match id {
+            ArtifactId::Declared { .. } => id,
+            ArtifactId::Projected { base, .. } => base.as_ref(),
+            ArtifactId::Source { .. } => return Ok(()),
+        };
+        let ArtifactId::Declared {
+            owner, action_idx, ..
+        } = declared
+        else {
+            return Ok(());
+        };
+        if !visited.insert(declared.clone()) {
+            return Ok(());
+        }
+        let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
+        let Some(action) = analysis.actions.iter().find(|item| item.idx == *action_idx) else {
+            return Ok(());
+        };
+        let mut extra_inputs = Vec::new();
+        match &action.kind {
+            ActionKind::Write {
+                with_inputs: true,
+                content: WriteContent::CmdArgs(spec),
+                ..
+            } => collect_cmd_inputs(spec, &mut extra_inputs),
+            ActionKind::WriteJson { inputs, .. } if !inputs.is_empty() => {
+                extra_inputs.extend(inputs.iter().cloned());
+            }
+            _ => return Ok(()),
+        }
+        edges.push(make_edge(edges.len(), &analysis_rec));
+        for dep_id in extra_inputs {
+            if !resolved.contains_key(&dep_id) {
+                let val = self.resolve_artifact_value(&dep_id, stack, edges)?;
+                resolved.insert(dep_id.clone(), val);
+            }
+            self.collect_transitive_written_inputs(&dep_id, stack, visited, edges, resolved)?;
+        }
+        Ok(())
+    }
+
+    fn collect_action_inputs(
+        &self,
+        kind: &ActionKind,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<(BTreeMap<ArtifactId, ArtifactValue>, Vec<String>)> {
+        let mut needed = Vec::new();
+        let mut host_paths = Vec::new();
+        match kind {
+            ActionKind::Run { cmd, env, cwd, .. } => {
+                collect_cmd_inputs(cmd, &mut needed);
+                collect_cmd_host_paths(cmd, &mut host_paths);
+                for spec in env.values() {
+                    collect_cmd_inputs(spec, &mut needed);
+                    collect_cmd_host_paths(spec, &mut host_paths);
+                }
+                if let Some(dir) = cwd {
+                    needed.push(dir.clone());
+                }
+            }
+            ActionKind::Write {
+                content: WriteContent::CmdArgs(spec),
+                with_inputs: true,
+                ..
+            } => collect_cmd_inputs(spec, &mut needed),
+            ActionKind::WriteJson { inputs, .. } => needed.extend(inputs.iter().cloned()),
+            ActionKind::CopyFile { src, .. } => needed.push(src.clone()),
+            ActionKind::SymlinkedDir { entries, .. } | ActionKind::CopiedDir { entries, .. } => {
+                needed.extend(entries.values().cloned());
+            }
+            ActionKind::FilteredDir { src_dir, .. } => needed.push(src_dir.clone()),
+            ActionKind::MergedDir { dirs, .. } => needed.extend(dirs.iter().cloned()),
+            ActionKind::ExtractArchive { archive, .. } => needed.push(archive.clone()),
+            ActionKind::Write { .. } | ActionKind::DownloadFile { .. } => {}
+        }
+        let mut unique_needed = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in needed {
+            if seen.insert(id.clone()) {
+                unique_needed.push(id);
+            }
+        }
+        let parallel_results = self.scheduler.map_parallel(unique_needed, |id| {
+            let mut local_edges = Vec::new();
+            let val = self.resolve_artifact_value(&id, stack, &mut local_edges)?;
+            Ok((id, val, local_edges))
+        });
+        let mut resolved = BTreeMap::new();
+        let mut direct_ids = Vec::new();
+        for item in parallel_results {
+            let (id, val, local_edges) = item?;
+            for mut edge in local_edges {
+                edge.ordinal = edges.len();
+                edges.push(edge);
+            }
+            direct_ids.push(id.clone());
+            resolved.insert(id, val);
+        }
+        let mut visited_written = BTreeSet::new();
+        for id in direct_ids {
+            self.collect_transitive_written_inputs(
+                &id,
+                stack,
+                &mut visited_written,
+                edges,
+                &mut resolved,
+            )?;
+        }
+        Ok((resolved, host_paths))
+    }
+}
+
+fn remap_dynamic_action_indices(
+    actions: &mut [ActionSpec],
+    expected_indices: &BTreeMap<String, u32>,
+    owner: &ConfiguredLabel,
+) -> Result<()> {
+    for action in actions {
+        let Some(first_out) = action.outputs.first() else {
+            continue;
+        };
+        let Some(expected_idx) = expected_indices.get(&first_out.short_path) else {
+            bail!(
+                "dynamic_output callback bound undeclared output '{}' on '{}'",
+                first_out.short_path,
+                owner.target.canonical()
+            );
+        };
+        for out in &action.outputs {
+            if !expected_indices.contains_key(&out.short_path) {
+                bail!(
+                    "dynamic_output callback bound undeclared output '{}' on '{}'",
+                    out.short_path,
+                    owner.target.canonical()
+                );
+            }
+        }
+        action.idx = *expected_idx;
+    }
+    Ok(())
+}

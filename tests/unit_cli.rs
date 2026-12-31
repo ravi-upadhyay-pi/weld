@@ -120,3 +120,23 @@ fn build_without_target_returns_usage_error() {
     // Assert: clap returns a missing required argument usage error.
     assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
 }
+
+#[test]
+fn build_show_output_alias_sets_show_outputs_flag() {
+    // Arrange: command using the singular `--show-output` alias.
+    let args = ["weld", "build", "--show-output", "//:app"];
+
+    // Act: parse CLI arguments.
+    let cli = CliArgs::try_parse_from(args).unwrap();
+
+    // Assert: show_outputs flag is enabled cleanly.
+    let Command::Build {
+        targets,
+        show_outputs,
+    } = cli.command
+    else {
+        panic!("expected Build command");
+    };
+    assert_eq!(targets, ["//:app"]);
+    assert!(show_outputs);
+}

@@ -118,6 +118,8 @@ pub struct DynamicSpec {
     pub dynamic_idx: u32,
     pub inputs: Vec<ArtifactId>,
     pub outputs: Vec<DeclaredOutput>,
+    #[serde(default)]
+    pub output_action_indices: BTreeMap<String, u32>,
     pub callback_id: String,
     pub bzl_path: String,
     pub repo: RepoId,

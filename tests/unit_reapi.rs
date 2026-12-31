@@ -980,6 +980,7 @@ fn reapi_extract_archive_fetches_missing_archive_from_remote_cas() {
     let archive_id = ArtifactId::Source {
         repo: RepoId::root(),
         path: "remote.tar.gz".to_string(),
+        package: String::new(),
     };
     let action = ActionSpec {
         idx: 0,

@@ -20,6 +20,7 @@ pub use artifact::ArtifactValue;
 pub use artifact::Digest;
 pub use artifact::TreeEntry;
 pub use artifact::TreeManifest;
+pub use artifact::canonical_output_prefix;
 pub use decl::AnalysisResult;
 pub use decl::Baseline;
 pub use decl::DirEntryInfo;

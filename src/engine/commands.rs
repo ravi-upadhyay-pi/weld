@@ -1,0 +1,534 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
+use std::slice;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+
+use crate::cache::LayeredCache;
+use crate::cache::local::LocalCache;
+use crate::cache::reapi::ReapiClient;
+use crate::changes::observe_host_file;
+use crate::cli::CliArgs;
+use crate::cli::Command;
+use crate::engine::EvictionDigestChanged;
+use crate::engine::Session;
+use crate::engine::query::eval_uquery;
+use crate::engine::scheduler::CallStack;
+use crate::engine::testing::TestOptions;
+use crate::exec::local::render_cmd_args;
+use crate::fs_util::remove_if_exists;
+use crate::model::CanonicalLabel;
+use crate::model::CanonicalProviderId;
+use crate::model::CommandOutput;
+use crate::model::ConfiguredLabel;
+use crate::model::Key;
+use crate::model::ProviderValue;
+use crate::model::SCHEMA_VERSION;
+use crate::model::SEMANTICS_VERSION;
+use crate::model::Stats;
+use crate::model::Value;
+use crate::repo::DefaultRepoResolver;
+use crate::repo::RepoGraph;
+use crate::repo::RepoResolver;
+use crate::repo::ResolveOptions;
+use crate::repo::git_fetch::GitCache;
+use crate::repo::manifest::LockFile;
+use crate::repo::manifest::LockedRepo;
+use crate::repo::manifest::format_lock_file;
+use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+
+impl Session {
+    pub(super) fn run_build(
+        &self,
+        raw_targets: &[String],
+        current_pkg: &str,
+    ) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
+        let config_id = self.target_config_id();
+        let results = self
+            .scheduler
+            .map_parallel(expanded, |(label, subtarget, is_wildcard)| {
+                let configured = ConfiguredLabel {
+                    target: label.clone(),
+                    config: config_id.clone(),
+                };
+                let (outputs, incompatible) = self.run_with_eviction_retry(|| {
+                    self.build_and_materialize_target(&configured, subtarget.as_deref(), &stack)
+                })?;
+                if incompatible {
+                    if !is_wildcard {
+                        bail!(
+                            "target '{}' is incompatible with the target platform",
+                            label.canonical()
+                        );
+                    }
+                    return Ok(None);
+                }
+                let display = match subtarget {
+                    Some(sub) => format!("{}[{sub}]", label.canonical()),
+                    None => label.canonical(),
+                };
+                Ok(Some((display, outputs)))
+            });
+        let mut built_targets = Vec::new();
+        let mut materialized = Vec::new();
+        for item in results {
+            if let Some((display, outputs)) = item? {
+                built_targets.push(display);
+                materialized.extend(outputs);
+            }
+        }
+        Ok(CommandOutput {
+            command: "build".to_string(),
+            ok: true,
+            error: None,
+            targets: built_targets,
+            materialized,
+            test_reports: Vec::new(),
+            run_exit_code: None,
+            stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn run_test(
+        &self,
+        raw_targets: &[String],
+        current_pkg: &str,
+        options: &TestOptions,
+    ) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
+        let mut candidates = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut wildcard_by_label = BTreeMap::new();
+        for (label, _, is_wildcard) in expanded {
+            if is_wildcard {
+                let (decl, _) = self.demand_target_decl(&label, &stack)?;
+                if !decl.is_test {
+                    continue;
+                }
+            }
+            let key = label.canonical();
+            wildcard_by_label
+                .entry(key.clone())
+                .and_modify(|flag: &mut bool| *flag &= is_wildcard)
+                .or_insert(is_wildcard);
+            if seen.insert(key) {
+                candidates.push(label);
+            }
+        }
+        let test_labels = self.expand_test_targets(&candidates, &stack)?;
+        let work_items: Vec<_> = test_labels
+            .iter()
+            .map(|label| {
+                let is_wildcard = wildcard_by_label
+                    .get(&label.canonical())
+                    .copied()
+                    .unwrap_or(false);
+                (label.clone(), is_wildcard)
+            })
+            .collect();
+        let results = self
+            .scheduler
+            .map_parallel(work_items, |(label, is_wildcard)| {
+                let (report, incompatible) = self.run_with_eviction_retry(|| {
+                    self.execute_test_target(&label, options, &stack)
+                })?;
+                if incompatible {
+                    if !is_wildcard {
+                        bail!(
+                            "test target '{}' is incompatible with the target platform",
+                            label.canonical()
+                        );
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(report))
+            });
+        let mut reports = Vec::new();
+        let mut all_ok = true;
+        let mut reported_labels = Vec::new();
+        for item in results {
+            if let Some(report) = item? {
+                all_ok &= report.passed;
+                reported_labels.push(report.label.clone());
+                reports.push(report);
+            }
+        }
+        Ok(CommandOutput {
+            command: "test".to_string(),
+            ok: all_ok,
+            error: None,
+            targets: reported_labels,
+            materialized: Vec::new(),
+            test_reports: reports,
+            run_exit_code: None,
+            stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn run_executable(
+        &self,
+        raw_target: &str,
+        current_pkg: &str,
+        run_args: &[String],
+        caller_cwd: &Path,
+    ) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let expanded = self.expand_patterns(
+            slice::from_ref(&raw_target.to_string()),
+            &self.repo_graph.root,
+            current_pkg,
+            &stack,
+        )?;
+        let Some((label, subtarget)) = expanded.into_iter().next() else {
+            bail!("target '{raw_target}' not found");
+        };
+        let configured = ConfiguredLabel {
+            target: label.clone(),
+            config: self.target_config_id(),
+        };
+        let (analysis, _) = self.demand_target_analysis(&configured, &stack)?;
+        if analysis.incompatible {
+            bail!(
+                "target '{}' is incompatible with the target platform",
+                label.canonical()
+            );
+        }
+        self.enforce_validations_transitive(&configured, &stack)?;
+        let providers = self.select_subtarget_providers(&label, subtarget.as_deref(), &analysis)?;
+        let Some(run_info) = providers.get(&CanonicalProviderId::run_info()) else {
+            bail!(
+                "target '{}' has no runnable executable (missing RunInfo)",
+                label.canonical()
+            );
+        };
+        let Some(ProviderValue::CmdArgs(cmd_spec)) = run_info.get("args") else {
+            bail!("target '{}' has invalid RunInfo.args", label.canonical());
+        };
+        let mut run_inputs = Vec::new();
+        collect_cmd_inputs(cmd_spec, &mut run_inputs);
+        let (materialized, _) = self.run_with_eviction_retry(|| {
+            let (mut built, _) =
+                self.build_and_materialize_target(&configured, subtarget.as_deref(), &stack)?;
+            let mut extra = self.materialize_artifact_list(&label, &run_inputs, &stack)?;
+            built.append(&mut extra);
+            Ok((built, false))
+        })?;
+        let argv = render_cmd_args(cmd_spec, &self.root_repo_dir)?;
+        let (program, fixed_args) = argv.split_first().ok_or_else(|| {
+            anyhow!(
+                "executable '{}' expanded to empty command",
+                label.canonical()
+            )
+        })?;
+        let prog_path = if Path::new(program).is_absolute() {
+            PathBuf::from(program)
+        } else {
+            self.root_repo_dir.join(program)
+        };
+        let mut cmd = ProcessCommand::new(&prog_path);
+        cmd.args(fixed_args).args(run_args).current_dir(caller_cwd);
+        let status = cmd.status()?;
+        let code = status.code().unwrap_or(1);
+        Ok(CommandOutput {
+            command: "run".to_string(),
+            ok: code == 0,
+            error: None,
+            targets: vec![label.canonical()],
+            materialized,
+            test_reports: Vec::new(),
+            run_exit_code: Some(code),
+            stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn run_uquery(&self, expr: &str, current_pkg: &str) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let results = eval_uquery(self, expr, &self.repo_graph.root, current_pkg, &stack)?;
+        Ok(CommandOutput {
+            command: "uquery".to_string(),
+            ok: true,
+            error: None,
+            targets: results,
+            materialized: Vec::new(),
+            test_reports: Vec::new(),
+            run_exit_code: None,
+            stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn reconcile_config_values(&self) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        for encoded in self.store.list_keys_by_kind("config_value")? {
+            let Ok(Key::ConfigValue { section, key }) = Key::decode(&encoded) else {
+                continue;
+            };
+            let current = self.config.get(&section, &key).map(str::to_string);
+            let k = Key::ConfigValue { section, key };
+            if self
+                .store
+                .update_observation_if_changed(&k, Value::ConfigValue { value: current })?
+                .is_some()
+            {
+                changed.push(encoded);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn reconcile_host_files(&self) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        let mut stats = Stats::default();
+        for encoded in self.store.list_keys_by_kind("host_file")? {
+            let Ok(Key::HostFile { path }) = Key::decode(&encoded) else {
+                continue;
+            };
+            let obs = observe_host_file(&path, &mut stats)?;
+            let k = Key::HostFile { path };
+            if self
+                .store
+                .update_observation_if_changed(&k, Value::HostFile(obs))?
+                .is_some()
+            {
+                changed.push(encoded);
+            }
+        }
+        self.counters
+            .files_hashed
+            .fetch_add(stats.files_hashed, Ordering::Relaxed);
+        Ok(changed)
+    }
+
+    pub(super) fn finalize_stats(&self, stats: &mut Stats, start: Instant) {
+        stats.schema_version = SCHEMA_VERSION;
+        stats.semantics_version = SEMANTICS_VERSION;
+        stats.run_id = self.store.run_id();
+        stats.cold_start = self.store.is_cold_start();
+        stats.baseline_mode = self.baseline_mode.clone();
+        stats.files_hashed = self.counters.files_hashed.load(Ordering::Relaxed);
+        stats.git_delta_paths = self.counters.git_delta_paths.load(Ordering::Relaxed);
+        stats.dirty_rechecked_paths = self.counters.dirty_rechecked_paths.load(Ordering::Relaxed);
+        stats.starlark_build_evals = self.counters.starlark_build_evals.load(Ordering::Relaxed);
+        stats.starlark_bzl_evals = self.counters.starlark_bzl_evals.load(Ordering::Relaxed);
+        stats.targets_analyzed = self.counters.targets_analyzed.load(Ordering::Relaxed);
+        stats.targets_skipped_clean = self.counters.targets_skipped_clean.load(Ordering::Relaxed);
+        stats.targets_early_cutoff = self.counters.targets_early_cutoff.load(Ordering::Relaxed);
+        stats.actions_executed = self.counters.actions_executed.load(Ordering::Relaxed);
+        stats.action_cache_lookups = self.counters.action_cache_lookups.load(Ordering::Relaxed);
+        stats.action_cache_hits = self.counters.action_cache_hits.load(Ordering::Relaxed);
+        stats.map_items_executed = self.counters.map_items_executed.load(Ordering::Relaxed);
+        stats.map_items_reused = self.counters.map_items_reused.load(Ordering::Relaxed);
+        stats.map_items_failed = self.counters.map_items_failed.load(Ordering::Relaxed);
+        stats.map_batches_executed = self.counters.map_batches_executed.load(Ordering::Relaxed);
+        stats.cas_evictions_recovered = self
+            .counters
+            .cas_evictions_recovered
+            .load(Ordering::Relaxed);
+        stats.artifacts_materialized = self.counters.artifacts_materialized.load(Ordering::Relaxed);
+        stats.duration_ms = start.elapsed().as_millis() as u64;
+        self.store.apply_stats(stats);
+    }
+
+    fn expand_targets_with_wildcard(
+        &self,
+        raw_targets: &[String],
+        current_pkg: &str,
+        stack: &CallStack,
+    ) -> Result<Vec<(CanonicalLabel, Option<String>, bool)>> {
+        let mut out = Vec::new();
+        let mut seen = BTreeMap::new();
+        for raw in raw_targets {
+            let is_wildcard = raw.contains("...") || raw.ends_with(":all");
+            let expanded = self.expand_patterns(
+                slice::from_ref(raw),
+                &self.repo_graph.root,
+                current_pkg,
+                stack,
+            )?;
+            for (label, subtarget) in expanded {
+                let key = (label.canonical(), subtarget.clone());
+                if let Some(idx) = seen.get(&key) {
+                    let entry: &mut (_, _, bool) = &mut out[*idx];
+                    entry.2 &= is_wildcard;
+                    continue;
+                }
+                seen.insert(key, out.len());
+                out.push((label, subtarget, is_wildcard));
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_with_eviction_retry<T>(&self, mut action: impl FnMut() -> Result<T>) -> Result<T> {
+        const MAX_RETRIES: usize = 4;
+        for attempt in 0..=MAX_RETRIES {
+            match action() {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if let Some(changed) = err.downcast_ref::<EvictionDigestChanged>()
+                        && attempt < MAX_RETRIES
+                    {
+                        self.store
+                            .mark_downstream_suspect(slice::from_ref(&changed.producer_key))?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!()
+    }
+}
+
+pub(super) fn build_layered_cache(
+    local: LocalCache,
+    repo_graph: &RepoGraph,
+    args: &CliArgs,
+) -> Result<LayeredCache> {
+    if args.offline {
+        return Ok(LayeredCache::local_only(local));
+    }
+    let repo_remote = repo_graph
+        .get(&repo_graph.root)
+        .and_then(|entry| entry.manifest.remote_cache.as_ref());
+    let address = args
+        .remote_cache
+        .as_deref()
+        .or_else(|| repo_remote.map(|cfg| cfg.address.as_str()));
+    let Some(addr) = address else {
+        return Ok(LayeredCache::local_only(local));
+    };
+    let upload = args.remote_cache_upload || repo_remote.is_some_and(|cfg| cfg.upload);
+    let tls = repo_remote.is_some_and(|cfg| cfg.tls);
+    let client = ReapiClient::connect(addr, "", tls)?;
+    Ok(LayeredCache::with_remote(local, client, upload))
+}
+
+pub(super) fn parse_repo_overrides(raw: &[String]) -> Result<BTreeMap<String, PathBuf>> {
+    let mut overrides = BTreeMap::new();
+    for entry in raw {
+        let (repo, path) = entry
+            .split_once('=')
+            .filter(|(r, p)| !r.is_empty() && !p.is_empty())
+            .ok_or_else(|| anyhow!("invalid --override '{entry}': expected 'REPO=PATH'"))?;
+        overrides.insert(repo.to_string(), PathBuf::from(path));
+    }
+    Ok(overrides)
+}
+
+pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutput> {
+    let out_dir = repo_root.join("weld-out");
+    if out_dir.is_symlink() {
+        bail!(
+            "refusing to remove symlinked output dir {}",
+            out_dir.display()
+        );
+    }
+    remove_if_exists(&out_dir)?;
+    Ok(CommandOutput {
+        command: "clean".to_string(),
+        ok: true,
+        error: None,
+        targets: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        run_exit_code: None,
+        stats: Stats {
+            schema_version: SCHEMA_VERSION,
+            semantics_version: SEMANTICS_VERSION,
+            duration_ms: start.elapsed().as_millis() as u64,
+            ..Stats::default()
+        },
+    })
+}
+
+pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Result<CommandOutput> {
+    let git_cache = GitCache::default_location()?;
+    let resolver = DefaultRepoResolver::new(git_cache);
+    let overrides = parse_repo_overrides(&args.repo_overrides)?;
+    let graph = resolver.resolve(
+        repo_root,
+        &ResolveOptions {
+            locked: false,
+            offline: args.offline,
+            trusted_branch_fetch: true,
+            current_branch: None,
+            overrides,
+        },
+    )?;
+    let mut locked = Vec::new();
+    for (id, entry) in &graph.repos {
+        if id.is_root() {
+            continue;
+        }
+        let Some(rev) = &entry.rev else {
+            continue;
+        };
+        locked.push(LockedRepo {
+            name: id.as_str().to_string(),
+            origin: entry.canonical_origin.clone(),
+            subdir: None,
+            rev: rev.clone(),
+        });
+    }
+    let formatted = format_lock_file(&LockFile { repos: locked });
+    fs::write(repo_root.join("REPO.lock"), formatted)?;
+    Ok(CommandOutput {
+        command: "lock".to_string(),
+        ok: true,
+        error: None,
+        targets: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        run_exit_code: None,
+        stats: Stats {
+            schema_version: SCHEMA_VERSION,
+            semantics_version: SEMANTICS_VERSION,
+            duration_ms: start.elapsed().as_millis() as u64,
+            ..Stats::default()
+        },
+    })
+}
+
+pub(super) fn command_name(cmd: &Command) -> &'static str {
+    match cmd {
+        Command::Build { .. } => "build",
+        Command::Test { .. } => "test",
+        Command::Run { .. } => "run",
+        Command::Uquery { .. } => "uquery",
+        Command::Clean => "clean",
+        Command::Lock => "lock",
+        Command::State(_) => "state",
+    }
+}
+
+pub(super) fn should_commit(cmd: &Command, output: &CommandOutput) -> bool {
+    match cmd {
+        Command::Build { .. } | Command::Run { .. } => output.ok,
+        Command::Test { .. } => !output.test_reports.is_empty(),
+        Command::Uquery { .. } | Command::Clean | Command::Lock | Command::State(_) => false,
+    }
+}
+
+pub(super) fn failed_output(command: &str, error: String) -> CommandOutput {
+    CommandOutput {
+        command: command.to_string(),
+        ok: false,
+        error: Some(error),
+        targets: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        run_exit_code: None,
+        stats: Stats::default(),
+    }
+}

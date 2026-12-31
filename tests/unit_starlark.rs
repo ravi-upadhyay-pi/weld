@@ -15,8 +15,8 @@ use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::TraversalOrder;
-use crate::starlark::value_conv::project_tset_args;
-use crate::starlark::value_conv::project_tset_json;
+use crate::starlark::conv_cmd_json::project_tset_args;
+use crate::starlark::conv_cmd_json::project_tset_json;
 
 struct TestHost {
     config: HashMap<(String, String), String>,
@@ -138,7 +138,7 @@ def _custom_impl(ctx):
     ctx.actions.write_json(out, {"tag": ctx.attrs.tag, "items": root.project_as_json("entries")}, pretty = True)
     flags = root.project_as_args("flags")
     flags.relative_to("sub")
-    assert_note = cmd_args(flags, absolute = True)
+    assert_note = cmd_args(flags)
     script = ctx.actions.write("run.sh", cmd_args(assert_note, delimiter = " "), is_executable = True, allow_args = True)
     return [
         DefaultInfo(default_output = out, other_outputs = [script]),
@@ -164,6 +164,7 @@ custom = rule(
     let eval_out = eval_rule_impl(
         &rule,
         &owner,
+        Some(frozen),
         |heap| {
             Ok(heap.alloc(starlark::values::structs::AllocStruct([(
                 "tag",
@@ -277,6 +278,7 @@ fn tset_projections_preserve_preorder_and_json_entries() {
                 parts: vec![crate::model::CmdArgPart::Artifact(ArtifactId::Source {
                     repo: RepoId::root(),
                     path: "leaf.txt".to_string(),
+                    package: String::new(),
                 })],
                 ..crate::model::CmdArgsSpec::default()
             },
@@ -286,6 +288,7 @@ fn tset_projections_preserve_preorder_and_json_entries() {
         json_projections: [("j".to_string(), serde_json::json!("leaf"))]
             .into_iter()
             .collect(),
+        json_projection_inputs: std::collections::BTreeMap::new(),
     };
     let root = crate::model::TSetNode {
         value: Some(Box::new(ProviderValue::Str("root".to_string()))),
@@ -302,6 +305,7 @@ fn tset_projections_preserve_preorder_and_json_entries() {
         json_projections: [("j".to_string(), serde_json::json!("root"))]
             .into_iter()
             .collect(),
+        json_projection_inputs: std::collections::BTreeMap::new(),
     };
     let tset = crate::model::TSet {
         root_id: "root".to_string(),
@@ -332,6 +336,7 @@ fn cmd_args_nested_absolute_propagates_to_inner_artifacts() {
                 parts: vec![crate::model::CmdArgPart::Artifact(ArtifactId::Source {
                     repo: RepoId::root(),
                     path: "dir/file.txt".to_string(),
+                    package: String::new(),
                 })],
                 ..crate::model::CmdArgsSpec::default()
             },
@@ -350,4 +355,322 @@ fn cmd_args_nested_absolute_propagates_to_inner_artifacts() {
         .to_string_lossy()
         .to_string();
     assert_eq!(rendered, vec![expected]);
+}
+
+#[test]
+fn actions_write_with_absolute_cmd_args_returns_error() {
+    // Arrange: a rule passing `cmd_args(absolute = True)` into `actions.write`.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _bad_impl(ctx):
+    out = ctx.actions.declare_output("script.sh")
+    ctx.actions.write(out, cmd_args("echo", absolute = True), allow_args = True)
+    return [DefaultInfo(default_output = out)]
+
+bad = rule(impl = _bad_impl, attrs = {})
+"#;
+    let (ast, _) = parse_module("bad.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "bad.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let rule = lookup_bzl_rule(&frozen, "bad").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "", "t").unwrap(),
+        config: crate::config::ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let err = eval_rule_impl(
+        &rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(starlark::values::structs::AllocStruct([] as [(
+                &str,
+                starlark::values::Value<'_>,
+            );
+                0])))
+        },
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: actions.write rejects absolute cmd_args.
+    assert!(err.to_string().contains("absolute"), "{err}");
+}
+
+#[test]
+fn native_namespace_private_rule_and_root_repo_name_work_cleanly() {
+    // Arrange: a host with a named root repo and a .bzl file defining a private rule + typing syntax.
+    struct NamedHost;
+    impl EvalHost for NamedHost {
+        fn resolve_repo_alias(&self, _from_repo: &RepoId, alias: &str) -> Result<RepoId> {
+            RepoId::parse(alias)
+        }
+        fn read_config(&self, _section: &str, _key: &str) -> Option<String> {
+            None
+        }
+        fn root_repo_name(&self) -> &str {
+            "myrepo"
+        }
+    }
+    let dir = tempdir().unwrap();
+    write_text(&dir.path().join("a.txt"), "hello\n");
+    let host = NamedHost;
+    let repo = RepoId::root();
+    let bzl = r#"
+def _priv_impl(ctx) -> list:
+    return [DefaultInfo(default_output = ctx.attrs.src), RunInfo(args = [ctx.label.repo])]
+
+_priv = rule(impl = _priv_impl, attrs = {"src": attrs.source()})
+
+def make_target(name: str, src: str):
+    _priv(name = name, src = src)
+    native.export_file(name = name + "_exp", src = src)
+"#;
+    let (bzl_ast, _) = parse_module("defs.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "defs.bzl", "", bzl_ast, &HashMap::new(), &host).unwrap();
+    let build = r#"
+load(":defs.bzl", "make_target")
+make_target("demo", "a.txt")
+"#;
+    let (build_ast, _) = parse_module("BUILD", build, &repo, "", false, &host).unwrap();
+    let loaded = HashMap::from([((repo.clone(), "defs.bzl".to_string()), frozen.clone())]);
+
+    // Act: evaluate BUILD, look up private `_priv` rule, and run its impl.
+    let build_out = eval_build_file(&repo, "", dir.path(), build_ast, &loaded, &host).unwrap();
+    let priv_rule = lookup_bzl_rule(&frozen, "_priv").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "", "demo").unwrap(),
+        config: crate::config::ConfigId("cfg".to_string()),
+    };
+    let rule_out = eval_rule_impl(
+        &priv_rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(starlark::values::structs::AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: RepoId::root(),
+                    path: "a.txt".to_string(),
+                    package: String::new(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+
+    // Assert: macro emitted both private and native targets, and ctx.label.repo exposes `[repo] name`.
+    assert!(build_out.targets.contains_key("//:demo"));
+    assert!(build_out.targets.contains_key("//:demo_exp"));
+    let run_info = rule_out
+        .analysis
+        .providers
+        .get(&CanonicalProviderId::run_info())
+        .unwrap();
+    let Some(ProviderValue::CmdArgs(spec)) = run_info.get("args") else {
+        panic!("expected CmdArgs");
+    };
+    assert_eq!(
+        spec.parts,
+        vec![crate::model::CmdArgPart::Literal("myrepo".to_string())]
+    );
+}
+
+#[test]
+fn cmd_args_run_info_copy_hidden_and_absolute_suffix_behave_correctly() {
+    // Arrange: a rule exercising RunInfo inside cmd_args, hidden=RunInfo, .copy(), and .absolute_suffix().
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    tool = ctx.attrs.src
+    ri = RunInfo(args = [tool, "--flag"])
+    base = cmd_args(ri, hidden = ri)
+    copied = base.copy()
+    copied.add("extra")
+    suffixed = base.absolute_suffix(".ext")
+    return [
+        DefaultInfo(default_output = tool),
+        RunInfo(args = suffixed),
+    ]
+
+demo = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("cmd.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "cmd.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let rule = lookup_bzl_rule(&frozen, "demo").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "x").unwrap(),
+        config: crate::config::ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate rule implementation.
+    let eval_out = eval_rule_impl(
+        &rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(starlark::values::structs::AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: repo.clone(),
+                    path: "pkg/tool.sh".to_string(),
+                    package: "pkg".to_string(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+
+    // Assert: RunInfo hidden captured, copy did not mutate base, and absolute_suffix stayed relative.
+    let run_info = eval_out
+        .analysis
+        .providers
+        .get(&CanonicalProviderId::run_info())
+        .unwrap();
+    let Some(ProviderValue::CmdArgs(spec)) = run_info.get("args") else {
+        panic!("expected CmdArgs");
+    };
+    assert!(!spec.absolute);
+    assert_eq!(spec.hidden.len(), 1);
+    assert_eq!(spec.parts.len(), 2);
+}
+
+#[test]
+fn build_file_unknown_attr_and_duplicate_output_are_rejected() {
+    // Arrange: BUILD with unknown attr and rule binding the same declared output twice.
+    let dir = tempdir().unwrap();
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let (bad_build, _) = parse_module(
+        "BUILD",
+        "export_file(name = \"a\", src = \"a.txt\", bogus = True)",
+        &repo,
+        "",
+        false,
+        &host,
+    )
+    .unwrap();
+    let dup_bzl = r#"
+def _dup_impl(ctx):
+    out = ctx.actions.declare_output("same.txt")
+    ctx.actions.write(out, "one")
+    ctx.actions.write(out, "two")
+    return [DefaultInfo(default_output = out)]
+
+dup = rule(impl = _dup_impl, attrs = {})
+"#;
+    let (dup_ast, _) = parse_module("dup.bzl", dup_bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "dup.bzl", "", dup_ast, &HashMap::new(), &host).unwrap();
+    let rule = lookup_bzl_rule(&frozen, "dup").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "d").unwrap(),
+        config: crate::config::ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate both invalid declarations.
+    let build_err = eval_build_file(&repo, "", dir.path(), bad_build, &HashMap::new(), &host)
+        .err()
+        .unwrap();
+    let rule_err = eval_rule_impl(
+        &rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(starlark::values::structs::AllocStruct([] as [(
+                &str,
+                starlark::values::Value<'_>,
+            );
+                0])))
+        },
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: both errors explicitly explain the violation.
+    assert!(
+        build_err.to_string().contains("unknown attribute 'bogus'"),
+        "{build_err}"
+    );
+    assert!(rule_err.to_string().contains("already bound"), "{rule_err}");
+}
+
+#[test]
+fn glob_static_prefix_prunes_unrelated_directories() {
+    // Arrange: matching files inside `src/sub` and an unrelated sibling `other/sub`.
+    let dir = tempdir().unwrap();
+    write_text(&dir.path().join("src/sub/a.rs"), "a");
+    write_text(&dir.path().join("other/sub/b.rs"), "b");
+
+    // Act: evaluate glob with a static prefix before `**`.
+    let result = run_glob(dir.path(), "", &["src/**/*.rs".to_string()], &[]).unwrap();
+
+    // Assert: only `src` subtree was traversed and matched.
+    assert_eq!(result.files, vec!["src/sub/a.rs"]);
+    assert!(!result.observed_dirs.iter().any(|d| d.starts_with("other")));
+}
+
+#[test]
+fn artifact_short_path_is_package_relative_and_write_json_captures_tset_inputs() {
+    // Arrange: a package-scoped source artifact and a tset JSON projection returning an artifact.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _jproj(a):
+    return {"file": a}
+
+_Files = transitive_set(json_projections = {"files": _jproj})
+
+def _impl(ctx):
+    src = ctx.attrs.src
+    ts = ctx.actions.tset(_Files, value = src)
+    out = ctx.actions.declare_output("manifest.json")
+    ctx.actions.write_json(out, {"entries": ts.project_as_json("files"), "short": src.short_path}, with_inputs = True)
+    return [DefaultInfo(default_output = out)]
+
+demo = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("pkg/defs.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "pkg/defs.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let rule = lookup_bzl_rule(&frozen, "demo").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "m").unwrap(),
+        config: crate::config::ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate rule implementation with a package-relative source.
+    let out = eval_rule_impl(
+        &rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(starlark::values::structs::AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: repo.clone(),
+                    path: "pkg/sub/data.txt".to_string(),
+                    package: "pkg".to_string(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+
+    // Assert: short_path is package-relative and write_json kept the projected artifact input.
+    let ActionKind::WriteJson { value, inputs, .. } = &out.analysis.actions[0].kind else {
+        panic!("expected WriteJson");
+    };
+    assert_eq!(value["short"], "sub/data.txt");
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].canonical_rel_path(), "pkg/sub/data.txt");
 }

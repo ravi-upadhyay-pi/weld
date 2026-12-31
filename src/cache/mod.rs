@@ -139,6 +139,50 @@ impl LayeredCache {
         self.local.save_to_download_cache(sha256, path)
     }
 
+    /// Fetches an `ActionResult`, remapping canonical remote output paths back to `expected_short_paths`.
+    pub fn get_action_result_canonical(
+        &self,
+        action_digest: &Digest,
+        owner_prefix: &str,
+        expected_short_paths: &[String],
+    ) -> Result<Option<ActionResultValue>> {
+        if let Some(local_result) = self.local.get_action_result(action_digest)?
+            && self.ensure_outputs_local(&local_result)?
+        {
+            return Ok(Some(local_result));
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        let Some(remote_result) = remote.get_action_result(action_digest)? else {
+            return Ok(None);
+        };
+        let remapped = remap_remote_outputs(remote_result, owner_prefix, expected_short_paths);
+        if !self.ensure_outputs_local(&remapped)? {
+            return Ok(None);
+        }
+        self.local.put_action_result(action_digest, &remapped)?;
+        Ok(Some(remapped))
+    }
+
+    /// Stores locally by `short_path` and uploads to remote REAPI keyed by canonical workspace-relative paths.
+    pub fn put_action_result_canonical(
+        &self,
+        action_digest: &Digest,
+        owner_prefix: &str,
+        result: &ActionResultValue,
+    ) -> Result<()> {
+        self.local.put_action_result(action_digest, result)?;
+        if !self.allow_upload {
+            return Ok(());
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let canonical_result = prefix_action_outputs(result, owner_prefix);
+        remote.upload_action_result(action_digest, &canonical_result, &self.local)
+    }
+
     fn fetch_missing_from_remote(&self, digests: &[Digest]) -> Result<bool> {
         let Some(remote) = &self.remote else {
             return Ok(false);
@@ -267,6 +311,56 @@ impl ActionCache for LayeredCache {
             return Ok(());
         };
         remote.upload_action_result(action_digest, result, &self.local)
+    }
+}
+
+fn prefix_action_outputs(result: &ActionResultValue, owner_prefix: &str) -> ActionResultValue {
+    let prefix = owner_prefix.trim_end_matches('/');
+    let outputs = result
+        .outputs
+        .iter()
+        .map(|(path, val)| {
+            let key = if path.starts_with("weld-out/gen/") {
+                path.clone()
+            } else {
+                format!("{prefix}/{path}")
+            };
+            (key, val.clone())
+        })
+        .collect();
+    ActionResultValue {
+        action_digest: result.action_digest.clone(),
+        outputs,
+    }
+}
+
+fn remap_remote_outputs(
+    result: ActionResultValue,
+    owner_prefix: &str,
+    expected_short_paths: &[String],
+) -> ActionResultValue {
+    let exact_prefix = format!("{}/", owner_prefix.trim_end_matches('/'));
+    let outputs = result
+        .outputs
+        .into_iter()
+        .map(|(path, val)| {
+            if let Some(stripped) = path.strip_prefix(&exact_prefix) {
+                return (stripped.to_string(), val);
+            }
+            if let Some(matched) = expected_short_paths.iter().find(|short| {
+                path == **short
+                    || path
+                        .strip_suffix(short.as_str())
+                        .is_some_and(|head| head.ends_with('/'))
+            }) {
+                return (matched.clone(), val);
+            }
+            (path, val)
+        })
+        .collect();
+    ActionResultValue {
+        action_digest: result.action_digest,
+        outputs,
     }
 }
 

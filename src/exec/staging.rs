@@ -196,9 +196,13 @@ pub fn materialize_outputs(
     Ok(built)
 }
 
-/// Removes files and empty subdirectories under `target_dir` not listed in `expected`.
-/// Refuses to enter a symlinked `target_dir`.
-pub fn prune_stale_outputs(target_dir: &Path, expected: &BTreeSet<String>) -> Result<()> {
+/// Removes files and empty subdirectories under `target_dir` not covered by `expected_files`
+/// or nested inside `expected_dirs`. Refuses to enter a symlinked `target_dir`.
+pub fn prune_stale_outputs(
+    target_dir: &Path,
+    expected_files: &BTreeSet<String>,
+    expected_dirs: &BTreeSet<String>,
+) -> Result<()> {
     let Ok(meta) = fs::symlink_metadata(target_dir) else {
         return Ok(());
     };
@@ -215,16 +219,19 @@ pub fn prune_stale_outputs(target_dir: &Path, expected: &BTreeSet<String>) -> Re
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
+            let rel = path
+                .strip_prefix(target_dir)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_within_expected_dir(&rel, expected_dirs) {
+                continue;
+            }
             let file_type = entry.file_type()?;
             if file_type.is_dir() && !file_type.is_symlink() {
                 stack.push(path);
                 continue;
             }
-            let rel = path
-                .strip_prefix(target_dir)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !expected.contains(&rel) {
+            if !expected_files.contains(&rel) {
                 remove_if_exists(&path)?;
             }
         }
@@ -235,6 +242,15 @@ pub fn prune_stale_outputs(target_dir: &Path, expected: &BTreeSet<String>) -> Re
         }
     }
     Ok(())
+}
+
+fn is_within_expected_dir(rel: &str, expected_dirs: &BTreeSet<String>) -> bool {
+    expected_dirs.iter().any(|dir| {
+        rel == dir
+            || rel
+                .strip_prefix(dir)
+                .is_some_and(|tail| tail.starts_with('/'))
+    })
 }
 
 /// Returns the canonical path of a declared output inside `root`.
@@ -388,7 +404,7 @@ fn materialize_dir_output(
         .iter()
         .map(|entry| entry.rel_path.clone())
         .collect();
-    prune_stale_outputs(dest, &expected)?;
+    prune_stale_outputs(dest, &expected, &BTreeSet::new())?;
     let mut seen = BTreeSet::new();
     for entry in &manifest.entries {
         let rel = normalize_rel_path(&entry.rel_path)?;

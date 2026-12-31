@@ -55,25 +55,13 @@ pub trait ActionExecutor: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalExecutor;
 
-impl ActionExecutor for LocalExecutor {
-    fn execute(&self, ctx: &ActionContext<'_>) -> Result<ActionResultValue> {
-        let action_digest = compute_action_digest(ctx.action, ctx.inputs, ctx.platform)?;
-        let (local_only, allow_cache_upload) = match &ctx.action.kind {
-            ActionKind::Run {
-                local_only,
-                allow_cache_upload,
-                ..
-            } => (*local_only, *allow_cache_upload),
-            _ => (false, true),
-        };
-        if !local_only
-            && let Some(cached) = ctx.cache.get_action_result(&Digest {
-                sha256: action_digest.clone(),
-                size_bytes: 0,
-            })?
-        {
-            return Ok(cached);
-        }
+impl LocalExecutor {
+    /// Executes an action directly without consulting or writing the action cache.
+    pub fn execute_uncached(
+        &self,
+        ctx: &ActionContext<'_>,
+        action_digest: String,
+    ) -> Result<ActionResultValue> {
         let outputs = match &ctx.action.kind {
             ActionKind::Run { cmd, env, cwd, .. } => {
                 stage_inputs_with_writable_cwd(ctx.exec_root, ctx.inputs, ctx.cache, cwd.as_ref())?;
@@ -120,10 +108,33 @@ impl ActionExecutor for LocalExecutor {
                 execute_builtin_action(ctx.owner, ctx.action, ctx.inputs, ctx.exec_root, ctx.cache)?
             }
         };
-        let result = ActionResultValue {
-            action_digest: action_digest.clone(),
+        Ok(ActionResultValue {
+            action_digest,
             outputs,
+        })
+    }
+}
+
+impl ActionExecutor for LocalExecutor {
+    fn execute(&self, ctx: &ActionContext<'_>) -> Result<ActionResultValue> {
+        let action_digest = compute_action_digest(ctx.action, ctx.inputs, ctx.platform)?;
+        let (local_only, allow_cache_upload) = match &ctx.action.kind {
+            ActionKind::Run {
+                local_only,
+                allow_cache_upload,
+                ..
+            } => (*local_only, *allow_cache_upload),
+            _ => (false, true),
         };
+        if !local_only
+            && let Some(cached) = ctx.cache.get_action_result(&Digest {
+                sha256: action_digest.clone(),
+                size_bytes: 0,
+            })?
+        {
+            return Ok(cached);
+        }
+        let result = self.execute_uncached(ctx, action_digest.clone())?;
         if !local_only && allow_cache_upload {
             ctx.cache.put_action_result(
                 &Digest {

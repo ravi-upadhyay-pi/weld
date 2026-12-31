@@ -98,6 +98,8 @@ pub struct TSetNode {
     pub deps: Vec<String>,
     pub args_projections: BTreeMap<String, CmdArgsSpec>,
     pub json_projections: BTreeMap<String, JsonValue>,
+    #[serde(default)]
+    pub json_projection_inputs: BTreeMap<String, Vec<ArtifactId>>,
 }
 
 /// Declarative command-line argument specification evaluated at action execution time.

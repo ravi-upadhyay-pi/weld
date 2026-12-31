@@ -1,0 +1,515 @@
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+use serde_json::Map as JsonMap;
+use serde_json::Number as JsonNumber;
+use serde_json::Value as JsonValue;
+use starlark::values::Heap;
+use starlark::values::Value;
+use starlark::values::ValueLike;
+use starlark::values::dict::Dict;
+use starlark::values::dict::DictRef;
+use starlark::values::list::ListRef;
+use starlark::values::none::NoneType;
+use starlark::values::structs::StructRef;
+use starlark::values::tuple::TupleRef;
+
+use crate::exec::local::is_abs_host_path;
+use crate::model::ArtifactId;
+use crate::model::CanonicalProviderId;
+use crate::model::CmdArgPart;
+use crate::model::CmdArgsSpec;
+use crate::model::ProviderValue;
+use crate::model::TSet;
+use crate::model::TraversalOrder;
+use crate::starlark::artifact::StarlarkArtifact;
+use crate::starlark::artifact::StarlarkLabel;
+use crate::starlark::cmd_args::CmdArgsValue;
+use crate::starlark::conv_attr::unpack_i64;
+use crate::starlark::providers::ProviderInstance;
+use crate::starlark::providers::TSetJsonProjection;
+use crate::starlark::providers::TSetValue;
+
+/// Serializes a Starlark value (including artifacts, labels, cmd_args, structs, and tsets) to JSON,
+/// appending referenced artifact IDs into `inputs`.
+pub fn starlark_to_json(value: Value<'_>, inputs: &mut Vec<ArtifactId>) -> Result<JsonValue> {
+    if value.is_none() {
+        return Ok(JsonValue::Null);
+    }
+    if let Some(flag) = value.unpack_bool() {
+        return Ok(JsonValue::Bool(flag));
+    }
+    if let Some(num) = unpack_i64(value) {
+        return Ok(JsonValue::Number(JsonNumber::from(num)));
+    }
+    if let Some(text) = value.unpack_str() {
+        return Ok(JsonValue::String(text.to_string()));
+    }
+    if let Some(artifact) = value.downcast_ref::<StarlarkArtifact>() {
+        inputs.push(artifact.id.clone());
+        return Ok(JsonValue::String(artifact.id.canonical_rel_path()));
+    }
+    if let Some(label) = value.downcast_ref::<StarlarkLabel>() {
+        return Ok(JsonValue::String(label.display_string()));
+    }
+    if let Some(cmd) = value.downcast_ref::<CmdArgsValue>() {
+        let spec = cmd.to_spec();
+        collect_cmd_inputs(&spec, inputs);
+        let rendered = render_json_cmd_args(&spec);
+        return Ok(JsonValue::Array(
+            rendered.into_iter().map(JsonValue::String).collect(),
+        ));
+    }
+    if let Some(proj) = value.downcast_ref::<TSetJsonProjection>() {
+        inputs.extend(proj.inputs.iter().cloned());
+        return Ok(JsonValue::Array(proj.values.clone()));
+    }
+    if let Some(tset) = value.downcast_ref::<TSetValue>() {
+        return Ok(tset_to_json(&tset.data, inputs));
+    }
+    if let Some(list) = ListRef::from_value(value) {
+        let items = list
+            .iter()
+            .map(|item| starlark_to_json(item, inputs))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(JsonValue::Array(items));
+    }
+    if let Some(tuple) = TupleRef::from_value(value) {
+        let items = tuple
+            .iter()
+            .map(|item| starlark_to_json(item, inputs))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(JsonValue::Array(items));
+    }
+    if let Some(dict) = DictRef::from_value(value) {
+        let mut map = JsonMap::new();
+        for (key, val) in dict.iter() {
+            let key_str = key
+                .unpack_str()
+                .ok_or_else(|| anyhow!("JSON object key must be string, got '{key}'"))?;
+            map.insert(key_str.to_string(), starlark_to_json(val, inputs)?);
+        }
+        return Ok(JsonValue::Object(map));
+    }
+    if let Some(structure) = StructRef::from_value(value) {
+        let mut map = JsonMap::new();
+        for (key, val) in structure.iter() {
+            map.insert(key.as_str().to_string(), starlark_to_json(val, inputs)?);
+        }
+        return Ok(JsonValue::Object(map));
+    }
+    bail!(
+        "cannot serialize value of type '{}' to JSON",
+        value.get_type()
+    )
+}
+
+/// Converts a `serde_json::Value` into a Starlark value on `heap`.
+pub fn json_to_starlark<'v>(value: &JsonValue, heap: Heap<'v>) -> Value<'v> {
+    match value {
+        JsonValue::Null => heap.alloc(NoneType),
+        JsonValue::Bool(flag) => Value::new_bool(*flag),
+        JsonValue::Number(num) => match num.as_i64() {
+            Some(int_val) => heap.alloc(int_val),
+            None => heap.alloc(num.as_f64().unwrap_or(0.0)),
+        },
+        JsonValue::String(text) => heap.alloc(text.as_str()),
+        JsonValue::Array(items) => heap.alloc(
+            items
+                .iter()
+                .map(|item| json_to_starlark(item, heap))
+                .collect::<Vec<_>>(),
+        ),
+        JsonValue::Object(entries) => {
+            let mut dict = Dict::default();
+            for (key, val) in entries {
+                let hashed = heap.alloc(key.as_str()).get_hashed().expect("str hashes");
+                dict.insert_hashed(hashed, json_to_starlark(val, heap));
+            }
+            heap.alloc(dict)
+        }
+    }
+}
+
+/// Converts a `ProviderValue` to JSON for projection encoding or dynamic callback args.
+pub fn provider_value_to_json(value: &ProviderValue) -> Result<JsonValue> {
+    match value {
+        ProviderValue::None => Ok(JsonValue::Null),
+        ProviderValue::Bool(flag) => Ok(JsonValue::Bool(*flag)),
+        ProviderValue::Int(num) => Ok(JsonValue::Number(JsonNumber::from(*num))),
+        ProviderValue::Str(text) => Ok(JsonValue::String(text.clone())),
+        ProviderValue::Artifact(id) => Ok(JsonValue::String(id.canonical_rel_path())),
+        ProviderValue::Label(label) => Ok(JsonValue::String(label.canonical())),
+        ProviderValue::CmdArgs(spec) => Ok(JsonValue::Array(
+            render_json_cmd_args(spec)
+                .into_iter()
+                .map(JsonValue::String)
+                .collect(),
+        )),
+        ProviderValue::TSet(tset) => {
+            let mut sink = Vec::new();
+            Ok(tset_to_json(tset, &mut sink))
+        }
+        ProviderValue::List(items) => Ok(JsonValue::Array(
+            items
+                .iter()
+                .map(provider_value_to_json)
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
+            let mut map = JsonMap::new();
+            for (key, val) in entries {
+                map.insert(key.clone(), provider_value_to_json(val)?);
+            }
+            Ok(JsonValue::Object(map))
+        }
+        ProviderValue::Provider { id, fields } => {
+            let mut map = JsonMap::new();
+            map.insert("provider".to_string(), JsonValue::String(id.to_string()));
+            let mut field_map = JsonMap::new();
+            for (key, val) in fields {
+                field_map.insert(key.clone(), provider_value_to_json(val)?);
+            }
+            map.insert("fields".to_string(), JsonValue::Object(field_map));
+            Ok(JsonValue::Object(map))
+        }
+    }
+}
+
+/// Converts a `CmdArgsValue`, string, artifact, `RunInfo`, or list into a `CmdArgsSpec`.
+pub fn value_to_cmd_args_spec(value: Value<'_>) -> Result<CmdArgsSpec> {
+    if let Some(cmd) = value.downcast_ref::<CmdArgsValue>() {
+        return Ok(cmd.to_spec());
+    }
+    let mut parts = Vec::new();
+    append_cmd_arg(value, &mut parts)?;
+    Ok(CmdArgsSpec {
+        parts,
+        ..CmdArgsSpec::default()
+    })
+}
+
+/// Converts a persisted `ProviderValue` (such as `RunInfo.args` or `TestInfo.command`/`env`) into a `CmdArgsSpec`.
+pub fn provider_value_to_cmd_args_spec(value: &ProviderValue) -> Result<CmdArgsSpec> {
+    if let ProviderValue::CmdArgs(spec) = value {
+        return Ok(spec.clone());
+    }
+    let mut parts = Vec::new();
+    append_provider_cmd_arg(value, &mut parts)?;
+    Ok(CmdArgsSpec {
+        parts,
+        ..CmdArgsSpec::default()
+    })
+}
+
+/// Appends a Starlark value as one or more `CmdArgPart` entries (accepting `RunInfo`).
+pub fn append_cmd_arg(value: Value<'_>, parts: &mut Vec<CmdArgPart>) -> Result<()> {
+    if value.is_none() {
+        return Ok(());
+    }
+    if let Some(text) = value.unpack_str() {
+        parts.push(CmdArgPart::Literal(text.to_string()));
+        return Ok(());
+    }
+    if let Some(num) = unpack_i64(value) {
+        parts.push(CmdArgPart::Literal(num.to_string()));
+        return Ok(());
+    }
+    if let Some(flag) = value.unpack_bool() {
+        parts.push(CmdArgPart::Literal(
+            if flag { "true" } else { "false" }.to_string(),
+        ));
+        return Ok(());
+    }
+    if let Some(artifact) = value.downcast_ref::<StarlarkArtifact>() {
+        parts.push(if artifact.as_output {
+            CmdArgPart::Output(artifact.id.clone())
+        } else {
+            CmdArgPart::Artifact(artifact.id.clone())
+        });
+        return Ok(());
+    }
+    if let Some(label) = value.downcast_ref::<StarlarkLabel>() {
+        parts.push(CmdArgPart::Literal(label.display_string()));
+        return Ok(());
+    }
+    if let Some(nested) = value.downcast_ref::<CmdArgsValue>() {
+        parts.push(CmdArgPart::Nested(nested.to_spec()));
+        return Ok(());
+    }
+    if let Some(instance) = value.downcast_ref::<ProviderInstance>()
+        && instance.id()? == CanonicalProviderId::run_info()
+    {
+        let args = instance
+            .fields
+            .get("args")
+            .ok_or_else(|| anyhow!("RunInfo is missing 'args' field"))?;
+        parts.push(CmdArgPart::Nested(provider_value_to_cmd_args_spec(args)?));
+        return Ok(());
+    }
+    if let Some(list) = ListRef::from_value(value) {
+        for item in list.iter() {
+            append_cmd_arg(item, parts)?;
+        }
+        return Ok(());
+    }
+    if let Some(tuple) = TupleRef::from_value(value) {
+        for item in tuple.iter() {
+            append_cmd_arg(item, parts)?;
+        }
+        return Ok(());
+    }
+    bail!("unsupported cmd_args item of type '{}'", value.get_type())
+}
+
+/// Extracts hidden artifact dependencies from artifacts, `cmd_args`, `RunInfo`, and nested lists/tuples.
+pub fn collect_hidden_artifacts(value: Value<'_>, out: &mut Vec<ArtifactId>) -> Result<()> {
+    if value.is_none() {
+        return Ok(());
+    }
+    if let Some(artifact) = value.downcast_ref::<StarlarkArtifact>() {
+        out.push(artifact.id.clone());
+        return Ok(());
+    }
+    if let Some(cmd) = value.downcast_ref::<CmdArgsValue>() {
+        collect_cmd_inputs(&cmd.to_spec(), out);
+        return Ok(());
+    }
+    if let Some(instance) = value.downcast_ref::<ProviderInstance>()
+        && instance.id()? == CanonicalProviderId::run_info()
+    {
+        if let Some(args) = instance.fields.get("args") {
+            let spec = provider_value_to_cmd_args_spec(args)?;
+            collect_cmd_inputs(&spec, out);
+        }
+        return Ok(());
+    }
+    if let Some(list) = ListRef::from_value(value) {
+        for item in list.iter() {
+            collect_hidden_artifacts(item, out)?;
+        }
+        return Ok(());
+    }
+    if let Some(tuple) = TupleRef::from_value(value) {
+        for item in tuple.iter() {
+            collect_hidden_artifacts(item, out)?;
+        }
+        return Ok(());
+    }
+    bail!(
+        "cmd_args.hidden expects artifact(s), cmd_args, or RunInfo, got '{}'",
+        value.get_type()
+    )
+}
+
+/// Collects every artifact referenced inside `spec` (direct and hidden).
+pub fn collect_cmd_inputs(spec: &CmdArgsSpec, out: &mut Vec<ArtifactId>) {
+    for part in &spec.parts {
+        match part {
+            CmdArgPart::Artifact(id) => out.push(id.clone()),
+            CmdArgPart::Output(_) | CmdArgPart::Literal(_) => {}
+            CmdArgPart::Nested(inner) => collect_cmd_inputs(inner, out),
+        }
+    }
+    for hidden in &spec.hidden {
+        out.push(hidden.clone());
+    }
+}
+
+/// Collects every `ArtifactId::Declared` output produced directly by `spec`.
+pub fn collect_cmd_outputs(spec: &CmdArgsSpec, out: &mut Vec<ArtifactId>) {
+    for part in &spec.parts {
+        match part {
+            CmdArgPart::Output(id) => out.push(id.clone()),
+            CmdArgPart::Artifact(_) | CmdArgPart::Literal(_) => {}
+            CmdArgPart::Nested(inner) => collect_cmd_outputs(inner, out),
+        }
+    }
+}
+
+/// Collects deduplicated absolute host paths referenced inside `spec`.
+pub fn collect_cmd_host_paths(spec: &CmdArgsSpec, out: &mut Vec<String>) {
+    for part in &spec.parts {
+        match part {
+            CmdArgPart::Literal(text) if is_abs_host_path(text) => {
+                if !out.iter().any(|existing| existing == text) {
+                    out.push(text.clone());
+                }
+            }
+            CmdArgPart::Nested(inner) => collect_cmd_host_paths(inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// Parses a `TSet` traversal ordering string.
+pub fn parse_traversal_order(raw: &str) -> Result<TraversalOrder> {
+    match raw {
+        "preorder" => Ok(TraversalOrder::Preorder),
+        "postorder" => Ok(TraversalOrder::Postorder),
+        "topological" => Ok(TraversalOrder::Topological),
+        "bfs" => Ok(TraversalOrder::Bfs),
+        other => bail!("unsupported tset ordering '{other}'"),
+    }
+}
+
+/// Collects `CmdArgsSpec` entries from a `TSet` node projection.
+pub fn project_tset_args(tset: &TSet, name: &str, order: TraversalOrder) -> CmdArgsSpec {
+    let mut parts = Vec::new();
+    for (_, node) in tset.traverse(order) {
+        if let Some(projected) = node.args_projections.get(name) {
+            parts.push(CmdArgPart::Nested(projected.clone()));
+        }
+    }
+    CmdArgsSpec {
+        parts,
+        ..CmdArgsSpec::default()
+    }
+}
+
+/// Collects `JsonValue` entries and referenced artifact inputs from a `TSet` node projection.
+pub fn project_tset_json_with_inputs(
+    tset: &TSet,
+    name: &str,
+    order: TraversalOrder,
+) -> (Vec<JsonValue>, Vec<ArtifactId>) {
+    let mut values = Vec::new();
+    let mut inputs = Vec::new();
+    for (_, node) in tset.traverse(order) {
+        if let Some(projected) = node.json_projections.get(name) {
+            values.push(projected.clone());
+        }
+        if let Some(node_inputs) = node.json_projection_inputs.get(name) {
+            inputs.extend(node_inputs.iter().cloned());
+        }
+    }
+    (values, inputs)
+}
+
+/// Collects `JsonValue` entries from a `TSet` node projection.
+pub fn project_tset_json(tset: &TSet, name: &str, order: TraversalOrder) -> Vec<JsonValue> {
+    project_tset_json_with_inputs(tset, name, order).0
+}
+
+fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -> Result<()> {
+    match value {
+        ProviderValue::None => Ok(()),
+        ProviderValue::Str(text) => {
+            parts.push(CmdArgPart::Literal(text.clone()));
+            Ok(())
+        }
+        ProviderValue::Int(num) => {
+            parts.push(CmdArgPart::Literal(num.to_string()));
+            Ok(())
+        }
+        ProviderValue::Bool(flag) => {
+            parts.push(CmdArgPart::Literal(
+                if *flag { "true" } else { "false" }.to_string(),
+            ));
+            Ok(())
+        }
+        ProviderValue::Artifact(id) => {
+            parts.push(CmdArgPart::Artifact(id.clone()));
+            Ok(())
+        }
+        ProviderValue::Label(label) => {
+            parts.push(CmdArgPart::Literal(label.canonical()));
+            Ok(())
+        }
+        ProviderValue::CmdArgs(spec) => {
+            parts.push(CmdArgPart::Nested(spec.clone()));
+            Ok(())
+        }
+        ProviderValue::Provider { id, fields } if *id == CanonicalProviderId::run_info() => {
+            let args = fields
+                .get("args")
+                .ok_or_else(|| anyhow!("RunInfo is missing 'args' field"))?;
+            parts.push(CmdArgPart::Nested(provider_value_to_cmd_args_spec(args)?));
+            Ok(())
+        }
+        ProviderValue::List(items) => {
+            for item in items {
+                append_provider_cmd_arg(item, parts)?;
+            }
+            Ok(())
+        }
+        other => bail!("unsupported command/env provider value {other:?}"),
+    }
+}
+
+fn render_json_cmd_args(spec: &CmdArgsSpec) -> Vec<String> {
+    let mut items = Vec::new();
+    for part in &spec.parts {
+        match part {
+            CmdArgPart::Literal(text) => items.push(apply_format(text, spec.format.as_deref())),
+            CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
+                items.push(apply_format(
+                    &id.canonical_rel_path(),
+                    spec.format.as_deref(),
+                ));
+            }
+            CmdArgPart::Nested(inner) => {
+                for item in render_json_cmd_args(inner) {
+                    items.push(apply_format(&item, spec.format.as_deref()));
+                }
+            }
+        }
+    }
+    let grouped = match &spec.delimiter {
+        Some(delim) if !items.is_empty() => vec![items.join(delim)],
+        Some(_) => Vec::new(),
+        None => items,
+    };
+    let Some(prefix) = &spec.prepend else {
+        return grouped;
+    };
+    let mut out = Vec::with_capacity(grouped.len() * 2);
+    for item in grouped {
+        out.push(prefix.clone());
+        out.push(item);
+    }
+    out
+}
+
+fn apply_format(value: &str, format: Option<&str>) -> String {
+    match format {
+        Some(template) => template.replace("{}", value),
+        None => value.to_string(),
+    }
+}
+
+fn tset_to_json(tset: &TSet, inputs: &mut Vec<ArtifactId>) -> JsonValue {
+    let mut items = Vec::new();
+    for (_, node) in tset.traverse(TraversalOrder::Preorder) {
+        if let Some(value) = &node.value
+            && let Ok(encoded) = provider_value_to_json(value)
+        {
+            collect_provider_artifacts(value, inputs);
+            items.push(encoded);
+        }
+    }
+    JsonValue::Array(items)
+}
+
+fn collect_provider_artifacts(value: &ProviderValue, out: &mut Vec<ArtifactId>) {
+    match value {
+        ProviderValue::Artifact(id) => out.push(id.clone()),
+        ProviderValue::CmdArgs(spec) => collect_cmd_inputs(spec, out),
+        ProviderValue::List(items) => {
+            for item in items {
+                collect_provider_artifacts(item, out);
+            }
+        }
+        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
+            for item in entries.values() {
+                collect_provider_artifacts(item, out);
+            }
+        }
+        ProviderValue::Provider { fields, .. } => {
+            for item in fields.values() {
+                collect_provider_artifacts(item, out);
+            }
+        }
+        _ => {}
+    }
+}

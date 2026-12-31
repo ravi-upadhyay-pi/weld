@@ -1,3 +1,7 @@
+use std::cmp::Ordering;
+use std::hash::Hash;
+use std::hash::Hasher;
+
 use anyhow::Result;
 use anyhow::bail;
 use serde::Deserialize;
@@ -16,12 +20,14 @@ pub struct Digest {
 }
 
 /// Stable identifier of a source, declared, or projected artifact.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactId {
     Source {
         repo: RepoId,
         path: String,
+        #[serde(default)]
+        package: String,
     },
     Declared {
         owner: ConfiguredLabel,
@@ -33,6 +39,62 @@ pub enum ArtifactId {
         base: Box<ArtifactId>,
         sub_path: String,
     },
+}
+
+impl ArtifactId {
+    /// Returns the comparison key ignoring non-identifying `Source::package` display metadata.
+    fn identity_key(&self) -> (u8, ArtifactIdentityKey<'_>) {
+        match self {
+            Self::Source { repo, path, .. } => {
+                (0, ArtifactIdentityKey::Source(repo, path.as_str()))
+            }
+            Self::Declared {
+                owner,
+                action_idx,
+                short_path,
+                is_dir,
+            } => (
+                1,
+                ArtifactIdentityKey::Declared(owner, *action_idx, short_path.as_str(), *is_dir),
+            ),
+            Self::Projected { base, sub_path } => {
+                (2, ArtifactIdentityKey::Projected(base, sub_path.as_str()))
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ArtifactIdentityKey<'a> {
+    Source(&'a RepoId, &'a str),
+    Declared(&'a ConfiguredLabel, u32, &'a str, bool),
+    Projected(&'a ArtifactId, &'a str),
+}
+
+impl PartialEq for ArtifactId {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity_key() == other.identity_key()
+    }
+}
+
+impl Eq for ArtifactId {}
+
+impl PartialOrd for ArtifactId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ArtifactId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.identity_key().cmp(&other.identity_key())
+    }
+}
+
+impl Hash for ArtifactId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity_key().hash(state);
+    }
 }
 
 /// Single entry inside a declared directory artifact manifest.
@@ -63,24 +125,46 @@ impl ArtifactId {
     /// Computes the canonical repository- or output-tree-relative path for this artifact.
     pub fn canonical_rel_path(&self) -> String {
         match self {
-            Self::Source { repo, path } if repo.is_root() => path.clone(),
-            Self::Source { repo, path } => {
+            Self::Source { repo, path, .. } if repo.is_root() => path.clone(),
+            Self::Source { repo, path, .. } => {
                 format!("weld-out/ext/{}/{path}", short_hash(repo.as_str()))
             }
             Self::Declared {
                 owner, short_path, ..
-            } => {
-                let cfg_hash = short_hash(owner.config.as_str());
-                format!(
-                    "weld-out/gen/{cfg_hash}/{}/{short_path}",
-                    owner.target.out_rel_dir()
-                )
-            }
+            } => format!("{}/{short_path}", canonical_output_prefix(owner)),
             Self::Projected { base, sub_path } => {
                 format!("{}/{sub_path}", base.canonical_rel_path())
             }
         }
     }
+
+    /// Returns the package-relative path for sources, output short path for declared artifacts,
+    /// or projected subpath for projected artifacts.
+    pub fn short_path(&self) -> &str {
+        match self {
+            Self::Source { path, package, .. } => source_short_path(path, package),
+            Self::Declared { short_path, .. } => short_path.as_str(),
+            Self::Projected { sub_path, .. } => sub_path.as_str(),
+        }
+    }
+}
+
+/// Returns the canonical `weld-out/gen/<cfg>/<owner>` prefix for a target's declared outputs.
+pub fn canonical_output_prefix(owner: &ConfiguredLabel) -> String {
+    format!(
+        "weld-out/gen/{}/{}",
+        short_hash(owner.config.as_str()),
+        owner.target.out_rel_dir()
+    )
+}
+
+fn source_short_path<'a>(path: &'a str, package: &str) -> &'a str {
+    if package.is_empty() {
+        return path;
+    }
+    path.strip_prefix(package)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .unwrap_or(path)
 }
 
 impl TreeManifest {

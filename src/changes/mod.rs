@@ -30,6 +30,7 @@ pub use crate::changes::git::is_git_ignored;
 pub use crate::changes::observe::discover_repo_packages;
 pub use crate::changes::observe::observe_dir;
 pub use crate::changes::observe::observe_file;
+pub use crate::changes::observe::observe_host_file;
 
 /// Result of reconciling one repository's persisted baseline against live disk state.
 pub struct ReconcileOutcome {

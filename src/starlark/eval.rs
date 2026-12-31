@@ -5,27 +5,29 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use serde_json::Value as JsonValue;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::FrozenModule;
-use starlark::environment::Globals;
-use starlark::environment::GlobalsBuilder;
-use starlark::environment::LibraryExtension;
 use starlark::environment::Module;
 use starlark::eval::Arguments;
 use starlark::eval::Evaluator;
 use starlark::eval::FileLoader;
 use starlark::syntax::AstModule;
-use starlark::syntax::Dialect;
+use starlark::values::Heap;
+use starlark::values::OwnedFrozenValue;
 use starlark::values::Value;
 use starlark::values::ValueLike;
+use starlark::values::dict::Dict;
 use starlark::values::list::ListRef;
+use starlark::values::structs::AllocStruct;
 
+use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
+use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
@@ -37,26 +39,32 @@ use crate::model::RuleId;
 use crate::model::TargetDecl;
 use crate::model::Visibility;
 use crate::model::label::resolve_bzl_load;
-use crate::starlark::actions_api::AnalysisCollector;
-use crate::starlark::actions_api::StarlarkAnalysisCtx;
-use crate::starlark::actions_api::StarlarkLabel;
-use crate::starlark::builtins::register_builtin_providers;
-use crate::starlark::builtins::register_weld_globals;
+use crate::starlark::actions::AnalysisCollector;
+use crate::starlark::analysis_ctx::StarlarkAnalysisCtx;
+use crate::starlark::artifact::DynamicInputArtifact;
+use crate::starlark::artifact::StarlarkArtifact;
+use crate::starlark::artifact::StarlarkLabel;
+use crate::starlark::attr_schema::AttrKind;
+use crate::starlark::conv_attr::provider_value_to_starlark;
+use crate::starlark::conv_attr::starlark_to_raw_attr;
+use crate::starlark::conv_cmd_json::json_to_starlark;
 use crate::starlark::glob::run_glob;
-use crate::starlark::types::FrozenFuncHolder;
-use crate::starlark::types::ProviderInstance;
-use crate::starlark::types::ProviderType;
-use crate::starlark::types::RuleValue;
-use crate::starlark::value_conv::provider_value_to_starlark;
-use crate::starlark::value_conv::starlark_to_raw_attr;
+use crate::starlark::globals::build_dialect;
+use crate::starlark::globals::build_globals;
+use crate::starlark::globals::bzl_dialect;
+use crate::starlark::globals::bzl_globals;
+use crate::starlark::providers::ProviderInstance;
+use crate::starlark::providers::ProviderType;
+use crate::starlark::rule_types::FrozenFuncHolder;
+use crate::starlark::rule_types::RuleValue;
 
-const PRELUDE_SOURCE: &str = include_str!("prelude.bzl");
-pub const PRELUDE_BZL_PATH: &str = "<prelude>";
-
-static BASE_BZL_GLOBALS: OnceLock<Globals> = OnceLock::new();
-static BZL_GLOBALS: OnceLock<Globals> = OnceLock::new();
-static PRELUDE_MODULE: OnceLock<FrozenModule> = OnceLock::new();
-static BUILD_GLOBALS: OnceLock<Globals> = OnceLock::new();
+const RESERVED_RULE_ATTRS: &[&str] = &[
+    "name",
+    "visibility",
+    "target_compatible_with",
+    "exec_compatible_with",
+    "tags",
+];
 
 /// Result of evaluating one `BUILD` file.
 pub struct BuildEvalOutput {
@@ -65,10 +73,27 @@ pub struct BuildEvalOutput {
     pub config_reads: Vec<(String, String)>,
 }
 
-/// Callback trait resolving repo aliases and reading tracked config values during Starlark eval.
+/// Result of evaluating a rule implementation function.
+pub struct RuleEvalOutput {
+    pub analysis: AnalysisResult,
+    pub host_files: Vec<String>,
+    pub config_reads: Vec<(String, String)>,
+}
+
+/// Result of evaluating a `dynamic_output` callback.
+pub struct DynamicEvalOutput {
+    pub actions: Vec<ActionSpec>,
+    pub host_files: Vec<String>,
+    pub config_reads: Vec<(String, String)>,
+}
+
+/// Callback trait resolving repo aliases, root repo display name, and tracked config values.
 pub trait EvalHost {
     fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId>;
     fn read_config(&self, section: &str, key: &str) -> Option<String>;
+    fn root_repo_name(&self) -> &str {
+        ""
+    }
 }
 
 /// Per-evaluation state exposed via `Evaluator::extra`.
@@ -130,9 +155,18 @@ impl<'a> EvalExtra<'a> {
         }
         Ok(())
     }
+
     /// Returns the active repository ID.
     pub fn repo(&self) -> &RepoId {
         &self.repo
+    }
+
+    /// Returns the display repo name (declared `[repo] name` for root repo).
+    pub fn display_repo_name(&self) -> &str {
+        if self.repo.is_root() {
+            return self.host.root_repo_name();
+        }
+        self.repo.as_str()
     }
 
     /// Returns the active package path.
@@ -160,102 +194,7 @@ impl<'a> EvalExtra<'a> {
     }
 }
 
-fn base_bzl_globals() -> &'static Globals {
-    BASE_BZL_GLOBALS.get_or_init(|| {
-        GlobalsBuilder::extended_by(&[
-            LibraryExtension::Pprint,
-            LibraryExtension::Print,
-            LibraryExtension::Breakpoint,
-        ])
-        .with(register_weld_globals)
-        .with(register_builtin_providers)
-        .build()
-    })
-}
-
-/// Returns the cached Starlark globals for `.bzl` evaluation (including prelude rules for macros).
-pub fn bzl_globals() -> &'static Globals {
-    BZL_GLOBALS.get_or_init(|| {
-        let mut builder = GlobalsBuilder::extended_by(&[
-            LibraryExtension::Pprint,
-            LibraryExtension::Print,
-            LibraryExtension::Breakpoint,
-        ])
-        .with(register_weld_globals)
-        .with(register_builtin_providers);
-        inject_prelude_rules(&mut builder);
-        builder.build()
-    })
-}
-
-/// Returns the cached frozen `prelude.bzl` module exposing all built-in rules.
-pub fn prelude_module() -> &'static FrozenModule {
-    PRELUDE_MODULE.get_or_init(|| {
-        let ast = AstModule::parse(PRELUDE_BZL_PATH, PRELUDE_SOURCE.to_string(), &bzl_dialect())
-            .expect("embedded prelude.bzl parses cleanly");
-        let host = NullEvalHost;
-        let extra = EvalExtra::new(RepoId::root(), String::new(), None, &host, false);
-        let frozen = Module::with_temp_heap(|module| {
-            let mut eval = Evaluator::new(&module);
-            eval.extra = Some(&extra);
-            eval.eval_module(ast, base_bzl_globals())
-                .expect("embedded prelude.bzl evaluates cleanly");
-            drop(eval);
-            stamp_module_exports(&module, &RepoId::root(), PRELUDE_BZL_PATH);
-            module
-                .freeze()
-                .expect("embedded prelude.bzl freezes cleanly")
-        });
-        extra
-            .bind_frozen_callables(&frozen)
-            .expect("bind prelude callbacks");
-        frozen
-    })
-}
-
-/// Returns the cached Starlark globals for `BUILD` evaluation (with prelude rules injected).
-pub fn build_globals() -> &'static Globals {
-    BUILD_GLOBALS.get_or_init(|| {
-        let mut builder = GlobalsBuilder::extended_by(&[LibraryExtension::Pprint])
-            .with(register_weld_globals)
-            .with(register_builtin_providers);
-        inject_prelude_rules(&mut builder);
-        builder.build()
-    })
-}
-
-fn inject_prelude_rules(builder: &mut GlobalsBuilder) {
-    let prelude = prelude_module();
-    for name in prelude.names() {
-        let text = name.as_str();
-        if text.starts_with('_') {
-            continue;
-        }
-        if let Ok(owned) = prelude.get(text)
-            && let Some(rule) = owned.value().downcast_ref::<RuleValue>()
-        {
-            builder.set(text, rule.clone());
-        }
-    }
-}
-
-/// Looks up a built-in rule exported by `prelude.bzl`.
-pub fn lookup_prelude_rule(name: &str) -> Option<RuleValue> {
-    prelude_module()
-        .get(name)
-        .ok()
-        .and_then(|owned| owned.value().downcast_ref::<RuleValue>().cloned())
-}
-
-/// Looks up an exported rule inside a frozen `.bzl` module.
-pub fn lookup_bzl_rule(module: &FrozenModule, name: &str) -> Option<RuleValue> {
-    module
-        .get(name)
-        .ok()
-        .and_then(|owned| owned.value().downcast_ref::<RuleValue>().cloned())
-}
-
-/// Parses a `.bzl` or `BUILD` file and resolves every `load(...)` target to `(RepoId, bzl_path)`.
+/// Parses a `.bzl` or `BUILD` file and resolves every `load(...)` target to `(RepoId, path)`.
 pub fn parse_module(
     display_name: &str,
     source: &str,
@@ -284,7 +223,7 @@ pub fn parse_module(
     Ok((ast, loads.into_iter().collect()))
 }
 
-/// Evaluates and freezes a `.bzl` module, stamping canonical IDs onto exported rules and providers.
+/// Evaluates and freezes a `.bzl` module, stamping canonical IDs onto all top-level rules and providers.
 pub fn eval_bzl_module(
     repo: &RepoId,
     bzl_path: &str,
@@ -300,21 +239,36 @@ pub fn eval_bzl_module(
         host,
     };
     let extra = EvalExtra::new(repo.clone(), package.to_string(), None, host, false);
-    let frozen = Module::with_temp_heap(|module| {
+    let frozen_and_names = Module::with_temp_heap(|module| {
         let mut eval = Evaluator::new(&module);
         eval.set_loader(&loader);
         eval.extra = Some(&extra);
         eval.eval_module(ast, bzl_globals())
             .map_err(|err| anyhow!("{err}"))?;
         drop(eval);
-        stamp_module_exports(&module, repo, bzl_path);
-        module.freeze().map_err(|err| anyhow!("{err:?}"))
+        let all_names: Vec<String> = module
+            .names_and_visibilities()
+            .map(|(name, _)| name.as_str().to_string())
+            .collect();
+        let frozen = module.freeze().map_err(|err| anyhow!("{err:?}"))?;
+        Ok::<_, anyhow::Error>((frozen, all_names))
     })?;
+    let (frozen, all_names) = frozen_and_names;
     extra.bind_frozen_callables(&frozen)?;
+    stamp_frozen_module_exports(&frozen, &all_names, repo, bzl_path);
     Ok((
         frozen,
         extra.config_reads.into_inner().into_iter().collect(),
     ))
+}
+
+/// Parses a JSON data file into a frozen Starlark module exporting `value`.
+pub fn eval_json_module(source: &str) -> Result<FrozenModule> {
+    let parsed: JsonValue = serde_json::from_str(source)?;
+    Module::with_temp_heap(|module| {
+        module.set("value", json_to_starlark(&parsed, module.heap()));
+        module.freeze().map_err(|err| anyhow!("{err:?}"))
+    })
 }
 
 /// Evaluates a strict declarative `BUILD` file and returns declared targets and observations.
@@ -354,25 +308,19 @@ pub fn eval_build_file(
     })
 }
 
-/// Result of evaluating a rule implementation function.
-pub struct RuleEvalOutput {
-    pub analysis: AnalysisResult,
-    pub host_files: Vec<String>,
-    pub config_reads: Vec<(String, String)>,
-}
-
 /// Runs a rule's `impl(ctx)` function against pre-hydrated Starlark attributes and returns `RuleEvalOutput`.
 pub fn eval_rule_impl<F>(
     rule: &RuleValue,
     owner: &ConfiguredLabel,
+    bzl_module: Option<FrozenModule>,
     attrs_builder: F,
     host: &dyn EvalHost,
 ) -> Result<RuleEvalOutput>
 where
-    F: for<'v> FnOnce(starlark::values::Heap<'v>) -> Result<Value<'v>>,
+    F: for<'v> FnOnce(Heap<'v>) -> Result<Value<'v>>,
 {
     let rule_id = rule.canonical_id()?;
-    let collector = Arc::new(AnalysisCollector::new(owner.clone(), rule_id));
+    let collector = Arc::new(AnalysisCollector::new(owner.clone(), rule_id, bzl_module));
     let extra = EvalExtra::new(
         owner.target.repo.clone(),
         owner.target.package.clone(),
@@ -384,11 +332,12 @@ where
         let mut eval = Evaluator::new(&module);
         eval.extra = Some(&extra);
         let attrs_val = attrs_builder(eval.heap())?;
-        let ctx = StarlarkAnalysisCtx {
-            label: StarlarkLabel::new(owner.target.clone(), None),
-            collector: collector.clone(),
-        };
-        let ctx_val = eval.heap().alloc(RuleCtxWrapper { ctx, attrs_val });
+        let ctx = StarlarkAnalysisCtx::new(
+            StarlarkLabel::with_root_repo_name(owner.target.clone(), None, host.root_repo_name()),
+            attrs_val,
+            collector.clone(),
+        );
+        let ctx_val = eval.heap().alloc(ctx);
         let returned_value = rule.impl_fn.call(&mut eval, &[ctx_val]).map_err(|err| {
             anyhow!(
                 "rule '{}' failed for '{}': {err}",
@@ -398,25 +347,102 @@ where
         })?;
         extract_providers(returned_value)
     })?;
-    let actions = collector.actions.lock().clone();
-    let maps = collector.maps.lock().clone();
-    let dynamics = collector.dynamics.lock().clone();
-    let host_files = collector.host_files.lock().clone();
-    let config_reads = extra.config_reads.into_inner().into_iter().collect();
     Ok(RuleEvalOutput {
         analysis: AnalysisResult {
             providers,
-            actions,
-            maps,
-            dynamics,
+            actions: collector.actions.lock().clone(),
+            maps: collector.maps.lock().clone(),
+            dynamics: collector.dynamics.lock().clone(),
             incompatible: false,
+            has_transitive_validations: false,
         },
-        host_files,
-        config_reads,
+        host_files: collector.host_files.lock().clone(),
+        config_reads: extra.config_reads.into_inner().into_iter().collect(),
     })
 }
 
-/// Helper invoking a `RuleValue` call inside a `BUILD` file to register a `TargetDecl`.
+/// Executes a `dynamic_output` callback with materialized input handles and declared outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_dynamic_callback(
+    owner: &ConfiguredLabel,
+    rule_id: RuleId,
+    bzl_module: FrozenModule,
+    callback: OwnedFrozenValue,
+    inputs: &[(ArtifactId, String)],
+    outputs: &[ArtifactId],
+    captured_args: &BTreeMap<String, ProviderValue>,
+    next_action_idx: u32,
+    host: &dyn EvalHost,
+) -> Result<DynamicEvalOutput> {
+    let collector = Arc::new(AnalysisCollector::for_dynamic(
+        owner.clone(),
+        rule_id,
+        Some(bzl_module),
+        next_action_idx,
+    ));
+    let extra = EvalExtra::new(
+        owner.target.repo.clone(),
+        owner.target.package.clone(),
+        None,
+        host,
+        false,
+    );
+    let frozen_val = callback
+        .value()
+        .unpack_frozen()
+        .ok_or_else(|| anyhow!("dynamic_output callback is not frozen"))?;
+    let holder = FrozenFuncHolder::default();
+    holder.bind(frozen_val, callback.owner().clone());
+    Module::with_temp_heap(|module| {
+        let mut eval = Evaluator::new(&module);
+        eval.extra = Some(&extra);
+        let heap = eval.heap();
+        let mut artifacts_dict = Dict::default();
+        for (id, content) in inputs {
+            let key = heap
+                .alloc(StarlarkArtifact::new(id.clone()))
+                .get_hashed()
+                .map_err(|err| anyhow!("{err}"))?;
+            artifacts_dict.insert_hashed(
+                key,
+                heap.alloc(DynamicInputArtifact::new(id.clone(), content.clone())),
+            );
+        }
+        let mut outputs_dict = Dict::default();
+        for id in outputs {
+            let key = heap
+                .alloc(StarlarkArtifact::new(id.clone()))
+                .get_hashed()
+                .map_err(|err| anyhow!("{err}"))?;
+            outputs_dict.insert_hashed(key, heap.alloc(StarlarkArtifact::new(id.clone())));
+        }
+        let ctx_val = heap.alloc(StarlarkAnalysisCtx::new(
+            StarlarkLabel::with_root_repo_name(owner.target.clone(), None, host.root_repo_name()),
+            heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0])),
+            collector.clone(),
+        ));
+        let pos_args = [
+            ctx_val,
+            heap.alloc(artifacts_dict),
+            heap.alloc(outputs_dict),
+        ];
+        let named: Vec<(&str, Value<'_>)> = captured_args
+            .iter()
+            .map(|(k, v)| (k.as_str(), provider_value_to_starlark(v, heap)))
+            .collect();
+        let func = holder.frozen_value.get().expect("holder bound").to_value();
+        eval.eval_function(func, &pos_args, &named)
+            .map_err(|err| anyhow!("dynamic_output callback failed: {err}"))?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(DynamicEvalOutput {
+        actions: collector.actions.lock().clone(),
+        host_files: collector.host_files.lock().clone(),
+        config_reads: extra.config_reads.into_inner().into_iter().collect(),
+    })
+}
+
+/// Invokes a `RuleValue` call inside a `BUILD` file to register a validated `TargetDecl`.
 pub fn invoke_rule_decl<'v>(
     rule: &RuleValue,
     args: &Arguments<'v, '_>,
@@ -432,8 +458,15 @@ pub fn invoke_rule_decl<'v>(
     let named = args.names_map()?;
     let mut raw_attrs = BTreeMap::new();
     for (key, val) in named {
+        let key_name = key.as_str();
+        if !rule.attrs.contains_key(key_name) && !RESERVED_RULE_ATTRS.contains(&key_name) {
+            return Err(starlark::Error::new_other(anyhow!(
+                "unknown attribute '{key_name}' for rule '{}'",
+                rule_id.name
+            )));
+        }
         let converted = starlark_to_raw_attr(val).map_err(starlark::Error::new_other)?;
-        raw_attrs.insert(key.as_str().to_string(), converted);
+        raw_attrs.insert(key_name.to_string(), converted);
     }
     let name = match raw_attrs.remove("name") {
         Some(RawAttrValue::Str(text)) => text,
@@ -449,6 +482,8 @@ pub fn invoke_rule_decl<'v>(
     let visibility = parse_visibility(raw_attrs.remove("visibility"), &extra.repo)
         .map_err(starlark::Error::new_other)?;
     let target_compatible_with = raw_attrs.remove("target_compatible_with");
+    let exec_compatible_with = raw_attrs.remove("exec_compatible_with");
+    raw_attrs.remove("tags");
     for (attr_name, spec) in &rule.attrs {
         if raw_attrs.contains_key(attr_name) {
             continue;
@@ -460,13 +495,16 @@ pub fn invoke_rule_decl<'v>(
             );
             continue;
         }
+        if is_toolchain_dep_kind(&spec.kind) {
+            continue;
+        }
         return Err(starlark::Error::new_other(anyhow!(
             "target '{}' missing required attribute '{attr_name}' for rule '{}'",
             label.canonical(),
             rule_id.name
         )));
     }
-    let source_files = collect_declared_sources(&raw_attrs);
+    let source_files = collect_declared_sources(&raw_attrs, rule);
     let key = label.canonical();
     let mut targets = extra.targets.borrow_mut();
     if targets.contains_key(&key) {
@@ -484,6 +522,7 @@ pub fn invoke_rule_decl<'v>(
             is_toolchain: rule.is_toolchain,
             visibility,
             target_compatible_with,
+            exec_compatible_with,
             attrs: raw_attrs,
             source_files,
         },
@@ -500,96 +539,7 @@ pub fn require_eval_extra<'v, 'a, 'e>(
         .ok_or_else(|| starlark::Error::new_other(anyhow!("missing Weld evaluation context")))
 }
 
-/// Hydrates a `ProviderMap` into a list of Starlark `ProviderInstance`s on `heap`.
-pub fn hydrate_provider_map<'v>(
-    providers: &ProviderMap,
-    heap: starlark::values::Heap<'v>,
-) -> Value<'v> {
-    let items: Vec<Value<'v>> = providers
-        .iter()
-        .map(|(id, fields)| {
-            let pairs: Vec<(&str, Value<'v>)> = Vec::new();
-            let _ = pairs;
-            let _ = provider_value_to_starlark;
-            heap.alloc(ProviderInstance::from_id(id.clone(), fields.clone()))
-        })
-        .collect();
-    heap.alloc(items)
-}
-
-/// Extracts `(label, collector)` from either `StarlarkAnalysisCtx` or `RuleCtxWrapper`.
-pub fn require_analysis_ctx(
-    value: Value<'_>,
-) -> starlark::Result<(CanonicalLabel, Arc<AnalysisCollector>)> {
-    if let Some(wrapper) = value.downcast_ref::<RuleCtxWrapper<'_>>() {
-        return Ok((
-            wrapper.ctx.label.label.clone(),
-            wrapper.ctx.collector.clone(),
-        ));
-    }
-    if let Some(ctx) = value.downcast_ref::<StarlarkAnalysisCtx>() {
-        return Ok((ctx.label.label.clone(), ctx.collector.clone()));
-    }
-    Err(starlark::Error::new_other(anyhow!(
-        "expected analysis ctx, got '{}'",
-        value.get_type()
-    )))
-}
-
-#[derive(Debug, ProvidesStaticType, starlark::values::NoSerialize)]
-struct RuleCtxWrapper<'v> {
-    ctx: StarlarkAnalysisCtx,
-    attrs_val: Value<'v>,
-}
-
-impl<'v> std::fmt::Display for RuleCtxWrapper<'v> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.ctx)
-    }
-}
-
-#[starlark::values::starlark_value(type = "analysis_ctx")]
-impl<'v> starlark::values::StarlarkValue<'v> for RuleCtxWrapper<'v> {
-    fn get_attr(&self, attribute: &str, heap: starlark::values::Heap<'v>) -> Option<Value<'v>> {
-        match attribute {
-            "label" => Some(heap.alloc(self.ctx.label.clone())),
-            "attrs" => Some(self.attrs_val),
-            "actions" => Some(heap.alloc(crate::starlark::actions_api::StarlarkActions {
-                collector: self.ctx.collector.clone(),
-            })),
-            _ => None,
-        }
-    }
-
-    fn has_attr(&self, attribute: &str, _heap: starlark::values::Heap<'v>) -> bool {
-        matches!(attribute, "label" | "attrs" | "actions")
-    }
-
-    fn get_methods() -> Option<&'static starlark::environment::Methods> {
-        // Delegate helper methods (_expand_cmd, _expand_env) via the inner StarlarkAnalysisCtx.
-        StarlarkAnalysisCtx::get_methods()
-    }
-}
-
-impl<'v> allocative::Allocative for RuleCtxWrapper<'v> {
-    fn visit<'a, 'b: 'a>(&self, visitor: &'a mut allocative::Visitor<'b>) {
-        visitor.visit_simple_sized::<Self>();
-    }
-}
-
-impl<'v> starlark::values::AllocValue<'v> for RuleCtxWrapper<'v> {
-    fn alloc_value(self, heap: starlark::values::Heap<'v>) -> Value<'v> {
-        heap.alloc_complex_no_freeze(self)
-    }
-}
-
-unsafe impl<'v> starlark::values::Trace<'v> for RuleCtxWrapper<'v> {
-    fn trace(&mut self, tracer: &starlark::values::Tracer<'v>) {
-        self.attrs_val.trace(tracer);
-    }
-}
-
-struct NullEvalHost;
+pub(crate) struct NullEvalHost;
 
 impl EvalHost for NullEvalHost {
     fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId> {
@@ -598,6 +548,47 @@ impl EvalHost for NullEvalHost {
 
     fn read_config(&self, _section: &str, _key: &str) -> Option<String> {
         None
+    }
+}
+
+pub(crate) fn stamp_module_exports(module: &Module, repo: &RepoId, bzl_path: &str) {
+    for (name, _vis) in module.names_and_visibilities() {
+        let export_name = name.as_str();
+        if let Some(val) = module.get(export_name) {
+            stamp_binding_value(val, export_name, repo, bzl_path);
+        }
+    }
+}
+
+fn stamp_frozen_module_exports(
+    frozen: &FrozenModule,
+    names: &[String],
+    repo: &RepoId,
+    bzl_path: &str,
+) {
+    for export_name in names {
+        if let Ok((owned, _)) = frozen.get_any_visibility(export_name) {
+            stamp_binding_value(owned.value(), export_name, repo, bzl_path);
+        }
+    }
+}
+
+fn stamp_binding_value(val: Value<'_>, export_name: &str, repo: &RepoId, bzl_path: &str) {
+    if export_name.starts_with("__weld_cb_") {
+        return;
+    }
+    if let Some(rule) = val.downcast_ref::<RuleValue>() {
+        rule.stamp_id(RuleId {
+            repo: repo.clone(),
+            bzl_path: bzl_path.to_string(),
+            name: export_name.to_string(),
+        });
+    } else if let Some(provider) = val.downcast_ref::<ProviderType>() {
+        provider.stamp_id(CanonicalProviderId {
+            repo: repo.clone(),
+            bzl_path: bzl_path.to_string(),
+            name: export_name.to_string(),
+        });
     }
 }
 
@@ -631,54 +622,11 @@ impl FileLoader for ResolvedFileLoader<'_> {
     }
 }
 
-fn bzl_dialect() -> Dialect {
-    Dialect {
-        enable_def: true,
-        enable_lambda: true,
-        enable_load: true,
-        enable_load_reexport: true,
-        enable_top_level_stmt: true,
-        enable_keyword_only_arguments: true,
-        enable_f_strings: true,
-        ..Dialect::Standard
-    }
-}
-
-fn build_dialect() -> Dialect {
-    Dialect {
-        enable_def: false,
-        enable_lambda: false,
-        enable_load: true,
-        enable_load_reexport: false,
-        enable_top_level_stmt: true,
-        enable_keyword_only_arguments: true,
-        enable_f_strings: true,
-        ..Dialect::Standard
-    }
-}
-
-fn stamp_module_exports(module: &Module, repo: &RepoId, bzl_path: &str) {
-    for name in module.names() {
-        let export_name = name.as_str();
-        if export_name.starts_with('_') {
-            continue;
-        }
-        let Some(val) = module.get(export_name) else {
-            continue;
-        };
-        if let Some(rule) = val.downcast_ref::<RuleValue>() {
-            rule.stamp_id(RuleId {
-                repo: repo.clone(),
-                bzl_path: bzl_path.to_string(),
-                name: export_name.to_string(),
-            });
-        } else if let Some(provider) = val.downcast_ref::<ProviderType>() {
-            provider.stamp_id(CanonicalProviderId {
-                repo: repo.clone(),
-                bzl_path: bzl_path.to_string(),
-                name: export_name.to_string(),
-            });
-        }
+fn is_toolchain_dep_kind(kind: &AttrKind) -> bool {
+    match kind {
+        AttrKind::ToolchainDep { .. } => true,
+        AttrKind::Option(inner) => is_toolchain_dep_kind(inner),
+        _ => false,
     }
 }
 
@@ -727,19 +675,22 @@ fn parse_visibility(raw: Option<RawAttrValue>, owner_repo: &RepoId) -> Result<Vi
     }
 }
 
-fn collect_declared_sources(attrs: &BTreeMap<String, RawAttrValue>) -> Vec<String> {
+fn collect_declared_sources(
+    attrs: &BTreeMap<String, RawAttrValue>,
+    rule: &RuleValue,
+) -> Vec<String> {
     let mut sources = BTreeSet::new();
-    for key in ["src", "srcs", "tools"] {
-        if let Some(val) = attrs.get(key) {
-            collect_source_strings(val, &mut sources);
+    for (attr_name, spec) in &rule.attrs {
+        if let Some(val) = attrs.get(attr_name) {
+            collect_source_strings(val, &spec.kind, &mut sources);
         }
     }
     sources.into_iter().collect()
 }
 
-fn collect_source_strings(raw: &RawAttrValue, out: &mut BTreeSet<String>) {
-    match raw {
-        RawAttrValue::Str(text)
+fn collect_source_strings(raw: &RawAttrValue, kind: &AttrKind, out: &mut BTreeSet<String>) {
+    match (raw, kind) {
+        (RawAttrValue::Str(text), AttrKind::Source { .. })
             if !text.starts_with(':')
                 && !text.starts_with("//")
                 && !text.starts_with('@')
@@ -747,25 +698,43 @@ fn collect_source_strings(raw: &RawAttrValue, out: &mut BTreeSet<String>) {
         {
             out.insert(text.clone());
         }
-        RawAttrValue::List(items) => {
+        (RawAttrValue::Str(text), AttrKind::OneOf(inners))
+            if inners.iter().any(|k| matches!(k, AttrKind::Source { .. }))
+                && !text.starts_with(':')
+                && !text.starts_with("//")
+                && !text.starts_with('@')
+                && !text.starts_with('/') =>
+        {
+            out.insert(text.clone());
+        }
+        (val, AttrKind::Option(inner)) => collect_source_strings(val, inner, out),
+        (RawAttrValue::List(items), AttrKind::List(inner) | AttrKind::NamedSet(inner)) => {
             for item in items {
-                collect_source_strings(item, out);
+                collect_source_strings(item, inner, out);
+            }
+        }
+        (RawAttrValue::List(items), AttrKind::OneOf(inners)) => {
+            if let Some(AttrKind::List(inner)) =
+                inners.iter().find(|k| matches!(k, AttrKind::List(_)))
+            {
+                for item in items {
+                    collect_source_strings(item, inner, out);
+                }
+            }
+        }
+        (RawAttrValue::Dict(entries), AttrKind::Dict(key_kind, val_kind)) => {
+            for (k, v) in entries {
+                if matches!(key_kind.as_ref(), AttrKind::Source { .. })
+                    && !k.starts_with(':')
+                    && !k.starts_with("//")
+                    && !k.starts_with('@')
+                    && !k.starts_with('/')
+                {
+                    out.insert(k.clone());
+                }
+                collect_source_strings(v, val_kind, out);
             }
         }
         _ => {}
     }
-}
-
-/// Helper converting a `ProviderValue` to `JsonValue` for dynamic callbacks.
-pub fn dynamic_provider_args_to_json(
-    args: &BTreeMap<String, ProviderValue>,
-) -> Result<serde_json::Value> {
-    let mut map = serde_json::Map::new();
-    for (k, v) in args {
-        map.insert(
-            k.clone(),
-            crate::starlark::value_conv::provider_value_to_json(v)?,
-        );
-    }
-    Ok(serde_json::Value::Object(map))
 }

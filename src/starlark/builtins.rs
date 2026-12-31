@@ -1,18 +1,29 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use anyhow::anyhow;
+use starlark::any::ProvidesStaticType;
+use starlark::collections::SmallMap;
 use starlark::environment::GlobalsBuilder;
+use starlark::environment::Methods;
+use starlark::environment::MethodsBuilder;
+use starlark::environment::MethodsStatic;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
 use starlark::values::Heap;
+use starlark::values::NoSerialize;
+use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
 use starlark::values::list::UnpackList;
 use starlark::values::none::NoneType;
+use starlark::values::starlark_value;
 use starlark::values::structs::AllocStruct;
 use starlark::values::tuple::UnpackTuple;
 
@@ -20,30 +31,126 @@ use crate::config::HostInfo;
 use crate::model::CanonicalProviderId;
 use crate::model::CmdArgsSpec;
 use crate::model::ProviderValue;
+use crate::starlark::attr_schema::AttrSpec;
+use crate::starlark::attr_schema::AttrsNamespace;
+use crate::starlark::cmd_args::CmdArgsValue;
+use crate::starlark::conv_attr::build_select_expr;
+use crate::starlark::conv_attr::starlark_to_provider_value;
+use crate::starlark::conv_attr::starlark_to_raw_attr;
+use crate::starlark::conv_cmd_json::append_cmd_arg;
+use crate::starlark::conv_cmd_json::collect_hidden_artifacts;
 use crate::starlark::eval::require_eval_extra;
-use crate::starlark::types::AttrSpec;
-use crate::starlark::types::AttrsNamespace;
-use crate::starlark::types::CmdArgsValue;
-use crate::starlark::types::JsonNamespace;
-use crate::starlark::types::ProviderFieldSpec;
-use crate::starlark::types::ProviderType;
-use crate::starlark::types::RuleValue;
-use crate::starlark::types::SelectValue;
-use crate::starlark::types::TSetType;
-use crate::starlark::types::alloc_host_info_struct;
-use crate::starlark::types::capture_callable;
-use crate::starlark::types::unpack_string_dict;
-use crate::starlark::value_conv::append_cmd_arg;
-use crate::starlark::value_conv::build_select_expr;
-use crate::starlark::value_conv::starlark_to_provider_value;
-use crate::starlark::value_conv::starlark_to_raw_attr;
+use crate::starlark::globals::lookup_prelude_rule;
+use crate::starlark::globals::prelude_module;
+use crate::starlark::impl_simple_alloc;
+use crate::starlark::providers::ProviderFieldSpec;
+use crate::starlark::providers::ProviderType;
+use crate::starlark::providers::TSetType;
+use crate::starlark::rule_types::JsonNamespace;
+use crate::starlark::rule_types::RuleValue;
+use crate::starlark::rule_types::SelectValue;
+use crate::starlark::rule_types::alloc_host_info_struct;
+use crate::starlark::rule_types::capture_callable;
+use crate::starlark::rule_types::unpack_string_dict;
+
+/// Namespace exposing prelude rules plus `glob`, `package_name`, `repo_name`, and config helpers.
+#[derive(Debug, Clone, Copy, ProvidesStaticType, NoSerialize)]
+pub struct NativeNamespace;
+
+impl Display for NativeNamespace {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("native")
+    }
+}
+
+#[starlark_value(type = "native_namespace")]
+impl<'v> StarlarkValue<'v> for NativeNamespace {
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        if attribute.starts_with('_') {
+            return None;
+        }
+        lookup_prelude_rule(attribute).map(|rule| heap.alloc(rule))
+    }
+
+    fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
+        !attribute.starts_with('_') && lookup_prelude_rule(attribute).is_some()
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for name in prelude_module().names() {
+            let text = name.as_str();
+            if !text.starts_with('_') && lookup_prelude_rule(text).is_some() {
+                names.push(text.to_string());
+            }
+        }
+        names
+    }
+
+    fn get_methods() -> Option<&'static Methods> {
+        static RES: MethodsStatic = MethodsStatic::new("native_namespace", native_methods);
+        Some(RES.methods())
+    }
+}
+
+impl_simple_alloc!(NativeNamespace);
+
+#[starlark_module]
+fn native_methods(builder: &mut MethodsBuilder) {
+    fn glob(
+        #[starlark(this)] _this: Value<'_>,
+        include: UnpackList<String>,
+        #[starlark(default = UnpackList::default())] exclude: UnpackList<String>,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<Vec<String>> {
+        require_eval_extra(eval)?
+            .run_glob(&include.items, &exclude.items)
+            .map_err(starlark::Error::new_other)
+    }
+
+    fn package_name(
+        #[starlark(this)] _this: Value<'_>,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<String> {
+        Ok(require_eval_extra(eval)?.package().to_string())
+    }
+
+    fn repo_name(
+        #[starlark(this)] _this: Value<'_>,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<String> {
+        Ok(require_eval_extra(eval)?.display_repo_name().to_string())
+    }
+
+    fn read_config<'v>(
+        #[starlark(this)] _this: Value<'v>,
+        section: &str,
+        key: &str,
+        #[starlark(default = NoneType)] default: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        eval_read_config(section, key, default, eval)
+    }
+
+    fn read_root_config<'v>(
+        #[starlark(this)] _this: Value<'v>,
+        section: &str,
+        key: &str,
+        #[starlark(default = NoneType)] default: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        eval_read_config(section, key, default, eval)
+    }
+}
 
 /// Registers Weld's built-in rule engine globals onto `builder`.
 #[starlark_module]
 pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     const attrs: AttrsNamespace = AttrsNamespace;
     const json: JsonNamespace = JsonNamespace;
+    const native: NativeNamespace = NativeNamespace;
 
+    #[allow(clippy::too_many_arguments)]
     fn rule<'v>(
         #[starlark(require = named)] r#impl: Value<'v>,
         #[starlark(require = named, default = NoneType)] attrs: Value<'v>,
@@ -51,6 +158,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] is_test: bool,
         #[starlark(require = named, default = false)] is_toolchain: bool,
         #[starlark(require = named, default = false)] is_toolchain_rule: bool,
+        #[starlark(require = named, default = NoneType)] exec_compatible_with: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<RuleValue> {
         let mut attr_specs = BTreeMap::new();
@@ -66,6 +174,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
                 attr_specs.insert(name, spec);
             }
         }
+        let exec_compat = unpack_opt_string_list(exec_compatible_with, "exec_compatible_with")?;
         let frozen_impl = capture_callable(r#impl, eval).map_err(starlark::Error::new_other)?;
         Ok(RuleValue {
             id: Arc::new(OnceLock::new()),
@@ -74,6 +183,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
             doc: doc.to_string(),
             is_test,
             is_toolchain: is_toolchain || is_toolchain_rule,
+            exec_compatible_with: exec_compat,
         })
     }
 
@@ -176,20 +286,8 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
             append_cmd_arg(item, &mut spec.parts).map_err(starlark::Error::new_other)?;
         }
         if !hidden.is_none() {
-            if let Some(art) =
-                hidden.downcast_ref::<crate::starlark::actions_api::StarlarkArtifact>()
-            {
-                spec.hidden.push(art.id.clone());
-            } else if let Some(list) = ListRef::from_value(hidden) {
-                for item in list.iter() {
-                    let art = item
-                        .downcast_ref::<crate::starlark::actions_api::StarlarkArtifact>()
-                        .ok_or_else(|| {
-                            starlark::Error::new_other(anyhow!("cmd_args hidden expects artifacts"))
-                        })?;
-                    spec.hidden.push(art.id.clone());
-                }
-            }
+            collect_hidden_artifacts(hidden, &mut spec.hidden)
+                .map_err(starlark::Error::new_other)?;
         }
         Ok(CmdArgsValue::from_spec(spec))
     }
@@ -237,11 +335,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneType)] default: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let extra = require_eval_extra(eval)?;
-        match extra.read_config(section, key) {
-            Some(val) => Ok(eval.heap().alloc(val)),
-            None => Ok(default),
-        }
+        eval_read_config(section, key, default, eval)
     }
 
     fn read_root_config<'v>(
@@ -250,15 +344,11 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneType)] default: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let extra = require_eval_extra(eval)?;
-        match extra.read_config(section, key) {
-            Some(val) => Ok(eval.heap().alloc(val)),
-            None => Ok(default),
-        }
+        eval_read_config(section, key, default, eval)
     }
 
     fn r#struct<'v>(
-        #[starlark(kwargs)] kwargs: starlark::collections::SmallMap<String, Value<'v>>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
         Ok(heap.alloc(AllocStruct(kwargs)))
@@ -269,7 +359,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     }
 
     fn repo_name(eval: &mut Evaluator<'_, '_, '_>) -> starlark::Result<String> {
-        Ok(require_eval_extra(eval)?.repo().as_str().to_string())
+        Ok(require_eval_extra(eval)?.display_repo_name().to_string())
     }
 
     fn glob(
@@ -393,4 +483,34 @@ pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
             BTreeMap::new(),
         ),
     );
+}
+
+fn eval_read_config<'v>(
+    section: &str,
+    key: &str,
+    default: Value<'v>,
+    eval: &mut Evaluator<'v, '_, '_>,
+) -> starlark::Result<Value<'v>> {
+    let extra = require_eval_extra(eval)?;
+    match extra.read_config(section, key) {
+        Some(val) => Ok(eval.heap().alloc(val)),
+        None => Ok(default),
+    }
+}
+
+fn unpack_opt_string_list(value: Value<'_>, context: &str) -> starlark::Result<Vec<String>> {
+    if value.is_none() {
+        return Ok(Vec::new());
+    }
+    let list = ListRef::from_value(value).ok_or_else(|| {
+        starlark::Error::new_other(anyhow!("{context} expects a list of strings"))
+    })?;
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list.iter() {
+        let text = entry.unpack_str().ok_or_else(|| {
+            starlark::Error::new_other(anyhow!("{context} entries must be strings"))
+        })?;
+        out.push(text.to_string());
+    }
+    Ok(out)
 }

@@ -67,17 +67,23 @@ pub fn run_glob(
 }
 
 fn include_allows_dir(include: &[String], rel_dir: &str) -> bool {
+    let dir_segments: Vec<&str> = rel_dir.split('/').collect();
     include.iter().any(|pattern| {
         let trimmed = pattern.trim_matches('/');
-        if trimmed.contains("**") {
-            return true;
-        }
-        let dir_depth = rel_dir.split('/').count();
         let pat_segments: Vec<&str> = trimmed.split('/').collect();
-        if pat_segments.len() <= dir_depth {
+        if let Some(star_idx) = pat_segments.iter().position(|seg| *seg == "**") {
+            let check_len = dir_segments.len().min(star_idx);
+            if check_len == 0 {
+                return true;
+            }
+            let pat_prefix = pat_segments[..check_len].join("/");
+            let dir_prefix = dir_segments[..check_len].join("/");
+            return glob_matches(&pat_prefix, &dir_prefix);
+        }
+        if pat_segments.len() <= dir_segments.len() {
             return false;
         }
-        let prefix = pat_segments[..dir_depth].join("/");
+        let prefix = pat_segments[..dir_segments.len()].join("/");
         glob_matches(&prefix, rel_dir)
     })
 }

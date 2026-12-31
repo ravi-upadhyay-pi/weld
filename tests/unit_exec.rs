@@ -189,6 +189,7 @@ fn execute_extract(
     let archive_id = ArtifactId::Source {
         repo: RepoId::root(),
         path: name.to_string(),
+        package: String::new(),
     };
     let inputs = BTreeMap::from([(
         archive_id.clone(),
@@ -394,14 +395,17 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
     let id1 = ArtifactId::Source {
         repo: RepoId::root(),
         path: "d1".to_string(),
+        package: String::new(),
     };
     let id2 = ArtifactId::Source {
         repo: RepoId::root(),
         path: "d2".to_string(),
+        package: String::new(),
     };
     let id_escape = ArtifactId::Source {
         repo: RepoId::root(),
         path: "d_esc".to_string(),
+        package: String::new(),
     };
     let mut inputs = BTreeMap::new();
     inputs.insert(
@@ -567,6 +571,7 @@ fn copy_file_mismatched_dir_type_returns_error() {
     let src = ArtifactId::Source {
         repo: RepoId::root(),
         path: "a.txt".to_string(),
+        package: String::new(),
     };
     let inputs = BTreeMap::from([(
         src.clone(),
@@ -612,10 +617,12 @@ fn staging_symlinks_directory_input_and_rejects_escape_and_redirected_ancestor()
     let src_file = ArtifactId::Source {
         repo: RepoId::root(),
         path: "src/a.txt".to_string(),
+        package: String::new(),
     };
     let src_dir = ArtifactId::Source {
         repo: RepoId::root(),
         path: "toolchain".to_string(),
+        package: String::new(),
     };
     let manifest = TreeManifest::from_entries(vec![TreeEntry {
         rel_path: "bin/cc".to_string(),
@@ -699,6 +706,7 @@ fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
     let cwd_id = ArtifactId::Source {
         repo: RepoId::root(),
         path: "workspace".to_string(),
+        package: String::new(),
     };
     let manifest = TreeManifest::from_entries(vec![TreeEntry {
         rel_path: "file.txt".to_string(),
@@ -806,10 +814,12 @@ fn render_cmd_args_applies_relative_to_with_dotdot_format_delimiter_and_prepend(
             CmdArgPart::Artifact(ArtifactId::Source {
                 repo: RepoId::root(),
                 path: "src/a.rs".to_string(),
+                package: String::new(),
             }),
             CmdArgPart::Artifact(ArtifactId::Source {
                 repo: RepoId::root(),
                 path: "src/b.rs".to_string(),
+                package: String::new(),
             }),
         ],
         hidden: vec![],
@@ -957,10 +967,12 @@ fn compute_action_digest_changes_on_arg_reorder() {
     let a = ArtifactId::Source {
         repo: RepoId::root(),
         path: "a.txt".to_string(),
+        package: String::new(),
     };
     let b = ArtifactId::Source {
         repo: RepoId::root(),
         path: "b.txt".to_string(),
+        package: String::new(),
     };
     let inputs = BTreeMap::from([
         (
@@ -1033,10 +1045,12 @@ fn compute_map_item_digest_sorts_case_inputs_and_rejects_missing_uncovered() {
     let a = ArtifactId::Source {
         repo: RepoId::root(),
         path: "a.txt".to_string(),
+        package: String::new(),
     };
     let b = ArtifactId::Source {
         repo: RepoId::root(),
         path: "b.txt".to_string(),
+        package: String::new(),
     };
     let inputs = BTreeMap::from([
         (

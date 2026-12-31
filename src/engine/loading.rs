@@ -19,6 +19,7 @@ use crate::model::CanonicalLabel;
 use crate::model::Edge;
 use crate::model::FileObservation;
 use crate::model::Key;
+use crate::model::NodeRecord;
 use crate::model::RepoId;
 use crate::model::RuleId;
 use crate::model::TargetDecl;
@@ -30,6 +31,7 @@ use crate::starlark::PRELUDE_BZL_PATH;
 use crate::starlark::RuleValue;
 use crate::starlark::eval_build_file;
 use crate::starlark::eval_bzl_module;
+use crate::starlark::eval_json_module;
 use crate::starlark::lookup_bzl_rule;
 use crate::starlark::lookup_prelude_rule;
 use crate::starlark::parse_module;
@@ -59,6 +61,10 @@ impl EvalHost for SessionEvalHost<'_> {
 
     fn read_config(&self, section: &str, key: &str) -> Option<String> {
         self.session.config.get(section, key).map(str::to_string)
+    }
+
+    fn root_repo_name(&self) -> &str {
+        self.session.root_repo_name()
     }
 }
 
@@ -133,38 +139,40 @@ impl Session {
         Ok(out)
     }
 
-    /// Ensures the rule referenced by `rule_id` is loaded into memory and returns its `RuleValue`.
-    pub fn lookup_rule(&self, rule_id: &RuleId, stack: &CallStack) -> Result<RuleValue> {
+    /// Ensures the rule referenced by `rule_id` is loaded into memory and returns it plus its owning module.
+    pub fn lookup_rule(
+        &self,
+        rule_id: &RuleId,
+        stack: &CallStack,
+    ) -> Result<(RuleValue, Option<FrozenModule>, Option<NodeRecord>)> {
         if rule_id.bzl_path == PRELUDE_BZL_PATH {
-            return lookup_prelude_rule(&rule_id.name)
-                .ok_or_else(|| anyhow!("unknown prelude rule '{}'", rule_id.name));
+            let rule = lookup_prelude_rule(&rule_id.name)
+                .ok_or_else(|| anyhow!("unknown prelude rule '{}'", rule_id.name))?;
+            return Ok((rule, None, None));
         }
+        let bzl_rec = self.demand_node(
+            &Key::BzlModule {
+                repo: rule_id.repo.clone(),
+                path: rule_id.bzl_path.clone(),
+            },
+            stack,
+        )?;
         let key = (rule_id.repo.clone(), rule_id.bzl_path.clone());
-        if let Some(frozen) = self.bzl_cache.get(&key) {
-            return lookup_bzl_rule(&frozen, &rule_id.name).ok_or_else(|| {
-                anyhow!(
-                    "rule '{}' not exported from '{}'",
-                    rule_id.name,
-                    rule_id.bzl_path
-                )
-            });
-        }
-        self.load_bzl_into_memory(&rule_id.repo, &rule_id.bzl_path, &mut Vec::new())?;
-        let _ = stack;
-        let frozen = self
-            .bzl_cache
-            .get(&key)
-            .ok_or_else(|| anyhow!("failed to load .bzl module '{}'", rule_id.bzl_path))?;
-        lookup_bzl_rule(&frozen, &rule_id.name).ok_or_else(|| {
+        let frozen = match self.bzl_cache.get(&key) {
+            Some(entry) => entry.clone(),
+            None => self.load_bzl_into_memory(&rule_id.repo, &rule_id.bzl_path, &mut Vec::new())?,
+        };
+        let rule = lookup_bzl_rule(&frozen, &rule_id.name).ok_or_else(|| {
             anyhow!(
                 "rule '{}' not exported from '{}'",
                 rule_id.name,
                 rule_id.bzl_path
             )
-        })
+        })?;
+        Ok((rule, Some(frozen), Some(bzl_rec)))
     }
 
-    /// Loads a frozen `.bzl` module (and its transitive loads) into `self.bzl_cache`.
+    /// Loads a frozen `.bzl` or `.json` module (and its transitive loads) into `self.bzl_cache`.
     pub fn load_bzl_into_memory(
         &self,
         repo: &RepoId,
@@ -187,7 +195,11 @@ impl Session {
             bail!("bzl load depth limit ({MAX_BZL_DEPTH}) exceeded while loading '{path}'");
         }
         visiting.push(key.clone());
-        let outcome = self.load_bzl_uncached(repo, path, visiting);
+        let outcome = if is_json_load(path) {
+            self.load_json_uncached(repo, path)
+        } else {
+            self.load_bzl_uncached(repo, path, visiting)
+        };
         visiting.pop();
         outcome
     }
@@ -216,8 +228,21 @@ impl Session {
         )?;
         let Some(Value::SourceFile(FileObservation::File { sha256, .. })) = src_rec.value.as_ref()
         else {
-            bail!("missing .bzl file '{repo}//{path}'");
+            bail!("missing loaded file '{repo}//{path}'");
         };
+        if is_json_load(path) {
+            let frozen = self.load_json_uncached(repo, path)?;
+            self.bzl_cache
+                .insert((repo.clone(), path.to_string()), frozen);
+            return Ok(ComputedNode {
+                value: Value::BzlModule {
+                    content_sha256: sha256.clone(),
+                    loaded_bzl: Vec::new(),
+                    transitive_sha256: sha256.clone(),
+                },
+                edges: vec![make_edge(0, &src_rec)],
+            });
+        }
         let parsed = self.read_parse_bzl(repo, path)?;
         let mut edges = vec![make_edge(0, &src_rec)];
         let prepared = self.prepare_bzl_loads(&parsed.loads, stack, &mut edges)?;
@@ -234,11 +259,22 @@ impl Session {
             &host,
         )?;
         self.record_config_edges(&config_reads, stack, &mut edges)?;
+        let config_digest_entries: Vec<(&str, &str, Option<&str>)> = config_reads
+            .iter()
+            .map(|(section, key)| {
+                (
+                    section.as_str(),
+                    key.as_str(),
+                    self.config.get(section, key),
+                )
+            })
+            .collect();
         self.bzl_cache
             .insert((repo.clone(), path.to_string()), frozen);
         let transitive_sha256 = sha256_bytes(&serde_json::to_vec(&serde_json::json!({
             "content": sha256,
             "deps": prepared.digests,
+            "config": config_digest_entries,
         }))?);
         Ok(ComputedNode {
             value: Value::BzlModule {
@@ -338,7 +374,7 @@ impl Session {
         &self,
         label: &CanonicalLabel,
         stack: &CallStack,
-    ) -> Result<(TargetDecl, crate::model::NodeRecord)> {
+    ) -> Result<(TargetDecl, NodeRecord)> {
         let rec = self.demand_node(
             &Key::TargetDecl {
                 label: label.clone(),
@@ -349,6 +385,17 @@ impl Session {
             bail!("missing TargetDecl value for '{label}'");
         };
         Ok((decl, rec))
+    }
+
+    fn load_json_uncached(&self, repo: &RepoId, path: &str) -> Result<FrozenModule> {
+        let root = self.repo_root_of(repo)?;
+        let source = fs::read_to_string(root.join(path))
+            .with_context(|| format!("read JSON '{repo}//{path}'"))?;
+        let frozen = eval_json_module(&source)
+            .with_context(|| format!("parse JSON module '{repo}//{path}'"))?;
+        self.bzl_cache
+            .insert((repo.clone(), path.to_string()), frozen.clone());
+        Ok(frozen)
     }
 
     fn load_bzl_uncached(
@@ -445,12 +492,22 @@ impl Session {
         if parsed_repo == from_repo {
             return Ok(from_repo.clone());
         }
+        if let Ok(aliased) = self
+            .repo_graph
+            .resolve_alias(from_repo, parsed_repo.as_str())
+        {
+            return Ok(aliased);
+        }
         if self.repo_graph.get(parsed_repo).is_some() {
             return Ok(parsed_repo.clone());
         }
         self.repo_graph
             .resolve_alias(from_repo, parsed_repo.as_str())
     }
+}
+
+fn is_json_load(path: &str) -> bool {
+    path.ends_with(".json")
 }
 
 fn collect_package_targets(

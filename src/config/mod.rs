@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use crate::fs_util::sha256_bytes;
 use crate::model::label::CanonicalLabel;
+use crate::model::label::RepoId;
 
 /// Nested `[section][key] -> value` configuration map.
 pub type ConfigValues = BTreeMap<String, BTreeMap<String, String>>;
@@ -116,6 +117,14 @@ impl Arch {
             Self::Aarch64 => "aarch64",
         }
     }
+
+    /// Returns the canonical `@weld//cpu:*` constraint name for this architecture.
+    pub fn constraint_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "arm64",
+        }
+    }
 }
 
 impl HostInfo {
@@ -127,12 +136,24 @@ impl HostInfo {
         }
     }
 
-    /// Converts host identity into a platform spec with no extra constraints.
+    /// Converts host identity into a platform spec populated with canonical `@weld//os:*` and `@weld//cpu:*` constraints.
     pub fn into_platform(self) -> PlatformSpec {
+        let weld_repo = RepoId("weld".to_string());
+        let mut constraints = BTreeSet::new();
+        constraints.insert(CanonicalLabel {
+            repo: weld_repo.clone(),
+            package: "os".to_string(),
+            name: self.os.as_str().to_string(),
+        });
+        constraints.insert(CanonicalLabel {
+            repo: weld_repo,
+            package: "cpu".to_string(),
+            name: self.arch.constraint_name().to_string(),
+        });
         PlatformSpec {
             os: self.os,
             arch: self.arch,
-            constraints: BTreeSet::new(),
+            constraints,
         }
     }
 }
@@ -155,6 +176,18 @@ impl ConfigContext {
     pub fn from_host_and_values(values: ConfigValues) -> Self {
         let host = HostInfo::detect().into_platform();
         Self::new(host.clone(), host, values)
+    }
+
+    /// Returns an execution-configured context (identical to `self` when exec matches target).
+    pub fn for_exec(&self) -> Self {
+        if self.exec_platform == self.target_platform {
+            return self.clone();
+        }
+        Self::new(
+            self.exec_platform.clone(),
+            self.exec_platform.clone(),
+            self.values.clone(),
+        )
     }
 
     /// Returns a copy with CLI `(section, key, value)` overrides applied.

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -10,6 +11,8 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rayon::ThreadPool;
 use rayon::ThreadPoolBuilder;
+use rayon::prelude::IntoParallelIterator;
+use rayon::prelude::ParallelIterator;
 
 use crate::model::Edge;
 use crate::model::Key;
@@ -27,7 +30,7 @@ pub struct CallStack {
 }
 
 impl CallStack {
-    /// Returns a child call stack with `key` pushed onto the active path.
+    /// Returns a derived call stack with `key` pushed onto the active path.
     pub fn push(&self, key: &str) -> Self {
         let mut next = self.clone();
         next.stack.push(key.to_string());
@@ -46,12 +49,73 @@ pub struct ComputedNode {
 pub struct Scheduler {
     pool: ThreadPool,
     in_flight: DashMap<String, Arc<InFlightSlot>>,
-    waiters: Mutex<HashMap<String, String>>,
+    wait_graph: Mutex<HashMap<String, HashSet<String>>>,
 }
 
-struct InFlightSlot {
+/// Owned single-flight slot guard; publishes an error and wakes waiters if dropped before completing.
+pub struct InFlightGuard<'a> {
+    scheduler: &'a Scheduler,
+    key: String,
+    caller: Option<String>,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+/// Result of attempting to claim ownership of a single-flight key.
+pub enum SlotAcquire<'a> {
+    Own(InFlightGuard<'a>),
+    Wait(Arc<InFlightSlot>, Option<String>),
+}
+
+/// Opaque handle to an active single-flight computation slot.
+pub struct InFlightSlot {
     result: Mutex<Option<Result<NodeRecord, String>>>,
     ready: Condvar,
+}
+
+struct WaitEdgeGuard<'a> {
+    scheduler: &'a Scheduler,
+    caller: Option<String>,
+    target: String,
+}
+
+impl Drop for WaitEdgeGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler
+            .remove_wait_edge(self.caller.as_deref(), &self.target);
+    }
+}
+
+impl<'a> InFlightGuard<'a> {
+    /// Publishes the resolved result to all waiters and releases the slot.
+    pub fn complete(mut self, outcome: Result<NodeRecord, String>) {
+        self.completed = true;
+        {
+            let mut guard = self.slot.result.lock();
+            *guard = Some(outcome);
+            self.slot.ready.notify_all();
+        }
+        self.scheduler.in_flight.remove(&self.key);
+        self.scheduler
+            .remove_wait_edge(self.caller.as_deref(), &self.key);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let message = format!("computation panicked or aborted for '{}'", self.key);
+        {
+            let mut guard = self.slot.result.lock();
+            *guard = Some(Err(message));
+            self.slot.ready.notify_all();
+        }
+        self.scheduler.in_flight.remove(&self.key);
+        self.scheduler
+            .remove_wait_edge(self.caller.as_deref(), &self.key);
+    }
 }
 
 impl Scheduler {
@@ -66,16 +130,12 @@ impl Scheduler {
         Ok(Self {
             pool,
             in_flight: DashMap::new(),
-            waiters: Mutex::new(HashMap::new()),
+            wait_graph: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Executes `work` inside the bounded worker pool.
-    pub fn install<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
-        self.pool.install(work)
-    }
-
     /// Evaluates independent `items` in parallel inside the bounded worker pool.
+    /// Waiters only ever block on actively running slot owners, never on queued tasks.
     pub fn map_parallel<T, R, F>(&self, items: Vec<T>, func: F) -> Vec<Result<R>>
     where
         T: Send,
@@ -85,13 +145,11 @@ impl Scheduler {
         if items.len() <= 1 {
             return items.into_iter().map(func).collect();
         }
-        self.pool.install(|| {
-            use rayon::prelude::*;
-            items.into_par_iter().map(func).collect()
-        })
+        self.pool
+            .install(|| items.into_par_iter().map(func).collect())
     }
 
-    /// Demands `key` with single-flight deduplication, cycle checking, and DICE verification.
+    /// Demands `key` with single-flight deduplication and cycle checking (no `Suspect` verifier).
     pub fn demand<F>(
         &self,
         store: &dyn GraphStore,
@@ -103,6 +161,32 @@ impl Scheduler {
     where
         F: FnOnce(&CallStack) -> Result<ComputedNode>,
     {
+        self.demand_verified(
+            store,
+            key,
+            stack,
+            force_recompute,
+            |_dep, _next_stack| bail!("suspect verifier unavailable for '{}'", key.encode()),
+            compute,
+        )
+        .map(|(rec, _)| rec)
+    }
+
+    /// Demands `key` with single-flight deduplication, cycle checking, and in-slot `Suspect` verification.
+    /// Returns `(record, recomputed)` where `recomputed` is true only when `compute` executed.
+    pub fn demand_verified<V, F>(
+        &self,
+        store: &dyn GraphStore,
+        key: &Key,
+        stack: &CallStack,
+        force_recompute: bool,
+        verify_dep: V,
+        compute: F,
+    ) -> Result<(NodeRecord, bool)>
+    where
+        V: FnMut(&Key, &CallStack) -> Result<NodeRecord>,
+        F: FnOnce(&CallStack) -> Result<ComputedNode>,
+    {
         let encoded = key.encode();
         if stack.active.contains(&encoded) {
             bail!(
@@ -110,24 +194,34 @@ impl Scheduler {
                 format_cycle(&stack.stack, &encoded)
             );
         }
-        let slot = match self.acquire_slot(&encoded, stack)? {
-            SlotAcquire::Wait(existing) => return wait_for_slot(&existing, &encoded, self, stack),
-            SlotAcquire::Own(created) => created,
+        let guard = match self.acquire_slot_for(&encoded, stack, force_recompute)? {
+            OwnedOrDone::Done(rec) => return Ok((*rec, false)),
+            OwnedOrDone::Owned(owned) => owned,
         };
-        let child_stack = stack.push(&encoded);
-        let outcome =
-            self.compute_with_dice(store, key, &encoded, &child_stack, force_recompute, compute);
-        let mapped = outcome.map_err(|err| format!("{err:#}"));
-        {
-            let mut guard = slot.result.lock();
-            *guard = Some(mapped.clone());
-            slot.ready.notify_all();
+        let next_stack = stack.push(&encoded);
+        let outcome = self.compute_with_dice(
+            store,
+            key,
+            &encoded,
+            &next_stack,
+            force_recompute,
+            verify_dep,
+            compute,
+        );
+        match outcome {
+            Ok((rec, recomputed)) => {
+                guard.complete(Ok(rec.clone()));
+                Ok((rec, recomputed))
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                guard.complete(Err(message.clone()));
+                Err(anyhow!("{message}"))
+            }
         }
-        self.in_flight.remove(&encoded);
-        mapped.map_err(|msg| anyhow!("{msg}"))
     }
 
-    /// Demands `key` without consulting persisted validity (used by `--rerun` or CAS recovery).
+    /// Forces recomputation of `key` without joining an in-flight stale computation.
     pub fn recompute<F>(
         &self,
         store: &dyn GraphStore,
@@ -141,16 +235,109 @@ impl Scheduler {
         self.demand(store, key, stack, true, compute)
     }
 
-    fn compute_with_dice<F>(
+    /// Acquires a single-flight slot directly for iterative `TargetAnalysis` evaluation.
+    pub fn acquire_slot<'a>(&'a self, encoded: &str, stack: &[String]) -> Result<SlotAcquire<'a>> {
+        let caller = stack.last().cloned();
+        let mut wait_graph = self.wait_graph.lock();
+        if let Some(existing) = self.in_flight.get(encoded) {
+            if let Some(caller_key) = caller.as_deref() {
+                if creates_wait_cycle(&wait_graph, encoded, caller_key) {
+                    bail!(
+                        "dependency cycle detected: {}",
+                        format_cycle(stack, &encoded.to_string())
+                    );
+                }
+                wait_graph
+                    .entry(caller_key.to_string())
+                    .or_default()
+                    .insert(encoded.to_string());
+            }
+            return Ok(SlotAcquire::Wait(existing.clone(), caller));
+        }
+        if let Some(caller_key) = caller.as_deref() {
+            wait_graph
+                .entry(caller_key.to_string())
+                .or_default()
+                .insert(encoded.to_string());
+        }
+        let created = Arc::new(InFlightSlot {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        });
+        self.in_flight.insert(encoded.to_string(), created.clone());
+        Ok(SlotAcquire::Own(InFlightGuard {
+            scheduler: self,
+            key: encoded.to_string(),
+            caller,
+            slot: created,
+            completed: false,
+        }))
+    }
+
+    /// Waits for a slot claimed by another thread and removes the wait-graph edge on return.
+    pub fn wait_for_slot(
+        &self,
+        slot: &Arc<InFlightSlot>,
+        encoded: &str,
+        caller: Option<String>,
+    ) -> Result<NodeRecord> {
+        let _edge_guard = WaitEdgeGuard {
+            scheduler: self,
+            caller,
+            target: encoded.to_string(),
+        };
+        let mut guard = slot.result.lock();
+        while guard.is_none() {
+            slot.ready.wait(&mut guard);
+        }
+        match guard.as_ref().expect("slot resolved") {
+            Ok(record) => Ok(record.clone()),
+            Err(msg) => bail!("upstream '{encoded}' failed: {msg}"),
+        }
+    }
+
+    /// Exposes `in_flight` wait resolution for iterative target analysis callers.
+    pub fn wait_for_target(
+        &self,
+        slot: Arc<InFlightSlot>,
+        encoded: &str,
+        caller: Option<String>,
+    ) -> Result<NodeRecord> {
+        self.wait_for_slot(&slot, encoded, caller)
+    }
+
+    fn acquire_slot_for<'a>(
+        &'a self,
+        encoded: &str,
+        stack: &CallStack,
+        force_recompute: bool,
+    ) -> Result<OwnedOrDone<'a>> {
+        loop {
+            match self.acquire_slot(encoded, &stack.stack)? {
+                SlotAcquire::Own(guard) => return Ok(OwnedOrDone::Owned(guard)),
+                SlotAcquire::Wait(existing, caller) => {
+                    let record = self.wait_for_slot(&existing, encoded, caller)?;
+                    if !force_recompute {
+                        return Ok(OwnedOrDone::Done(Box::new(record)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_with_dice<V, F>(
         &self,
         store: &dyn GraphStore,
         key: &Key,
         encoded: &str,
-        child_stack: &CallStack,
+        next_stack: &CallStack,
         force_recompute: bool,
+        verify_dep: V,
         compute: F,
-    ) -> Result<NodeRecord>
+    ) -> Result<(NodeRecord, bool)>
     where
+        V: FnMut(&Key, &CallStack) -> Result<NodeRecord>,
         F: FnOnce(&CallStack) -> Result<ComputedNode>,
     {
         let existing = store.get_node(encoded)?;
@@ -159,18 +346,17 @@ impl Scheduler {
             && record.state == NodeState::Valid
             && record.value.is_some()
         {
-            return Ok(record.clone());
+            return Ok((record.clone(), false));
         }
         if !force_recompute
             && let Some(record) = existing.as_ref()
             && record.state == NodeState::Suspect
             && record.value.is_some()
+            && let Some(promoted) = try_verify_suspect(store, record, next_stack, verify_dep)?
         {
-            // Verify recorded dependencies via callback? Callers verify upstream before invoking compute
-            // when needed; here we keep Suspect verification inside `verify_suspect`.
-            let _ = child_stack;
+            return Ok((promoted, false));
         }
-        let computed = compute(child_stack)?;
+        let computed = compute(next_stack)?;
         let value_rev = match existing
             .as_ref()
             .and_then(|prev| prev.value.as_ref().map(|val| (prev.value_rev, val)))
@@ -188,66 +374,19 @@ impl Scheduler {
             updated_run_id: store.run_id(),
         };
         store.put_node(record.clone(), Some(computed.edges))?;
-        Ok(record)
+        Ok((record, true))
     }
 
-    /// Verifies a `Suspect` node against its recorded forward edges, promoting if all upstream match.
-    pub fn try_verify_suspect<F>(
-        &self,
-        store: &dyn GraphStore,
-        record: &NodeRecord,
-        stack: &CallStack,
-        mut demand_dep: F,
-    ) -> Result<Option<NodeRecord>>
-    where
-        F: FnMut(&Key, &CallStack) -> Result<NodeRecord>,
-    {
-        if record.state != NodeState::Suspect || record.value.is_none() {
-            return Ok(None);
-        }
-        let edges = store.get_forward_edges(&record.key)?;
-        for dep_edge in &edges {
-            let dep_key = Key::decode(&dep_edge.dep_key)?;
-            let dep_rec = demand_dep(&dep_key, stack)?;
-            if dep_rec.value_rev > dep_edge.observed_rev {
-                return Ok(None);
-            }
-        }
-        let promoted = NodeRecord {
-            state: NodeState::Valid,
-            error: None,
-            updated_run_id: store.run_id(),
-            ..record.clone()
+    fn remove_wait_edge(&self, caller: Option<&str>, target: &str) {
+        let Some(caller_key) = caller else {
+            return;
         };
-        store.put_node(promoted.clone(), None)?;
-        Ok(Some(promoted))
-    }
-
-    fn acquire_slot(&self, encoded: &str, stack: &CallStack) -> Result<SlotAcquire> {
-        let mut waiters = self.waiters.lock();
-        if let Some(existing) = self.in_flight.get(encoded) {
-            if let Some(caller) = stack.stack.last() {
-                if creates_wait_cycle(&waiters, encoded, caller) {
-                    bail!(
-                        "dependency cycle detected: {}",
-                        format_cycle(&stack.stack, &encoded.to_string())
-                    );
-                }
-                waiters.insert(caller.clone(), encoded.to_string());
+        let mut wait_graph = self.wait_graph.lock();
+        if let Some(targets) = wait_graph.get_mut(caller_key) {
+            targets.remove(target);
+            if targets.is_empty() {
+                wait_graph.remove(caller_key);
             }
-            return Ok(SlotAcquire::Wait(existing.clone()));
-        }
-        let created = Arc::new(InFlightSlot {
-            result: Mutex::new(None),
-            ready: Condvar::new(),
-        });
-        self.in_flight.insert(encoded.to_string(), created.clone());
-        Ok(SlotAcquire::Own(created))
-    }
-
-    fn release_waiter(&self, stack: &CallStack) {
-        if let Some(caller) = stack.stack.last() {
-            self.waiters.lock().remove(caller);
         }
     }
 }
@@ -261,39 +400,57 @@ pub fn make_edge(ordinal: usize, dep_record: &NodeRecord) -> Edge {
     }
 }
 
-enum SlotAcquire {
-    Own(Arc<InFlightSlot>),
-    Wait(Arc<InFlightSlot>),
+enum OwnedOrDone<'a> {
+    Owned(InFlightGuard<'a>),
+    Done(Box<NodeRecord>),
 }
 
-fn wait_for_slot(
-    slot: &InFlightSlot,
-    encoded: &str,
-    scheduler: &Scheduler,
-    stack: &CallStack,
-) -> Result<NodeRecord> {
-    let mut guard = slot.result.lock();
-    while guard.is_none() {
-        slot.ready.wait(&mut guard);
+fn try_verify_suspect<V>(
+    store: &dyn GraphStore,
+    record: &NodeRecord,
+    next_stack: &CallStack,
+    mut demand_dep: V,
+) -> Result<Option<NodeRecord>>
+where
+    V: FnMut(&Key, &CallStack) -> Result<NodeRecord>,
+{
+    let edges = store.get_forward_edges(&record.key)?;
+    for dep_edge in &edges {
+        let dep_key = Key::decode(&dep_edge.dep_key)?;
+        let dep_rec = demand_dep(&dep_key, next_stack)?;
+        if dep_rec.value_rev > dep_edge.observed_rev {
+            return Ok(None);
+        }
     }
-    scheduler.release_waiter(stack);
-    match guard.as_ref().expect("slot resolved") {
-        Ok(record) => Ok(record.clone()),
-        Err(msg) => bail!("upstream '{encoded}' failed: {msg}"),
-    }
+    let promoted = NodeRecord {
+        state: NodeState::Valid,
+        error: None,
+        updated_run_id: store.run_id(),
+        ..record.clone()
+    };
+    store.put_node(promoted.clone(), None)?;
+    Ok(Some(promoted))
 }
 
-fn creates_wait_cycle(waiters: &HashMap<String, String>, start: &str, target: &str) -> bool {
-    let mut cursor = start;
+fn creates_wait_cycle(
+    wait_graph: &HashMap<String, HashSet<String>>,
+    start: &str,
+    target: &str,
+) -> bool {
+    let mut queue = VecDeque::from([start]);
     let mut seen = HashSet::new();
-    while seen.insert(cursor) {
+    while let Some(cursor) = queue.pop_front() {
+        if !seen.insert(cursor) {
+            continue;
+        }
         if cursor == target {
             return true;
         }
-        let Some(next) = waiters.get(cursor) else {
-            return false;
-        };
-        cursor = next.as_str();
+        if let Some(next_nodes) = wait_graph.get(cursor) {
+            for next in next_nodes {
+                queue.push_back(next.as_str());
+            }
+        }
     }
     false
 }

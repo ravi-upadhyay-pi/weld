@@ -59,7 +59,7 @@ pub enum Command {
         #[arg(required = true, value_name = "TARGET")]
         targets: Vec<String>,
         /// Print `<label> <path>` lines for materialized outputs.
-        #[arg(long = "show-outputs")]
+        #[arg(long = "show-outputs", alias = "show-output")]
         show_outputs: bool,
     },
     /// Run the selected tests and report cached and fresh results.

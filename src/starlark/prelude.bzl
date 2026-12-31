@@ -2,15 +2,21 @@
 
 def _export_file_impl(ctx):
     src = ctx.attrs.src
-    providers = [DefaultInfo(default_output = src)]
+    if ctx.attrs.out != None or ctx.attrs.mode == "copy":
+        out_name = ctx.attrs.out if ctx.attrs.out != None else src.basename
+        artifact = ctx.actions.copy_file(out_name, src)
+    else:
+        artifact = src
+    providers = [DefaultInfo(default_output = artifact)]
     if ctx.attrs.executable:
-        providers.append(RunInfo(args = cmd_args(src)))
+        providers.append(RunInfo(args = cmd_args(artifact)))
     return providers
 
 export_file = rule(
     impl = _export_file_impl,
     attrs = {
         "src": attrs.source(),
+        "out": attrs.option(attrs.string(), default = None),
         "mode": attrs.string(default = "reference"),
         "executable": attrs.bool(default = False),
     },
@@ -20,13 +26,13 @@ def _filegroup_impl(ctx):
     collected = []
     seen = {}
     for src in ctx.attrs.srcs:
-        if src.short_path not in seen:
-            seen[src.short_path] = True
+        if src not in seen:
+            seen[src] = True
             collected.append(src)
     for dep in ctx.attrs.deps:
         for out in dep[DefaultInfo].default_outputs:
-            if out.short_path not in seen:
-                seen[out.short_path] = True
+            if out not in seen:
+                seen[out] = True
                 collected.append(out)
     return [DefaultInfo(default_outputs = collected)]
 
@@ -79,11 +85,13 @@ def _genrule_impl(ctx):
             sub_targets[path] = [DefaultInfo(default_output = art)]
     else:
         fail("genrule requires 'out' or 'outs'")
+    resolved_tools = getattr(ctx.attrs, "_resolved_tools", [])
+    all_tools = ctx.attrs.tools + resolved_tools
     cmd = ctx._expand_cmd(
         ctx.attrs.cmd,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools,
+        tools = all_tools,
         outs = declared_map,
         ordered_outs = ordered_outs,
     )
@@ -91,7 +99,7 @@ def _genrule_impl(ctx):
         ctx.attrs.env,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools,
+        tools = all_tools,
         outs = declared_map,
         ordered_outs = ordered_outs,
     )
@@ -182,11 +190,12 @@ def _test_rule_impl(ctx):
     else:
         fail("test_rule requires 'cmd' or 'tool'")
     resolved_tools = getattr(ctx.attrs, "_resolved_tools", [])
+    all_tools = ctx.attrs.tools + resolved_tools
     command = ctx._expand_cmd(
         raw_cmd,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools + resolved_tools,
+        tools = all_tools,
         outs = {},
         ordered_outs = [],
     )
@@ -194,7 +203,7 @@ def _test_rule_impl(ctx):
         ctx.attrs.env,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools,
+        tools = all_tools,
         outs = {},
         ordered_outs = [],
     )
@@ -252,11 +261,12 @@ def _mapped_test_rule_impl(ctx):
     else:
         covered_artifacts = []
     resolved_tools = getattr(ctx.attrs, "_resolved_tools", [])
+    all_tools = ctx.attrs.tools + resolved_tools
     discover = ctx._expand_cmd(
         raw_discover,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools + resolved_tools,
+        tools = all_tools,
         outs = {},
         ordered_outs = [],
     )
@@ -264,7 +274,7 @@ def _mapped_test_rule_impl(ctx):
         raw_run,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools + resolved_tools,
+        tools = all_tools,
         outs = {},
         ordered_outs = [],
     )
@@ -272,7 +282,7 @@ def _mapped_test_rule_impl(ctx):
         ctx.attrs.env,
         srcs = ctx.attrs.srcs,
         deps = ctx.attrs.deps,
-        tools = ctx.attrs.tools,
+        tools = all_tools,
         outs = {},
         ordered_outs = [],
     )

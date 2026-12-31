@@ -65,6 +65,8 @@ pub struct TargetDecl {
     pub is_toolchain: bool,
     pub visibility: Visibility,
     pub target_compatible_with: Option<RawAttrValue>,
+    #[serde(default)]
+    pub exec_compatible_with: Option<RawAttrValue>,
     pub attrs: BTreeMap<String, RawAttrValue>,
     pub source_files: Vec<String>,
 }
@@ -77,6 +79,8 @@ pub struct AnalysisResult {
     pub maps: Vec<MapSpec>,
     pub dynamics: Vec<DynamicSpec>,
     pub incompatible: bool,
+    #[serde(default)]
+    pub has_transitive_validations: bool,
 }
 
 /// Validity state of a persisted computation node.

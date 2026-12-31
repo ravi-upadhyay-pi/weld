@@ -13,6 +13,7 @@ use super::discover_repo_packages;
 use super::find_repo_root;
 use super::observe_dir;
 use super::observe_file;
+use super::observe_host_file;
 use super::parse_porcelain_z;
 use super::reconcile_repo;
 use super::refresh_ignored_inputs;
@@ -568,4 +569,46 @@ fn reconcile_repo_unreachable_saved_head_falls_back_to_rehash() {
     // Assert: missing commit triggers rehash_fallback and detects edited file.
     assert_eq!(outcome.mode, "rehash_fallback");
     assert_eq!(outcome.changed_keys, vec![key]);
+}
+
+#[test]
+fn discover_repo_packages_skips_nested_repo_toml_boundary() {
+    // Arrange: root repo with a regular package and a nested fixture repo declaring REPO.toml.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    fs::write(repo.join("REPO.toml"), "[repo]\nname = \"root\"\n").unwrap();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::write(repo.join("pkg/BUILD"), "").unwrap();
+    fs::create_dir_all(repo.join("fixtures/subrepo/inner")).unwrap();
+    fs::write(
+        repo.join("fixtures/subrepo/REPO.toml"),
+        "[repo]\nname = \"sub\"\n",
+    )
+    .unwrap();
+    fs::write(repo.join("fixtures/subrepo/BUILD"), "").unwrap();
+    fs::write(repo.join("fixtures/subrepo/inner/BUILD"), "").unwrap();
+
+    // Act: discover packages inside the root repository.
+    let packages = discover_repo_packages(&repo).unwrap();
+
+    // Assert: root package is discovered while nested REPO.toml subtree is skipped entirely.
+    assert_eq!(packages, vec!["pkg"]);
+}
+
+#[test]
+fn observe_host_file_follows_symlink_to_target_bytes() {
+    // Arrange: create a real file and a symlink pointing to it.
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("real_tool");
+    let link = dir.path().join("link_tool");
+    fs::write(&target, b"binary-v1").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut stats = Stats::default();
+
+    // Act: observe the symlink as a host file.
+    let obs = observe_host_file(link.to_str().unwrap(), &mut stats).unwrap();
+
+    // Assert: observation follows the symlink and hashes the underlying file.
+    assert!(matches!(obs, FileObservation::File { .. }));
+    assert_eq!(stats.files_hashed, 1);
 }
