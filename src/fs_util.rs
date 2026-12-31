@@ -349,7 +349,7 @@ fn rename_over_dest(tmp_path: &Path, dest: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn is_same_inode_and_mode(src_meta: &Metadata, dest: &Path, executable: bool) -> bool {
+pub(crate) fn is_same_inode_and_mode(src_meta: &Metadata, dest: &Path, executable: bool) -> bool {
     let Ok(dest_meta) = fs::symlink_metadata(dest) else {
         return false;
     };
@@ -360,7 +360,11 @@ fn is_same_inode_and_mode(src_meta: &Metadata, dest: &Path, executable: bool) ->
 }
 
 #[cfg(not(unix))]
-fn is_same_inode_and_mode(_src_meta: &Metadata, _dest: &Path, _executable: bool) -> bool {
+pub(crate) fn is_same_inode_and_mode(
+    _src_meta: &Metadata,
+    _dest: &Path,
+    _executable: bool,
+) -> bool {
     false
 }
 

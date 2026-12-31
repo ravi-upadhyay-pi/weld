@@ -224,7 +224,7 @@ pub fn materialize_outputs(
         check_no_redirected_ancestors(&dest, repo_root)?;
         match value {
             ArtifactValue::File { digest, executable } => {
-                if !file_matches(&dest, &digest.sha256, *executable) {
+                if !output_matches_digest(cache, digest, &dest, *executable) {
                     if !cache.get_to_file(digest, &dest, *executable)? {
                         bail!(
                             "missing CAS blob '{}' for '{}'",
@@ -489,7 +489,7 @@ fn materialize_dir_output(
             stats.artifacts_materialized += 1;
             continue;
         }
-        if !file_matches(&target_path, &entry.digest.sha256, entry.executable) {
+        if !output_matches_digest(cache, &entry.digest, &target_path, entry.executable) {
             if !cache.get_to_file(&entry.digest, &target_path, entry.executable)? {
                 bail!(
                     "missing CAS blob '{}' for directory entry '{rel}'",
@@ -500,6 +500,16 @@ fn materialize_dir_output(
         }
     }
     Ok(())
+}
+
+fn output_matches_digest(
+    cache: &LayeredCache,
+    digest: &Digest,
+    dest: &Path,
+    executable: bool,
+) -> bool {
+    cache.is_materialized_from_cas(digest, dest, executable)
+        || file_matches(dest, &digest.sha256, executable)
 }
 
 fn copy_tree_writable(root: &Path, src: &Path, dest: &Path) -> Result<()> {

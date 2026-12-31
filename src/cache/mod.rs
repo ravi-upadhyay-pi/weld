@@ -72,6 +72,23 @@ impl LayeredCache {
         &self.local
     }
 
+    /// Returns true when `dest` is hardlinked to the verified local CAS blob for `digest` with matching mode.
+    pub fn is_materialized_from_cas(&self, digest: &Digest, dest: &Path, executable: bool) -> bool {
+        self.local
+            .is_materialized_from_cas(digest, dest, executable)
+    }
+
+    /// Stores `src` in local CAS without creating a temp file when `expected_sha256` is already cached.
+    pub fn put_file_with_known_digest(
+        &self,
+        src: &Path,
+        expected_sha256: &str,
+        expected_size: u64,
+    ) -> Result<Digest> {
+        self.local
+            .put_file_with_known_digest(src, expected_sha256, expected_size)
+    }
+
     /// Ensures `digest` is materialized in local CAS, fetching from remote REAPI CAS if missing.
     pub fn ensure_local_blob(&self, digest: &Digest) -> Result<Option<PathBuf>> {
         if let Some(path) = self.local.verified_blob_path(&digest.sha256)?

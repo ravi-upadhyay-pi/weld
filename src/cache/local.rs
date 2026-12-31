@@ -16,6 +16,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use anyhow::Context;
@@ -23,16 +25,20 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::DashMap;
+use serde::Deserialize;
+use serde::Serialize;
 use sha2::Digest as Sha2Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
 use tempfile::PathPersistError;
 use tempfile::tempdir_in;
 
+use crate::fs_util::atomic_write_bytes;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
 use crate::fs_util::hex_encode;
 use crate::fs_util::is_executable;
+use crate::fs_util::is_same_inode_and_mode;
 use crate::fs_util::link_or_copy_file;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
@@ -47,8 +53,10 @@ use crate::model::label::normalize_rel_path;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
+const STAMP_CACHE_VERSION: u32 = 1;
+const STAMP_CACHE_FILE: &str = "verified_stamps.bin";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct BlobStamp {
     size: u64,
     mtime: Option<SystemTime>,
@@ -56,6 +64,12 @@ struct BlobStamp {
     ctime: (i64, i64),
     dev_ino: (u64, u64),
     executable: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedStamps {
+    version: u32,
+    entries: Vec<(String, BlobStamp)>,
 }
 
 impl BlobStamp {
@@ -79,23 +93,28 @@ impl BlobStamp {
 
 /// Local content-addressed blob store, immutable `TreeCache`, action cache, and download cache.
 pub struct LocalCache {
+    cas_dir: PathBuf,
     cas_root: PathBuf,
     #[cfg(unix)]
     exec_cas_root: PathBuf,
     tmp_dir: PathBuf,
     trees_root: PathBuf,
     ac_root: PathBuf,
+    stamps_path: PathBuf,
     download_cache_dir: Option<PathBuf>,
     verified_blobs: DashMap<PathBuf, BlobStamp>,
+    stamps_dirty: AtomicBool,
+    force_verify: bool,
 }
 
 impl LocalCache {
     /// Opens or creates the local cache hierarchy under `state_dir`.
     pub fn open(state_dir: &Path) -> Result<Self> {
-        let cas_root = state_dir.join("cas").join("sha256");
+        let cas_dir = state_dir.join("cas");
+        let cas_root = cas_dir.join("sha256");
         #[cfg(unix)]
-        let exec_cas_root = state_dir.join("cas").join("exec");
-        let tmp_dir = state_dir.join("cas").join("tmp");
+        let exec_cas_root = cas_dir.join("exec");
+        let tmp_dir = cas_dir.join("tmp");
         let trees_root = state_dir.join("trees");
         let ac_root = state_dir.join("ac").join("sha256");
         for dir in [
@@ -109,16 +128,65 @@ impl LocalCache {
             fs::create_dir_all(dir)
                 .with_context(|| format!("create cache dir {}", dir.display()))?;
         }
+        let stamps_path = cas_dir.join(STAMP_CACHE_FILE);
+        let force_verify = env::var_os("WELD_VERIFY_CAS").is_some_and(|val| val == "1");
+        let verified_blobs = if force_verify {
+            DashMap::new()
+        } else {
+            load_verified_stamps(&cas_dir, &stamps_path)
+        };
         Ok(Self {
+            cas_dir,
             cas_root,
             #[cfg(unix)]
             exec_cas_root,
             tmp_dir,
             trees_root,
             ac_root,
+            stamps_path,
             download_cache_dir: default_download_cache_dir(),
-            verified_blobs: DashMap::new(),
+            verified_blobs,
+            stamps_dirty: AtomicBool::new(false),
+            force_verify,
         })
+    }
+
+    /// Overrides whether CAS reads bypass the stat-backed verification cache (primarily for tests).
+    pub fn with_force_verify(mut self, force_verify: bool) -> Self {
+        self.force_verify = force_verify;
+        if force_verify {
+            self.verified_blobs.clear();
+        }
+        self
+    }
+
+    /// Atomically persists newly verified CAS blob stamps when modified.
+    pub fn flush_stamps(&self) -> Result<()> {
+        if !self.stamps_dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let mut entries = Vec::with_capacity(self.verified_blobs.len());
+        for entry in self.verified_blobs.iter() {
+            if let Ok(rel) = entry.key().strip_prefix(&self.cas_dir) {
+                entries.push((rel.to_string_lossy().replace('\\', "/"), *entry.value()));
+            }
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let payload = postcard::to_allocvec(&PersistedStamps {
+            version: STAMP_CACHE_VERSION,
+            entries,
+        })
+        .context("serialize CAS stamp cache")?;
+        if let Err(err) = atomic_write_bytes(&self.stamps_path, &payload, false) {
+            self.stamps_dirty.store(true, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified_stamp_count(&self) -> usize {
+        self.verified_blobs.len()
     }
 
     /// Overrides the cross-repo download cache directory (primarily for tests).
@@ -145,11 +213,11 @@ impl LocalCache {
         #[cfg(unix)] require_exec: bool,
     ) -> Result<Option<PathBuf>> {
         let Ok(meta) = fs::symlink_metadata(&path) else {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             return Ok(None);
         };
         if !meta.is_file() {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             if meta.file_type().is_symlink() {
                 remove_if_exists(&path)?;
             }
@@ -158,25 +226,39 @@ impl LocalCache {
         let stamp = BlobStamp::from_meta(&meta);
         #[cfg(unix)]
         if require_exec && !stamp.executable {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         }
-        if stamp.mtime.is_some() && self.verified_blobs.get(&path).is_some_and(|s| *s == stamp) {
+        if !self.force_verify
+            && stamp.mtime.is_some()
+            && self.verified_blobs.get(&path).is_some_and(|s| *s == stamp)
+        {
             return Ok(Some(path));
         }
         let Ok((actual_hash, _)) = sha256_file(&path) else {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         };
         if actual_hash != sha256 {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         }
-        self.verified_blobs.insert(path.clone(), stamp);
+        self.insert_verified_stamp(path.clone(), stamp);
         Ok(Some(path))
+    }
+
+    fn insert_verified_stamp(&self, path: PathBuf, stamp: BlobStamp) {
+        self.verified_blobs.insert(path, stamp);
+        self.stamps_dirty.store(true, Ordering::Release);
+    }
+
+    fn remove_verified_stamp(&self, path: &Path) {
+        if self.verified_blobs.remove(path).is_some() {
+            self.stamps_dirty.store(true, Ordering::Release);
+        }
     }
 
     #[cfg(not(unix))]
@@ -184,8 +266,7 @@ impl LocalCache {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.is_file()
         {
-            self.verified_blobs
-                .insert(path.to_path_buf(), BlobStamp::from_meta(&meta));
+            self.insert_verified_stamp(path.to_path_buf(), BlobStamp::from_meta(&meta));
         }
     }
 
@@ -200,15 +281,26 @@ impl LocalCache {
         #[cfg(unix)]
         set_readonly_mode(tmp.path(), executable)?;
         #[cfg(unix)]
-        let tmp_stamp = tmp
+        let pre_stamp = tmp
             .as_file()
             .metadata()
             .ok()
             .map(|meta| BlobStamp::from_meta(&meta));
         if persist_cas_blob(tmp, dest, executable)? {
+            // Re-stat after link/unlink so multigrain ctime updates on Linux >= 6.13 and APFS do not miss.
             #[cfg(unix)]
-            if let Some(stamp) = tmp_stamp {
-                self.verified_blobs.insert(dest.to_path_buf(), stamp);
+            if let Some(pre) = pre_stamp
+                && let Ok(post_meta) = fs::symlink_metadata(dest)
+                && post_meta.is_file()
+            {
+                let post = BlobStamp::from_meta(&post_meta);
+                if post.dev_ino == pre.dev_ino
+                    && post.size == pre.size
+                    && post.mtime == pre.mtime
+                    && post.executable == pre.executable
+                {
+                    self.insert_verified_stamp(dest.to_path_buf(), post);
+                }
             }
             #[cfg(not(unix))]
             self.record_verified_blob(dest);
@@ -310,6 +402,65 @@ impl LocalCache {
         unreachable!()
     }
 
+    /// Returns true if `dest` is hardlinked to the verified local CAS blob for `digest` with matching mode.
+    pub fn is_materialized_from_cas(&self, digest: &Digest, dest: &Path, executable: bool) -> bool {
+        let Ok(dest_meta) = fs::symlink_metadata(dest) else {
+            return false;
+        };
+        if !dest_meta.is_file() || is_executable(&dest_meta) != executable {
+            return false;
+        }
+        let Ok(Some(blob_path)) = self.verified_blob_path(&digest.sha256) else {
+            return false;
+        };
+        let Ok(blob_meta) = fs::symlink_metadata(&blob_path) else {
+            return false;
+        };
+        if blob_meta.len() != digest.size_bytes {
+            return false;
+        }
+        #[cfg(unix)]
+        if executable {
+            let Ok(exec_path) = self.exec_blob_path(&digest.sha256) else {
+                return false;
+            };
+            let Ok(Some(verified_exec)) = self.verify_blob_at(exec_path, &digest.sha256, true)
+            else {
+                return false;
+            };
+            let Ok(exec_meta) = fs::symlink_metadata(&verified_exec) else {
+                return false;
+            };
+            return is_same_inode_and_mode(&exec_meta, dest, true);
+        }
+        is_same_inode_and_mode(&blob_meta, dest, executable)
+    }
+
+    /// Ingests `src_path`, avoiding a temp copy when the verified blob for `expected_sha256` already exists.
+    pub fn put_file_with_known_digest(
+        &self,
+        src_path: &Path,
+        expected_sha256: &str,
+        expected_size: u64,
+    ) -> Result<Digest> {
+        if let Some(blob_path) = self.verified_blob_path(expected_sha256)?
+            && fs::metadata(&blob_path)?.len() == expected_size
+            && let Ok(src_meta) = fs::metadata(src_path)
+            && src_meta.is_file()
+            && src_meta.len() == expected_size
+        {
+            let (actual_sha256, actual_size) = sha256_file(src_path)
+                .with_context(|| format!("hash {} for known-digest check", src_path.display()))?;
+            if actual_sha256 == expected_sha256 && actual_size == expected_size {
+                return Ok(Digest {
+                    sha256: actual_sha256,
+                    size_bytes: actual_size,
+                });
+            }
+        }
+        self.put_file(src_path)
+    }
+
     /// Streams `src_path` into a read-only CAS blob in a single read-and-hash pass.
     pub fn put_file(&self, src_path: &Path) -> Result<Digest> {
         for attempt in 0..2 {
@@ -347,23 +498,23 @@ impl LocalCache {
     pub fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
         let path = self.blob_path(&digest.sha256)?;
         let Ok(meta) = fs::symlink_metadata(&path) else {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             return Ok(None);
         };
         if !meta.is_file() {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             if meta.file_type().is_symlink() {
                 remove_if_exists(&path)?;
             }
             return Ok(None);
         }
         let Ok(bytes) = fs::read(&path) else {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         };
         if bytes.len() as u64 != digest.size_bytes || sha256_bytes(&bytes) != digest.sha256 {
-            self.verified_blobs.remove(&path);
+            self.remove_verified_stamp(&path);
             remove_if_exists(&path)?;
             return Ok(None);
         }
@@ -376,7 +527,7 @@ impl LocalCache {
             return Ok(false);
         };
         if fs::metadata(&blob_path)?.len() != digest.size_bytes {
-            self.verified_blobs.remove(&blob_path);
+            self.remove_verified_stamp(&blob_path);
             remove_if_exists(&blob_path)?;
             return Ok(false);
         }
@@ -544,7 +695,7 @@ impl LocalCache {
             )
         })?;
         if !meta.is_file() || meta.len() != entry.digest.size_bytes {
-            self.verified_blobs.remove(&blob_path);
+            self.remove_verified_stamp(&blob_path);
             remove_if_exists(&blob_path)?;
             bail!(
                 "invalid CAS blob '{}' for tree entry '{rel}'",
@@ -573,7 +724,7 @@ impl LocalCache {
         drop(writer);
         if actual_hash != entry.digest.sha256 || actual_size != entry.digest.size_bytes {
             let _ = remove_if_exists(&dest);
-            self.verified_blobs.remove(&verified);
+            self.remove_verified_stamp(&verified);
             let _ = remove_if_exists(&verified);
             bail!(
                 "corrupt CAS blob '{}' for tree entry '{rel}'",
@@ -742,6 +893,25 @@ fn persist_cas_blob(tmp: NamedTempFile, dest: &Path, executable: bool) -> Result
             err.error
         )),
     }
+}
+
+fn load_verified_stamps(cas_dir: &Path, stamps_path: &Path) -> DashMap<PathBuf, BlobStamp> {
+    let map = DashMap::new();
+    let Ok(bytes) = fs::read(stamps_path) else {
+        return map;
+    };
+    let Ok(persisted) = postcard::from_bytes::<PersistedStamps>(&bytes) else {
+        return map;
+    };
+    if persisted.version != STAMP_CACHE_VERSION {
+        return map;
+    }
+    for (rel, stamp) in persisted.entries {
+        if normalize_rel_path(&rel).is_ok() {
+            map.insert(cas_dir.join(rel), stamp);
+        }
+    }
+    map
 }
 
 fn default_download_cache_dir() -> Option<PathBuf> {

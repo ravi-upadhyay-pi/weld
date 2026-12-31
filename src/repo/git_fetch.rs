@@ -3,6 +3,8 @@ use std::fs;
 #[cfg(unix)]
 use std::fs::DirBuilder;
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::Metadata;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -239,23 +241,7 @@ fn temp_fallback_cache_dir(base: PathBuf) -> Result<PathBuf> {
 fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
     let uid = unsafe { libc::geteuid() };
     match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                bail!("temp cache dir {} is not a real directory", dir.display());
-            }
-            if meta.uid() != uid {
-                bail!(
-                    "temp cache dir {} is owned by uid {}, expected {uid}",
-                    dir.display(),
-                    meta.uid()
-                );
-            }
-            if (meta.permissions().mode() & 0o077) != 0 {
-                fs::set_permissions(dir, Permissions::from_mode(0o700))
-                    .with_context(|| format!("chmod {}", dir.display()))?;
-            }
-            Ok(())
-        }
+        Ok(meta) => verify_private_cache_dir(dir, &meta, uid),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
             builder.recursive(true).mode(0o700);
@@ -264,16 +250,29 @@ fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
                 .with_context(|| format!("create temp cache dir {}", dir.display()))?;
             let meta = fs::symlink_metadata(dir)
                 .with_context(|| format!("stat temp cache dir {}", dir.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
-                bail!(
-                    "temp cache dir {} failed ownership verification",
-                    dir.display()
-                );
-            }
-            Ok(())
+            verify_private_cache_dir(dir, &meta, uid)
         }
         Err(err) => Err(err).with_context(|| format!("stat temp cache dir {}", dir.display())),
     }
+}
+
+#[cfg(unix)]
+fn verify_private_cache_dir(dir: &Path, meta: &Metadata, uid: u32) -> Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("temp cache dir {} is not a real directory", dir.display());
+    }
+    if meta.uid() != uid {
+        bail!(
+            "temp cache dir {} is owned by uid {}, expected {uid}",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]

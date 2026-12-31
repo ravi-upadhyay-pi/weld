@@ -127,6 +127,7 @@ pub struct Session {
     pub scheduler: Scheduler,
     pub bzl_cache: DashMap<(RepoId, String), FrozenModule>,
     pub recovery_slots: DashMap<String, RecoverySlot>,
+    pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub counted_clean_targets: DashSet<String>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
@@ -179,6 +180,7 @@ pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
         for (repo_id, entry) in &session.repo_graph.repos {
             refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
         }
+        session.cache.local().flush_stamps()?;
         session.store.commit()?;
     }
     session.finalize_stats(&mut output.stats, start);
@@ -244,6 +246,7 @@ impl Session {
             scheduler,
             bzl_cache: DashMap::new(),
             recovery_slots: DashMap::new(),
+            materialize_locks: DashMap::new(),
             counted_clean_targets: DashSet::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),

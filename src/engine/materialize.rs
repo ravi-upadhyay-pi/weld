@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -65,6 +66,15 @@ impl Session {
             .chain(expected_dirs_by_dir.keys())
             .cloned()
             .collect();
+        let mut locked_dirs: BTreeSet<PathBuf> = all_dirs
+            .iter()
+            .map(|rel_dir| self.root_repo_dir.join(rel_dir))
+            .collect();
+        for (owner, _) in action_groups.keys() {
+            locked_dirs.insert(self.root_repo_dir.join(canonical_output_prefix(owner)));
+        }
+        let lock_arcs = self.lock_output_dirs(&locked_dirs);
+        let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
         for rel_dir in all_dirs {
             let target_dir = self.root_repo_dir.join(&rel_dir);
             check_no_redirected_ancestors(&target_dir, &self.root_repo_dir)?;
@@ -118,6 +128,12 @@ impl Session {
         }
         let (mut out, action_groups) =
             self.resolve_and_group_artifacts(display_label, &expanded, stack)?;
+        let locked_dirs: BTreeSet<PathBuf> = action_groups
+            .keys()
+            .map(|(owner, _)| self.root_repo_dir.join(canonical_output_prefix(owner)))
+            .collect();
+        let lock_arcs = self.lock_output_dirs(&locked_dirs);
+        let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
         let mut stats_delta = Stats::default();
         for ((owner, action_idx), outputs) in action_groups {
             let mut built = materialize_outputs(
@@ -134,6 +150,17 @@ impl Session {
             .artifacts_materialized
             .fetch_add(stats_delta.artifacts_materialized, Ordering::Relaxed);
         Ok(out)
+    }
+
+    fn lock_output_dirs(&self, dirs: &BTreeSet<PathBuf>) -> Vec<Arc<Mutex<()>>> {
+        dirs.iter()
+            .map(|dir| {
+                self.materialize_locks
+                    .entry(dir.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .clone()
+            })
+            .collect()
     }
 
     /// Ensures every `ValidationInfo` artifact on `root` and all reachable `TargetAnalysis` deps succeeds.

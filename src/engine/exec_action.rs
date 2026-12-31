@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -323,7 +325,7 @@ impl Session {
                     bail!("missing source file '{repo}//{path}'");
                 };
                 let full_path = self.repo_root_of(repo)?.join(path);
-                let digest = self.cache.put_file(&full_path)?;
+                let digest = self.ensure_source_blob(&full_path, sha256)?;
                 if digest.sha256 != *sha256 {
                     bail!(
                         "source file '{repo}//{path}' changed during build (expected {sha256}, got {})",
@@ -585,6 +587,15 @@ impl Session {
             }
         }
         Ok(None)
+    }
+
+    fn ensure_source_blob(&self, full_path: &Path, expected_sha256: &str) -> Result<Digest> {
+        let Some(blob_path) = self.cache.local().verified_blob_path(expected_sha256)? else {
+            return self.cache.put_file(full_path);
+        };
+        let expected_size = fs::metadata(&blob_path)?.len();
+        self.cache
+            .put_file_with_known_digest(full_path, expected_sha256, expected_size)
     }
 }
 

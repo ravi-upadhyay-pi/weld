@@ -321,3 +321,93 @@ fn existing_tree_dir_rejects_symlink_and_writable_directory() {
     assert!(fs::symlink_metadata(&writable_dir).is_err());
     assert!(external.join("keep.txt").is_file());
 }
+
+#[test]
+#[cfg(unix)]
+fn local_cache_flush_and_reopen_reuses_persisted_stamps_and_ignores_corrupt_file() {
+    // Arrange: store a blob, flush verified stamps, and inspect the persisted stamp file.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let digest = local.put_bytes(b"stamp-cached-payload").unwrap();
+    let stamps_path = dir.path().join("cas/verified_stamps.bin");
+
+    // Act: flush stamps, reopen cleanly, then reopen with force_verify and after corrupting stamps.
+    local.flush_stamps().unwrap();
+    let reopened = LocalCache::open(dir.path()).unwrap();
+    let forced = LocalCache::open(dir.path())
+        .unwrap()
+        .with_force_verify(true);
+    fs::write(&stamps_path, b"corrupt-postcard").unwrap();
+    let after_corrupt = LocalCache::open(dir.path()).unwrap();
+
+    // Assert: valid stamps reload on reopen, force_verify clears them, and corruption is ignored safely.
+    assert!(stamps_path.is_file());
+    assert_eq!(reopened.verified_stamp_count(), 1);
+    assert!(
+        reopened
+            .verified_blob_path(&digest.sha256)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(forced.verified_stamp_count(), 0);
+    assert_eq!(after_corrupt.verified_stamp_count(), 0);
+    assert!(
+        after_corrupt
+            .verified_blob_path(&digest.sha256)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn local_cache_is_materialized_from_cas_matches_hardlink_and_rejects_copy_or_mode_mismatch() {
+    // Arrange: store a blob and materialize both a hardlink and an independent copy.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"hardlink-check-payload";
+    let digest = local.put_bytes(payload).unwrap();
+    let linked = dir.path().join("linked.bin");
+    let copied = dir.path().join("copied.bin");
+    local.get_to_file(&digest, &linked, false).unwrap();
+    fs::write(&copied, payload).unwrap();
+
+    // Act: check inode-and-mode fast path for hardlink, mismatched mode, copy, and missing file.
+    let linked_match = local.is_materialized_from_cas(&digest, &linked, false);
+    let mode_mismatch = local.is_materialized_from_cas(&digest, &linked, true);
+    let copy_match = local.is_materialized_from_cas(&digest, &copied, false);
+    let missing_match = local.is_materialized_from_cas(&digest, &dir.path().join("missing"), false);
+
+    // Assert: only the matching hardlink hits the O(1) inode fast path.
+    assert!(linked_match);
+    assert!(!mode_mismatch);
+    assert!(!copy_match);
+    assert!(!missing_match);
+}
+
+#[test]
+fn local_cache_put_file_with_known_digest_skips_temp_copy_when_cached_and_detects_edit() {
+    // Arrange: seed CAS with a known source file and remove any leftover temp files.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let src = dir.path().join("src.txt");
+    fs::write(&src, b"known-content").unwrap();
+    let expected = local.put_file(&src).unwrap();
+    let tmp_dir = dir.path().join("cas/tmp");
+
+    // Act: ingest unchanged file with known digest, then edit the file and ingest again.
+    let reused = local
+        .put_file_with_known_digest(&src, &expected.sha256, expected.size_bytes)
+        .unwrap();
+    let tmp_entries_after_reuse = fs::read_dir(&tmp_dir).unwrap().count();
+    fs::write(&src, b"modified-content").unwrap();
+    let changed = local
+        .put_file_with_known_digest(&src, &expected.sha256, expected.size_bytes)
+        .unwrap();
+
+    // Assert: unchanged file returns expected digest cleanly; edit produces the new digest.
+    assert_eq!(reused, expected);
+    assert_eq!(tmp_entries_after_reuse, 0);
+    assert_ne!(changed.sha256, expected.sha256);
+    assert_eq!(changed.size_bytes, b"modified-content".len() as u64);
+}

@@ -1742,3 +1742,61 @@ dyn_par = rule(impl = _impl, attrs = {"trigger": attrs.source(), "sync_dir": att
     assert!(sync_dir.join("b").is_file());
     assert_eq!(session.counters.actions_executed.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+#[cfg(unix)]
+fn build_parallel_targets_sharing_dir_output_materialize_without_race() {
+    // Arrange: one directory producer and several aliases sharing its DefaultInfo directory output.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"sharedmat\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _dir_impl(ctx):
+    out = ctx.actions.declare_output("pkg", dir = True)
+    ctx.actions.run(
+        ["/bin/sh", "-c", "mkdir -p \"$1\" && for i in $(seq 1 40); do printf 'v%s' \"$i\" > \"$1/f$i.txt\"; done", "_", out.as_output()],
+    )
+    return [DefaultInfo(default_output = out)]
+
+pkg_dir = rule(impl = _dir_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "pkg_dir")
+pkg_dir(name = "pkg_dir")
+alias(name = "c1", actual = ":pkg_dir")
+alias(name = "c2", actual = ":pkg_dir")
+alias(name = "c3", actual = ":pkg_dir")
+alias(name = "c4", actual = ":pkg_dir")
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-j",
+        "4",
+        "build",
+        "//:c1",
+        "//:c2",
+        "//:c3",
+        "//:c4",
+    ])
+    .unwrap();
+
+    // Act: build all four targets concurrently across multiple iterations.
+    let first = execute(&args, repo).unwrap();
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: parallel materialization of the shared directory succeeds with all files intact.
+    assert!(first.ok, "{:?}", first.error);
+    assert!(second.ok, "{:?}", second.error);
+    let dir_path = Path::new(&first.materialized[0].path);
+    assert!(dir_path.join("f1.txt").is_file());
+    assert!(dir_path.join("f40.txt").is_file());
+    assert_eq!(fs::read_to_string(dir_path.join("f40.txt")).unwrap(), "v40");
+}
