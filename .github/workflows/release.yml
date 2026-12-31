@@ -1,0 +1,89 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: weld-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            asset: weld-linux-aarch64
+          - runner: macos-15
+            asset: weld-macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ravi-upadhyay-pi/setup-ci/weld@main
+        with:
+          cache-key-prefix: weld-release
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+      - name: Build release Weld binary
+        run: |
+          mkdir -p "${{ runner.temp }}/release-assets"
+          weld -c rust.opt_level=3 build --out "${{ runner.temp }}/release-assets/${{ matrix.asset }}" //:weld
+      - name: Smoke-test release binary
+        run: |
+          "${{ runner.temp }}/release-assets/${{ matrix.asset }}" --version
+          "${{ runner.temp }}/release-assets/${{ matrix.asset }}" test //examples/catalog:check --rerun
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/release-assets/${{ matrix.asset }}
+  publish:
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+      - name: Generate checksums and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const dir = path.join(process.env.RUNNER_TEMP, "release-assets");
+            const assets = fs.readdirSync(dir).filter((f) => f.startsWith("weld-")).sort();
+            const lines = assets.map((name) => {
+              const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
+              return `${hash}  ${name}`;
+            });
+            fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), lines.join("\n") + "\n");
+            const files = [...assets, "SHA256SUMS.txt"].map((f) => path.join(dir, f));
+            const tag = process.env.GITHUB_REF_TYPE === "tag" ? process.env.GITHUB_REF_NAME : "weld-latest";
+            const title = tag === "weld-latest" ? "Weld Latest" : `Weld ${tag}`;
+            const exists = (() => {
+              try {
+                execFileSync("gh", ["release", "view", tag], { stdio: "ignore" });
+                return true;
+              } catch {
+                return false;
+              }
+            })();
+            if (exists) {
+              execFileSync("gh", ["release", "upload", tag, "--clobber", ...files], { stdio: "inherit" });
+            } else {
+              execFileSync("gh", ["release", "create", tag, "--title", title, "--notes", "Prebuilt Weld binaries.", ...files], { stdio: "inherit" });
+            }
+          '

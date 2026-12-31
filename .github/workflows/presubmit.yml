@@ -6,19 +6,25 @@ on:
 permissions:
   contents: read
 jobs:
-  buck2:
-    runs-on: ubuntu-latest
+  weld:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+      - uses: ravi-upadhyay-pi/setup-ci/weld@main
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
       - name: Build and test Weld
         run: |
-          buck2 build //...
-          buck2 test //...
-      - name: Build and test the catalog with Weld
+          weld build //...
+          weld test //...
+      - name: Verify self-hosted catalog example
         run: |
-          buck2 run //:weld -- build //examples/catalog:index
-          buck2 run //:weld -- test //examples/catalog:check
-          buck2 run //:weld -- test //examples/catalog:check --rerun
+          weld run //:weld -- build //examples/catalog:index
+          weld run //:weld -- test //examples/catalog:check
+          weld run //:weld -- test //examples/catalog:check --rerun
