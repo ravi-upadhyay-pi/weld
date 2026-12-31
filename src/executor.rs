@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::Output;
 use std::process::Stdio;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ use anyhow::Result;
 use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
+use tempfile::TempDir;
 use tempfile::tempdir_in;
 
 use crate::cas::Cas;
@@ -35,6 +37,16 @@ pub struct StagedInput {
     pub sha256: String,
     pub executable: bool,
     pub source_bytes: Vec<u8>,
+}
+
+/// Borrowed inputs and environment for one staged command invocation or digest computation.
+pub struct StagedCommand<'a> {
+    pub scratch_root: &'a Path,
+    pub package: &'a str,
+    pub argv: &'a [String],
+    pub srcs: &'a [StagedInput],
+    pub deps: &'a [StagedInput],
+    pub env: &'a BTreeMap<String, String>,
 }
 
 /// Captured result of running a `genrule` action.
@@ -91,71 +103,36 @@ pub struct BatchReportEntry {
 }
 
 /// Executes a `genrule` with clean env, copy-staged inputs, and CAS-stored outputs.
-#[allow(clippy::too_many_arguments)]
 pub fn run_genrule(
-    scratch_root: &Path,
+    cmd: &StagedCommand<'_>,
     cas: &Cas,
     producer_key: &str,
-    package: &str,
-    cmd: &[String],
-    srcs: &[StagedInput],
-    dep_inputs: &[StagedInput],
     outs: &[String],
-    env: &BTreeMap<String, String>,
     executable: bool,
 ) -> Result<ActionExecResult> {
-    fs::create_dir_all(scratch_root)?;
-    let scratch = tempdir_in(scratch_root)?;
-    let out_dir = scratch.path().join("out");
-    let tmp_dir = scratch.path().join("tmp");
-    fs::create_dir_all(&out_dir)?;
-    fs::create_dir_all(&tmp_dir)?;
-    let all_inputs = stage_inputs(scratch.path(), srcs, dep_inputs)?;
-    let expanded = expand_argv(
-        cmd,
-        package,
-        srcs,
-        &all_inputs,
-        outs,
-        &BTreeMap::new(),
-    )?;
-    if expanded.is_empty() {
+    if cmd.argv.is_empty() {
         bail!("genrule command expanded to empty argv");
     }
-    let program = resolve_program_path(scratch.path(), &expanded[0], &all_inputs)?;
-    let mut process = Command::new(&program);
-    process
-        .args(&expanded[1..])
-        .current_dir(scratch.path())
-        .env_clear()
-        .env("TMPDIR", &tmp_dir)
-        .stdin(Stdio::null());
-    for (key, value) in env {
-        process.env(key, value);
-    }
-    let output = process
-        .output()
-        .with_context(|| format!("spawn tool '{}'", program.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    let exec = execute_staged(cmd, outs, &[], &[], "tool")?;
+    if !exec.output.status.success() {
+        let stderr = String::from_utf8_lossy(&exec.output.stderr);
+        let stdout = String::from_utf8_lossy(&exec.output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
         bail!(
-            "action '{}' failed (status {}): {}{}",
-            expanded[0],
-            output.status,
-            stderr.trim(),
-            if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                ""
-            }
+            "action '{}' failed (status {}): {detail}",
+            exec.program_label,
+            exec.output.status
         );
     }
-    let out_root_canon = out_dir.canonicalize()?;
+    let out_root_canon = exec.out_dir.canonicalize()?;
     let mut artifacts = Vec::with_capacity(outs.len());
     for rel_out in outs {
         let norm_out = normalize_rel_path(rel_out)?;
-        let out_path = out_dir.join(&norm_out);
+        let out_path = exec.out_dir.join(&norm_out);
         let meta = fs::symlink_metadata(&out_path)
             .with_context(|| format!("missing declared output '{norm_out}'"))?;
         if meta.file_type().is_symlink() {
@@ -167,8 +144,7 @@ pub fn run_genrule(
         if !out_path.is_file() {
             bail!("declared output '{norm_out}' is not a regular file");
         }
-        let bytes = fs::read(&out_path)?;
-        let (sha256, size) = cas.put_bytes(&bytes)?;
+        let (sha256, size) = cas.put_bytes(&fs::read(&out_path)?)?;
         let is_exec = executable || (fs::metadata(&out_path)?.permissions().mode() & 0o111) != 0;
         artifacts.push(Artifact {
             rel_path: norm_out,
@@ -185,134 +161,56 @@ pub fn run_genrule(
 }
 
 /// Executes a single `test_rule` binary directly with clean env and copy-staged inputs.
-pub fn run_single_test(
-    scratch_root: &Path,
-    package: &str,
-    tool: &str,
-    args: &[String],
-    srcs: &[StagedInput],
-    dep_inputs: &[StagedInput],
-    env: &BTreeMap<String, String>,
-) -> Result<SingleTestResult> {
-    fs::create_dir_all(scratch_root)?;
-    let scratch = tempdir_in(scratch_root)?;
-    let tmp_dir = scratch.path().join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    let all_inputs = stage_inputs(scratch.path(), srcs, dep_inputs)?;
-    let mut raw_argv = Vec::with_capacity(args.len() + 1);
-    raw_argv.push(tool.to_string());
-    raw_argv.extend(args.iter().cloned());
-    let expanded = expand_argv(&raw_argv, package, srcs, &all_inputs, &[], &BTreeMap::new())?;
-    let program = resolve_program_path(scratch.path(), &expanded[0], &all_inputs)?;
-    let start = Instant::now();
-    let mut process = Command::new(&program);
-    process
-        .args(&expanded[1..])
-        .current_dir(scratch.path())
-        .env_clear()
-        .env("TMPDIR", &tmp_dir)
-        .stdin(Stdio::null());
-    for (key, value) in env {
-        process.env(key, value);
-    }
-    let output = process
-        .output()
-        .with_context(|| format!("spawn test tool '{}'", program.display()))?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let (outcome, diagnostics) = if output.status.success() {
+pub fn run_single_test(cmd: &StagedCommand<'_>) -> Result<SingleTestResult> {
+    let exec = execute_staged(cmd, &[], &[], &[], "test tool")?;
+    let (outcome, diagnostics) = if exec.output.status.success() {
         (TestOutcome::Pass, String::new())
     } else {
         (
             TestOutcome::Fail,
-            format!("exited with status {}", output.status),
+            format!("exited with status {}", exec.output.status),
         )
     };
     Ok(SingleTestResult {
         outcome,
         diagnostics,
-        stdout,
-        stderr,
-        duration_ms,
+        stdout: String::from_utf8_lossy(&exec.output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&exec.output.stderr).to_string(),
+        duration_ms: exec.duration_ms,
     })
 }
 
 /// Runs a `mapped_test_rule` discovery tool and validates its emitted `WELD_MANIFEST`.
-pub fn run_discover(
-    scratch_root: &Path,
-    package: &str,
-    tool: &str,
-    args: &[String],
-    srcs: &[StagedInput],
-    dep_inputs: &[StagedInput],
-    env: &BTreeMap<String, String>,
-) -> Result<(BTreeMap<String, TestCaseSpec>, String)> {
-    fs::create_dir_all(scratch_root)?;
-    let scratch = tempdir_in(scratch_root)?;
-    let out_dir = scratch.path().join("out");
-    let tmp_dir = scratch.path().join("tmp");
-    fs::create_dir_all(&out_dir)?;
-    fs::create_dir_all(&tmp_dir)?;
-    let manifest_path = out_dir.join("manifest.json");
-    let all_inputs = stage_inputs(scratch.path(), srcs, dep_inputs)?;
-    let mut macros = BTreeMap::new();
-    macros.insert("MANIFEST".to_string(), "out/manifest.json".to_string());
-    let mut raw_argv = Vec::with_capacity(args.len() + 1);
-    raw_argv.push(tool.to_string());
-    raw_argv.extend(args.iter().cloned());
-    let expanded = expand_argv(&raw_argv, package, srcs, &all_inputs, &[], &macros)?;
-    let program = resolve_program_path(scratch.path(), &expanded[0], &all_inputs)?;
-    let mut process = Command::new(&program);
-    process
-        .args(&expanded[1..])
-        .current_dir(scratch.path())
-        .env_clear()
-        .env("TMPDIR", &tmp_dir)
-        .env("WELD_MANIFEST", &manifest_path)
-        .stdin(Stdio::null());
-    for (key, value) in env {
-        process.env(key, value);
-    }
-    let output = process
-        .output()
-        .with_context(|| format!("spawn discover tool '{}'", program.display()))?;
-    if !output.status.success() {
+pub fn run_discover(cmd: &StagedCommand<'_>) -> Result<(BTreeMap<String, TestCaseSpec>, String)> {
+    let manifest_rel = "out/manifest.json";
+    let exec = execute_staged(
+        cmd,
+        &[],
+        &[("MANIFEST", manifest_rel)],
+        &[("WELD_MANIFEST", manifest_rel)],
+        "discover tool",
+    )?;
+    if !exec.output.status.success() {
         bail!(
             "discover tool '{}' failed (status {}): {}",
-            expanded[0],
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            exec.program_label,
+            exec.output.status,
+            String::from_utf8_lossy(&exec.output.stderr).trim()
         );
     }
-    let manifest_bytes = fs::read(&manifest_path)
+    let manifest_bytes = fs::read(exec.out_dir.join("manifest.json"))
         .with_context(|| "discover tool did not write WELD_MANIFEST file")?;
     let manifest: DiscoverManifest = serde_json::from_slice(&manifest_bytes)
         .with_context(|| "discover manifest is invalid JSON")?;
-    let cases = validate_manifest(manifest, srcs)?;
+    let cases = validate_manifest(manifest, cmd.srcs)?;
     Ok((cases, sha256_hex(&manifest_bytes)))
 }
 
 /// Runs a `mapped_test_rule` executor for a requested batch of cases and validates `WELD_REPORT`.
-#[allow(clippy::too_many_arguments)]
 pub fn run_test_batch(
-    scratch_root: &Path,
-    package: &str,
-    tool: &str,
-    args: &[String],
-    srcs: &[StagedInput],
-    dep_inputs: &[StagedInput],
-    env: &BTreeMap<String, String>,
+    cmd: &StagedCommand<'_>,
     batch: &[TestCaseSpec],
 ) -> Result<BTreeMap<String, BatchReportEntry>> {
-    fs::create_dir_all(scratch_root)?;
-    let scratch = tempdir_in(scratch_root)?;
-    let out_dir = scratch.path().join("out");
-    let tmp_dir = scratch.path().join("tmp");
-    fs::create_dir_all(&out_dir)?;
-    fs::create_dir_all(&tmp_dir)?;
-    let request_path = scratch.path().join("request.json");
-    let report_path = out_dir.join("report.json");
     let request = BatchRequest {
         cases: batch
             .iter()
@@ -322,52 +220,42 @@ pub fn run_test_batch(
             })
             .collect(),
     };
-    fs::write(&request_path, serde_json::to_vec(&request)?)?;
-    let all_inputs = stage_inputs(scratch.path(), srcs, dep_inputs)?;
-    let mut macros = BTreeMap::new();
-    macros.insert("REQUEST".to_string(), "request.json".to_string());
-    macros.insert("REPORT".to_string(), "out/report.json".to_string());
-    let mut raw_argv = Vec::with_capacity(args.len() + 1);
-    raw_argv.push(tool.to_string());
-    raw_argv.extend(args.iter().cloned());
-    let expanded = expand_argv(&raw_argv, package, srcs, &all_inputs, &[], &macros)?;
-    let program = resolve_program_path(scratch.path(), &expanded[0], &all_inputs)?;
-    let mut process = Command::new(&program);
-    process
-        .args(&expanded[1..])
-        .current_dir(scratch.path())
-        .env_clear()
-        .env("TMPDIR", &tmp_dir)
-        .env("WELD_REQUEST", &request_path)
-        .env("WELD_REPORT", &report_path)
-        .stdin(Stdio::null());
-    for (key, value) in env {
-        process.env(key, value);
-    }
-    let output = process
-        .output()
-        .with_context(|| format!("spawn test runner '{}'", program.display()))?;
-    let exit_code = output
+    let request_bytes = serde_json::to_vec(&request)?;
+    let exec = execute_staged_with_files(
+        cmd,
+        &[],
+        &[("REQUEST", "request.json"), ("REPORT", "out/report.json")],
+        &[
+            ("WELD_REQUEST", "request.json"),
+            ("WELD_REPORT", "out/report.json"),
+        ],
+        &[("request.json", &request_bytes)],
+        "test runner",
+    )?;
+    let exit_code = exec
+        .output
         .status
         .code()
         .ok_or_else(|| anyhow::anyhow!("test runner terminated by signal"))?;
     if exit_code != 0 && exit_code != 1 {
         bail!(
             "test runner exited with unexpected status {exit_code}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&exec.output.stderr).trim()
         );
     }
-    let report_bytes = fs::read(&report_path).with_context(|| {
+    let report_bytes = fs::read(exec.out_dir.join("report.json")).with_context(|| {
         format!(
             "test runner exited with status {exit_code} without writing WELD_REPORT: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&exec.output.stderr).trim()
         )
     })?;
     let report: BatchReport = serde_json::from_slice(&report_bytes)
         .with_context(|| "test runner report is invalid JSON")?;
     let expected_ids: BTreeSet<String> = batch.iter().map(|c| c.id.clone()).collect();
     let results = validate_batch_report(report, &expected_ids)?;
-    let any_fail = results.values().any(|entry| entry.outcome == TestOutcome::Fail);
+    let any_fail = results
+        .values()
+        .any(|entry| entry.outcome == TestOutcome::Fail);
     // Runners may exit 0 when emitting a complete structured report containing failures,
     // while exit 1 without any failed case or any exit code outside {0, 1} is a protocol error.
     if exit_code == 1 && !any_fail {
@@ -377,27 +265,23 @@ pub fn run_test_batch(
 }
 
 /// Computes a stable semantic fingerprint for an action command, env, and inputs.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_action_digest(
     label: &str,
-    argv: &[String],
-    env: &BTreeMap<String, String>,
-    srcs: &[StagedInput],
-    dep_inputs: &[StagedInput],
+    cmd: &StagedCommand<'_>,
     outs: &[String],
     executable: bool,
     host_tool_obs: Option<&FileObservation>,
 ) -> Result<String> {
     let mut payload = serde_json::json!({
         "label": label,
-        "argv": argv,
-        "env": env,
+        "argv": cmd.argv,
+        "env": cmd.env,
         "outs": outs,
         "executable": executable,
-        "srcs": summarize_inputs(srcs),
-        "deps": summarize_inputs(dep_inputs),
+        "srcs": summarize_inputs(cmd.srcs),
+        "deps": summarize_inputs(cmd.deps),
     });
-    if let Some(first) = argv.first()
+    if let Some(first) = cmd.argv.first()
         && is_abs_host_path(unwrap_location_ref(first))
     {
         let obs = host_tool_obs
@@ -409,54 +293,44 @@ pub fn compute_action_digest(
 
 /// Computes the independent logical cache digest for one `mapped_test_rule` case.
 /// Declared `srcs` are hashed unless explicitly listed in `fingerprint_covered_srcs`.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_map_item_digest(
     label: &str,
-    run_tool: &str,
-    run_args: &[String],
-    env: &BTreeMap<String, String>,
+    cmd: &StagedCommand<'_>,
     case: &TestCaseSpec,
-    srcs: &[StagedInput],
     fingerprint_covered_srcs: &[String],
-    dep_inputs: &[StagedInput],
     host_tool_obs: Option<&FileObservation>,
 ) -> Result<String> {
+    let (run_tool, run_args) = cmd
+        .argv
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("mapped_test_rule command cannot be empty"))?;
     let mut case_input_hashes: Vec<(&str, &str, bool)> = Vec::with_capacity(case.inputs.len());
     for inp in &case.inputs {
-        let matches: Vec<&StagedInput> = srcs
-            .iter()
-            .filter(|s| s.ref_keys.iter().any(|k| k == inp))
-            .collect();
-        match matches.as_slice() {
-            [single] => case_input_hashes.push((inp.as_str(), single.sha256.as_str(), single.executable)),
-            [] => bail!("case '{}' references unknown input '{inp}'", case.id),
-            _ => bail!("case '{}' input '{inp}' is ambiguous", case.id),
-        }
+        let single = unique_input(
+            cmd.srcs,
+            |s| s.ref_keys.iter().any(|k| k == inp),
+            &format!("case '{}' input '{inp}'", case.id),
+        )?;
+        case_input_hashes.push((inp.as_str(), single.sha256.as_str(), single.executable));
     }
     let covered_set: BTreeSet<&str> = fingerprint_covered_srcs.iter().map(String::as_str).collect();
-    let uncovered_srcs: Vec<(&[String], &str, &str, bool)> = srcs
+    let uncovered_srcs: Vec<(&[String], &str, &str, bool)> = cmd
+        .srcs
         .iter()
         .filter(|s| !s.ref_keys.iter().any(|k| covered_set.contains(k.as_str())))
-        .map(|s| {
-            (
-                s.ref_keys.as_slice(),
-                s.staged_rel.as_str(),
-                s.sha256.as_str(),
-                s.executable,
-            )
-        })
+        .map(summarize_one_input)
         .collect();
     let unwrapped_tool = unwrap_location_ref(run_tool);
     let mut payload = serde_json::json!({
         "label": label,
         "run_tool": run_tool,
         "run_args": run_args,
-        "env": env,
+        "env": cmd.env,
         "case_id": case.id,
         "fingerprint": case.fingerprint,
         "case_inputs": case_input_hashes,
         "uncovered_srcs": uncovered_srcs,
-        "deps": summarize_inputs(dep_inputs),
+        "deps": summarize_inputs(cmd.deps),
     });
     if is_abs_host_path(unwrapped_tool) {
         let obs = host_tool_obs.ok_or_else(|| {
@@ -464,17 +338,12 @@ pub fn compute_map_item_digest(
         })?;
         payload["host_tool"] = serde_json::to_value(obs)?;
     } else if !unwrapped_tool.starts_with("//") && !unwrapped_tool.starts_with(':') {
-        let matches: Vec<&StagedInput> = srcs
-            .iter()
-            .filter(|s| s.ref_keys.iter().any(|k| k == unwrapped_tool))
-            .collect();
-        match matches.as_slice() {
-            [single] => {
-                payload["src_tool"] = serde_json::json!([single.sha256, single.executable]);
-            }
-            [] => bail!("run_tool '{unwrapped_tool}' not found in staged sources"),
-            _ => bail!("run_tool '{unwrapped_tool}' is ambiguous"),
-        }
+        let single = unique_input(
+            cmd.srcs.iter().chain(cmd.deps.iter()),
+            |s| s.ref_keys.iter().any(|k| k == unwrapped_tool),
+            &format!("run_tool '{unwrapped_tool}'"),
+        )?;
+        payload["src_tool"] = serde_json::json!([single.sha256, single.executable]);
     }
     Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
@@ -485,6 +354,11 @@ pub fn unwrap_location_ref(raw: &str) -> &str {
         .and_then(|rest| rest.strip_suffix(')'))
         .map(str::trim)
         .unwrap_or(raw)
+}
+
+/// Returns true when `raw` names an absolute host path rather than a `//` target label.
+pub fn is_abs_host_path(raw: &str) -> bool {
+    raw.starts_with('/') && !raw.starts_with("//")
 }
 
 /// Reads and verifies a repo source file against symlinks (including intermediates) before staging.
@@ -498,8 +372,8 @@ pub fn load_safe_source_input(
     let mut cursor = repo_root.to_path_buf();
     for part in norm.split('/') {
         cursor.push(part);
-        let meta = fs::symlink_metadata(&cursor)
-            .with_context(|| format!("missing input '{norm}'"))?;
+        let meta =
+            fs::symlink_metadata(&cursor).with_context(|| format!("missing input '{norm}'"))?;
         if meta.file_type().is_symlink() {
             bail!("symlinks are not supported for input '{norm}'");
         }
@@ -610,6 +484,78 @@ pub fn validate_batch_report(
     Ok(results)
 }
 
+struct StagedExecOutput {
+    // Keep scratch directory alive until caller reads outputs, manifest, or report.
+    _scratch: TempDir,
+    out_dir: PathBuf,
+    program_label: String,
+    output: Output,
+    duration_ms: u64,
+}
+
+fn execute_staged(
+    cmd: &StagedCommand<'_>,
+    outs: &[String],
+    extra_macros: &[(&str, &str)],
+    extra_env_paths: &[(&str, &str)],
+    spawn_label: &str,
+) -> Result<StagedExecOutput> {
+    execute_staged_with_files(cmd, outs, extra_macros, extra_env_paths, &[], spawn_label)
+}
+
+fn execute_staged_with_files(
+    cmd: &StagedCommand<'_>,
+    outs: &[String],
+    extra_macros: &[(&str, &str)],
+    extra_env_paths: &[(&str, &str)],
+    extra_files: &[(&str, &[u8])],
+    spawn_label: &str,
+) -> Result<StagedExecOutput> {
+    fs::create_dir_all(cmd.scratch_root)?;
+    let scratch = tempdir_in(cmd.scratch_root)?;
+    let out_dir = scratch.path().join("out");
+    let tmp_dir = scratch.path().join("tmp");
+    fs::create_dir_all(&out_dir)?;
+    fs::create_dir_all(&tmp_dir)?;
+    for (rel_path, bytes) in extra_files {
+        fs::write(scratch.path().join(rel_path), bytes)?;
+    }
+    let all_inputs = stage_inputs(scratch.path(), cmd.srcs, cmd.deps)?;
+    let macros: BTreeMap<String, String> = extra_macros
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let expanded = expand_argv(cmd.argv, cmd.package, cmd.srcs, &all_inputs, outs, &macros)?;
+    if expanded.is_empty() {
+        bail!("{spawn_label} command expanded to empty argv");
+    }
+    let program = resolve_program_path(scratch.path(), &expanded[0], &all_inputs)?;
+    let mut process = Command::new(&program);
+    process
+        .args(&expanded[1..])
+        .current_dir(scratch.path())
+        .env_clear()
+        .env("TMPDIR", &tmp_dir)
+        .stdin(Stdio::null());
+    for (key, rel_path) in extra_env_paths {
+        process.env(key, scratch.path().join(rel_path));
+    }
+    for (key, value) in cmd.env {
+        process.env(key, value);
+    }
+    let start = Instant::now();
+    let output = process
+        .output()
+        .with_context(|| format!("spawn {spawn_label} '{}'", program.display()))?;
+    Ok(StagedExecOutput {
+        _scratch: scratch,
+        out_dir,
+        program_label: expanded[0].clone(),
+        output,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
 fn stage_inputs(
     scratch: &Path,
     srcs: &[StagedInput],
@@ -630,11 +576,6 @@ fn stage_inputs(
     Ok(all)
 }
 
-/// Returns true when `raw` names an absolute host path rather than a `//` target label.
-pub fn is_abs_host_path(raw: &str) -> bool {
-    raw.starts_with('/') && !raw.starts_with("//")
-}
-
 fn resolve_program_path(scratch: &Path, raw: &str, inputs: &[StagedInput]) -> Result<PathBuf> {
     if is_abs_host_path(raw) {
         let path = PathBuf::from(raw);
@@ -643,15 +584,12 @@ fn resolve_program_path(scratch: &Path, raw: &str, inputs: &[StagedInput]) -> Re
         }
         return Ok(path);
     }
-    let matches: Vec<&StagedInput> = inputs
-        .iter()
-        .filter(|i| i.staged_rel == raw || i.ref_keys.iter().any(|k| k == raw))
-        .collect();
-    match matches.as_slice() {
-        [single] => Ok(scratch.join(&single.staged_rel)),
-        [] => bail!("tool '{raw}' not found in declared tools, deps, or srcs (no implicit PATH lookup)"),
-        _ => bail!("tool '{raw}' resolves to multiple files; specify a unique subtarget or single-output target"),
-    }
+    let single = unique_input(
+        inputs,
+        |i| i.staged_rel == raw || i.ref_keys.iter().any(|k| k == raw),
+        &format!("tool '{raw}' (no implicit PATH lookup)"),
+    )?;
+    Ok(scratch.join(&single.staged_rel))
 }
 
 fn expand_argv(
@@ -749,30 +687,39 @@ fn resolve_location(
     } else {
         raw_ref.to_string()
     };
-    let matches: Vec<&StagedInput> = all_inputs
-        .iter()
-        .filter(|i| i.ref_keys.iter().any(|k| k == raw_ref || k == &normalized_label))
-        .collect();
+    let single = unique_input(
+        all_inputs,
+        |i| i.ref_keys.iter().any(|k| k == raw_ref || k == &normalized_label),
+        &format!("$(location {raw_ref})"),
+    )?;
+    Ok(single.staged_rel.clone())
+}
+
+fn unique_input<'a>(
+    inputs: impl IntoIterator<Item = &'a StagedInput>,
+    predicate: impl Fn(&StagedInput) -> bool,
+    description: &str,
+) -> Result<&'a StagedInput> {
+    let matches: Vec<&StagedInput> = inputs.into_iter().filter(|i| predicate(i)).collect();
     match matches.as_slice() {
-        [single] => Ok(single.staged_rel.clone()),
-        [] => bail!("$(location {raw_ref}) did not match any declared input or output"),
-        _ => bail!("$(location {raw_ref}) matched multiple files; use a unique output or subtarget"),
+        [single] => Ok(single),
+        [] => bail!("{description} not found in declared inputs"),
+        _ => bail!("{description} matched multiple files; specify a unique subtarget or output"),
     }
+}
+
+fn summarize_one_input(input: &StagedInput) -> (&[String], &str, &str, bool) {
+    (
+        input.ref_keys.as_slice(),
+        input.staged_rel.as_str(),
+        input.sha256.as_str(),
+        input.executable,
+    )
 }
 
 fn summarize_inputs(inputs: &[StagedInput]) -> Vec<(&[String], &str, &str, bool)> {
     // Preserve declared order and ref mappings because $(SRCS) and $(location ...) depend on them.
-    inputs
-        .iter()
-        .map(|i| {
-            (
-                i.ref_keys.as_slice(),
-                i.staged_rel.as_str(),
-                i.sha256.as_str(),
-                i.executable,
-            )
-        })
-        .collect()
+    inputs.iter().map(summarize_one_input).collect()
 }
 
 #[cfg(test)]

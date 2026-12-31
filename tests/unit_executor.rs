@@ -117,30 +117,31 @@ fn compute_action_digest_reordered_srcs_changes_digest() {
         source_bytes: Vec::new(),
     };
     let argv = vec!["tool".to_string(), "$(SRCS)".to_string()];
+    let env = Default::default();
+    let scratch_root = std::path::Path::new(".");
+    let outs = ["out.txt".to_string()];
+    let ab = [a.clone(), b.clone()];
+    let ba = [b, a];
+    let cmd_ab = super::StagedCommand {
+        scratch_root,
+        package: "",
+        argv: &argv,
+        srcs: &ab,
+        deps: &[],
+        env: &env,
+    };
+    let cmd_ba = super::StagedCommand {
+        scratch_root,
+        package: "",
+        argv: &argv,
+        srcs: &ba,
+        deps: &[],
+        env: &env,
+    };
 
     // Act: compute action digests for [a, b] vs [b, a].
-    let d1 = super::compute_action_digest(
-        "//:app",
-        &argv,
-        &Default::default(),
-        &[a.clone(), b.clone()],
-        &[],
-        &["out.txt".to_string()],
-        false,
-        None,
-    )
-    .unwrap();
-    let d2 = super::compute_action_digest(
-        "//:app",
-        &argv,
-        &Default::default(),
-        &[b, a],
-        &[],
-        &["out.txt".to_string()],
-        false,
-        None,
-    )
-    .unwrap();
+    let d1 = super::compute_action_digest("//:app", &cmd_ab, &outs, false, None).unwrap();
+    let d2 = super::compute_action_digest("//:app", &cmd_ba, &outs, false, None).unwrap();
 
     // Assert: declaration order affects the digest.
     assert_ne!(d1, d2);
