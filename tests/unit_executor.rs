@@ -1,0 +1,100 @@
+use std::collections::BTreeSet;
+
+use super::BatchReport;
+use super::BatchReportEntry;
+use super::DiscoverManifest;
+use super::StagedInput;
+use super::validate_batch_report;
+use super::validate_manifest;
+use crate::model::TestCaseSpec;
+use crate::model::TestOutcome;
+
+#[test]
+fn validateBatchReport_missingOrUnexpectedCase_returnsError() {
+    // Arrange: expected two cases, report drops one and adds an unexpected ID.
+    let expected: BTreeSet<String> = ["tst1", "tst2"].iter().map(|s| s.to_string()).collect();
+    let report = BatchReport {
+        results: vec![
+            BatchReportEntry {
+                id: "tst1".to_string(),
+                outcome: TestOutcome::Pass,
+                diagnostics: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+            BatchReportEntry {
+                id: "ghost".to_string(),
+                outcome: TestOutcome::Pass,
+                diagnostics: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+        ],
+    };
+
+    // Act: validate the report.
+    let result = validate_batch_report(report, &expected);
+
+    // Assert: malformed report is rejected without partial acceptance.
+    assert!(result.is_err());
+}
+
+#[test]
+fn validateManifest_undeclaredInputOrDuplicateId_returnsError() {
+    // Arrange: manifest referencing an input not declared on the target.
+    let srcs = vec![StagedInput {
+        ref_keys: vec!["a.txt".to_string()],
+        staged_rel: "in/a.txt".to_string(),
+        sha256: "abc".to_string(),
+        executable: false,
+        source_bytes: Vec::new(),
+    }];
+    let manifest = DiscoverManifest {
+        cases: vec![TestCaseSpec {
+            id: "tst1".to_string(),
+            fingerprint: "fp1".to_string(),
+            inputs: vec!["missing.txt".to_string()],
+        }],
+    };
+
+    // Act: validate discovery manifest.
+    let result = validate_manifest(manifest, &srcs);
+
+    // Assert: undeclared input is rejected.
+    assert!(result.is_err());
+}
+
+#[test]
+fn validateBatchReport_mixedPassAndFailExactIds_succeeds() {
+    // Arrange: complete report containing one pass and one failure.
+    let expected: BTreeSet<String> = ["tst1", "tst2"].iter().map(|s| s.to_string()).collect();
+    let report = BatchReport {
+        results: vec![
+            BatchReportEntry {
+                id: "tst1".to_string(),
+                outcome: TestOutcome::Fail,
+                diagnostics: "assertion failed".to_string(),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 2,
+            },
+            BatchReportEntry {
+                id: "tst2".to_string(),
+                outcome: TestOutcome::Pass,
+                diagnostics: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1,
+            },
+        ],
+    };
+
+    // Act: validate the mixed report.
+    let parsed = validate_batch_report(report, &expected).unwrap();
+
+    // Assert: both cases are preserved cleanly by ID.
+    assert_eq!(parsed["tst1"].outcome, TestOutcome::Fail);
+    assert_eq!(parsed["tst2"].outcome, TestOutcome::Pass);
+}

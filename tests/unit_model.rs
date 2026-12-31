@@ -1,0 +1,110 @@
+use super::Key;
+use super::TargetBuildValue;
+use super::TestOutcome;
+use super::TestVerdict;
+use super::Value;
+
+#[test]
+fn key_encodeDecodeRoundTrip_preservesAllVariants() {
+    // Arrange: representative keys covering every variant.
+    let keys = vec![
+        Key::SourceFile {
+            path: "src/a.txt".to_string(),
+        },
+        Key::PackageDir {
+            package: "pkg/sub".to_string(),
+        },
+        Key::RepoPackages,
+        Key::BzlModule {
+            path: "rules/defs.bzl".to_string(),
+        },
+        Key::BuildPackage {
+            package: "pkg".to_string(),
+        },
+        Key::TargetDecl {
+            label: "//pkg:app".to_string(),
+        },
+        Key::TargetBuild {
+            label: "//pkg:app".to_string(),
+        },
+        Key::MapDiscover {
+            label: "//:fl3".to_string(),
+            map_name: "cases".to_string(),
+        },
+        Key::MapItem {
+            label: "//:fl3".to_string(),
+            map_name: "cases".to_string(),
+            item_id: "tst1".to_string(),
+        },
+    ];
+
+    // Act: encode and decode each key.
+    let decoded: Vec<Option<Key>> = keys.iter().map(|k| Key::decode(&k.encode())).collect();
+
+    // Assert: every decoded key matches the original.
+    for (expected, actual) in keys.iter().zip(decoded.iter()) {
+        assert_eq!(actual.as_ref(), Some(expected));
+    }
+}
+
+#[test]
+fn semanticEq_differentRunMetadata_returnsTrue() {
+    // Arrange: two identical test verdicts originating from different runs and durations.
+    let first = Value::MapItem(TestVerdict {
+        id: "tst1".to_string(),
+        outcome: TestOutcome::Pass,
+        input_digest: "abc".to_string(),
+        diagnostics: String::new(),
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        duration_ms: 12,
+        origin_run_id: 1,
+    });
+    let second = Value::MapItem(TestVerdict {
+        id: "tst1".to_string(),
+        outcome: TestOutcome::Pass,
+        input_digest: "abc".to_string(),
+        diagnostics: String::new(),
+        stdout: "ok".to_string(),
+        stderr: String::new(),
+        duration_ms: 99,
+        origin_run_id: 5,
+    });
+
+    // Act: compare by semantic equality.
+    let equal = first.semantic_eq(&second);
+
+    // Assert: metadata differences do not break semantic equality.
+    assert!(equal);
+}
+
+#[test]
+fn semanticEq_differentIsolationOnly_returnsTrue() {
+    // Arrange: two target builds differing only in isolation label.
+    let first = Value::TargetBuild(TargetBuildValue {
+        label: "//:app".to_string(),
+        is_test: false,
+        outputs: Vec::new(),
+        subtargets: Default::default(),
+        run_executable: None,
+        map_name: None,
+        action_digest: Some("d1".to_string()),
+        isolation: Some("staged_local".to_string()),
+    });
+    let second = Value::TargetBuild(TargetBuildValue {
+        label: "//:app".to_string(),
+        is_test: false,
+        outputs: Vec::new(),
+        subtargets: Default::default(),
+        run_executable: None,
+        map_name: None,
+        action_digest: Some("d1".to_string()),
+        isolation: Some("other".to_string()),
+    });
+
+    // Act: compare by semantic equality.
+    let equal = first.semantic_eq(&second);
+
+    // Assert: observable build outputs match.
+    assert!(equal);
+}
