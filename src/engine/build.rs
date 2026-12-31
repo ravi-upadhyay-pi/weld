@@ -8,6 +8,7 @@ use anyhow::bail;
 use super::Engine;
 use super::graph::edge;
 use super::testing::MAP_NAME_CASES;
+use crate::executor::ActionExecResult;
 use crate::executor::StagedCommand;
 use crate::executor::StagedInput;
 use crate::executor::compute_action_digest;
@@ -213,8 +214,24 @@ impl Engine {
         };
         let action_digest =
             compute_action_digest(label, &staged, &outs, executable, host_obs.as_ref())?;
-        let exec = run_genrule(&staged, &self.cas, &producer_key, &outs, executable)?;
-        self.stats.actions_executed += 1;
+        self.stats.action_cache_lookups += 1;
+        let cached = self.store.action_outputs(&action_digest)?;
+        let exec = if let Some(outputs) = cached
+            && outputs.iter().map(|a| &a.rel_path).eq(&outs)
+            && outputs.iter().all(|a| a.producer_key == producer_key)
+            && self.cas.contains_all(&outputs)?
+        {
+            self.stats.action_cache_hits += 1;
+            ActionExecResult {
+                outputs,
+                isolation: "staged_local",
+            }
+        } else {
+            let result = run_genrule(&staged, &self.cas, &producer_key, &outs, executable)?;
+            self.stats.actions_executed += 1;
+            self.store.record_action(&action_digest, &result.outputs)?;
+            result
+        };
         let subtargets = exec
             .outputs
             .iter()

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// Persisted SQLite graph schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Evaluation and action semantics version; bump when invalidating old snapshots.
 pub const SEMANTICS_VERSION: u32 = 2;
@@ -401,6 +401,8 @@ pub struct Stats {
     pub targets_skipped_clean: u64,
     pub targets_early_cutoff: u64,
     pub actions_executed: u64,
+    pub action_cache_lookups: u64,
+    pub action_cache_hits: u64,
     pub map_items_executed: u64,
     pub map_items_reused: u64,
     pub map_items_failed: u64,

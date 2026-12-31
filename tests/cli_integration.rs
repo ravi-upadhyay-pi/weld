@@ -1111,3 +1111,38 @@ fn build_nested_packages_preserve_disjoint_output_trees() {
         assert_eq!(fs::read_to_string(output).unwrap(), expected);
     }
 }
+
+#[test]
+fn build_reverted_input_recovers_a_previous_action_result() {
+    // Arrange: build two revisions of a single action.
+    let repo = create_git_weld_repo();
+    let root = repo.path();
+    let fixture = fixture_arg();
+    write_file(
+        &root.join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", srcs = ["input"], outs = ["result"], cmd = [{fixture}, "upper", "$(SRCS)", "$(OUTS)"])"#
+        ),
+    );
+    write_file(&root.join("input"), "one");
+    git_commit_all(root, "initial");
+    let args = ["build", "//:app"];
+    assert!(run_weld(root, &args).0.status.success());
+    write_file(&root.join("input"), "two");
+    assert_eq!(run_weld(root, &args).1["stats"]["actions_executed"], 1);
+
+    // Act: revert, then repeat without any new edit.
+    write_file(&root.join("input"), "one");
+    let (status, report) = run_weld(root, &args);
+    let (_, repeat) = run_weld(root, &args);
+
+    // Assert: a historical hit needs a cache lookup. A clean graph hit does not.
+    assert!(status.status.success(), "{report}");
+    assert_eq!(report["stats"]["actions_executed"], 0);
+    assert_eq!(report["stats"]["action_cache_hits"], 1);
+    assert_eq!(
+        fs::read_to_string(report["materialized"][0].as_str().unwrap()).unwrap(),
+        "ONE"
+    );
+    assert_eq!(repeat["stats"]["action_cache_lookups"], 0);
+}

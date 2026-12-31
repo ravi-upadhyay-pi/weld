@@ -117,6 +117,19 @@ impl Cas {
         sha256_hex(&bytes) == expected_digest
     }
 
+    /// A cached result is usable only if every output still has its recorded bytes.
+    pub fn contains_all(&self, outputs: &[crate::model::Artifact]) -> Result<bool> {
+        for output in outputs {
+            if self
+                .get_verified_bytes(&output.sha256)?
+                .is_none_or(|bytes| bytes.len() as u64 != output.size)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn blob_path(&self, digest: &str) -> Result<PathBuf> {
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("invalid sha256 digest '{digest}'");

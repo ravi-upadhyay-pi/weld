@@ -14,6 +14,7 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 
+use crate::model::Artifact;
 use crate::model::Baseline;
 use crate::model::Edge;
 use crate::model::NodeRecord;
@@ -273,6 +274,28 @@ impl GraphStore {
         Ok(marked)
     }
 
+    /// An action may match an older input revision, not just the current graph value.
+    pub fn action_outputs(&self, digest: &str) -> Result<Option<Vec<Artifact>>> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT outputs FROM action_results WHERE digest = ?1",
+                [digest],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    pub fn record_action(&mut self, digest: &str, outputs: &[Artifact]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO action_results(digest, outputs) VALUES (?1, ?2)",
+            params![digest, serde_json::to_string(outputs)?],
+        )?;
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Commits the single transaction if anything changed; otherwise rolls back cleanly.
     pub fn commit(&mut self, stats: &mut Stats) -> Result<bool> {
         if !self.tx_open {
@@ -440,11 +463,11 @@ fn configure_connection(conn: &Connection) -> Result<()> {
 
 pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
     let tables: u32 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta','nodes','edges')",
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('meta','nodes','edges','action_results')",
         [],
         |row| row.get(0),
     )?;
-    if tables != 3 {
+    if tables != 4 {
         return Ok(false);
     }
     let schema_ok = read_meta_u64(conn, "schema_version")? == Some(SCHEMA_VERSION as u64);
@@ -460,13 +483,18 @@ pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
 
 fn reset_schema(conn: &Connection, repo_root: &str) -> Result<()> {
     conn.execute_batch(
-        "DROP TABLE IF EXISTS edges;
+        "DROP TABLE IF EXISTS action_results;
+         DROP TABLE IF EXISTS edges;
          DROP TABLE IF EXISTS nodes;
          DROP TABLE IF EXISTS meta;
          CREATE TABLE meta (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
          );
+         CREATE TABLE action_results (
+             digest TEXT PRIMARY KEY,
+             outputs TEXT NOT NULL
+         ) WITHOUT ROWID;
          CREATE TABLE nodes (
              node_key TEXT PRIMARY KEY,
              kind TEXT NOT NULL,
