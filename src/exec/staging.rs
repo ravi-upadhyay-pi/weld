@@ -133,7 +133,7 @@ pub fn capture_directory(dir: &Path, cache: &LayeredCache) -> Result<TreeManifes
     }
     let mut entries = Vec::new();
     walk_capture_dir(dir, dir, cache, &mut entries)?;
-    Ok(TreeManifest::from_entries(entries))
+    TreeManifest::from_entries(entries)
 }
 
 /// Materializes declared action outputs into `<repo_root>/<canonical_rel_path>`.

@@ -89,48 +89,69 @@ pub struct LocalConfig {
 }
 
 impl BranchPolicy {
-    /// Resolves which remote branch to track for `current_branch`.
-    /// Rule value `"*"` preserves `current_branch`.
-    pub fn resolve(&self, current_branch: Option<&str>) -> Result<String> {
+    /// Resolves ordered remote branch candidates for `current_branch`.
+    /// Exact mappings emit a single branch with no fallback; wildcard rules may fall back to `default`.
+    pub fn resolve_candidates(&self, current_branch: Option<&str>) -> Result<Vec<String>> {
         if let Some(branch) = current_branch {
             if let Some(mapped) = self.rules.get(branch) {
-                return Ok(expand_branch_target(mapped, branch));
+                return Ok(vec![expand_branch_target(mapped, branch)]);
             }
             if let Some(wildcard) = self.rules.get("*") {
-                return Ok(expand_branch_target(wildcard, branch));
+                let mut candidates = vec![expand_branch_target(wildcard, branch)];
+                if let Some(default) = &self.default
+                    && default != &candidates[0]
+                {
+                    candidates.push(default.clone());
+                }
+                return Ok(candidates);
             }
         }
         self.default
             .clone()
+            .map(|default| vec![default])
             .ok_or_else(|| anyhow!("no branch policy rule matches {:?}", current_branch))
     }
 }
 
-/// Parses a `REPO.toml` document.
+/// Parses a `REPO.toml` document, rejecting unknown sections and mistyped fields.
 pub fn parse_repo_manifest(input: &str) -> Result<RepoManifest> {
     let table = parse_toml(input)?;
-    let name = table
-        .get("repo")
-        .and_then(TomlValue::as_table)
-        .and_then(|repo| optional_string(repo, "name").transpose())
-        .transpose()?
-        .unwrap_or_default();
-    let deps = parse_deps(table.get("deps"))?;
-    let toolchains = table
-        .get("toolchains")
-        .and_then(TomlValue::as_table)
-        .map(|section| parse_string_list(section, "register"))
-        .transpose()?
-        .unwrap_or_default();
-    let config = parse_config_sections(table.get("config"))?;
-    let ignore = table
-        .get("project")
-        .and_then(TomlValue::as_table)
-        .map(|section| parse_string_list(section, "ignore"))
-        .transpose()?
-        .unwrap_or_default();
-    let remote_cache = table
-        .get("remote_cache")
+    reject_unknown_keys(
+        &table,
+        &[
+            "repo",
+            "deps",
+            "toolchains",
+            "config",
+            "project",
+            "remote_cache",
+        ],
+        "REPO.toml",
+    )?;
+    let name = match optional_table(&table, "repo", "REPO.toml")? {
+        Some(repo) => {
+            reject_unknown_keys(repo, &["name"], "[repo]")?;
+            optional_string(repo, "name")?.unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    let deps = parse_deps(optional_table(&table, "deps", "REPO.toml")?)?;
+    let toolchains = match optional_table(&table, "toolchains", "REPO.toml")? {
+        Some(section) => {
+            reject_unknown_keys(section, &["register"], "[toolchains]")?;
+            parse_string_list(section, "register")?
+        }
+        None => Vec::new(),
+    };
+    let config = parse_config_sections(optional_table(&table, "config", "REPO.toml")?)?;
+    let ignore = match optional_table(&table, "project", "REPO.toml")? {
+        Some(section) => {
+            reject_unknown_keys(section, &["ignore"], "[project]")?;
+            parse_string_list(section, "ignore")?
+        }
+        None => Vec::new(),
+    };
+    let remote_cache = optional_table(&table, "remote_cache", "REPO.toml")?
         .map(parse_remote_cache)
         .transpose()?;
     Ok(RepoManifest {
@@ -143,22 +164,25 @@ pub fn parse_repo_manifest(input: &str) -> Result<RepoManifest> {
     })
 }
 
-/// Parses a `WORKSPACE.toml` document.
+/// Parses a `WORKSPACE.toml` document, rejecting unknown sections and mistyped fields.
 pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
     let table = parse_toml(input)?;
-    let members = table
-        .get("workspace")
-        .and_then(TomlValue::as_table)
-        .map(|section| parse_string_list(section, "members"))
-        .transpose()?
-        .unwrap_or_default();
-    let repos = parse_path_overrides(table.get("repos"))?;
+    reject_unknown_keys(&table, &["workspace", "repos"], "WORKSPACE.toml")?;
+    let members = match optional_table(&table, "workspace", "WORKSPACE.toml")? {
+        Some(section) => {
+            reject_unknown_keys(section, &["members"], "[workspace]")?;
+            parse_string_list(section, "members")?
+        }
+        None => Vec::new(),
+    };
+    let repos = parse_path_overrides(optional_table(&table, "repos", "WORKSPACE.toml")?)?;
     Ok(WorkspaceManifest { members, repos })
 }
 
 /// Parses a `REPO.lock` document containing `[[repo]]` entries.
 pub fn parse_lock_file(input: &str) -> Result<LockFile> {
     let table = parse_toml(input)?;
+    reject_unknown_keys(&table, &["repo"], "REPO.lock")?;
     let Some(raw_entries) = table.get("repo") else {
         return Ok(LockFile::default());
     };
@@ -170,6 +194,7 @@ pub fn parse_lock_file(input: &str) -> Result<LockFile> {
         let map = entry
             .as_table()
             .ok_or_else(|| anyhow!("REPO.lock [[repo]] entry must be a table"))?;
+        reject_unknown_keys(map, &["name", "origin", "subdir", "rev"], "[[repo]]")?;
         repos.push(LockedRepo {
             name: require_string(map, "name")?,
             origin: require_string(map, "origin")?,
@@ -202,15 +227,19 @@ pub fn format_lock_file(lock: &LockFile) -> String {
     out
 }
 
-/// Parses an optional `.weld.local.toml` file.
+/// Parses an optional `.weld.local.toml` file, rejecting unknown sections and mistyped fields.
 pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
     let table = parse_toml(input)?;
-    let repos = parse_path_overrides(table.get("repos"))?;
-    let remote_cache = table
-        .get("remote_cache")
+    reject_unknown_keys(
+        &table,
+        &["repos", "remote_cache", "config"],
+        ".weld.local.toml",
+    )?;
+    let repos = parse_path_overrides(optional_table(&table, "repos", ".weld.local.toml")?)?;
+    let remote_cache = optional_table(&table, "remote_cache", ".weld.local.toml")?
         .map(parse_remote_cache)
         .transpose()?;
-    let config = parse_config_sections(table.get("config"))?;
+    let config = parse_config_sections(optional_table(&table, "config", ".weld.local.toml")?)?;
     Ok(LocalConfig {
         repos,
         remote_cache,
@@ -225,13 +254,10 @@ fn expand_branch_target(target: &str, current: &str) -> String {
     target.to_string()
 }
 
-fn parse_deps(value: Option<&TomlValue>) -> Result<BTreeMap<String, DepSpec>> {
-    let Some(raw) = value else {
+fn parse_deps(table: Option<&BTreeMap<String, TomlValue>>) -> Result<BTreeMap<String, DepSpec>> {
+    let Some(table) = table else {
         return Ok(BTreeMap::new());
     };
-    let table = raw
-        .as_table()
-        .ok_or_else(|| anyhow!("[deps] must be a table"))?;
     let mut deps = BTreeMap::new();
     for (alias, spec_value) in table {
         let spec_table = spec_value
@@ -246,11 +272,20 @@ fn parse_dep_spec(alias: &str, table: &BTreeMap<String, TomlValue>) -> Result<De
     let git = optional_string(table, "git")?;
     let path = optional_string(table, "path")?;
     let subdir = optional_string(table, "subdir")?;
+    let context = format!("[deps.{alias}]");
     match (git, path) {
         (Some(_), Some(_)) => bail!("dependency '{alias}' cannot specify both 'git' and 'path'"),
         (None, None) => bail!("dependency '{alias}' must specify either 'git' or 'path'"),
-        (None, Some(path)) => Ok(DepSpec::Path { path, subdir }),
+        (None, Some(path)) => {
+            reject_unknown_keys(table, &["path", "subdir"], &context)?;
+            Ok(DepSpec::Path { path, subdir })
+        }
         (Some(url), None) => {
+            reject_unknown_keys(
+                table,
+                &["git", "rev", "branch", "branches", "subdir"],
+                &context,
+            )?;
             let rev = optional_string(table, "rev")?;
             let branch = optional_string(table, "branch")?;
             let branches = table
@@ -282,6 +317,9 @@ fn parse_branch_policy(alias: &str, raw: &TomlValue) -> Result<BranchPolicy> {
             .as_str()
             .ok_or_else(|| anyhow!("dependency '{alias}' branch rule '{key}' must be a string"))?;
         if key == "default" {
+            if target == "*" {
+                bail!("dependency '{alias}' branch policy default cannot be '*'");
+            }
             default = Some(target.to_string());
         } else {
             rules.insert(key.clone(), target.to_string());
@@ -290,18 +328,22 @@ fn parse_branch_policy(alias: &str, raw: &TomlValue) -> Result<BranchPolicy> {
     Ok(BranchPolicy { rules, default })
 }
 
-fn parse_path_overrides(value: Option<&TomlValue>) -> Result<BTreeMap<String, PathOverride>> {
-    let Some(raw) = value else {
+fn parse_path_overrides(
+    table: Option<&BTreeMap<String, TomlValue>>,
+) -> Result<BTreeMap<String, PathOverride>> {
+    let Some(table) = table else {
         return Ok(BTreeMap::new());
     };
-    let table = raw
-        .as_table()
-        .ok_or_else(|| anyhow!("[repos] must be a table"))?;
     let mut repos = BTreeMap::new();
     for (alias, entry) in table {
         let entry_table = entry
             .as_table()
             .ok_or_else(|| anyhow!("repo override '{alias}' must be a table"))?;
+        reject_unknown_keys(
+            entry_table,
+            &["path", "subdir"],
+            &format!("[repos.{alias}]"),
+        )?;
         repos.insert(
             alias.clone(),
             PathOverride {
@@ -313,28 +355,12 @@ fn parse_path_overrides(value: Option<&TomlValue>) -> Result<BTreeMap<String, Pa
     Ok(repos)
 }
 
-fn parse_remote_cache(raw: &TomlValue) -> Result<RemoteCacheConfig> {
-    let table = raw
-        .as_table()
-        .ok_or_else(|| anyhow!("[remote_cache] must be a table"))?;
+fn parse_remote_cache(table: &BTreeMap<String, TomlValue>) -> Result<RemoteCacheConfig> {
+    reject_unknown_keys(table, &["address", "upload", "tls"], "[remote_cache]")?;
     let address = require_string(table, "address")?;
-    let upload = table
-        .get("upload")
-        .map(|val| {
-            val.as_bool()
-                .ok_or_else(|| anyhow!("[remote_cache].upload must be a boolean"))
-        })
-        .transpose()?
-        .unwrap_or(false);
+    let upload = optional_bool(table, "upload", "[remote_cache]")?.unwrap_or(false);
     let default_tls = address.starts_with("https://") || address.starts_with("grpcs://");
-    let tls = table
-        .get("tls")
-        .map(|val| {
-            val.as_bool()
-                .ok_or_else(|| anyhow!("[remote_cache].tls must be a boolean"))
-        })
-        .transpose()?
-        .unwrap_or(default_tls);
+    let tls = optional_bool(table, "tls", "[remote_cache]")?.unwrap_or(default_tls);
     Ok(RemoteCacheConfig {
         address,
         upload,
@@ -343,14 +369,11 @@ fn parse_remote_cache(raw: &TomlValue) -> Result<RemoteCacheConfig> {
 }
 
 fn parse_config_sections(
-    value: Option<&TomlValue>,
+    sections: Option<&BTreeMap<String, TomlValue>>,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    let Some(raw) = value else {
+    let Some(sections) = sections else {
         return Ok(BTreeMap::new());
     };
-    let sections = raw
-        .as_table()
-        .ok_or_else(|| anyhow!("[config] must be a table"))?;
     let mut out = BTreeMap::new();
     for (section, entry) in sections {
         let fields = entry
@@ -382,6 +405,32 @@ fn parse_string_list(table: &BTreeMap<String, TomlValue>, key: &str) -> Result<V
         .collect()
 }
 
+fn optional_table<'a>(
+    table: &'a BTreeMap<String, TomlValue>,
+    key: &str,
+    context: &str,
+) -> Result<Option<&'a BTreeMap<String, TomlValue>>> {
+    let Some(raw) = table.get(key) else {
+        return Ok(None);
+    };
+    raw.as_table()
+        .map(Some)
+        .ok_or_else(|| anyhow!("{context} field '{key}' must be a table"))
+}
+
+fn optional_bool(
+    table: &BTreeMap<String, TomlValue>,
+    key: &str,
+    context: &str,
+) -> Result<Option<bool>> {
+    let Some(raw) = table.get(key) else {
+        return Ok(None);
+    };
+    raw.as_bool()
+        .map(Some)
+        .ok_or_else(|| anyhow!("{context}.{key} must be a boolean"))
+}
+
 fn require_string(table: &BTreeMap<String, TomlValue>, key: &str) -> Result<String> {
     optional_string(table, key)?.ok_or_else(|| anyhow!("missing required string field '{key}'"))
 }
@@ -393,6 +442,19 @@ fn optional_string(table: &BTreeMap<String, TomlValue>, key: &str) -> Result<Opt
     raw.as_str()
         .map(|text| Some(text.to_string()))
         .ok_or_else(|| anyhow!("field '{key}' must be a string"))
+}
+
+fn reject_unknown_keys(
+    table: &BTreeMap<String, TomlValue>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<()> {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            bail!("unknown key '{key}' in {context}");
+        }
+    }
+    Ok(())
 }
 
 fn scalar_to_string(section: &str, key: &str, value: &TomlValue) -> Result<String> {

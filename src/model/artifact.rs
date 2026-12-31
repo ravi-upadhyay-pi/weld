@@ -1,3 +1,5 @@
+use anyhow::Result;
+use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -82,19 +84,27 @@ impl ArtifactId {
 }
 
 impl TreeManifest {
-    /// Sorts entries deterministically by `rel_path` and computes the aggregate tree digest.
-    pub fn from_entries(mut entries: Vec<TreeEntry>) -> Self {
+    /// Sorts entries stably by `rel_path`, rejects duplicates, and computes the aggregate digest.
+    pub fn from_entries(mut entries: Vec<TreeEntry>) -> Result<Self> {
         entries.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+        if let Some(pair) = entries
+            .windows(2)
+            .find(|pair| pair[0].rel_path == pair[1].rel_path)
+        {
+            bail!("duplicate tree manifest entry '{}'", pair[0].rel_path);
+        }
         let canonical = serde_json::to_vec(&entries).expect("tree entries serialize cleanly");
-        let size_bytes = entries.iter().map(|entry| entry.digest.size_bytes).sum();
+        let size_bytes = entries.iter().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.digest.size_bytes)
+        });
         let tree_digest = Digest {
             sha256: sha256_bytes(&canonical),
             size_bytes,
         };
-        Self {
+        Ok(Self {
             entries,
             tree_digest,
-        }
+        })
     }
 }
 

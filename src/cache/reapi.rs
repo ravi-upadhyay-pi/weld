@@ -446,7 +446,7 @@ pub(crate) fn decode_reapi_tree(bytes: &[u8]) -> Result<TreeManifest> {
     let root = root_bytes.ok_or_else(|| anyhow!("REAPI Tree missing root Directory"))?;
     let mut entries = Vec::new();
     collect_directory_entries(root, "", &children_by_hash, &mut entries)?;
-    Ok(TreeManifest::from_entries(entries))
+    TreeManifest::from_entries(entries)
 }
 
 #[derive(Default)]

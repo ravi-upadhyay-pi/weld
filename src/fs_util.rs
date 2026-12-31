@@ -1,26 +1,38 @@
-use std::fmt::Display;
 use std::fs;
 use std::fs::File;
 use std::fs::Metadata;
+#[cfg(unix)]
 use std::fs::Permissions;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileTypeExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use blake3::Hasher as Blake3Hasher;
 use sha2::Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const SHORT_HASH_HEX_LEN: usize = 8;
+const HEX_DIGITS: [char; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+];
+static LINK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Computes the lowercase hex SHA-256 digest of an in-memory byte slice.
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -36,11 +48,11 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
 
 /// Streams a file in fixed chunks and returns `(blake3_hex, size_bytes)`.
 pub fn blake3_file(path: &Path) -> Result<(String, u64)> {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = Blake3Hasher::new();
     let size = stream_file(path, |chunk| {
-        blake3::Hasher::update(&mut hasher, chunk);
+        Blake3Hasher::update(&mut hasher, chunk);
     })?;
-    Ok((blake3::Hasher::finalize(&hasher).to_hex().to_string(), size))
+    Ok((Blake3Hasher::finalize(&hasher).to_hex().to_string(), size))
 }
 
 /// Encodes raw bytes as lowercase hexadecimal text.
@@ -59,6 +71,7 @@ pub fn short_hash(text: &str) -> String {
 }
 
 /// Removes a file, symlink, or directory tree if present; ignores `NotFound`.
+/// Never chmods regular files on Unix so shared CAS hardlink inodes stay immutable.
 pub fn remove_if_exists(path: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -67,11 +80,10 @@ pub fn remove_if_exists(path: &Path) -> Result<()> {
     };
     if meta.is_dir() {
         make_tree_writable(path);
-        fs::remove_dir_all(path).with_context(|| format!("remove dir {}", path.display()))?;
-        return Ok(());
+        return ignore_not_found(fs::remove_dir_all(path), "remove dir", path);
     }
-    make_writable(path);
-    fs::remove_file(path).with_context(|| format!("remove file {}", path.display()))
+    make_non_dir_writable(path, &meta);
+    remove_non_dir(path, &meta)
 }
 
 /// Validates that `rel` stays under `root` and contains no symlink components.
@@ -104,24 +116,10 @@ pub fn check_no_symlinks(root: &Path, rel: &str) -> Result<PathBuf> {
 
 /// Writes `bytes` atomically via a temp file in `dest`'s parent directory.
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8], executable: bool) -> Result<()> {
-    let parent = require_parent(dest)?;
-    fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)
-        .with_context(|| format!("write temp for {}", dest.display()))?;
-    set_file_mode(tmp.path(), executable)?;
-    tmp.as_file()
-        .sync_all()
-        .with_context(|| format!("sync temp for {}", dest.display()))?;
-    remove_if_exists(dest)?;
-    tmp.persist(dest)
-        .map_err(|err| anyhow!("persist {}: {}", dest.display(), err.error))?;
-    Ok(())
-}
-
-/// Marks `path` read-only, preserving executable permission when requested.
-pub fn set_readonly_mode(path: &Path, executable: bool) -> Result<()> {
-    apply_readonly_mode(path, executable)
+    atomic_write_from(dest, executable, |tmp| {
+        tmp.write_all(bytes)
+            .with_context(|| format!("write temp for {}", dest.display()))
+    })
 }
 
 /// Hardlinks `src` to `dest` on the same filesystem, falling back to an atomic copy.
@@ -132,24 +130,21 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     if !src_meta.is_file() {
         bail!("source is not a regular file: {}", src.display());
     }
-    let parent = require_parent(dest)?;
-    fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
-    remove_if_exists(dest)?;
-    // Skip hardlinking if modes differ so we never mutate an immutable source inode.
-    if is_executable(&src_meta) == executable && fs::hard_link(src, dest).is_ok() {
+    if is_same_path(src, dest) {
         return Ok(());
     }
-    let mut reader = File::open(src).with_context(|| format!("open {}", src.display()))?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    io::copy(&mut reader, &mut tmp)
-        .with_context(|| format!("copy {} to {}", src.display(), dest.display()))?;
-    set_file_mode(tmp.path(), executable)?;
-    tmp.as_file()
-        .sync_all()
-        .with_context(|| format!("sync temp for {}", dest.display()))?;
-    tmp.persist(dest)
-        .map_err(|err| anyhow!("persist {}: {}", dest.display(), err.error))?;
-    Ok(())
+    let parent = require_parent(dest)?;
+    fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+    // Skip hardlinking if modes differ so we never mutate an immutable source inode.
+    if is_executable(&src_meta) == executable && try_hard_link_atomic(src, dest, parent)? {
+        return Ok(());
+    }
+    atomic_write_from(dest, executable, |tmp| {
+        let mut reader = File::open(src).with_context(|| format!("open {}", src.display()))?;
+        io::copy(&mut reader, tmp)
+            .with_context(|| format!("copy {} to {}", src.display(), dest.display()))?;
+        Ok(())
+    })
 }
 
 /// Recursively copies a directory tree, preserving file executable bits and rejecting symlinks.
@@ -157,6 +152,17 @@ pub fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
     let src_meta = fs::symlink_metadata(src).with_context(|| format!("stat {}", src.display()))?;
     if !src_meta.is_dir() {
         bail!("source is not a directory: {}", src.display());
+    }
+    if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+        if dest_meta.file_type().is_symlink() {
+            bail!("symlink destination rejected: {}", dest.display());
+        }
+        if !dest_meta.is_dir() {
+            bail!(
+                "destination exists and is not a directory: {}",
+                dest.display()
+            );
+        }
     }
     fs::create_dir_all(dest).with_context(|| format!("create dir {}", dest.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("read dir {}", src.display()))? {
@@ -177,31 +183,147 @@ pub fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
         }
         if meta.is_file() {
             link_or_copy_file(&entry_path, &target_path, is_executable(&meta))?;
+            continue;
         }
+        bail!(
+            "unsupported file type during directory copy: {}",
+            entry_path.display()
+        );
     }
     Ok(())
 }
 
 /// Returns whether file metadata represents an executable file on this platform.
+#[cfg(unix)]
 pub fn is_executable(meta: &Metadata) -> bool {
-    platform_is_executable(meta)
+    (meta.permissions().mode() & 0o111) != 0
 }
 
-/// Formats a dependency cycle from the repeated entry back to itself.
-pub fn format_cycle<T: Display>(stack: &[T], repeated: &T) -> String {
-    let repeated_text = repeated.to_string();
-    let start = stack
-        .iter()
-        .position(|item| item.to_string() == repeated_text)
-        .unwrap_or(0);
-    let mut parts: Vec<String> = stack[start..].iter().map(ToString::to_string).collect();
-    parts.push(repeated_text);
-    parts.join(" -> ")
+#[cfg(not(unix))]
+pub fn is_executable(_meta: &Metadata) -> bool {
+    false
 }
 
-const HEX_DIGITS: [char; 16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-];
+/// Marks `path` read-only, preserving executable permission when requested.
+#[cfg(unix)]
+pub fn set_readonly_mode(path: &Path, executable: bool) -> Result<()> {
+    let mode = if executable { 0o555 } else { 0o444 };
+    fs::set_permissions(path, Permissions::from_mode(mode))
+        .with_context(|| format!("chmod readonly {}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn set_readonly_mode(path: &Path, _executable: bool) -> Result<()> {
+    let mut permissions = fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions)
+        .with_context(|| format!("set readonly {}", path.display()))
+}
+
+fn atomic_write_from(
+    dest: &Path,
+    executable: bool,
+    write_fn: impl FnOnce(&mut NamedTempFile) -> Result<()>,
+) -> Result<()> {
+    let parent = require_parent(dest)?;
+    fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    write_fn(&mut tmp)?;
+    set_file_mode(tmp.as_file(), executable)?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync temp for {}", dest.display()))?;
+    remove_if_dest_dir(dest)?;
+    persist_atomic(tmp, dest)
+}
+
+fn try_hard_link_atomic(src: &Path, dest: &Path, parent: &Path) -> Result<bool> {
+    let tmp_path = loop {
+        let seq = LINK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".weld-link-{}-{seq}", process::id()));
+        match fs::hard_link(src, &candidate) {
+            Ok(()) => break candidate,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Ok(false),
+        }
+    };
+    let result = remove_if_dest_dir(dest).and_then(|()| rename_over_dest(&tmp_path, dest));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result.map(|()| true)
+}
+
+fn remove_if_dest_dir(dest: &Path) -> Result<()> {
+    if fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir()) {
+        remove_if_exists(dest)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn persist_atomic(tmp: NamedTempFile, dest: &Path) -> Result<()> {
+    tmp.persist(dest)
+        .map_err(|err| anyhow!("persist {}: {}", dest.display(), err.error))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn persist_atomic(tmp: NamedTempFile, dest: &Path) -> Result<()> {
+    match tmp.persist(dest) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == ErrorKind::PermissionDenied => {
+            clear_readonly_if_file(dest);
+            err.file
+                .persist(dest)
+                .map_err(|retry| anyhow!("persist {}: {}", dest.display(), retry.error))?;
+            Ok(())
+        }
+        Err(err) => Err(anyhow!("persist {}: {}", dest.display(), err.error)),
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_over_dest(tmp_path: &Path, dest: &Path) -> Result<()> {
+    fs::rename(tmp_path, dest)
+        .with_context(|| format!("rename {} to {}", tmp_path.display(), dest.display()))
+}
+
+#[cfg(windows)]
+fn rename_over_dest(tmp_path: &Path, dest: &Path) -> Result<()> {
+    match fs::rename(tmp_path, dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            clear_readonly_if_file(dest);
+            fs::rename(tmp_path, dest)
+                .with_context(|| format!("rename {} to {}", tmp_path.display(), dest.display()))
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("rename {} to {}", tmp_path.display(), dest.display()))
+        }
+    }
+}
+
+fn is_same_path(src: &Path, dest: &Path) -> bool {
+    if src == dest {
+        return true;
+    }
+    let (Some(src_name), Some(dest_name)) = (src.file_name(), dest.file_name()) else {
+        return false;
+    };
+    if src_name != dest_name {
+        return false;
+    }
+    let (Ok(src_parent), Ok(dest_parent)) = (require_parent(src), require_parent(dest)) else {
+        return false;
+    };
+    match (fs::canonicalize(src_parent), fs::canonicalize(dest_parent)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
 
 fn stream_file(path: &Path, mut on_chunk: impl FnMut(&[u8])) -> Result<u64> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -220,90 +342,103 @@ fn stream_file(path: &Path, mut on_chunk: impl FnMut(&[u8])) -> Result<u64> {
 }
 
 fn require_parent(path: &Path) -> Result<&Path> {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| anyhow!("path has no parent directory: {}", path.display()))
-}
-
-#[cfg(unix)]
-fn platform_is_executable(meta: &Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    (meta.permissions().mode() & 0o111) != 0
-}
-
-#[cfg(not(unix))]
-fn platform_is_executable(_meta: &Metadata) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn set_file_mode(path: &Path, executable: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o755 } else { 0o644 };
-    fs::set_permissions(path, Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_path: &Path, _executable: bool) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn apply_readonly_mode(path: &Path, executable: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o555 } else { 0o444 };
-    fs::set_permissions(path, Permissions::from_mode(mode))
-        .with_context(|| format!("chmod readonly {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn apply_readonly_mode(path: &Path, _executable: bool) -> Result<()> {
-    let mut permissions = fs::metadata(path)
-        .with_context(|| format!("stat {}", path.display()))?
-        .permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(path, permissions)
-        .with_context(|| format!("set readonly {}", path.display()))
-}
-
-#[cfg(unix)]
-fn make_writable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_symlink()
-    {
-        let _ = fs::set_permissions(
-            path,
-            Permissions::from_mode(meta.permissions().mode() | 0o200),
-        );
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(parent) => Ok(parent),
+        None => Err(anyhow!("path has no parent directory: {}", path.display())),
     }
 }
 
+fn ignore_not_found(result: io::Result<()>, action: &str, path: &Path) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("{action} {}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+fn set_file_mode(file: &File, executable: bool) -> Result<()> {
+    let mode = if executable { 0o755 } else { 0o644 };
+    file.set_permissions(Permissions::from_mode(mode))
+        .context("fchmod temp file")
+}
+
 #[cfg(not(unix))]
-fn make_writable(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_symlink()
-    {
+fn set_file_mode(_file: &File, _executable: bool) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_non_dir(path: &Path, _meta: &Metadata) -> Result<()> {
+    ignore_not_found(fs::remove_file(path), "remove file", path)
+}
+
+#[cfg(windows)]
+fn remove_non_dir(path: &Path, meta: &Metadata) -> Result<()> {
+    if meta.file_type().is_symlink_dir() {
+        return ignore_not_found(fs::remove_dir(path), "remove symlink dir", path);
+    }
+    ignore_not_found(fs::remove_file(path), "remove file", path)
+}
+
+#[cfg(unix)]
+fn make_non_dir_writable(_path: &Path, _meta: &Metadata) {}
+
+#[cfg(not(unix))]
+fn make_non_dir_writable(path: &Path, meta: &Metadata) {
+    if !meta.file_type().is_symlink() {
         let mut permissions = meta.permissions();
         permissions.set_readonly(false);
         let _ = fs::set_permissions(path, permissions);
     }
 }
 
+#[cfg(windows)]
+fn clear_readonly_if_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.is_dir()
+    {
+        make_non_dir_writable(path, &meta);
+    }
+}
+
+#[cfg(unix)]
+fn make_dir_writable(dir: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.is_dir()
+    {
+        let _ = fs::set_permissions(
+            dir,
+            Permissions::from_mode(meta.permissions().mode() | 0o700),
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn make_dir_writable(dir: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && meta.is_dir()
+    {
+        let mut permissions = meta.permissions();
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(dir, permissions);
+    }
+}
+
 fn make_tree_writable(dir: &Path) {
-    make_writable(dir);
+    make_dir_writable(dir);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && meta.is_dir()
-        {
-            make_tree_writable(&path);
-        } else {
-            make_writable(&path);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() {
+                make_tree_writable(&path);
+            } else {
+                make_non_dir_writable(&path, &meta);
+            }
         }
     }
 }

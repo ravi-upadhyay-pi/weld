@@ -388,7 +388,8 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
                     executable: false,
                     symlink_target: None,
                 },
-            ]),
+            ])
+            .unwrap(),
         },
     );
     inputs.insert(
@@ -407,7 +408,8 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
                     executable: false,
                     symlink_target: None,
                 },
-            ]),
+            ])
+            .unwrap(),
         },
     );
     let owner = test_owner("dirs");
@@ -504,7 +506,8 @@ fn staging_symlinks_directory_input_and_rejects_redirected_output_ancestor() {
         digest: file_digest.clone(),
         executable: true,
         symlink_target: None,
-    }]);
+    }])
+    .unwrap();
     let mut inputs = BTreeMap::new();
     inputs.insert(
         src_file.clone(),

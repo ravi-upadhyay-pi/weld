@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use anyhow::Result;
+use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -11,6 +13,7 @@ use crate::model::action::MapSpec;
 use crate::model::artifact::ArtifactValue;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::RepoId;
+use crate::model::label::TargetPattern;
 use crate::model::label::normalize_package;
 use crate::model::label::split_repo_prefix;
 use crate::model::provider::ProviderMap;
@@ -195,6 +198,17 @@ pub struct Baseline {
 }
 
 impl Visibility {
+    /// Validates all visibility patterns against `owner_repo`.
+    pub fn validate(&self, owner_repo: &RepoId) -> Result<()> {
+        let Self::Patterns(patterns) = self else {
+            return Ok(());
+        };
+        for pattern in patterns {
+            parse_visibility_rule(pattern, owner_repo)?;
+        }
+        Ok(())
+    }
+
     /// Returns true if target `from` is allowed to depend on target `owner`.
     pub fn is_visible_to(&self, from: &CanonicalLabel, owner: &CanonicalLabel) -> bool {
         if from.repo == owner.repo && from.package == owner.package {
@@ -245,44 +259,48 @@ impl Value {
     }
 }
 
-fn pattern_matches(raw: &str, from: &CanonicalLabel, owner: &CanonicalLabel) -> bool {
+enum VisibilityRule {
+    Public,
+    Pattern(TargetPattern),
+}
+
+fn parse_visibility_rule(raw: &str, owner_repo: &RepoId) -> Result<VisibilityRule> {
     let trimmed = raw.trim();
     if trimmed == "PUBLIC" {
-        return true;
+        return Ok(VisibilityRule::Public);
     }
-    if let Some(target_name) = trimmed.strip_prefix(':') {
-        return from.repo == owner.repo
-            && from.package == owner.package
-            && from.name == target_name;
+    let (repo, rest) = split_repo_prefix(trimmed, owner_repo)?;
+    if !rest.is_empty() && !rest.contains(':') && rest != "..." && !rest.ends_with("/...") {
+        return Ok(VisibilityRule::Pattern(TargetPattern::Package(
+            repo,
+            normalize_package(rest)?,
+        )));
     }
-    let Ok((repo, rest)) = split_repo_prefix(trimmed, &owner.repo) else {
+    let parsed = TargetPattern::parse(trimmed, owner_repo, "")?;
+    if matches!(&parsed, TargetPattern::Single(label) if label.subtarget.is_some()) {
+        bail!("visibility pattern cannot contain a subtarget: '{trimmed}'");
+    }
+    Ok(VisibilityRule::Pattern(parsed))
+}
+
+fn pattern_matches(raw: &str, from: &CanonicalLabel, owner: &CanonicalLabel) -> bool {
+    let Ok(rule) = parse_visibility_rule(raw, &owner.repo) else {
         return false;
     };
-    if from.repo != repo {
-        return false;
+    match rule {
+        VisibilityRule::Public => true,
+        VisibilityRule::Pattern(TargetPattern::Recursive(repo, prefix)) => {
+            from.repo == repo
+                && (prefix.is_empty()
+                    || from.package == prefix
+                    || from
+                        .package
+                        .strip_prefix(&prefix)
+                        .is_some_and(|tail| tail.starts_with('/')))
+        }
+        VisibilityRule::Pattern(TargetPattern::Package(repo, pkg)) => {
+            from.repo == repo && from.package == pkg
+        }
+        VisibilityRule::Pattern(TargetPattern::Single(label)) => label.target == *from,
     }
-    if rest == "..." {
-        return true;
-    }
-    if let Some(pkg) = rest.strip_suffix("/...") {
-        let Ok(prefix) = normalize_package(pkg) else {
-            return false;
-        };
-        return prefix.is_empty()
-            || from.package == prefix
-            || from
-                .package
-                .strip_prefix(&prefix)
-                .is_some_and(|tail| tail.starts_with('/'));
-    }
-    if let Some((pkg, target_name)) = rest.split_once(':') {
-        let Ok(norm_pkg) = normalize_package(pkg) else {
-            return false;
-        };
-        return from.package == norm_pkg && (target_name == "all" || from.name == target_name);
-    }
-    let Ok(norm_pkg) = normalize_package(rest) else {
-        return false;
-    };
-    from.package == norm_pkg
 }

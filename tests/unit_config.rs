@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::config::Arch;
 use crate::config::ConfigContext;
+use crate::config::ConfigValues;
 use crate::config::Os;
 use crate::config::PlatformSpec;
 use crate::config::select::ConfigSettingSpec;
@@ -19,6 +20,16 @@ fn label(raw: &str) -> CanonicalLabel {
     CanonicalLabel::parse(raw, &RepoId::root(), "").unwrap()
 }
 
+fn nested_values(entries: &[(&str, &str, &str)]) -> ConfigValues {
+    let mut map: ConfigValues = BTreeMap::new();
+    for (section, key, value) in entries {
+        map.entry((*section).to_string())
+            .or_default()
+            .insert((*key).to_string(), (*value).to_string());
+    }
+    map
+}
+
 fn config_with(constraints: &[&str], values: &[(&str, &str, &str)]) -> ConfigContext {
     let constraint_set: BTreeSet<CanonicalLabel> = constraints.iter().map(|c| label(c)).collect();
     let platform = PlatformSpec {
@@ -26,11 +37,21 @@ fn config_with(constraints: &[&str], values: &[(&str, &str, &str)]) -> ConfigCon
         arch: Arch::X86_64,
         constraints: constraint_set,
     };
-    let map = values
-        .iter()
-        .map(|(s, k, v)| ((s.to_string(), k.to_string()), v.to_string()))
-        .collect();
-    ConfigContext::new(platform.clone(), platform, map)
+    ConfigContext::new(platform.clone(), platform, nested_values(values))
+}
+
+#[test]
+fn os_macos_serde_round_trip_matches_as_str() {
+    // Arrange: the MacOs variant.
+    let os = Os::MacOs;
+
+    // Act: serialize and deserialize using serde_json.
+    let encoded = serde_json::to_string(&os).unwrap();
+    let decoded: Os = serde_json::from_str(&encoded).unwrap();
+
+    // Assert: wire form matches `Os::as_str()` exactly.
+    assert_eq!(encoded, format!("\"{}\"", os.as_str()));
+    assert_eq!(decoded, os);
 }
 
 #[test]
@@ -39,13 +60,13 @@ fn config_id_override_changes_hash_deterministically() {
     let base = config_with(&["//os:linux"], &[("build", "mode", "debug")]);
     let parsed = ConfigContext::parse_override("build.mode=release").unwrap();
 
-    // Act: apply override twice and compare IDs.
+    // Act: apply override twice and round-trip via JSON.
     let updated_a = base.with_overrides(std::slice::from_ref(&parsed));
     let updated_b = base.with_overrides(&[parsed]);
-
-    // Assert: identical overrides hash identically, differ from base, and JSON round-trips.
     let round_tripped: ConfigContext =
         serde_json::from_str(&serde_json::to_string(&updated_a).unwrap()).unwrap();
+
+    // Assert: identical overrides hash identically, differ from base, and JSON round-trips.
     assert_eq!(round_tripped, updated_a);
     assert_eq!(updated_a.config_id(), updated_b.config_id());
     assert_ne!(base.config_id(), updated_a.config_id());
@@ -55,24 +76,22 @@ fn config_id_override_changes_hash_deterministically() {
 #[test]
 fn resolve_select_more_specific_branch_wins_over_subset() {
     // Arrange: `linux` and `linux_opt` where `linux_opt` strictly refines `linux`.
-    let mut settings = BTreeMap::new();
-    settings.insert(
-        "//cfg:linux".to_string(),
-        ConfigSettingSpec {
-            constraint_values: vec![label("//os:linux")],
-            config_values: BTreeMap::new(),
-        },
-    );
-    settings.insert(
-        "//cfg:linux_opt".to_string(),
-        ConfigSettingSpec {
-            constraint_values: vec![label("//os:linux")],
-            config_values: BTreeMap::from([(
-                ("build".to_string(), "opt".to_string()),
-                "3".to_string(),
-            )]),
-        },
-    );
+    let settings = BTreeMap::from([
+        (
+            "//cfg:linux".to_string(),
+            ConfigSettingSpec {
+                constraint_values: BTreeSet::from([label("//os:linux")]),
+                config_values: BTreeMap::new(),
+            },
+        ),
+        (
+            "//cfg:linux_opt".to_string(),
+            ConfigSettingSpec {
+                constraint_values: BTreeSet::from([label("//os:linux")]),
+                config_values: nested_values(&[("build", "opt", "3")]),
+            },
+        ),
+    ]);
     let expr = SelectExpr {
         branches: vec![
             (
@@ -99,23 +118,82 @@ fn resolve_select_more_specific_branch_wins_over_subset() {
 }
 
 #[test]
+fn resolve_select_refines_same_section_more_keys_wins() {
+    // Arrange: two settings sharing section `rust`, where one adds a second key.
+    let settings = BTreeMap::from([
+        (
+            "//cfg:opt".to_string(),
+            ConfigSettingSpec {
+                constraint_values: BTreeSet::new(),
+                config_values: nested_values(&[("rust", "opt", "3")]),
+            },
+        ),
+        (
+            "//cfg:opt_lto".to_string(),
+            ConfigSettingSpec {
+                constraint_values: BTreeSet::new(),
+                config_values: nested_values(&[("rust", "opt", "3"), ("rust", "lto", "true")]),
+            },
+        ),
+    ]);
+    let expr = SelectExpr {
+        branches: vec![
+            (
+                "//cfg:opt".to_string(),
+                RawAttrValue::Str("opt".to_string()),
+            ),
+            (
+                "//cfg:opt_lto".to_string(),
+                RawAttrValue::Str("opt_lto".to_string()),
+            ),
+        ],
+    };
+    let config = config_with(&[], &[("rust", "opt", "3"), ("rust", "lto", "true")]);
+
+    // Act: resolve select expression.
+    let chosen = resolve_select(&expr, &settings, &config).unwrap();
+
+    // Assert: setting with more keys in the same section refines the smaller one.
+    assert_eq!(chosen, &RawAttrValue::Str("opt_lto".to_string()));
+}
+
+#[test]
+fn resolve_select_duplicate_branch_returns_error() {
+    // Arrange: a select expression repeating the same branch key.
+    let expr = SelectExpr {
+        branches: vec![
+            ("DEFAULT".to_string(), RawAttrValue::Str("a".to_string())),
+            ("DEFAULT".to_string(), RawAttrValue::Str("b".to_string())),
+        ],
+    };
+    let config = config_with(&[], &[]);
+
+    // Act: resolve the malformed select expression.
+    let result = resolve_select(&expr, &BTreeMap::new(), &config);
+
+    // Assert: duplicate branch keys are rejected.
+    assert!(result.is_err());
+}
+
+#[test]
 fn resolve_select_ambiguous_tie_returns_error() {
     // Arrange: two orthogonal conditions that both match without refining each other.
-    let mut settings = BTreeMap::new();
-    settings.insert(
-        "//cfg:linux".to_string(),
-        ConfigSettingSpec {
-            constraint_values: vec![label("//os:linux")],
-            config_values: BTreeMap::new(),
-        },
-    );
-    settings.insert(
-        "//cfg:x64".to_string(),
-        ConfigSettingSpec {
-            constraint_values: vec![label("//cpu:x86_64")],
-            config_values: BTreeMap::new(),
-        },
-    );
+    let settings = BTreeMap::from([
+        (
+            "//cfg:linux".to_string(),
+            ConfigSettingSpec {
+                constraint_values: BTreeSet::from([label("//os:linux")]),
+                config_values: BTreeMap::new(),
+            },
+        ),
+        (
+            "//cfg:x64".to_string(),
+            ConfigSettingSpec {
+                constraint_values: BTreeSet::from([label("//cpu:x86_64")]),
+                config_values: BTreeMap::new(),
+            },
+        ),
+    ]);
     let expr = SelectExpr {
         branches: vec![
             (
@@ -169,43 +247,68 @@ fn resolve_attr_value_concat_select_and_list_flattens_cleanly() {
 }
 
 #[test]
-fn toolchain_registry_resolve_respects_priority_and_constraints() {
-    // Arrange: root incompatible toolchain, root compatible toolchain, and transitive compatible toolchain.
+fn resolve_attr_value_empty_concat_returns_error() {
+    // Arrange: an empty concatenation expression.
+    let raw = RawAttrValue::Concat(Vec::new());
+    let config = config_with(&[], &[]);
+
+    // Act: resolve the empty concat.
+    let result = resolve_attr_value(&raw, &BTreeMap::new(), &config);
+
+    // Assert: empty concat is rejected.
+    assert!(result.is_err());
+}
+
+#[test]
+fn toolchain_registry_resolve_respects_type_priority_and_constraints() {
+    // Arrange: compatible toolchains across two types plus an incompatible toolchain and duplicate.
+    let rust_type = label("//tc:rust_type");
+    let cc_type = label("//tc:cc_type");
     let mut registry = ToolchainRegistry::new();
     registry.extend([
         ToolchainSpec {
             label: label("//tc:mac"),
+            toolchain_type: rust_type.clone(),
             exec_compatible_with: vec![label("//os:macos")],
             target_compatible_with: vec![],
         },
         ToolchainSpec {
+            label: label("//tc:cc_linux"),
+            toolchain_type: cc_type.clone(),
+            exec_compatible_with: vec![label("//os:linux")],
+            target_compatible_with: vec![],
+        },
+        ToolchainSpec {
             label: label("//tc:root_linux"),
+            toolchain_type: rust_type.clone(),
             exec_compatible_with: vec![label("//os:linux")],
             target_compatible_with: vec![label("//cpu:x86_64")],
         },
         ToolchainSpec {
             label: label("//tc:dep_linux"),
+            toolchain_type: rust_type.clone(),
             exec_compatible_with: vec![label("//os:linux")],
             target_compatible_with: vec![],
         },
         ToolchainSpec {
             label: label("//tc:root_linux"),
+            toolchain_type: cc_type,
             exec_compatible_with: vec![],
             target_compatible_with: vec![],
         },
     ]);
     let config = config_with(&["//os:linux", "//cpu:x86_64"], &[]);
 
-    // Act: resolve matching toolchains.
-    let matches = registry.resolve(&config);
+    // Act: resolve matching rust toolchains.
+    let matches = registry.resolve(&rust_type, &config);
 
-    // Assert: incompatible toolchains excluded and root priority preserved.
+    // Assert: other types and incompatible toolchains are excluded, preserving priority.
     assert_eq!(
         matches,
         vec![&label("//tc:root_linux"), &label("//tc:dep_linux")]
     );
     assert_eq!(
-        registry.resolve_first(&config),
+        registry.resolve_first(&rust_type, &config),
         Some(&label("//tc:root_linux"))
     );
 }

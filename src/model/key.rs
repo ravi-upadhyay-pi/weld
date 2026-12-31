@@ -68,6 +68,8 @@ pub enum Key {
         owner: ConfiguredLabel,
         #[serde(rename = "a")]
         action_idx: u32,
+        #[serde(rename = "p")]
+        output_short_path: String,
         #[serde(rename = "s")]
         sub_path: String,
     },

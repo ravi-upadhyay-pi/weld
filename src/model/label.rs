@@ -3,6 +3,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::path::Component;
 use std::path::Path;
+use std::result::Result as StdResult;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde::de::Error as DeError;
 
 use crate::config::ConfigId;
 use crate::fs_util::short_hash;
@@ -58,22 +60,23 @@ impl RepoId {
 
     /// Parses and validates a repository identifier (empty string allowed for root).
     pub fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.is_empty() {
             return Ok(Self::root());
         }
-        let invalid = trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains(':')
-            || trimmed.contains('[')
-            || trimmed.contains(']')
-            || trimmed.contains('@')
-            || trimmed.contains('\0')
-            || trimmed.chars().any(char::is_whitespace);
+        let invalid = raw == "."
+            || raw == ".."
+            || raw.contains('/')
+            || raw.contains('\\')
+            || raw.contains(':')
+            || raw.contains('[')
+            || raw.contains(']')
+            || raw.contains('@')
+            || raw.contains('\0')
+            || raw.chars().any(char::is_whitespace);
         if invalid {
-            bail!("invalid repository id '{trimmed}'");
+            bail!("invalid repository id '{raw}'");
         }
-        Ok(Self(trimmed.to_string()))
+        Ok(Self(raw.to_string()))
     }
 
     /// Returns true if this identifies the root repository.
@@ -159,20 +162,27 @@ impl Display for CanonicalLabel {
 }
 
 impl Serialize for CanonicalLabel {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
         serializer.serialize_str(&self.canonical())
     }
 }
 
 impl<'de> Deserialize<'de> for CanonicalLabel {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         if !raw.contains(':') {
-            return Err(serde::de::Error::custom(format!(
+            return Err(DeError::custom(format!(
                 "canonical label must include ':': '{raw}'"
             )));
         }
-        Self::parse(&raw, &RepoId::root(), "").map_err(serde::de::Error::custom)
+        let parsed = Self::parse(&raw, &RepoId::root(), "").map_err(DeError::custom)?;
+        if parsed.canonical() != raw {
+            return Err(DeError::custom(format!(
+                "label is not canonical: '{raw}' (expected '{}')",
+                parsed.canonical()
+            )));
+        }
+        Ok(parsed)
     }
 }
 
@@ -237,6 +247,9 @@ impl TargetPattern {
                 return Ok(Self::Recursive(repo, String::new()));
             }
             if let Some(pkg) = rest.strip_suffix("/...") {
+                if pkg.is_empty() {
+                    bail!("invalid recursive target pattern '{trimmed}'");
+                }
                 return Ok(Self::Recursive(repo, normalize_package(pkg)?));
             }
             if let Some(pkg) = rest.strip_suffix(":all") {
@@ -255,6 +268,13 @@ impl TargetPattern {
 pub fn normalize_package(raw: &str) -> Result<String> {
     if raw.is_empty() || raw == "." {
         return Ok(String::new());
+    }
+    if raw.contains(':')
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.chars().any(|ch| ch.is_ascii_whitespace())
+    {
+        bail!("invalid package path '{raw}'");
     }
     normalize_rel_path(raw)
 }
@@ -302,7 +322,11 @@ pub fn resolve_bzl_load(
 ) -> Result<(RepoId, String)> {
     let trimmed = raw.trim();
     if let Some(file) = trimmed.strip_prefix(':') {
-        let path = join_repo_rel(current_package, file)?;
+        if file.contains(':') {
+            bail!("invalid .bzl load label '{trimmed}': multiple ':' separators");
+        }
+        let norm_current = normalize_package(current_package)?;
+        let path = join_repo_rel(&norm_current, file)?;
         return Ok((current_repo.clone(), path));
     }
     let (repo, rest) = split_repo_prefix(trimmed, current_repo).map_err(|_| {
@@ -311,6 +335,9 @@ pub fn resolve_bzl_load(
     let (pkg, file) = rest
         .split_once(':')
         .ok_or_else(|| anyhow!("invalid .bzl load label '{trimmed}': expected ':'"))?;
+    if file.contains(':') {
+        bail!("invalid .bzl load label '{trimmed}': multiple ':' separators");
+    }
     let norm_pkg = normalize_package(pkg)?;
     let path = join_repo_rel(&norm_pkg, file)?;
     Ok((repo, path))
@@ -323,7 +350,11 @@ pub fn unwrap_location_ref(raw: &str) -> Option<&str> {
         .strip_prefix("$(location ")
         .or_else(|| trimmed.strip_prefix("$(exe "))?;
     let inner = rest.strip_suffix(')')?.trim();
-    if inner.is_empty() {
+    if inner.is_empty()
+        || inner.contains(')')
+        || inner.contains("$(")
+        || inner.chars().any(char::is_whitespace)
+    {
         return None;
     }
     Some(inner)
@@ -351,7 +382,7 @@ pub fn is_ignored_repo_entry(name: &str) -> bool {
     matches!(name, ".git" | "weld-out" | "buck-out")
 }
 
-/// Validates a target name segment, rejecting separators, brackets, and dot segments.
+/// Validates a target name segment, rejecting separators, brackets, whitespace, and dot segments.
 pub fn validate_target_name(name: &str) -> Result<()> {
     let invalid = name.is_empty()
         || name.contains('/')
@@ -360,6 +391,7 @@ pub fn validate_target_name(name: &str) -> Result<()> {
         || name.contains('[')
         || name.contains(']')
         || name.contains('\0')
+        || name.chars().any(char::is_whitespace)
         || name == "."
         || name == "..";
     if invalid {

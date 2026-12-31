@@ -7,6 +7,7 @@ use std::fmt::Formatter;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 
 use crate::model::artifact::ArtifactId;
 use crate::model::label::CanonicalLabel;
@@ -29,7 +30,7 @@ pub struct CanonicalProviderId {
     pub name: String,
 }
 
-/// Traversal order supported when linearizing a `TSetNode` DAG.
+/// Traversal order supported when linearizing a `TSet` DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraversalOrder {
     Preorder,
@@ -52,7 +53,7 @@ pub enum ProviderValue {
     Artifact(ArtifactId),
     Label(CanonicalLabel),
     CmdArgs(CmdArgsSpec),
-    TSet(TSetNode),
+    TSet(TSet),
     Provider {
         id: CanonicalProviderId,
         fields: BTreeMap<String, ProviderValue>,
@@ -63,14 +64,20 @@ pub enum ProviderValue {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderMap(pub BTreeMap<CanonicalProviderId, BTreeMap<String, ProviderValue>>);
 
-/// DAG node representing a transitive set with optional projections.
+/// Deduplicated transitive set DAG keyed by node ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TSet {
+    pub root_id: String,
+    pub nodes: BTreeMap<String, TSetNode>,
+}
+
+/// Single DAG node inside a `TSet`, referencing transitive deps by node ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TSetNode {
-    pub id: String,
     pub value: Option<Box<ProviderValue>>,
-    pub children: Vec<TSetNode>,
+    pub deps: Vec<String>,
     pub args_projections: BTreeMap<String, CmdArgsSpec>,
-    pub json_projections: BTreeMap<String, serde_json::Value>,
+    pub json_projections: BTreeMap<String, JsonValue>,
 }
 
 /// Declarative command-line argument specification evaluated at action execution time.
@@ -176,63 +183,87 @@ impl ProviderMap {
     }
 }
 
-impl TSetNode {
-    /// Linearizes the DAG deduplicated by `id`.
-    /// `Topological` emits parents before children (reverse postorder).
-    pub fn traverse(&self, order: TraversalOrder) -> Vec<&TSetNode> {
+impl TSet {
+    /// Linearizes the DAG iteratively, deduplicated by node ID.
+    /// `Topological` emits downstream nodes before their upstream deps (reverse postorder).
+    pub fn traverse(&self, order: TraversalOrder) -> Vec<(&str, &TSetNode)> {
         let mut out = Vec::new();
         let mut visited = HashSet::new();
         match order {
-            TraversalOrder::Preorder => visit_preorder(self, &mut visited, &mut out),
-            TraversalOrder::Postorder => visit_postorder(self, &mut visited, &mut out),
+            TraversalOrder::Preorder => self.visit_preorder(&mut visited, &mut out),
+            TraversalOrder::Postorder => self.visit_postorder(&mut visited, &mut out),
             TraversalOrder::Topological => {
-                visit_postorder(self, &mut visited, &mut out);
+                self.visit_postorder(&mut visited, &mut out);
                 out.reverse();
             }
-            TraversalOrder::Bfs => visit_bfs(self, &mut visited, &mut out),
+            TraversalOrder::Bfs => self.visit_bfs(&mut visited, &mut out),
         }
         out
     }
-}
 
-fn visit_preorder<'a>(
-    node: &'a TSetNode,
-    visited: &mut HashSet<&'a str>,
-    out: &mut Vec<&'a TSetNode>,
-) {
-    if !visited.insert(node.id.as_str()) {
-        return;
+    fn visit_preorder<'a>(
+        &'a self,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a str, &'a TSetNode)>,
+    ) {
+        let mut stack = vec![self.root_id.as_str()];
+        while let Some(id) = stack.pop() {
+            let Some((key, node)) = self.nodes.get_key_value(id) else {
+                continue;
+            };
+            if !visited.insert(key.as_str()) {
+                continue;
+            }
+            out.push((key.as_str(), node));
+            for dep in node.deps.iter().rev() {
+                stack.push(dep.as_str());
+            }
+        }
     }
-    out.push(node);
-    for child in &node.children {
-        visit_preorder(child, visited, out);
-    }
-}
 
-fn visit_postorder<'a>(
-    node: &'a TSetNode,
-    visited: &mut HashSet<&'a str>,
-    out: &mut Vec<&'a TSetNode>,
-) {
-    if !visited.insert(node.id.as_str()) {
-        return;
+    fn visit_postorder<'a>(
+        &'a self,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a str, &'a TSetNode)>,
+    ) {
+        let mut stack = vec![(self.root_id.as_str(), false)];
+        while let Some((id, expanded)) = stack.pop() {
+            let Some((key, node)) = self.nodes.get_key_value(id) else {
+                continue;
+            };
+            if expanded {
+                out.push((key.as_str(), node));
+                continue;
+            }
+            if !visited.insert(key.as_str()) {
+                continue;
+            }
+            stack.push((key.as_str(), true));
+            for dep in node.deps.iter().rev() {
+                stack.push((dep.as_str(), false));
+            }
+        }
     }
-    for child in &node.children {
-        visit_postorder(child, visited, out);
-    }
-    out.push(node);
-}
 
-fn visit_bfs<'a>(root: &'a TSetNode, visited: &mut HashSet<&'a str>, out: &mut Vec<&'a TSetNode>) {
-    let mut queue = VecDeque::new();
-    if visited.insert(root.id.as_str()) {
-        queue.push_back(root);
-    }
-    while let Some(node) = queue.pop_front() {
-        out.push(node);
-        for child in &node.children {
-            if visited.insert(child.id.as_str()) {
-                queue.push_back(child);
+    fn visit_bfs<'a>(
+        &'a self,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<(&'a str, &'a TSetNode)>,
+    ) {
+        let mut queue = VecDeque::new();
+        if let Some((root_key, root_node)) = self.nodes.get_key_value(self.root_id.as_str())
+            && visited.insert(root_key.as_str())
+        {
+            queue.push_back((root_key.as_str(), root_node));
+        }
+        while let Some((id, node)) = queue.pop_front() {
+            out.push((id, node));
+            for dep in &node.deps {
+                if let Some((dep_key, dep_node)) = self.nodes.get_key_value(dep.as_str())
+                    && visited.insert(dep_key.as_str())
+                {
+                    queue.push_back((dep_key.as_str(), dep_node));
+                }
             }
         }
     }

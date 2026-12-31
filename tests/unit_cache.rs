@@ -91,7 +91,8 @@ fn local_cache_materialize_tree_creates_readonly_files_and_relative_symlink() {
             executable: false,
             symlink_target: Some("libfoo.so".to_string()),
         },
-    ]);
+    ])
+    .unwrap();
 
     // Act: materialize the immutable tree twice.
     let tree_dir = local.materialize_tree(&manifest).unwrap();

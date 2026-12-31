@@ -1,16 +1,23 @@
 use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::path::Path;
 
 use tempfile::TempDir;
 
 use super::atomic_write_bytes;
 use super::blake3_file;
+#[cfg(unix)]
 use super::check_no_symlinks;
 use super::copy_dir_recursive;
-use super::format_cycle;
 use super::is_executable;
 use super::link_or_copy_file;
 use super::remove_if_exists;
+use super::require_parent;
 use super::set_readonly_mode;
 use super::sha256_bytes;
 use super::sha256_file;
@@ -23,10 +30,10 @@ fn sha256_file_multi_chunk_matches_in_memory_digest() {
     let data = vec![b'w'; 150_000];
     fs::write(&path, &data).unwrap();
 
-    // Act: stream-hash the file and compare with direct slice hashing.
+    // Act: stream-hash the file.
     let (digest, size) = sha256_file(&path).unwrap();
 
-    // Assert: digest and byte count match exactly.
+    // Assert: digest and byte count match direct slice hashing.
     assert_eq!(digest, sha256_bytes(&data));
     assert_eq!(size, data.len() as u64);
 }
@@ -48,6 +55,19 @@ fn blake3_file_multi_chunk_matches_crate_hash() {
 }
 
 #[test]
+fn require_parent_cwd_relative_path_returns_dot() {
+    // Arrange: a bare filename with no directory separator.
+    let path = Path::new("baseline.sqlite");
+
+    // Act: resolve its parent directory.
+    let parent = require_parent(path).unwrap();
+
+    // Assert: cwd-relative paths map to `.`.
+    assert_eq!(parent, Path::new("."));
+}
+
+#[test]
+#[cfg(unix)]
 fn check_no_symlinks_symlink_component_returns_error() {
     // Arrange: create a directory symlink inside root pointing elsewhere.
     let dir = TempDir::new().unwrap();
@@ -55,31 +75,111 @@ fn check_no_symlinks_symlink_component_returns_error() {
     fs::create_dir(&target).unwrap();
     symlink(&target, dir.path().join("link")).unwrap();
 
-    // Act: validate a path traversing the symlink and a clean relative path.
-    let bad = check_no_symlinks(dir.path(), "link/file.txt");
-    let good = check_no_symlinks(dir.path(), "real/file.txt");
+    // Act: validate a path traversing the symlink.
+    let result = check_no_symlinks(dir.path(), "link/file.txt");
 
-    // Assert: symlink component is rejected while clean path is accepted.
-    assert!(bad.is_err());
-    assert_eq!(good.unwrap(), dir.path().join("real/file.txt"));
+    // Assert: symlink component is rejected.
+    assert!(result.is_err());
 }
 
 #[test]
-fn atomic_write_and_readonly_remove_readonly_file_succeeds() {
-    // Arrange: write an executable file and mark it read-only.
+#[cfg(unix)]
+fn check_no_symlinks_clean_relative_path_returns_joined_path() {
+    // Arrange: create a regular subdirectory with no symlinks.
     let dir = TempDir::new().unwrap();
-    let dest = dir.path().join("nested/tool.sh");
+    fs::create_dir(dir.path().join("real")).unwrap();
+
+    // Act: validate a clean relative path under root.
+    let resolved = check_no_symlinks(dir.path(), "real/file.txt").unwrap();
+
+    // Assert: resolved path matches the joined location.
+    assert_eq!(resolved, dir.path().join("real/file.txt"));
+}
+
+#[test]
+fn atomic_write_bytes_executable_flag_persists_file_and_mode() {
+    // Arrange: choose a nested destination path inside a fresh temp dir.
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("nested/tool.bin");
+
+    // Act: write executable bytes atomically.
     atomic_write_bytes(&dest, b"echo hi\n", true).unwrap();
-    set_readonly_mode(&dest, true).unwrap();
 
-    // Act: inspect executable bit and then remove the file and a missing sibling.
-    let executable = is_executable(&fs::metadata(&dest).unwrap());
-    remove_if_exists(&dest).unwrap();
-    remove_if_exists(&dir.path().join("missing")).unwrap();
+    // Assert: file contents match and executable bit is set on Unix.
+    assert_eq!(fs::read(&dest).unwrap(), b"echo hi\n");
+    #[cfg(unix)]
+    assert!(is_executable(&fs::metadata(&dest).unwrap()));
+}
 
-    // Assert: executable bit preserved and removal handles readonly and missing paths.
-    assert!(executable);
-    assert!(!dest.exists());
+#[test]
+fn remove_if_exists_missing_path_returns_ok() {
+    // Arrange: path pointing to a non-existent entry.
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("missing");
+
+    // Act: remove the missing path.
+    let result = remove_if_exists(&missing);
+
+    // Assert: missing paths are ignored cleanly.
+    assert!(result.is_ok());
+}
+
+#[test]
+#[cfg(unix)]
+fn remove_if_exists_hardlinked_readonly_file_preserves_cas_inode_mode() {
+    // Arrange: create a read-only CAS file and hardlink it into a read-only directory.
+    let dir = TempDir::new().unwrap();
+    let cas_file = dir.path().join("cas.blob");
+    let tree_dir = dir.path().join("tree");
+    let linked = tree_dir.join("item.bin");
+    atomic_write_bytes(&cas_file, b"immutable", false).unwrap();
+    set_readonly_mode(&cas_file, false).unwrap();
+    fs::create_dir(&tree_dir).unwrap();
+    link_or_copy_file(&cas_file, &linked, false).unwrap();
+    fs::set_permissions(&tree_dir, Permissions::from_mode(0o555)).unwrap();
+
+    // Act: remove the read-only directory holding the hardlink.
+    remove_if_exists(&tree_dir).unwrap();
+
+    // Assert: directory is removed while the shared CAS inode stays 0o444.
+    assert!(!tree_dir.exists());
+    assert_eq!(
+        fs::metadata(&cas_file).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn remove_if_exists_readonly_directory_succeeds() {
+    // Arrange: create a 0o555 directory containing a nested 0o555 subdirectory.
+    let dir = TempDir::new().unwrap();
+    let outer = dir.path().join("outer");
+    let inner = outer.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("data.txt"), b"x").unwrap();
+    fs::set_permissions(&inner, Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&outer, Permissions::from_mode(0o555)).unwrap();
+
+    // Act: remove the read-only directory tree.
+    remove_if_exists(&outer).unwrap();
+
+    // Assert: entire directory tree is removed.
+    assert!(!outer.exists());
+}
+
+#[test]
+fn link_or_copy_file_same_path_returns_ok_without_truncating() {
+    // Arrange: create a regular file with known contents.
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("same.dat");
+    atomic_write_bytes(&file, b"keep-me", false).unwrap();
+
+    // Act: link or copy the file onto itself.
+    link_or_copy_file(&file, &file, false).unwrap();
+
+    // Assert: file contents remain intact.
+    assert_eq!(fs::read(&file).unwrap(), b"keep-me");
 }
 
 #[test]
@@ -94,43 +194,66 @@ fn link_or_copy_file_mismatched_mode_preserves_source_permissions() {
     // Act: materialize destination requiring executable mode.
     link_or_copy_file(&src, &dest, true).unwrap();
 
-    // Assert: destination is executable while source remains non-executable.
-    assert!(is_executable(&fs::metadata(&dest).unwrap()));
-    assert!(!is_executable(&fs::metadata(&src).unwrap()));
+    // Assert: destination matches requested contents and source stays unchanged.
     assert_eq!(fs::read(&dest).unwrap(), b"data");
+    #[cfg(unix)]
+    {
+        assert!(is_executable(&fs::metadata(&dest).unwrap()));
+        assert!(!is_executable(&fs::metadata(&src).unwrap()));
+    }
 }
 
 #[test]
-fn copy_dir_recursive_regular_tree_copies_contents_and_rejects_symlink() {
-    // Arrange: create a nested source directory and a second directory containing a symlink.
+fn copy_dir_recursive_regular_tree_copies_contents() {
+    // Arrange: create a nested source directory.
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     let dest = dir.path().join("dest");
     atomic_write_bytes(&src.join("sub/file.txt"), b"hello", false).unwrap();
-    let bad_src = dir.path().join("bad");
-    fs::create_dir(&bad_src).unwrap();
-    symlink(src.join("sub/file.txt"), bad_src.join("link.txt")).unwrap();
 
-    // Act: copy both trees.
+    // Act: copy the directory tree.
     copy_dir_recursive(&src, &dest).unwrap();
-    let bad_result = copy_dir_recursive(&bad_src, &dir.path().join("bad_dest"));
 
-    // Assert: regular files copy cleanly and symlinked source fails.
+    // Assert: nested file content is preserved in destination.
     assert_eq!(
         fs::read_to_string(dest.join("sub/file.txt")).unwrap(),
         "hello"
     );
-    assert!(bad_result.is_err());
 }
 
 #[test]
-fn format_cycle_repeated_middle_node_renders_loop_only() {
-    // Arrange: a traversal stack where node `b` repeats.
-    let stack = ["a", "b", "c"];
+#[cfg(unix)]
+fn copy_dir_recursive_symlink_entry_returns_error() {
+    // Arrange: create a source directory containing a symlink entry.
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let target = dir.path().join("real.txt");
+    fs::create_dir(&src).unwrap();
+    fs::write(&target, b"secret").unwrap();
+    symlink(&target, src.join("link.txt")).unwrap();
 
-    // Act: format the detected cycle.
-    let text = format_cycle(&stack, &"b");
+    // Act: attempt to copy the directory tree.
+    let result = copy_dir_recursive(&src, &dir.path().join("dest"));
 
-    // Assert: prefix before the cycle is trimmed and repeated node closes the loop.
-    assert_eq!(text, "b -> c -> b");
+    // Assert: symlink entries are rejected.
+    assert!(result.is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn copy_dir_recursive_symlink_destination_returns_error() {
+    // Arrange: create a valid source directory and a symlink at the destination path.
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    let real_dest = dir.path().join("real_dest");
+    let link_dest = dir.path().join("link_dest");
+    atomic_write_bytes(&src.join("file.txt"), b"hello", false).unwrap();
+    fs::create_dir(&real_dest).unwrap();
+    symlink(&real_dest, &link_dest).unwrap();
+
+    // Act: attempt to copy into the symlink destination.
+    let result = copy_dir_recursive(&src, &link_dest);
+
+    // Assert: symlink destinations are rejected.
+    assert!(result.is_err());
 }

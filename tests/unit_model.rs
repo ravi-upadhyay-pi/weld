@@ -12,6 +12,7 @@ use crate::model::Digest;
 use crate::model::Key;
 use crate::model::ProviderMap;
 use crate::model::RepoId;
+use crate::model::TSet;
 use crate::model::TSetNode;
 use crate::model::TestOutcome;
 use crate::model::TestVerdict;
@@ -20,11 +21,21 @@ use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::model::Visibility;
+use crate::model::format_cycle;
 
 fn sample_configured(repo: &str, pkg: &str, name: &str, cfg: &str) -> ConfiguredLabel {
     ConfiguredLabel {
         target: CanonicalLabel::new(RepoId::parse(repo).unwrap(), pkg, name).unwrap(),
         config: ConfigId(cfg.to_string()),
+    }
+}
+
+fn empty_tset_node(deps: Vec<String>) -> TSetNode {
+    TSetNode {
+        value: None,
+        deps,
+        args_projections: BTreeMap::new(),
+        json_projections: BTreeMap::new(),
     }
 }
 
@@ -71,6 +82,7 @@ fn key_encode_decode_round_trip_preserves_all_variants() {
         Key::ArtifactProjection {
             owner: owner.clone(),
             action_idx: 2,
+            output_short_path: "out_dir".to_string(),
             sub_path: "nested/file.o".to_string(),
         },
         Key::MapDiscover {
@@ -98,6 +110,31 @@ fn key_encode_decode_round_trip_preserves_all_variants() {
     assert_eq!(decoded, keys);
     assert_eq!(keys[0].kind(), "source_file");
     assert_eq!(keys[13].kind(), "dynamic_plan");
+}
+
+#[test]
+fn artifact_projection_different_output_short_paths_encode_distinctly() {
+    // Arrange: two projections from the same multi-output action targeting different dir outputs.
+    let owner = sample_configured("", "pkg", "gen", "0123456789abcdef");
+    let first = Key::ArtifactProjection {
+        owner: owner.clone(),
+        action_idx: 0,
+        output_short_path: "dir_a".to_string(),
+        sub_path: "same.txt".to_string(),
+    };
+    let second = Key::ArtifactProjection {
+        owner,
+        action_idx: 0,
+        output_short_path: "dir_b".to_string(),
+        sub_path: "same.txt".to_string(),
+    };
+
+    // Act: encode both projection keys.
+    let encoded_first = first.encode();
+    let encoded_second = second.encode();
+
+    // Assert: distinct outputs never collide on key encoding.
+    assert_ne!(encoded_first, encoded_second);
 }
 
 #[test]
@@ -159,8 +196,8 @@ fn tree_manifest_from_entries_sorts_deterministically() {
     };
 
     // Act: build manifests from reversed orderings.
-    let left = TreeManifest::from_entries(vec![first_entry.clone(), second_entry.clone()]);
-    let right = TreeManifest::from_entries(vec![second_entry, first_entry]);
+    let left = TreeManifest::from_entries(vec![first_entry.clone(), second_entry.clone()]).unwrap();
+    let right = TreeManifest::from_entries(vec![second_entry, first_entry]).unwrap();
 
     // Assert: sorted entries, tree digest, and aggregate byte size are identical.
     assert_eq!(left, right);
@@ -169,54 +206,112 @@ fn tree_manifest_from_entries_sorts_deterministically() {
 }
 
 #[test]
+fn tree_manifest_from_entries_duplicate_rel_path_returns_error() {
+    // Arrange: two entries sharing the same relative path.
+    let entry = TreeEntry {
+        rel_path: "dup.txt".to_string(),
+        digest: Digest {
+            sha256: "aaa".to_string(),
+            size_bytes: 1,
+        },
+        executable: false,
+        symlink_target: None,
+    };
+
+    // Act: construct manifest with duplicate path entries.
+    let result = TreeManifest::from_entries(vec![entry.clone(), entry]);
+
+    // Assert: duplicate paths are rejected.
+    assert!(result.is_err());
+}
+
+#[test]
+fn tree_manifest_from_entries_large_sizes_saturates_without_overflow() {
+    // Arrange: two entries whose byte sizes exceed `u64::MAX`.
+    let first = TreeEntry {
+        rel_path: "a.bin".to_string(),
+        digest: Digest {
+            sha256: "aaa".to_string(),
+            size_bytes: u64::MAX,
+        },
+        executable: false,
+        symlink_target: None,
+    };
+    let second = TreeEntry {
+        rel_path: "b.bin".to_string(),
+        digest: Digest {
+            sha256: "bbb".to_string(),
+            size_bytes: 10,
+        },
+        executable: false,
+        symlink_target: None,
+    };
+
+    // Act: build manifest aggregating both sizes.
+    let manifest = TreeManifest::from_entries(vec![first, second]).unwrap();
+
+    // Assert: total size saturates at `u64::MAX`.
+    assert_eq!(manifest.tree_digest.size_bytes, u64::MAX);
+}
+
+#[test]
 fn visibility_is_visible_to_respects_package_patterns_and_repo_bounds() {
-    // Arrange: owner in root `//libs:core` and callers in same pkg, child pkg, and external repo.
+    // Arrange: owner in root `//libs:core` and callers in same pkg, sub pkg, and external repo.
     let owner = CanonicalLabel::new(RepoId::root(), "libs", "core").unwrap();
     let same_pkg = CanonicalLabel::new(RepoId::root(), "libs", "other").unwrap();
-    let child_pkg = CanonicalLabel::new(RepoId::root(), "libs/sub", "app").unwrap();
+    let sub_pkg = CanonicalLabel::new(RepoId::root(), "libs/sub", "app").unwrap();
     let ext_repo = CanonicalLabel::new(RepoId::parse("ext").unwrap(), "libs/sub", "app").unwrap();
     let subtree_vis = Visibility::Patterns(vec!["//libs/...".to_string()]);
 
     // Act & Assert: evaluate Private, Public, and subtree pattern visibility.
     assert!(Visibility::Private.is_visible_to(&same_pkg, &owner));
-    assert!(!Visibility::Private.is_visible_to(&child_pkg, &owner));
+    assert!(!Visibility::Private.is_visible_to(&sub_pkg, &owner));
     assert!(Visibility::Public.is_visible_to(&ext_repo, &owner));
-    assert!(subtree_vis.is_visible_to(&child_pkg, &owner));
+    assert!(subtree_vis.is_visible_to(&sub_pkg, &owner));
     assert!(!subtree_vis.is_visible_to(&ext_repo, &owner));
 }
 
 #[test]
+fn visibility_validate_malformed_patterns_returns_error() {
+    // Arrange: malformed visibility patterns including triple-slash recursive and subtarget.
+    let repo = RepoId::root();
+    let cases = ["///...", "//pkg:app[out]", "not-a-label", ":local"];
+
+    // Act: validate each pattern individually.
+    let results: Vec<_> = cases
+        .into_iter()
+        .map(|pat| Visibility::Patterns(vec![pat.to_string()]).validate(&repo))
+        .collect();
+
+    // Assert: every malformed pattern fails validation.
+    assert!(results.iter().all(Result::is_err));
+}
+
+#[test]
 fn tset_traverse_diamond_deduplicates_across_orders() {
-    // Arrange: diamond DAG where `root -> [left, right]` and both share `leaf`.
-    let leaf = TSetNode {
-        id: "leaf".to_string(),
-        value: None,
-        children: Vec::new(),
-        args_projections: BTreeMap::new(),
-        json_projections: BTreeMap::new(),
-    };
-    let make_mid = |id: &str| TSetNode {
-        id: id.to_string(),
-        value: None,
-        children: vec![leaf.clone()],
-        args_projections: BTreeMap::new(),
-        json_projections: BTreeMap::new(),
-    };
-    let root = TSetNode {
-        id: "root".to_string(),
-        value: None,
-        children: vec![make_mid("left"), make_mid("right")],
-        args_projections: BTreeMap::new(),
-        json_projections: BTreeMap::new(),
+    // Arrange: deduplicated diamond DAG where `root -> [left, right]` and both depend on `leaf`.
+    let nodes = BTreeMap::from([
+        ("leaf".to_string(), empty_tset_node(Vec::new())),
+        (
+            "left".to_string(),
+            empty_tset_node(vec!["leaf".to_string()]),
+        ),
+        (
+            "right".to_string(),
+            empty_tset_node(vec!["leaf".to_string()]),
+        ),
+        (
+            "root".to_string(),
+            empty_tset_node(vec!["left".to_string(), "right".to_string()]),
+        ),
+    ]);
+    let tset = TSet {
+        root_id: "root".to_string(),
+        nodes,
     };
 
     // Act: traverse in all four orders.
-    let ids = |order| -> Vec<String> {
-        root.traverse(order)
-            .into_iter()
-            .map(|n| n.id.clone())
-            .collect()
-    };
+    let ids = |order| -> Vec<&str> { tset.traverse(order).into_iter().map(|(id, _)| id).collect() };
 
     // Assert: each node appears once in the expected order.
     assert_eq!(
@@ -232,6 +327,33 @@ fn tset_traverse_diamond_deduplicates_across_orders() {
         ["root", "right", "left", "leaf"]
     );
     assert_eq!(ids(TraversalOrder::Bfs), ["root", "left", "right", "leaf"]);
+}
+
+#[test]
+fn tset_traverse_deep_chain_succeeds_without_stack_overflow() {
+    // Arrange: a deep chain of 20,000 nodes that would overflow recursive traversal.
+    let count = 20_000usize;
+    let mut nodes = BTreeMap::new();
+    for idx in 0..count {
+        let deps = if idx + 1 < count {
+            vec![format!("n{}", idx + 1)]
+        } else {
+            Vec::new()
+        };
+        nodes.insert(format!("n{idx}"), empty_tset_node(deps));
+    }
+    let tset = TSet {
+        root_id: "n0".to_string(),
+        nodes,
+    };
+
+    // Act: traverse iteratively in postorder.
+    let visited = tset.traverse(TraversalOrder::Postorder);
+
+    // Assert: every node is visited with the deepest dep first and root last.
+    assert_eq!(visited.len(), count);
+    assert_eq!(visited[0].0, format!("n{}", count - 1));
+    assert_eq!(visited[count - 1].0, "n0");
 }
 
 #[test]
@@ -287,4 +409,16 @@ fn semantic_eq_ignores_action_digest_and_test_run_metadata() {
     assert!(actions_eq);
     assert!(verdicts_eq);
     assert!(providers.contains(&CanonicalProviderId::default_info()));
+}
+
+#[test]
+fn format_cycle_repeated_middle_node_renders_loop_only() {
+    // Arrange: a traversal stack where node `b` repeats.
+    let stack = ["a", "b", "c"];
+
+    // Act: format the detected cycle.
+    let text = format_cycle(&stack, &"b");
+
+    // Assert: prefix before the cycle is trimmed and repeated node closes the loop.
+    assert_eq!(text, "b -> c -> b");
 }

@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 pub mod action;
 pub mod artifact;
 pub mod decl;
@@ -45,6 +47,7 @@ pub use provider::CmdArgPart;
 pub use provider::CmdArgsSpec;
 pub use provider::ProviderMap;
 pub use provider::ProviderValue;
+pub use provider::TSet;
 pub use provider::TSetNode;
 pub use provider::TraversalOrder;
 pub use report::BuiltOutput;
@@ -60,6 +63,18 @@ pub const SCHEMA_VERSION: u32 = 2;
 
 /// Evaluation and action semantics version; bump when invalidating cached graphs.
 pub const SEMANTICS_VERSION: u32 = 2;
+
+/// Formats a dependency cycle from the repeated entry back to itself.
+pub fn format_cycle<T: Display>(stack: &[T], repeated: &T) -> String {
+    let repeated_text = repeated.to_string();
+    let start = stack
+        .iter()
+        .position(|item| item.to_string() == repeated_text)
+        .unwrap_or(0);
+    let mut parts: Vec<String> = stack[start..].iter().map(ToString::to_string).collect();
+    parts.push(repeated_text);
+    parts.join(" -> ")
+}
 
 #[cfg(test)]
 #[path = "../../tests/unit_model.rs"]

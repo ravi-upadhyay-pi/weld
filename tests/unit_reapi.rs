@@ -504,7 +504,8 @@ fn reapi_upload_and_fetch_action_result_preserves_files_and_tree_digest() {
             executable: false,
             symlink_target: Some("tool".to_string()),
         },
-    ]);
+    ])
+    .unwrap();
     let mut outputs = BTreeMap::new();
     outputs.insert(
         "out.txt".to_string(),

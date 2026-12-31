@@ -6,10 +6,11 @@ use serde::Serialize;
 use crate::config::ConfigContext;
 use crate::model::label::CanonicalLabel;
 
-/// Registered toolchain declaration paired with execution and target constraints.
+/// Registered toolchain declaration paired with its type plus execution and target constraints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolchainSpec {
     pub label: CanonicalLabel,
+    pub toolchain_type: CanonicalLabel,
     pub exec_compatible_with: Vec<CanonicalLabel>,
     pub target_compatible_with: Vec<CanonicalLabel>,
 }
@@ -41,20 +42,28 @@ impl ToolchainRegistry {
         }
     }
 
-    /// Returns all compatible toolchain labels in priority order.
-    pub fn resolve(&self, config: &ConfigContext) -> Vec<&CanonicalLabel> {
+    /// Returns all compatible toolchain labels matching `toolchain_type` in priority order.
+    pub fn resolve(
+        &self,
+        toolchain_type: &CanonicalLabel,
+        config: &ConfigContext,
+    ) -> Vec<&CanonicalLabel> {
         self.entries
             .iter()
-            .filter(|spec| is_compatible(spec, config))
+            .filter(|spec| spec.toolchain_type == *toolchain_type && is_compatible(spec, config))
             .map(|spec| &spec.label)
             .collect()
     }
 
-    /// Returns the highest-priority compatible toolchain label, if any.
-    pub fn resolve_first(&self, config: &ConfigContext) -> Option<&CanonicalLabel> {
+    /// Returns the highest-priority compatible toolchain label matching `toolchain_type`, if any.
+    pub fn resolve_first(
+        &self,
+        toolchain_type: &CanonicalLabel,
+        config: &ConfigContext,
+    ) -> Option<&CanonicalLabel> {
         self.entries
             .iter()
-            .find(|spec| is_compatible(spec, config))
+            .find(|spec| spec.toolchain_type == *toolchain_type && is_compatible(spec, config))
             .map(|spec| &spec.label)
     }
 

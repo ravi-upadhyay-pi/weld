@@ -195,9 +195,9 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
     glob_match_bytes(norm_pat.as_bytes(), path.as_bytes())
 }
 
-fn require_output(outputs: &[DeclaredOutput], idx: usize) -> Result<&DeclaredOutput> {
+fn require_output(outputs: &[DeclaredOutput], idx: u32) -> Result<&DeclaredOutput> {
     outputs
-        .get(idx)
+        .get(idx as usize)
         .ok_or_else(|| anyhow!("action output index {idx} out of bounds"))
 }
 
@@ -256,7 +256,7 @@ fn build_dir_manifest(
             }
         }
     }
-    Ok(TreeManifest::from_entries(out))
+    TreeManifest::from_entries(out)
 }
 
 fn filter_manifest(
@@ -291,7 +291,7 @@ fn filter_manifest(
             ..entry.clone()
         });
     }
-    Ok(TreeManifest::from_entries(out))
+    TreeManifest::from_entries(out)
 }
 
 fn merge_manifests(
@@ -309,7 +309,7 @@ fn merge_manifests(
             merged.insert(entry.rel_path.clone(), entry.clone());
         }
     }
-    Ok(TreeManifest::from_entries(merged.into_values().collect()))
+    TreeManifest::from_entries(merged.into_values().collect())
 }
 
 fn download_verified(

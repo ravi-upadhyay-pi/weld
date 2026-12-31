@@ -16,6 +16,9 @@ use serde::Serialize;
 use crate::fs_util::sha256_bytes;
 use crate::model::label::CanonicalLabel;
 
+/// Nested `[section][key] -> value` configuration map.
+pub type ConfigValues = BTreeMap<String, BTreeMap<String, String>>;
+
 /// Deterministic identifier representing a resolved build configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -26,6 +29,7 @@ pub struct ConfigId(pub String);
 #[serde(rename_all = "snake_case")]
 pub enum Os {
     Linux,
+    #[serde(rename = "macos")]
     MacOs,
     Windows,
 }
@@ -58,8 +62,7 @@ pub struct PlatformSpec {
 pub struct ConfigContext {
     pub exec_platform: PlatformSpec,
     pub target_platform: PlatformSpec,
-    #[serde(with = "config_map_serde")]
-    pub values: BTreeMap<(String, String), String>,
+    pub values: ConfigValues,
 }
 
 impl ConfigId {
@@ -139,7 +142,7 @@ impl ConfigContext {
     pub fn new(
         exec_platform: PlatformSpec,
         target_platform: PlatformSpec,
-        values: BTreeMap<(String, String), String>,
+        values: ConfigValues,
     ) -> Self {
         Self {
             exec_platform,
@@ -149,7 +152,7 @@ impl ConfigContext {
     }
 
     /// Builds a host-matched configuration context with the supplied `[config]` values.
-    pub fn from_host_and_values(values: BTreeMap<(String, String), String>) -> Self {
+    pub fn from_host_and_values(values: ConfigValues) -> Self {
         let host = HostInfo::detect().into_platform();
         Self::new(host.clone(), host, values)
     }
@@ -159,15 +162,18 @@ impl ConfigContext {
         let mut next = self.clone();
         for (section, key, value) in overrides {
             next.values
-                .insert((section.clone(), key.clone()), value.clone());
+                .entry(section.clone())
+                .or_default()
+                .insert(key.clone(), value.clone());
         }
         next
     }
 
-    /// Looks up a configuration value by `(section, key)`.
+    /// Looks up a configuration value by `(section, key)` without allocating.
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
         self.values
-            .get(&(section.to_string(), key.to_string()))
+            .get(section)
+            .and_then(|entries| entries.get(key))
             .map(String::as_str)
     }
 
@@ -193,42 +199,5 @@ impl ConfigContext {
             bail!("invalid config key '{full_key}': expected single 'section.key'");
         }
         Ok((section.to_string(), key.to_string(), value.to_string()))
-    }
-}
-
-pub(crate) mod config_map_serde {
-    use std::collections::BTreeMap;
-    use std::result::Result as StdResult;
-
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serialize;
-    use serde::Serializer;
-
-    pub fn serialize<S: Serializer>(
-        values: &BTreeMap<(String, String), String>,
-        serializer: S,
-    ) -> StdResult<S::Ok, S::Error> {
-        let mut nested: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
-        for ((section, key), value) in values {
-            nested
-                .entry(section.as_str())
-                .or_default()
-                .insert(key.as_str(), value.as_str());
-        }
-        nested.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> StdResult<BTreeMap<(String, String), String>, D::Error> {
-        let nested = BTreeMap::<String, BTreeMap<String, String>>::deserialize(deserializer)?;
-        let mut flat = BTreeMap::new();
-        for (section, entries) in nested {
-            for (key, value) in entries {
-                flat.insert((section.clone(), key), value);
-            }
-        }
-        Ok(flat)
     }
 }

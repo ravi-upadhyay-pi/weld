@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 
 use crate::model::artifact::ArtifactId;
 use crate::model::artifact::ArtifactValue;
@@ -46,53 +47,53 @@ pub enum ActionKind {
         allow_cache_upload: bool,
     },
     Write {
-        output_idx: usize,
+        output_idx: u32,
         content: WriteContent,
         executable: bool,
         with_inputs: bool,
     },
     WriteJson {
-        output_idx: usize,
-        value: serde_json::Value,
+        output_idx: u32,
+        value: JsonValue,
         inputs: Vec<ArtifactId>,
         pretty: bool,
     },
     CopyFile {
         src: ArtifactId,
-        output_idx: usize,
+        output_idx: u32,
     },
     SymlinkedDir {
         entries: BTreeMap<String, ArtifactId>,
-        output_idx: usize,
+        output_idx: u32,
     },
     CopiedDir {
         entries: BTreeMap<String, ArtifactId>,
-        output_idx: usize,
+        output_idx: u32,
     },
     FilteredDir {
         src_dir: ArtifactId,
         subdir: String,
         include: Vec<String>,
         exclude: Vec<String>,
-        output_idx: usize,
+        output_idx: u32,
     },
     MergedDir {
         dirs: Vec<ArtifactId>,
         exclude: Vec<String>,
-        output_idx: usize,
+        output_idx: u32,
     },
     DownloadFile {
         urls: Vec<String>,
         sha256: String,
         size_bytes: Option<u64>,
         executable: bool,
-        output_idx: usize,
+        output_idx: u32,
     },
     ExtractArchive {
         archive: ArtifactId,
         strip_prefix: String,
         format: Option<String>,
-        output_idx: usize,
+        output_idx: u32,
     },
 }
 

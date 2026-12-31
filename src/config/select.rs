@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::config::ConfigContext;
-use crate::config::config_map_serde;
+use crate::config::ConfigValues;
 use crate::model::decl::RawAttrValue;
 use crate::model::decl::SelectExpr;
 use crate::model::label::CanonicalLabel;
@@ -18,36 +19,39 @@ pub const DEFAULT_SELECT_KEY: &str = "DEFAULT";
 /// Condition specification backing a `config_setting` target.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSettingSpec {
-    pub constraint_values: Vec<CanonicalLabel>,
-    #[serde(with = "config_map_serde")]
-    pub config_values: BTreeMap<(String, String), String>,
+    pub constraint_values: BTreeSet<CanonicalLabel>,
+    pub config_values: ConfigValues,
 }
 
 /// Returns true if all constraints and config values in `setting` match `config`.
 pub fn matches_platform(setting: &ConfigSettingSpec, config: &ConfigContext) -> bool {
-    let constraints_ok = setting
+    if !setting
         .constraint_values
-        .iter()
-        .all(|constraint| config.target_platform.constraints.contains(constraint));
-    if !constraints_ok {
+        .is_subset(&config.target_platform.constraints)
+    {
         return false;
     }
-    setting
-        .config_values
-        .iter()
-        .all(|((section, key), expected)| config.get(section, key) == Some(expected.as_str()))
+    setting.config_values.iter().all(|(section, entries)| {
+        entries
+            .iter()
+            .all(|(key, expected)| config.get(section, key) == Some(expected.as_str()))
+    })
 }
 
 /// Resolves a `select()` expression using refinement specificity and `DEFAULT` fallback.
-/// Errors on unknown conditions, unmatched branches without `DEFAULT`, or ambiguous ties.
+/// Errors on duplicate branches, unknown conditions, unmatched branches without `DEFAULT`, or ties.
 pub fn resolve_select<'a>(
     expr: &'a SelectExpr,
     settings: &BTreeMap<String, ConfigSettingSpec>,
     config: &ConfigContext,
 ) -> Result<&'a RawAttrValue> {
+    let mut seen = HashSet::with_capacity(expr.branches.len());
     let mut default_branch = None;
     let mut matches: Vec<(&str, &ConfigSettingSpec, &RawAttrValue)> = Vec::new();
     for (condition, value) in &expr.branches {
+        if !seen.insert(condition.as_str()) {
+            bail!("duplicate select branch '{condition}'");
+        }
         if condition == DEFAULT_SELECT_KEY {
             default_branch = Some(value);
             continue;
@@ -114,21 +118,29 @@ pub fn resolve_attr_value(
 }
 
 fn spec_refines(candidate: &ConfigSettingSpec, base: &ConfigSettingSpec) -> bool {
-    let candidate_constraints: BTreeSet<&CanonicalLabel> =
-        candidate.constraint_values.iter().collect();
-    let base_constraints: BTreeSet<&CanonicalLabel> = base.constraint_values.iter().collect();
-    if !base_constraints.is_subset(&candidate_constraints) {
+    if !base
+        .constraint_values
+        .is_subset(&candidate.constraint_values)
+    {
         return false;
     }
-    let config_subset = base
-        .config_values
-        .iter()
-        .all(|(key, val)| candidate.config_values.get(key) == Some(val));
+    let config_subset = base.config_values.iter().all(|(section, entries)| {
+        let Some(candidate_entries) = candidate.config_values.get(section) else {
+            return entries.is_empty();
+        };
+        entries
+            .iter()
+            .all(|(key, val)| candidate_entries.get(key) == Some(val))
+    });
     if !config_subset {
         return false;
     }
-    candidate_constraints.len() > base_constraints.len()
-        || candidate.config_values.len() > base.config_values.len()
+    candidate.constraint_values.len() > base.constraint_values.len()
+        || config_entry_count(&candidate.config_values) > config_entry_count(&base.config_values)
+}
+
+fn config_entry_count(values: &ConfigValues) -> usize {
+    values.values().map(BTreeMap::len).sum()
 }
 
 fn resolve_concat(
@@ -136,14 +148,14 @@ fn resolve_concat(
     settings: &BTreeMap<String, ConfigSettingSpec>,
     config: &ConfigContext,
 ) -> Result<RawAttrValue> {
+    if parts.is_empty() {
+        bail!("cannot concatenate empty value list");
+    }
     let mut resolved_parts = Vec::with_capacity(parts.len());
     for part in parts {
         resolved_parts.push(resolve_attr_value(part, settings, config)?);
     }
-    let Some(first) = resolved_parts.first() else {
-        return Ok(RawAttrValue::List(Vec::new()));
-    };
-    match first {
+    match &resolved_parts[0] {
         RawAttrValue::List(_) => concat_lists(resolved_parts),
         RawAttrValue::Str(_) => concat_strings(resolved_parts),
         RawAttrValue::Dict(_) => concat_dicts(resolved_parts),
