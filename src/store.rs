@@ -1,11 +1,15 @@
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Context;
 use anyhow::Result;
 use rusqlite::Connection;
+use rusqlite::ErrorCode;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
 use rusqlite::params_from_iter;
@@ -33,59 +37,48 @@ pub struct GraphStore {
     pub rehomed: bool,
     tx_open: bool,
     dirty: bool,
+    // Keep the advisory lock after `conn` so it outlives DB drop/recovery and transaction cleanup.
+    _lock_file: File,
 }
 
 impl GraphStore {
     /// Opens an existing compatible snapshot (even if copied to another path) or starts cold.
     pub fn open(db_path: &Path, repo_root: &str) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create state dir {}", parent.display()))?;
-        }
-        let conn =
-            Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
-        configure_connection(&conn)?;
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let compatible = has_compatible_schema(&conn)?;
-        if !compatible {
-            reset_schema(&conn, repo_root)?;
-            return Ok(Self {
-                conn,
-                next_rev: 1,
-                run_id: 1,
-                baseline: Baseline {
-                    repo_root: repo_root.to_string(),
-                    ..Baseline::default()
-                },
-                cold_start: true,
-                rehomed: false,
-                tx_open: true,
-                dirty: true,
-            });
-        }
-        let next_rev = read_meta_u64(&conn, "next_rev")?.unwrap_or(1);
-        let run_id = read_meta_u64(&conn, "next_run_id")?.unwrap_or(1);
-        let saved_root = read_meta(&conn, "repo_root")?.unwrap_or_default();
-        let rehomed = saved_root != repo_root;
-        let baseline = match read_meta(&conn, "baseline_json")? {
-            Some(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| Baseline {
-                repo_root: repo_root.to_string(),
-                ..Baseline::default()
-            }),
-            None => Baseline {
-                repo_root: repo_root.to_string(),
-                ..Baseline::default()
-            },
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create state dir {}", parent.display()))?;
+        let lock_path = parent.join("graph.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open lock file {}", lock_path.display()))?;
+        lock_file
+            .lock()
+            .with_context(|| format!("lock graph state {}", lock_path.display()))?;
+        let opened = match try_open_db(db_path, repo_root) {
+            Ok(state) => state,
+            Err(err) if is_sqlite_corruption(&err) => {
+                remove_corrupt_db_files(db_path)?;
+                open_fresh_db(db_path, repo_root)?
+            }
+            Err(err) => return Err(err),
         };
         Ok(Self {
-            conn,
-            next_rev,
-            run_id,
-            baseline,
-            cold_start: false,
-            rehomed,
+            conn: opened.conn,
+            next_rev: opened.next_rev,
+            run_id: opened.run_id,
+            baseline: opened.baseline,
+            cold_start: opened.cold_start,
+            rehomed: opened.rehomed,
             tx_open: true,
-            dirty: false,
+            dirty: opened.dirty,
+            _lock_file: lock_file,
         })
     }
 
@@ -331,6 +324,109 @@ impl Drop for GraphStore {
             self.tx_open = false;
         }
     }
+}
+
+struct OpenedDb {
+    conn: Connection,
+    next_rev: u64,
+    run_id: u64,
+    baseline: Baseline,
+    cold_start: bool,
+    rehomed: bool,
+    dirty: bool,
+}
+
+fn try_open_db(db_path: &Path, repo_root: &str) -> Result<OpenedDb> {
+    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
+    configure_connection(&conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    if !has_compatible_schema(&conn)? {
+        reset_schema(&conn, repo_root)?;
+        return Ok(OpenedDb {
+            conn,
+            next_rev: 1,
+            run_id: 1,
+            baseline: Baseline {
+                repo_root: repo_root.to_string(),
+                ..Baseline::default()
+            },
+            cold_start: true,
+            rehomed: false,
+            dirty: true,
+        });
+    }
+    let next_rev = read_meta_u64(&conn, "next_rev")?.unwrap_or(1);
+    let run_id = read_meta_u64(&conn, "next_run_id")?.unwrap_or(1);
+    let saved_root = read_meta(&conn, "repo_root")?.unwrap_or_default();
+    let rehomed = saved_root != repo_root;
+    let baseline = match read_meta(&conn, "baseline_json")? {
+        Some(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| Baseline {
+            repo_root: repo_root.to_string(),
+            ..Baseline::default()
+        }),
+        None => Baseline {
+            repo_root: repo_root.to_string(),
+            ..Baseline::default()
+        },
+    };
+    Ok(OpenedDb {
+        conn,
+        next_rev,
+        run_id,
+        baseline,
+        cold_start: false,
+        rehomed,
+        dirty: false,
+    })
+}
+
+fn open_fresh_db(db_path: &Path, repo_root: &str) -> Result<OpenedDb> {
+    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
+    configure_connection(&conn)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    reset_schema(&conn, repo_root)?;
+    Ok(OpenedDb {
+        conn,
+        next_rev: 1,
+        run_id: 1,
+        baseline: Baseline {
+            repo_root: repo_root.to_string(),
+            ..Baseline::default()
+        },
+        cold_start: true,
+        rehomed: false,
+        dirty: true,
+    })
+}
+
+fn is_sqlite_corruption(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(ffi, _))
+                if matches!(ffi.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        )
+    })
+}
+
+fn remove_corrupt_db_files(db_path: &Path) -> Result<()> {
+    let base = db_path.as_os_str().to_string_lossy();
+    let candidates = [
+        db_path.to_path_buf(),
+        std::path::PathBuf::from(format!("{base}-journal")),
+        std::path::PathBuf::from(format!("{base}-wal")),
+        std::path::PathBuf::from(format!("{base}-shm")),
+    ];
+    for candidate in candidates {
+        match fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("remove corrupt {}", candidate.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn configure_connection(conn: &Connection) -> Result<()> {

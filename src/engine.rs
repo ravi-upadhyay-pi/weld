@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fs;
 use std::io;
 use std::os::fd::AsFd;
 use std::path::Path;
@@ -15,6 +17,7 @@ use anyhow::bail;
 use starlark::environment::FrozenModule;
 
 use crate::cas::Cas;
+use crate::cas::sha256_hex;
 use crate::changes::discover_repo_packages;
 use crate::changes::find_repo_root;
 use crate::changes::is_git_ignored;
@@ -31,11 +34,14 @@ use crate::executor::run_discover;
 use crate::executor::run_genrule;
 use crate::executor::run_single_test;
 use crate::executor::run_test_batch;
+use crate::executor::unwrap_location_ref;
 use crate::executor::verdict_from_batch_entry;
 use crate::label::LabelRef;
 use crate::label::TargetLabel;
 use crate::label::TargetPattern;
 use crate::label::infer_current_package;
+use crate::label::normalize_rel_path;
+use crate::label::parent_rel_dir;
 use crate::model::Artifact;
 use crate::model::CommandOutput;
 use crate::model::Edge;
@@ -136,7 +142,24 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
         CliCommand::Run { .. } => unreachable!(),
     };
     let outcome = match &cli.command {
-        CliCommand::Build { targets } => engine.cmd_build(targets, &current_package),
+        CliCommand::Build { targets } => {
+            let first = engine.cmd_build(targets, &current_package);
+            match first {
+                Err(err) => {
+                    if let Some(evicted) = err.downcast_ref::<EvictionDigestChanged>() {
+                        // Bounded single retry in a consistent revision after marking dependents suspect.
+                        engine.store.mark_downstream_suspect(
+                            std::slice::from_ref(&evicted.producer_key),
+                            &mut engine.stats,
+                        )?;
+                        engine.cmd_build(targets, &current_package)
+                    } else {
+                        Err(err)
+                    }
+                }
+                ok => ok,
+            }
+        }
         CliCommand::Test {
             targets,
             case_filter,
@@ -204,6 +227,24 @@ fn run_prepared_executable(
         stats: Stats::default(),
     })
 }
+
+#[derive(Debug)]
+struct EvictionDigestChanged {
+    producer_key: String,
+    rel_path: String,
+}
+
+impl std::fmt::Display for EvictionDigestChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CAS eviction recovery changed digest for '{}' (producer '{}')",
+            self.rel_path, self.producer_key
+        )
+    }
+}
+
+impl std::error::Error for EvictionDigestChanged {}
 
 fn should_commit(outcome: &Result<CommandOutput>) -> bool {
     match outcome {
@@ -409,7 +450,13 @@ impl Engine {
         let result = self.evaluate_node(key, existing);
         self.active_stack.pop();
         self.active_set.remove(&encoded);
-        result
+        let rec = result?;
+        if let Key::BzlModule { path } = key
+            && !self.bzl_cache.contains_key(path)
+        {
+            self.load_bzl_into_memory(path)?;
+        }
+        Ok(rec)
     }
 
     fn evaluate_node(&mut self, key: &Key, existing: Option<NodeRecord>) -> Result<NodeRecord> {
@@ -522,38 +569,60 @@ impl Engine {
         let sha256 = sha256.clone();
         let source = std::fs::read_to_string(self.repo_root.join(path))
             .with_context(|| format!("read .bzl '{path}'"))?;
-        let package = crate::label::parent_rel_dir(path);
+        let package = parent_rel_dir(path);
         let (ast, loads) = parse_module(path, &source, &package, true)?;
         let mut edges = vec![edge(0, &src_rec)];
-        let mut loaded_modules = HashMap::new();
-        for (idx, dep_path) in loads.iter().enumerate() {
-            let dep_rec = self.demand_key(&Key::BzlModule {
-                path: dep_path.clone(),
-            })?;
-            edges.push(edge(idx + 1, &dep_rec));
-            let frozen = self
-                .bzl_cache
-                .get(dep_path)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("missing frozen module for '{dep_path}'"))?;
-            loaded_modules.insert(dep_path.clone(), frozen);
-        }
+        let prepared = self.prepare_bzl_loads(&loads, &mut edges)?;
+        let transitive_sha256 = sha256_hex(&serde_json::to_vec(&serde_json::json!({
+            "content": sha256,
+            "deps": prepared.digests,
+        }))?);
         self.stats.starlark_bzl_evals += 1;
-        let frozen = eval_bzl_module(ast, &package, &loaded_modules)?;
+        let frozen = eval_bzl_module(ast, &package, &prepared.modules)?;
         self.bzl_cache.insert(path.to_string(), frozen);
         Ok((
             Value::BzlModule {
                 content_sha256: sha256,
                 loaded_bzl: loads,
+                transitive_sha256,
             },
             edges,
         ))
     }
 
+    fn prepare_bzl_loads(
+        &mut self,
+        loads: &[String],
+        edges: &mut Vec<Edge>,
+    ) -> Result<PreparedBzlLoads> {
+        let mut modules = HashMap::new();
+        let mut digests = Vec::with_capacity(loads.len());
+        for dep_path in loads {
+            let dep_rec = self.demand_key(&Key::BzlModule {
+                path: dep_path.clone(),
+            })?;
+            edges.push(edge(edges.len(), &dep_rec));
+            let Some(Value::BzlModule {
+                transitive_sha256, ..
+            }) = dep_rec.value.as_ref()
+            else {
+                bail!("invalid module value for '{dep_path}'");
+            };
+            digests.push((dep_path.clone(), transitive_sha256.clone()));
+            let frozen = self
+                .bzl_cache
+                .get(dep_path)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing frozen module for '{dep_path}'"))?;
+            modules.insert(dep_path.clone(), frozen);
+        }
+        Ok(PreparedBzlLoads { modules, digests })
+    }
+
     fn load_bzl_into_memory(&mut self, path: &str) -> Result<()> {
         let source = std::fs::read_to_string(self.repo_root.join(path))
             .with_context(|| format!("read .bzl '{path}'"))?;
-        let package = crate::label::parent_rel_dir(path);
+        let package = parent_rel_dir(path);
         let (ast, loads) = parse_module(path, &source, &package, true)?;
         let mut loaded_modules = HashMap::new();
         for dep_path in &loads {
@@ -586,21 +655,9 @@ impl Engine {
             .with_context(|| format!("read BUILD '{build_path}'"))?;
         let (ast, loads) = parse_module(&build_path, &source, package, false)?;
         let mut edges = vec![edge(0, &src_rec)];
-        let mut loaded_modules = HashMap::new();
-        for dep_path in &loads {
-            let dep_rec = self.demand_key(&Key::BzlModule {
-                path: dep_path.clone(),
-            })?;
-            edges.push(edge(edges.len(), &dep_rec));
-            let frozen = self
-                .bzl_cache
-                .get(dep_path)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("missing frozen module for '{dep_path}'"))?;
-            loaded_modules.insert(dep_path.clone(), frozen);
-        }
+        let prepared = self.prepare_bzl_loads(&loads, &mut edges)?;
         self.stats.starlark_build_evals += 1;
-        let eval_out = eval_build_file(ast, &self.repo_root, package, &loaded_modules)?;
+        let eval_out = eval_build_file(ast, &self.repo_root, package, &prepared.modules)?;
         for dir in eval_out.observed_dirs {
             let dir_rec = self.demand_key(&Key::PackageDir { package: dir })?;
             edges.push(edge(edges.len(), &dir_rec));
@@ -723,21 +780,27 @@ impl Engine {
                 ))
             }
             TargetDecl::Alias { actual, .. } => {
+                let has_subtarget = LabelRef::parse(&actual, &parsed.package)?.subtarget.is_some();
                 let (actual_rec, actual_arts) = self.demand_dep_ref(&actual, &parsed.package)?;
                 edges.push(edge(edges.len(), &actual_rec));
-                let run_exe = actual_arts.iter().find(|a| a.executable).cloned();
-                let is_test = matches!(
-                    actual_rec.value.as_ref(),
-                    Some(Value::TargetBuild(v)) if v.is_test
-                );
+                let (is_test, subtargets, run_executable, map_name) =
+                    match (has_subtarget, actual_rec.value.as_ref()) {
+                        (false, Some(Value::TargetBuild(tb))) => (
+                            tb.is_test,
+                            tb.subtargets.clone(),
+                            tb.run_executable.clone(),
+                            tb.map_name.clone(),
+                        ),
+                        _ => (false, BTreeMap::new(), None, None),
+                    };
                 Ok((
                     Value::TargetBuild(TargetBuildValue {
                         label: label.to_string(),
                         is_test,
                         outputs: actual_arts,
-                        subtargets: BTreeMap::new(),
-                        run_executable: run_exe,
-                        map_name: None,
+                        subtargets,
+                        run_executable,
+                        map_name,
                         action_digest: None,
                         isolation: None,
                     }),
@@ -754,15 +817,17 @@ impl Engine {
                 executable,
                 ..
             } => {
-                let staged_srcs = self.collect_src_inputs(&srcs, &parsed.package, &mut edges)?;
-                let mut dep_refs = deps;
-                dep_refs.extend(
-                    tools
-                        .into_iter()
-                        .filter(|t| t.starts_with("//") || t.starts_with(':')),
-                );
-                let staged_deps =
-                    self.collect_dep_inputs(&dep_refs, &parsed.package, &mut edges)?;
+                let mut tool_refs: Vec<&str> = tools.iter().map(String::as_str).collect();
+                if let Some(first) = cmd.first() {
+                    tool_refs.push(first.as_str());
+                }
+                let (staged_srcs, staged_deps) = self.collect_rule_inputs(
+                    &srcs,
+                    &deps,
+                    &tool_refs,
+                    &parsed.package,
+                    &mut edges,
+                )?;
                 let action_digest = compute_action_digest(
                     label,
                     &cmd,
@@ -811,12 +876,13 @@ impl Engine {
             TargetDecl::TestRule {
                 tool, srcs, deps, ..
             } => {
-                let _ = self.collect_src_inputs(&srcs, &parsed.package, &mut edges)?;
-                let mut dep_refs = deps;
-                if tool.starts_with("//") || tool.starts_with(':') {
-                    dep_refs.push(tool);
-                }
-                let _ = self.collect_dep_inputs(&dep_refs, &parsed.package, &mut edges)?;
+                let _ = self.collect_rule_inputs(
+                    &srcs,
+                    &deps,
+                    &[tool.as_str()],
+                    &parsed.package,
+                    &mut edges,
+                )?;
                 Ok((
                     Value::TargetBuild(TargetBuildValue {
                         label: label.to_string(),
@@ -838,15 +904,13 @@ impl Engine {
                 deps,
                 ..
             } => {
-                let _ = self.collect_src_inputs(&srcs, &parsed.package, &mut edges)?;
-                let mut dep_refs = deps;
-                if discover_tool.starts_with("//") || discover_tool.starts_with(':') {
-                    dep_refs.push(discover_tool);
-                }
-                if run_tool.starts_with("//") || run_tool.starts_with(':') {
-                    dep_refs.push(run_tool);
-                }
-                let _ = self.collect_dep_inputs(&dep_refs, &parsed.package, &mut edges)?;
+                let _ = self.collect_rule_inputs(
+                    &srcs,
+                    &deps,
+                    &[discover_tool.as_str(), run_tool.as_str()],
+                    &parsed.package,
+                    &mut edges,
+                )?;
                 Ok((
                     Value::TargetBuild(TargetBuildValue {
                         label: label.to_string(),
@@ -881,12 +945,13 @@ impl Engine {
         };
         let parsed = TargetLabel::parse(label, "")?;
         let mut edges = vec![edge(0, &decl_rec)];
-        let staged_srcs = self.collect_src_inputs(&srcs, &parsed.package, &mut edges)?;
-        let mut dep_refs = deps;
-        if discover_tool.starts_with("//") || discover_tool.starts_with(':') {
-            dep_refs.push(discover_tool.clone());
-        }
-        let staged_deps = self.collect_dep_inputs(&dep_refs, &parsed.package, &mut edges)?;
+        let (staged_srcs, staged_deps) = self.collect_rule_inputs(
+            &srcs,
+            &deps,
+            &[discover_tool.as_str()],
+            &parsed.package,
+            &mut edges,
+        )?;
         let (cases, manifest_digest) = run_discover(
             &self.scratch_root,
             &parsed.package,
@@ -912,7 +977,12 @@ impl Engine {
         map_name: &str,
         item_id: &str,
     ) -> Result<(Value, Vec<Edge>)> {
-        let decl = self.demand_target_decl(label)?;
+        let decl_rec = self.demand_key(&Key::TargetDecl {
+            label: label.to_string(),
+        })?;
+        let Some(Value::TargetDecl(decl)) = decl_rec.value.clone() else {
+            bail!("missing declaration for '{label}'");
+        };
         let parsed = TargetLabel::parse(label, "")?;
         match decl {
             TargetDecl::TestRule {
@@ -923,14 +993,14 @@ impl Engine {
                 env,
                 ..
             } => {
-                let mut edges = Vec::new();
-                let staged_srcs = self.collect_src_inputs(&srcs, &parsed.package, &mut edges)?;
-                let mut dep_refs = deps;
-                if tool.starts_with("//") || tool.starts_with(':') {
-                    dep_refs.push(tool.clone());
-                }
-                let staged_deps =
-                    self.collect_dep_inputs(&dep_refs, &parsed.package, &mut edges)?;
+                let mut edges = vec![edge(0, &decl_rec)];
+                let (staged_srcs, staged_deps) = self.collect_rule_inputs(
+                    &srcs,
+                    &deps,
+                    &[tool.as_str()],
+                    &parsed.package,
+                    &mut edges,
+                )?;
                 let input_digest = compute_action_digest(
                     label,
                     &[vec![tool.clone()], args.clone()].concat(),
@@ -1061,14 +1131,26 @@ impl Engine {
             }
             None => discover.cases.values().cloned().collect(),
         };
+        if !rerun
+            && let Some(clean_cases) = self.try_reuse_clean_mapped_cases(label, &selected)?
+        {
+            self.stats.map_items_reused += clean_cases.len() as u64;
+            let passed = clean_cases.iter().all(|c| c.outcome == TestOutcome::Pass);
+            return Ok(TargetTestReport {
+                label: label.to_string(),
+                passed,
+                cases: clean_cases,
+            });
+        }
         let parsed = TargetLabel::parse(label, "")?;
         let mut common_edges = vec![edge(0, &disc_rec)];
-        let staged_srcs = self.collect_src_inputs(&srcs, &parsed.package, &mut common_edges)?;
-        let mut dep_refs = deps;
-        if run_tool.starts_with("//") || run_tool.starts_with(':') {
-            dep_refs.push(run_tool.clone());
-        }
-        let staged_deps = self.collect_dep_inputs(&dep_refs, &parsed.package, &mut common_edges)?;
+        let (staged_srcs, staged_deps) = self.collect_rule_inputs(
+            &srcs,
+            &deps,
+            &[run_tool.as_str()],
+            &parsed.package,
+            &mut common_edges,
+        )?;
         let mut reports: BTreeMap<String, TestCaseReport> = BTreeMap::new();
         let mut misses: Vec<(TestCaseSpec, String, Option<NodeRecord>)> = Vec::new();
         for spec in selected {
@@ -1095,10 +1177,13 @@ impl Engine {
                 && verdict.input_digest == input_digest
             {
                 self.stats.map_items_reused += 1;
-                let mut promoted = prev_rec.clone();
-                promoted.state = NodeState::Valid;
-                self.store
-                    .put_node(promoted, Some(common_edges.clone()), &mut self.stats)?;
+                let prev_edges = self.store.get_forward_edges(&item_key, &mut self.stats)?;
+                if prev_rec.state != NodeState::Valid || prev_edges != common_edges {
+                    let mut promoted = prev_rec.clone();
+                    promoted.state = NodeState::Valid;
+                    self.store
+                        .put_node(promoted, Some(common_edges.clone()), &mut self.stats)?;
+                }
                 reports.insert(
                     spec.id.clone(),
                     TestCaseReport {
@@ -1201,6 +1286,85 @@ impl Engine {
         })
     }
 
+    fn try_reuse_clean_mapped_cases(
+        &mut self,
+        label: &str,
+        selected: &[TestCaseSpec],
+    ) -> Result<Option<Vec<TestCaseReport>>> {
+        let mut cached_reports = Vec::with_capacity(selected.len());
+        for spec in selected {
+            let item_key = Key::MapItem {
+                label: label.to_string(),
+                map_name: MAP_NAME_CASES.to_string(),
+                item_id: spec.id.clone(),
+            }
+            .encode();
+            let Some(rec) = self.store.get_node(&item_key, &mut self.stats)? else {
+                return Ok(None);
+            };
+            if rec.state != NodeState::Valid {
+                return Ok(None);
+            }
+            let Some(Value::MapItem(verdict)) = rec.value else {
+                return Ok(None);
+            };
+            if verdict.outcome != TestOutcome::Pass {
+                return Ok(None);
+            }
+            cached_reports.push(TestCaseReport {
+                id: verdict.id,
+                outcome: verdict.outcome,
+                cached: true,
+                diagnostics: verdict.diagnostics,
+                stdout: verdict.stdout,
+                stderr: verdict.stderr,
+                duration_ms: verdict.duration_ms,
+                origin_run_id: verdict.origin_run_id,
+            });
+        }
+        Ok(Some(cached_reports))
+    }
+
+    fn collect_rule_inputs(
+        &mut self,
+        srcs: &[String],
+        deps: &[String],
+        tool_refs: &[&str],
+        package: &str,
+        edges: &mut Vec<Edge>,
+    ) -> Result<(Vec<StagedInput>, Vec<StagedInput>)> {
+        let mut all_srcs: Vec<String> = Vec::new();
+        let mut seen_srcs: BTreeSet<String> = BTreeSet::new();
+        for src in srcs {
+            if seen_srcs.insert(src.clone()) {
+                all_srcs.push(src.clone());
+            }
+        }
+        let mut all_deps: Vec<String> = Vec::new();
+        let mut seen_deps: BTreeSet<String> = BTreeSet::new();
+        for dep in deps {
+            if seen_deps.insert(dep.clone()) {
+                all_deps.push(dep.clone());
+            }
+        }
+        for raw_tool in tool_refs {
+            let inner = unwrap_location_ref(raw_tool);
+            if inner.starts_with("//") || inner.starts_with(':') {
+                if seen_deps.insert(inner.to_string()) {
+                    all_deps.push(inner.to_string());
+                }
+            } else if !inner.starts_with('/') {
+                let resolved = normalize_rel_path(inner)?;
+                if seen_srcs.insert(resolved.clone()) {
+                    all_srcs.push(resolved);
+                }
+            }
+        }
+        let staged_srcs = self.collect_src_inputs(&all_srcs, package, edges)?;
+        let staged_deps = self.collect_dep_inputs(&all_deps, package, edges)?;
+        Ok((staged_srcs, staged_deps))
+    }
+
     fn collect_src_inputs(
         &mut self,
         srcs: &[String],
@@ -1300,10 +1464,23 @@ impl Engine {
         let producer = Key::decode(&art.producer_key)
             .ok_or_else(|| anyhow::anyhow!("invalid producer key '{}'", art.producer_key))?;
         let prev = self.store.get_node(&art.producer_key, &mut self.stats)?;
-        let _ = self.evaluate_node(&producer, prev)?;
-        self.cas
-            .get_verified_bytes(&art.sha256)?
-            .ok_or_else(|| anyhow::anyhow!("rebuilt producer did not restore blob '{}'", art.sha256))
+        let rebuilt = self.evaluate_node(&producer, prev)?;
+        if let Some(bytes) = self.cas.get_verified_bytes(&art.sha256)? {
+            return Ok(bytes);
+        }
+        if let Some(Value::TargetBuild(tb)) = rebuilt.value
+            && tb
+                .outputs
+                .iter()
+                .any(|out| out.rel_path == art.rel_path && out.sha256 != art.sha256)
+        {
+            return Err(EvictionDigestChanged {
+                producer_key: art.producer_key.clone(),
+                rel_path: art.rel_path.clone(),
+            }
+            .into());
+        }
+        bail!("rebuilt producer did not restore blob '{}'", art.sha256)
     }
 
     fn materialize_target_outputs(
@@ -1311,6 +1488,10 @@ impl Engine {
         build: &TargetBuildValue,
         label: &str,
     ) -> Result<Vec<String>> {
+        let parsed = TargetLabel::parse(label, "")?;
+        let target_dir = self.out_dir.join(parsed.out_rel_dir());
+        let expected: BTreeSet<String> = build.outputs.iter().map(|a| a.rel_path.clone()).collect();
+        prune_stale_outputs(&target_dir, &expected)?;
         let mut materialized = Vec::new();
         for art in &build.outputs {
             let dest = self.artifact_out_path(label, art)?;
@@ -1342,6 +1523,43 @@ impl Engine {
         let parsed = TargetLabel::parse(label, "")?;
         Ok(self.out_dir.join(parsed.out_rel_dir()).join(&art.rel_path))
     }
+}
+
+fn prune_stale_outputs(target_dir: &Path, expected: &BTreeSet<String>) -> Result<()> {
+    if !target_dir.is_dir() {
+        return Ok(());
+    }
+    let mut dirs_to_visit = vec![target_dir.to_path_buf()];
+    let mut visited_dirs = Vec::new();
+    while let Some(dir) = dirs_to_visit.pop() {
+        visited_dirs.push(dir.clone());
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs_to_visit.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(target_dir)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !expected.contains(&rel) {
+                fs::remove_file(&path)?;
+            }
+        }
+    }
+    for dir in visited_dirs.into_iter().rev() {
+        if dir != target_dir && fs::read_dir(&dir)?.next().is_none() {
+            fs::remove_dir(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+struct PreparedBzlLoads {
+    modules: HashMap<String, FrozenModule>,
+    digests: Vec<(String, String)>,
 }
 
 fn edge(ordinal: usize, dep: &NodeRecord) -> Edge {

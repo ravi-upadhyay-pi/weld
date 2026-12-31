@@ -36,10 +36,33 @@ make_group(name = "all", srcs = glob(["**/*.txt"]))
 
     // Assert: target is registered without subpackage files.
     assert!(out.targets.contains_key("//:all"));
+    assert!(out.observed_dirs.contains(&"subpkg".to_string()));
     let json = serde_json::to_string(&out.targets["//:all"]).unwrap();
     assert!(json.contains("a.txt"));
     assert!(json.contains("b.txt"));
     assert!(!json.contains("ignored.txt"));
+}
+
+#[test]
+fn eval_build_file_genrule_cmd0_location_label_preserves_expression() {
+    // Arrange: genrule whose cmd[0] uses a relative $(location :tool) expression.
+    let dir = tempdir().unwrap();
+    let build_src = r#"
+genrule(
+    name = "app",
+    tools = [":formatter"],
+    outs = ["out.txt"],
+    cmd = ["$(location :formatter)", "$(OUT out.txt)"],
+)
+"#;
+    let (ast, _) = parse_module("pkg/BUILD", build_src, "pkg", false).unwrap();
+
+    // Act: evaluate BUILD file in nested package `pkg`.
+    let out = eval_build_file(ast, dir.path(), "pkg", &HashMap::new()).unwrap();
+
+    // Assert: cmd[0] canonicalizes the inner label without mangling $(location ...).
+    let json = serde_json::to_string(&out.targets["//pkg:app"]).unwrap();
+    assert!(json.contains("\"$(location //pkg:formatter)\""), "{json}");
 }
 
 #[test]

@@ -76,7 +76,7 @@ impl TargetLabel {
         if self.package.is_empty() {
             format!("root/{}", self.name)
         } else {
-            format!("{}/{}", self.package, self.name)
+            format!("pkg/{}/{}", self.package, self.name)
         }
     }
 }
@@ -111,11 +111,14 @@ impl LabelRef {
             let Some(sub) = rest.strip_suffix(']') else {
                 bail!("invalid subtarget syntax in '{raw}'");
             };
-            validate_target_name(sub)?;
+            if sub.contains('[') || sub.contains(']') {
+                bail!("invalid subtarget name '{sub}' in '{raw}'");
+            }
+            let norm_sub = normalize_rel_path(sub)?;
             let label = TargetLabel::parse(label_part, current_package)?;
             return Ok(Self {
                 label,
-                subtarget: Some(sub.to_string()),
+                subtarget: Some(norm_sub),
             });
         }
         Ok(Self {
@@ -222,6 +225,8 @@ pub fn validate_target_name(name: &str) -> Result<()> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains(':')
+        || name.contains('[')
+        || name.contains(']')
         || name.contains('\0')
         || name == "."
         || name == ".."

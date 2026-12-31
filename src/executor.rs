@@ -347,17 +347,33 @@ pub fn run_test_batch(
     let output = process
         .output()
         .with_context(|| format!("spawn test runner '{}'", program.display()))?;
+    let exit_code = output
+        .status
+        .code()
+        .ok_or_else(|| anyhow::anyhow!("test runner terminated by signal"))?;
+    if exit_code != 0 && exit_code != 1 {
+        bail!(
+            "test runner exited with unexpected status {exit_code}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     let report_bytes = fs::read(&report_path).with_context(|| {
         format!(
-            "test runner exited with status {} without writing WELD_REPORT: {}",
-            output.status,
+            "test runner exited with status {exit_code} without writing WELD_REPORT: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )
     })?;
     let report: BatchReport = serde_json::from_slice(&report_bytes)
         .with_context(|| "test runner report is invalid JSON")?;
     let expected_ids: BTreeSet<String> = batch.iter().map(|c| c.id.clone()).collect();
-    validate_batch_report(report, &expected_ids)
+    let results = validate_batch_report(report, &expected_ids)?;
+    let any_fail = results.values().any(|entry| entry.outcome == TestOutcome::Fail);
+    // Runners may exit 0 when emitting a complete structured report containing failures,
+    // while exit 1 without any failed case or any exit code outside {0, 1} is a protocol error.
+    if exit_code == 1 && !any_fail {
+        bail!("test runner exited 1 despite all-pass report");
+    }
+    Ok(results)
 }
 
 /// Computes a stable semantic fingerprint for an action command, env, and inputs.
@@ -400,15 +416,19 @@ pub fn compute_map_item_digest(
     srcs: &[StagedInput],
     dep_inputs: &[StagedInput],
 ) -> Result<String> {
-    let case_input_hashes: Vec<(&str, &str)> = case
-        .inputs
-        .iter()
-        .filter_map(|inp| {
-            srcs.iter()
-                .find(|s| s.ref_keys.iter().any(|k| k == inp))
-                .map(|s| (inp.as_str(), s.sha256.as_str()))
-        })
-        .collect();
+    let mut case_input_hashes: Vec<(&str, &str, bool)> = Vec::with_capacity(case.inputs.len());
+    for inp in &case.inputs {
+        let matches: Vec<&StagedInput> = srcs
+            .iter()
+            .filter(|s| s.ref_keys.iter().any(|k| k == inp))
+            .collect();
+        match matches.as_slice() {
+            [single] => case_input_hashes.push((inp.as_str(), single.sha256.as_str(), single.executable)),
+            [] => bail!("case '{}' references unknown input '{inp}'", case.id),
+            _ => bail!("case '{}' input '{inp}' is ambiguous", case.id),
+        }
+    }
+    let unwrapped_tool = unwrap_location_ref(run_tool);
     let mut payload = serde_json::json!({
         "label": label,
         "run_tool": run_tool,
@@ -419,15 +439,35 @@ pub fn compute_map_item_digest(
         "case_inputs": case_input_hashes,
         "deps": summarize_inputs(dep_inputs),
     });
-    if is_abs_host_path(run_tool) {
-        let (tool_hash, _) = hash_file(Path::new(run_tool))
-            .with_context(|| format!("hash declared test tool '{run_tool}'"))?;
+    if is_abs_host_path(unwrapped_tool) {
+        let (tool_hash, _) = hash_file(Path::new(unwrapped_tool))
+            .with_context(|| format!("hash declared test tool '{unwrapped_tool}'"))?;
         payload["host_tool_sha256"] = serde_json::Value::String(tool_hash);
+    } else if !unwrapped_tool.starts_with("//") && !unwrapped_tool.starts_with(':') {
+        let matches: Vec<&StagedInput> = srcs
+            .iter()
+            .filter(|s| s.ref_keys.iter().any(|k| k == unwrapped_tool))
+            .collect();
+        match matches.as_slice() {
+            [single] => {
+                payload["src_tool"] = serde_json::json!([single.sha256, single.executable]);
+            }
+            [] => bail!("run_tool '{unwrapped_tool}' not found in staged sources"),
+            _ => bail!("run_tool '{unwrapped_tool}' is ambiguous"),
+        }
     }
     Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
 
-/// Reads and verifies a repo source file against symlink escapes before staging.
+/// Unwraps `$(location <inner>)` to `<inner>`, leaving other strings unchanged.
+pub fn unwrap_location_ref(raw: &str) -> &str {
+    raw.strip_prefix("$(location ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(raw)
+}
+
+/// Reads and verifies a repo source file against symlinks (including intermediates) before staging.
 pub fn load_safe_source_input(
     repo_root: &Path,
     canon_repo_root: &Path,
@@ -435,12 +475,20 @@ pub fn load_safe_source_input(
     package: &str,
 ) -> Result<StagedInput> {
     let norm = normalize_rel_path(rel_path)?;
-    let full = repo_root.join(&norm);
-    let canon = full
+    let mut cursor = repo_root.to_path_buf();
+    for part in norm.split('/') {
+        cursor.push(part);
+        let meta = fs::symlink_metadata(&cursor)
+            .with_context(|| format!("missing input '{norm}'"))?;
+        if meta.file_type().is_symlink() {
+            bail!("symlinks are not supported for input '{norm}'");
+        }
+    }
+    let canon = cursor
         .canonicalize()
         .with_context(|| format!("missing input '{norm}'"))?;
     if !canon.starts_with(canon_repo_root) {
-        bail!("input '{norm}' escapes repository root via symlink");
+        bail!("input '{norm}' escapes repository root");
     }
     let meta = fs::metadata(&canon)?;
     if !meta.is_file() {
@@ -576,7 +624,7 @@ fn resolve_program_path(scratch: &Path, raw: &str, inputs: &[StagedInput]) -> Re
     }
     let matches: Vec<&StagedInput> = inputs
         .iter()
-        .filter(|i| i.ref_keys.iter().any(|k| k == raw))
+        .filter(|i| i.staged_rel == raw || i.ref_keys.iter().any(|k| k == raw))
         .collect();
     match matches.as_slice() {
         [single] => Ok(scratch.join(&single.staged_rel)),

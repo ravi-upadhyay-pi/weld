@@ -84,3 +84,21 @@ fn resolve_bzl_load_relative_and_canonical_returns_repo_relative_path() {
     assert_eq!(rel_path, "pkg/app/defs.bzl");
     assert_eq!(abs_path, "tools/build/macros.bzl");
 }
+
+#[test]
+fn parse_brackets_in_target_name_and_nested_subtarget_handled_cleanly() {
+    // Arrange: invalid target with brackets, valid nested subtarget, and root vs //root labels.
+    let bad_target = "//pkg:bad[name]";
+    let nested_sub = "//pkg:app[dir/a.txt]";
+    let root_app = TargetLabel::parse("//:app", "").unwrap();
+    let pkg_root_app = TargetLabel::parse("//root:app", "").unwrap();
+
+    // Act: parse labels and compute output dirs.
+    let bad_res = TargetLabel::parse(bad_target, "");
+    let nested_res = LabelRef::parse(nested_sub, "").unwrap();
+
+    // Assert: brackets rejected in target names, nested subtarget allowed, output namespaces distinct.
+    assert!(bad_res.is_err());
+    assert_eq!(nested_res.subtarget.as_deref(), Some("dir/a.txt"));
+    assert_ne!(root_app.out_rel_dir(), pkg_root_app.out_rel_dir());
+}

@@ -94,3 +94,53 @@ fn open_incomplete_checkpoint_starts_cold() {
     assert!(reopened.cold_start);
     assert!(reopened.get_node("src:a", &mut stats).unwrap().is_none());
 }
+
+#[test]
+fn open_corrupt_not_a_database_recovers_cold() {
+    // Arrange: write non-SQLite garbage bytes to graph.db.
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    std::fs::write(&db, b"this is not a sqlite database").unwrap();
+
+    // Act: open GraphStore against the corrupt file.
+    let store = GraphStore::open(&db, "/repo").unwrap();
+
+    // Assert: corrupt cache is replaced with a fresh cold database.
+    assert!(store.cold_start);
+    assert_eq!(store.run_id, 1);
+}
+
+#[test]
+fn open_truncated_database_recovers_cold() {
+    // Arrange: persist a valid DB then truncate it mid-header.
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    let mut store = GraphStore::open(&db, "/repo").unwrap();
+    let mut stats = Stats::default();
+    store
+        .put_node(
+            NodeRecord {
+                key: "src:a".to_string(),
+                kind: "source_file".to_string(),
+                state: NodeState::Valid,
+                value_rev: 1,
+                value: Some(Value::SourceFile(FileObservation::Missing)),
+                error: None,
+                updated_run_id: 1,
+            },
+            Some(Vec::new()),
+            &mut stats,
+        )
+        .unwrap();
+    store.commit(&mut stats).unwrap();
+    drop(store);
+    let raw = std::fs::read(&db).unwrap();
+    std::fs::write(&db, &raw[..raw.len().min(64)]).unwrap();
+
+    // Act: reopen the truncated database.
+    let reopened = GraphStore::open(&db, "/repo").unwrap();
+
+    // Assert: truncated database recovers cleanly as a cold start.
+    assert!(reopened.cold_start);
+    assert!(reopened.get_node("src:a", &mut stats).unwrap().is_none());
+}

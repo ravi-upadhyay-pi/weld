@@ -197,6 +197,13 @@ impl BuildContext {
     }
 
     fn resolve_tool_ref(&self, raw: &str) -> starlark::Result<String> {
+        if let Some(inner) = raw
+            .strip_prefix("$(location ")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            let resolved = self.resolve_tool_ref(inner.trim())?;
+            return Ok(format!("$(location {resolved})"));
+        }
         if raw.starts_with("//") || raw.starts_with(':') {
             return self.resolve_label_ref(raw);
         }
@@ -215,13 +222,7 @@ impl BuildContext {
         };
         let mut stack = vec![String::new()];
         while let Some(rel_dir) = stack.pop() {
-            let repo_dir = if rel_dir.is_empty() {
-                self.package.clone()
-            } else if self.package.is_empty() {
-                rel_dir.clone()
-            } else {
-                format!("{}/{}", self.package, rel_dir)
-            };
+            let repo_dir = join_repo_rel(&self.package, &rel_dir);
             self.observed_dirs.borrow_mut().insert(repo_dir);
             let abs_dir = if rel_dir.is_empty() {
                 pkg_dir.clone()
@@ -238,18 +239,25 @@ impl BuildContext {
                 if is_ignored_repo_entry(&name) {
                     continue;
                 }
-                let is_dir = entry.file_type()?.is_dir();
-                entries.push((name, is_dir));
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    bail!(
+                        "symlinks are not supported inside globbed directory '{}'",
+                        join_repo_rel(&self.package, &rel_dir)
+                    );
+                }
+                entries.push((name, file_type.is_dir()));
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             for (name, is_dir) in entries {
-                let child_rel = if rel_dir.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel_dir}/{name}")
-                };
+                let child_rel = join_repo_rel(&rel_dir, &name);
                 if is_dir {
-                    if abs_dir.join(&name).join("BUILD").exists() {
+                    let sub_build = abs_dir.join(&name).join("BUILD");
+                    if fs::symlink_metadata(&sub_build).is_ok_and(|m| m.is_file()) {
+                        // Observe skipped subpackage directories so deleting their BUILD invalidates this glob.
+                        self.observed_dirs
+                            .borrow_mut()
+                            .insert(join_repo_rel(&self.package, &child_rel));
                         continue;
                     }
                     stack.push(child_rel);
@@ -495,6 +503,16 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
             batch,
             max_batch_size: max_batch_size as usize,
         })
+    }
+}
+
+fn join_repo_rel(base: &str, child: &str) -> String {
+    if base.is_empty() {
+        child.to_string()
+    } else if child.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{child}")
     }
 }
 

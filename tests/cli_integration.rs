@@ -659,3 +659,287 @@ fn build_copied_snapshot_at_new_path_revalidates_and_reuses_unchanged_outputs() 
         "C:hello"
     );
 }
+
+#[test]
+fn build_transitive_bzl_edit_propagates_through_chain() {
+    // Arrange: base.bzl -> mid.bzl -> top.bzl -> BUILD using BASE_TAG as a prefix.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "payload");
+    write_file(&repo.join("base.bzl"), r#"BASE_TAG = "base-v1:""#);
+    write_file(
+        &repo.join("mid.bzl"),
+        r#"
+load(":base.bzl", "BASE_TAG")
+def mid_tag():
+    return BASE_TAG
+"#,
+    );
+    write_file(
+        &repo.join("top.bzl"),
+        &format!(
+            r#"
+load(":mid.bzl", "mid_tag")
+def emit(name, src, out):
+    genrule(
+        name = name,
+        srcs = [src],
+        outs = [out],
+        cmd = [{fixture}, "copy", "--prefix", mid_tag(), "$(location " + src + ")", "$(OUT " + out + ")"],
+    )
+"#
+        ),
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"
+load(":top.bzl", "emit")
+emit(name = "app", src = "in.txt", out = "out.txt")
+"#,
+    );
+    git_commit_all(repo, "initial");
+    let (r1, j1) = run_weld(repo, &["build", "//:app"]);
+    assert!(r1.status.success(), "{j1}");
+    assert_eq!(
+        fs::read_to_string(repo.join("weld-out/out/root/app/out.txt")).unwrap(),
+        "base-v1:payload"
+    );
+
+    // Act: update only base.bzl and rebuild.
+    write_file(&repo.join("base.bzl"), r#"BASE_TAG = "base-v2:""#);
+    let (r2, j2) = run_weld(repo, &["build", "//:app"]);
+
+    // Assert: transitive .bzl change propagates through mid and top to rebuild app.
+    assert!(r2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["actions_executed"], 1);
+    assert_eq!(
+        fs::read_to_string(repo.join("weld-out/out/root/app/out.txt")).unwrap(),
+        "base-v2:payload"
+    );
+}
+
+#[test]
+fn build_removing_subpackage_build_invalidates_enclosing_glob() {
+    // Arrange: bundle/BUILD globs items/**/*.txt while bundle/items/sub/BUILD initially marks a subpackage.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    write_file(&repo.join("bundle/items/root.txt"), "root");
+    write_file(&repo.join("bundle/items/sub/BUILD"), "");
+    write_file(&repo.join("bundle/items/sub/nested.txt"), "nested");
+    write_file(
+        &repo.join("bundle/BUILD"),
+        r#"filegroup(name = "list", srcs = glob(["items/**/*.txt"]))"#,
+    );
+    git_commit_all(repo, "initial");
+    let (r1, j1) = run_weld(repo, &["build", "//bundle:list"]);
+    assert!(r1.status.success(), "{j1}");
+    let first = j1["materialized"].to_string();
+    assert!(first.contains("root.txt"), "{first}");
+    assert!(!first.contains("nested.txt"), "{first}");
+
+    // Act: remove bundle/items/sub/BUILD and rebuild //bundle:list.
+    fs::remove_file(repo.join("bundle/items/sub/BUILD")).unwrap();
+    let (r2, j2) = run_weld(repo, &["build", "//bundle:list"]);
+
+    // Assert: enclosing glob invalidates and now includes nested.txt.
+    assert!(r2.status.success(), "{j2}");
+    let second = j2["materialized"].to_string();
+    assert!(second.contains("nested.txt"), "{second}");
+}
+
+#[test]
+fn build_genrule_cmd0_location_label_executes_built_tool() {
+    // Arrange: formatter target in //tools executed via cmd[0] = "$(location //tools:formatter)".
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    install_repo_fixture(repo);
+    write_file(&repo.join("tools/BUILD"), r#"export_file(name = "formatter", src = "fixture_tool", executable = True)"#);
+    write_file(&repo.join("in.txt"), "hello");
+    write_file(
+        &repo.join("BUILD"),
+        r#"
+genrule(
+    name = "app",
+    srcs = ["in.txt"],
+    tools = ["//tools:formatter"],
+    outs = ["out.txt"],
+    cmd = ["$(location //tools:formatter)", "copy", "--prefix", "FMT:", "$(location in.txt)", "$(OUT out.txt)"],
+)
+"#,
+    );
+    git_commit_all(repo, "initial");
+
+    // Act: build //:app.
+    let (res, json) = run_weld(repo, &["build", "//:app"]);
+
+    // Assert: $(location //tools:formatter) executes cleanly without path mangling.
+    assert!(res.status.success(), "{json}");
+    assert_eq!(
+        fs::read_to_string(repo.join("weld-out/out/root/app/out.txt")).unwrap(),
+        "FMT:hello"
+    );
+}
+
+#[test]
+fn build_corrupt_and_truncated_graph_db_recovers_cold() {
+    // Arrange: build once to create graph.db.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "data");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", srcs = ["in.txt"], outs = ["out.txt"], cmd = [{fixture}, "copy", "$(location in.txt)", "$(OUT out.txt)"])"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    assert!(run_weld(repo, &["build", "//:app"]).0.status.success());
+    let db = repo.join("weld-out/state/graph.db");
+
+    // Act: overwrite graph.db with garbage bytes, rebuild, then truncate graph.db and rebuild.
+    fs::write(&db, b"not a sqlite database").unwrap();
+    let (r1, j1) = run_weld(repo, &["build", "//:app"]);
+    let raw = fs::read(&db).unwrap();
+    fs::write(&db, &raw[..raw.len().min(64)]).unwrap();
+    let (r2, j2) = run_weld(repo, &["build", "//:app"]);
+
+    // Assert: both corrupt states recover cleanly via cold rebuild.
+    assert!(r1.status.success(), "{j1}");
+    assert_eq!(j1["stats"]["cold_start"], true);
+    assert!(r2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["cold_start"], true);
+}
+
+#[test]
+fn test_single_test_rule_tool_change_invalidates_stale_pass() {
+    // Arrange: test_rule passes using /bin/true.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    write_file(
+        &repo.join("BUILD"),
+        r#"test_rule(name = "t", tool = "/bin/true")"#,
+    );
+    git_commit_all(repo, "initial");
+    let (r1, j1) = run_weld(repo, &["test", "//:t"]);
+    assert!(r1.status.success(), "{j1}");
+
+    // Act: switch tool to /bin/false and rerun without --rerun.
+    write_file(
+        &repo.join("BUILD"),
+        r#"test_rule(name = "t", tool = "/bin/false")"#,
+    );
+    let (r2, j2) = run_weld(repo, &["test", "//:t"]);
+
+    // Assert: TargetDecl edge invalidates the cached pass and /bin/false fails.
+    assert!(!r2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["map_items_reused"], 0);
+}
+
+#[test]
+fn build_alias_to_filegroup_does_not_expose_run_executable() {
+    // Arrange: a filegroup containing an executable file, wrapped by an alias.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture_rel = install_repo_fixture(repo);
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+filegroup(name = "fg", srcs = ["{fixture_rel}"])
+alias(name = "aliased", actual = ":fg")
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+
+    // Act: attempt to run the alias to the filegroup.
+    let (res, json) = run_weld(repo, &["run", "//:aliased"]);
+
+    // Assert: alias preserves filegroup's non-runnable semantics.
+    assert!(!res.status.success(), "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("no runnable executable"),
+        "{json}"
+    );
+}
+
+#[test]
+fn test_mapped_test_clean_noop_writes_zero_nodes_and_no_checkpoint() {
+    // Arrange: mapped test suite that already passed cleanly.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(
+        &repo.join("cases.json"),
+        r#"{"tst1": {"fp": "A", "pass": true}, "tst2": {"fp": "B", "pass": true}}"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+mapped_test_rule(
+    name = "suite",
+    discover_tool = {fixture},
+    discover_args = ["discover-json"],
+    run_tool = {fixture},
+    run_args = ["run-cases"],
+    srcs = ["cases.json"],
+    env = {{"SRC": "in/cases.json"}},
+    batch = True,
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    let (r1, j1) = run_weld(repo, &["test", "//:suite"]);
+    assert!(r1.status.success(), "{j1}");
+
+    // Act: repeat the exact same test command with zero edits.
+    let (r2, j2) = run_weld(repo, &["test", "//:suite"]);
+
+    // Assert: truly clean no-op reuses both items with zero writes and no checkpoint.
+    assert!(r2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["map_items_reused"], 2);
+    assert_eq!(j2["stats"]["map_items_executed"], 0);
+    assert_eq!(j2["stats"]["nodes_written"], 0);
+    assert_eq!(j2["stats"]["checkpoint_written"], false);
+}
+
+#[test]
+fn build_prunes_stale_output_when_genrule_outs_changes() {
+    // Arrange: genrule initially declares out1.txt.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "hello");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", srcs = ["in.txt"], outs = ["out1.txt"], cmd = [{fixture}, "copy", "$(location in.txt)", "$(OUT out1.txt)"])"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    assert!(run_weld(repo, &["build", "//:app"]).0.status.success());
+    let old_out = repo.join("weld-out/out/root/app/out1.txt");
+    let new_out = repo.join("weld-out/out/root/app/out2.txt");
+    assert!(old_out.exists());
+
+    // Act: rename declared output to out2.txt and rebuild.
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", srcs = ["in.txt"], outs = ["out2.txt"], cmd = [{fixture}, "copy", "$(location in.txt)", "$(OUT out2.txt)"])"#
+        ),
+    );
+    let (res, json) = run_weld(repo, &["build", "//:app"]);
+
+    // Assert: out1.txt is pruned and out2.txt is present.
+    assert!(res.status.success(), "{json}");
+    assert!(!old_out.exists());
+    assert_eq!(fs::read_to_string(&new_out).unwrap(), "hello");
+}

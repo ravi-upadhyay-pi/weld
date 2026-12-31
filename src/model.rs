@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 /// Persisted SQLite graph schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Evaluation and action semantics version; bump when invalidating old snapshots.
 pub const SEMANTICS_VERSION: u32 = 1;
@@ -267,6 +267,7 @@ pub enum Value {
     BzlModule {
         content_sha256: String,
         loaded_bzl: Vec<String>,
+        transitive_sha256: String,
     },
     BuildPackage {
         package: String,
