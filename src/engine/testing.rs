@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use anyhow::bail;
 use serde_json::json;
-use tempfile::TempDir;
 
 use crate::config::ConfigId;
 use crate::config::PlatformSpec;
@@ -16,6 +15,7 @@ use crate::engine::scheduler::make_edge;
 use crate::exec::local::render_cmd_args;
 use crate::exec::local::render_cmd_string;
 use crate::exec::local::run_subprocess;
+use crate::exec::staging::ExecSandbox;
 use crate::exec::staging::stage_inputs;
 use crate::fs_util::sha256_bytes;
 use crate::model::ArtifactId;
@@ -219,29 +219,17 @@ impl Session {
                 vec![case_report_from_verdict(verdict.clone(), true)],
             ));
         }
-        let exec_root = TempDir::new_in(&self.exec_tmp_root)?;
-        stage_inputs(exec_root.path(), &inputs, &self.cache)?;
-        let effective_cmd = if run_from_root {
-            cmd_spec.with_absolute()
-        } else {
-            cmd_spec.clone()
-        };
-        let effective_env = if run_from_root {
-            env_specs
-                .iter()
-                .map(|(key, spec)| (key.clone(), spec.with_absolute()))
-                .collect()
-        } else {
-            env_specs
-        };
-        let cwd = if run_from_root {
-            self.root_repo_dir.as_path()
-        } else {
-            exec_root.path()
-        };
-        let argv = render_cmd_args(&effective_cmd, exec_root.path())?;
-        let env_map = render_env_map(&effective_env, exec_root.path())?;
-        let output = run_subprocess(exec_root.path(), &argv, &env_map, cwd)?;
+        let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
+        stage_inputs(sandbox.root(), &inputs, &self.cache)?;
+        let argv = render_cmd_args(cmd_spec, sandbox.root())?;
+        let env_map = render_env_map(&env_specs, sandbox.root())?;
+        let output = run_subprocess(
+            sandbox.root(),
+            sandbox.tmp_dir(),
+            &argv,
+            &env_map,
+            sandbox.root(),
+        )?;
         self.counters
             .map_items_executed
             .fetch_add(1, Ordering::Relaxed);

@@ -63,19 +63,19 @@ pub struct BatchReportEntry {
 /// Runs a map discovery command and validates its emitted `WELD_MANIFEST`.
 pub fn run_discover(
     exec_root: &Path,
+    tmp_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
     known_inputs: &BTreeSet<String>,
 ) -> Result<(BTreeMap<String, TestCaseSpec>, String)> {
-    let tmp_dir = exec_root.join(".weld-tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    fs::create_dir_all(tmp_dir)?;
     let manifest_path = tmp_dir.join("manifest.json");
     let mut full_env = env.clone();
     full_env.insert(
         "WELD_MANIFEST".to_string(),
         manifest_path.to_string_lossy().to_string(),
     );
-    let output = run_subprocess(exec_root, argv, &full_env, exec_root)?;
+    let output = run_subprocess(exec_root, tmp_dir, argv, &full_env, exec_root)?;
     if output.exit_code != 0 {
         bail!(
             "discover tool failed (exit {}): {}",
@@ -94,12 +94,12 @@ pub fn run_discover(
 /// Runs a map batch executor for `batch` and validates its emitted `WELD_REPORT`.
 pub fn run_test_batch(
     exec_root: &Path,
+    tmp_dir: &Path,
     argv: &[String],
     env: &BTreeMap<String, String>,
     batch: &[TestCaseSpec],
 ) -> Result<BTreeMap<String, BatchReportEntry>> {
-    let tmp_dir = exec_root.join(".weld-tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    fs::create_dir_all(tmp_dir)?;
     let request_path = tmp_dir.join("request.json");
     let report_path = tmp_dir.join("report.json");
     let request = BatchRequest {
@@ -121,7 +121,7 @@ pub fn run_test_batch(
         "WELD_REPORT".to_string(),
         report_path.to_string_lossy().to_string(),
     );
-    let output = run_subprocess(exec_root, argv, &full_env, exec_root)?;
+    let output = run_subprocess(exec_root, tmp_dir, argv, &full_env, exec_root)?;
     if output.exit_code != 0 && output.exit_code != 1 {
         bail!(
             "test runner exited with unexpected status {}: {}",

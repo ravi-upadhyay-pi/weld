@@ -1021,6 +1021,7 @@ fn reapi_extract_archive_fetches_missing_archive_from_remote_cas() {
             action: &action,
             inputs: &inputs,
             exec_root: &dir.path().join("exec"),
+            tmp_dir: &dir.path().join("tmp"),
             cache: &cache,
             platform: &platform,
         })

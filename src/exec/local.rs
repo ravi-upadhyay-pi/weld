@@ -89,6 +89,7 @@ pub fn is_abs_host_path(raw: &str) -> bool {
 /// `WELD_SCRATCH_PATH`, and process-group cleanup on exit or drop.
 pub fn run_subprocess(
     exec_root: &Path,
+    tmp_dir: &Path,
     argv: &[String],
     env_map: &BTreeMap<String, String>,
     cwd: &Path,
@@ -97,14 +98,13 @@ pub fn run_subprocess(
         .split_first()
         .ok_or_else(|| anyhow!("command expanded to empty argv"))?;
     let program = resolve_program(exec_root, program_raw, env_map)?;
-    let tmp_dir = exec_root.join(".weld-tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    fs::create_dir_all(tmp_dir)?;
     let mut cmd = Command::new(&program);
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .env("TMPDIR", &tmp_dir)
-        .env("WELD_SCRATCH_PATH", &tmp_dir)
+        .env("TMPDIR", tmp_dir)
+        .env("WELD_SCRATCH_PATH", tmp_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

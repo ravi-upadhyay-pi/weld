@@ -31,6 +31,7 @@ use super::map_protocol::DiscoverManifest;
 use super::map_protocol::compute_map_item_digest;
 use super::map_protocol::validate_batch_report;
 use super::map_protocol::validate_manifest;
+use super::staging::ExecSandbox;
 use super::staging::capture_outputs;
 use super::staging::materialize_outputs;
 use super::staging::stage_inputs;
@@ -222,6 +223,7 @@ fn execute_extract(
         action: &action,
         inputs: &inputs,
         exec_root: &dir.join("exec"),
+        tmp_dir: &dir.join("tmp"),
         cache,
         platform: &platform,
     })?;
@@ -513,6 +515,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
             action: &filter_action,
             inputs: &inputs,
             exec_root: &dir.path().join("exec1"),
+            tmp_dir: &dir.path().join("tmp1"),
             cache: &cache,
             platform: &platform,
         })
@@ -541,6 +544,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
             action: &merge_action,
             inputs: &inputs,
             exec_root: &dir.path().join("exec2"),
+            tmp_dir: &dir.path().join("tmp2"),
             cache: &cache,
             platform: &platform,
         })
@@ -550,6 +554,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
         action: &escape_filter_action,
         inputs: &inputs,
         exec_root: &dir.path().join("exec3"),
+        tmp_dir: &dir.path().join("tmp3"),
         cache: &cache,
         platform: &platform,
     });
@@ -601,6 +606,7 @@ fn copy_file_mismatched_dir_type_returns_error() {
         action: &action,
         inputs: &inputs,
         exec_root: &dir.path().join("exec"),
+        tmp_dir: &dir.path().join("tmp"),
         cache: &cache,
         platform: &platform,
     });
@@ -756,6 +762,7 @@ fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
         },
     };
     let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
 
     // Act: execute the Run action with cwd pointing at the directory artifact.
     let result = LocalExecutor
@@ -764,6 +771,7 @@ fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
             action: &action,
             inputs: &inputs,
             exec_root: &exec_root,
+            tmp_dir: &tmp_dir,
             cache: &cache,
             platform: &platform,
         })
@@ -799,6 +807,7 @@ fn run_subprocess_non_executable_tool_returns_error() {
     // Act: attempt to execute the non-executable file.
     let result = run_subprocess(
         dir.path(),
+        &dir.path().join("tmp"),
         &[script.to_string_lossy().to_string()],
         &BTreeMap::new(),
         dir.path(),
@@ -806,6 +815,25 @@ fn run_subprocess_non_executable_tool_returns_error() {
 
     // Assert: resolver rejects non-executable tools before spawn.
     assert!(result.is_err());
+}
+
+#[test]
+fn exec_sandbox_new_in_uses_non_hidden_dirs_and_separates_tmp() {
+    // Arrange: create a parent directory for execution sandboxes.
+    let parent = tempdir().unwrap();
+
+    // Act: create a new ExecSandbox inside parent.
+    let sandbox = ExecSandbox::new_in(parent.path()).unwrap();
+
+    // Assert: root and tmp are sibling non-hidden directories under a non-hidden run-* directory.
+    assert!(sandbox.root().is_dir());
+    assert!(sandbox.tmp_dir().is_dir());
+    assert!(!sandbox.tmp_dir().starts_with(sandbox.root()));
+    let rel_root = sandbox.root().strip_prefix(parent.path()).unwrap();
+    let rel_tmp = sandbox.tmp_dir().strip_prefix(parent.path()).unwrap();
+    for component in rel_root.components().chain(rel_tmp.components()) {
+        assert!(!component.as_os_str().to_string_lossy().starts_with('.'));
+    }
 }
 
 #[test]

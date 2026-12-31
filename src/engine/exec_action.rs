@@ -6,7 +6,6 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use serde_json::json;
-use tempfile::TempDir;
 
 use crate::cache::CasStore;
 use crate::engine::Session;
@@ -18,6 +17,7 @@ use crate::engine::scheduler::make_edge;
 use crate::exec::ActionContext;
 use crate::exec::LocalExecutor;
 use crate::exec::compute_action_digest;
+use crate::exec::staging::ExecSandbox;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
@@ -75,7 +75,7 @@ impl Session {
             }
             edges.push(make_edge(edges.len(), &rec));
         }
-        let exec_root = TempDir::new_in(&self.exec_tmp_root)?;
+        let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
         self.counters
             .action_cache_lookups
             .fetch_add(1, Ordering::Relaxed);
@@ -126,7 +126,8 @@ impl Session {
                     owner,
                     action: &action,
                     inputs: &inputs,
-                    exec_root: exec_root.path(),
+                    exec_root: sandbox.root(),
+                    tmp_dir: sandbox.tmp_dir(),
                     cache: &self.cache,
                     platform: &self.config.exec_platform,
                 },

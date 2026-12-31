@@ -10,6 +10,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use tempfile::Builder;
+use tempfile::TempDir;
 
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
@@ -32,6 +34,39 @@ use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
+
+/// Isolated execution directory with separate non-hidden `root` and `tmp` subdirectories.
+pub struct ExecSandbox {
+    _dir: TempDir,
+    root: PathBuf,
+    tmp: PathBuf,
+}
+
+impl ExecSandbox {
+    /// Creates a new sandbox under `base_dir` using non-hidden directory names (`run-*/root`, `run-*/tmp`).
+    pub fn new_in(base_dir: &Path) -> Result<Self> {
+        let dir = Builder::new().prefix("run-").tempdir_in(base_dir)?;
+        let root = dir.path().join("root");
+        let tmp = dir.path().join("tmp");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&tmp)?;
+        Ok(Self {
+            _dir: dir,
+            root,
+            tmp,
+        })
+    }
+
+    /// Returns the staged execution root where inputs and declared outputs live.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the private scratch directory bound to `TMPDIR` and `WELD_SCRATCH_PATH`.
+    pub fn tmp_dir(&self) -> &Path {
+        &self.tmp
+    }
+}
 
 /// Stages all action inputs into `exec_root` using unified canonical relative paths.
 /// Directories are symlinked to immutable `TreeCache` entries to preserve relative runtime paths.

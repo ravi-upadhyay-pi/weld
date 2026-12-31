@@ -6,7 +6,6 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use serde_json::json;
-use tempfile::TempDir;
 
 use crate::engine::Session;
 use crate::engine::scheduler::CallStack;
@@ -23,6 +22,7 @@ use crate::exec::map_protocol::compute_map_item_digest;
 use crate::exec::map_protocol::run_discover;
 use crate::exec::map_protocol::run_test_batch;
 use crate::exec::map_protocol::verdict_from_batch_entry;
+use crate::exec::staging::ExecSandbox;
 use crate::exec::staging::stage_inputs;
 use crate::fs_util::sha256_bytes;
 use crate::model::ArtifactId;
@@ -71,14 +71,19 @@ impl Session {
             let rec = self.demand_node(&Key::HostFile { path }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
-        let exec_root = TempDir::new_in(&self.exec_tmp_root)?;
-        stage_inputs(exec_root.path(), &inputs, &self.cache)?;
-        let argv = render_cmd_args(&spec.discover_cmd, exec_root.path())?;
-        let env_map = render_env_map(&spec.env, exec_root.path())?;
+        let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
+        stage_inputs(sandbox.root(), &inputs, &self.cache)?;
+        let argv = render_cmd_args(&spec.discover_cmd, sandbox.root())?;
+        let env_map = render_env_map(&spec.env, sandbox.root())?;
         let known_inputs: BTreeSet<String> =
             inputs.keys().map(ArtifactId::canonical_rel_path).collect();
-        let (cases, manifest_digest) =
-            run_discover(exec_root.path(), &argv, &env_map, &known_inputs)?;
+        let (cases, manifest_digest) = run_discover(
+            sandbox.root(),
+            sandbox.tmp_dir(),
+            &argv,
+            &env_map,
+            &known_inputs,
+        )?;
         self.counters
             .actions_executed
             .fetch_add(1, Ordering::Relaxed);
@@ -190,12 +195,18 @@ impl Session {
             spec.max_batch_size
         };
         for chunk in misses.chunks(chunk_size) {
-            let exec_root = TempDir::new_in(&self.exec_tmp_root)?;
-            stage_inputs(exec_root.path(), &inputs, &self.cache)?;
-            let argv = render_cmd_args(&spec.run_cmd, exec_root.path())?;
-            let env_map = render_env_map(&spec.env, exec_root.path())?;
+            let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
+            stage_inputs(sandbox.root(), &inputs, &self.cache)?;
+            let argv = render_cmd_args(&spec.run_cmd, sandbox.root())?;
+            let env_map = render_env_map(&spec.env, sandbox.root())?;
             let batch_specs: Vec<TestCaseSpec> = chunk.iter().map(|m| m.case.clone()).collect();
-            let results = run_test_batch(exec_root.path(), &argv, &env_map, &batch_specs)?;
+            let results = run_test_batch(
+                sandbox.root(),
+                sandbox.tmp_dir(),
+                &argv,
+                &env_map,
+                &batch_specs,
+            )?;
             self.counters
                 .map_batches_executed
                 .fetch_add(1, Ordering::Relaxed);

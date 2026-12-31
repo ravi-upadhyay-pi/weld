@@ -42,6 +42,7 @@ pub struct ActionContext<'a> {
     pub action: &'a ActionSpec,
     pub inputs: &'a BTreeMap<ArtifactId, ArtifactValue>,
     pub exec_root: &'a Path,
+    pub tmp_dir: &'a Path,
     pub cache: &'a LayeredCache,
     pub platform: &'a PlatformSpec,
 }
@@ -82,7 +83,8 @@ impl LocalExecutor {
                         .join(normalize_rel_path(&id.canonical_rel_path())?),
                     None => ctx.exec_root.to_path_buf(),
                 };
-                let outcome = run_subprocess(ctx.exec_root, &argv, &env_map, &run_cwd)?;
+                let outcome =
+                    run_subprocess(ctx.exec_root, ctx.tmp_dir, &argv, &env_map, &run_cwd)?;
                 if outcome.exit_code != 0 {
                     let detail = if outcome.stderr.trim().is_empty() {
                         outcome.stdout.trim()
