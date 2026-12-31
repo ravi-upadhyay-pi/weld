@@ -3,6 +3,7 @@
 [cells]
 weld = .
 third_party = third_party
+toolchains = third_party
 rules_blood = rules_blood
 prelude = prelude
 none = none
@@ -27,7 +28,6 @@ fbcode = none
 fbsource = none
 fbcode_macros = none
 buck = none
-toolchains = third_party
 
 [parser]
 target_platform_detector_spec = target:weld//...->prelude//platforms:default target:third_party//...->prelude//platforms:default target:rules_blood//...->prelude//platforms:default
