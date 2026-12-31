@@ -19,7 +19,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use flate2::read::DeflateDecoder;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use tar::Archive;
 use tar::EntryType;
 use tempfile::tempdir_in;
@@ -120,7 +120,7 @@ pub(crate) fn extract_archive_to_manifest(
     };
     match kind {
         ArchiveFormat::TarGz => {
-            let reader = GzDecoder::new(File::open(archive_path)?);
+            let reader = MultiGzDecoder::new(File::open(archive_path)?);
             unpack_tar(reader, temp_dir.path(), &norm_strip)?;
         }
         ArchiveFormat::Zip => extract_zip(archive_path, temp_dir.path(), &norm_strip)?,

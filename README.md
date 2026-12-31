@@ -38,7 +38,7 @@ The [catalog](examples/catalog/BUILD) uses a [Starlark macro](examples/catalog/c
 
 ## Write a package
 
-A Git root or a `REPO.toml` marker identifies a repository. Use `--repo DIR` to select one explicitly. A `BUILD` file declares a package. `//:name` names a root target. `//pkg:name` names a target in a package. `:name` is package-relative. `//...` selects the current repository.
+A Git root or a `REPO.weld` marker identifies a repository. Use `--repo DIR` to select one explicitly. A `BUILD` file declares a package. `//:name` names a root target. `//pkg:name` names a target in a package. `:name` is package-relative. `//...` selects the current repository.
 
 ```starlark
 genrule(

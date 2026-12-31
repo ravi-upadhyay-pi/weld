@@ -40,6 +40,8 @@ use crate::repo::RepoGraph;
 use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
+use crate::repo::manifest::LOCK_FILE_NAME;
+use crate::repo::manifest::LOCK_VERSION;
 use crate::repo::manifest::LockFile;
 use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
@@ -481,8 +483,11 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
             rev: rev.clone(),
         });
     }
-    let formatted = format_lock_file(&LockFile { repos: locked });
-    fs::write(repo_root.join("REPO.lock"), formatted)?;
+    let formatted = format_lock_file(&LockFile {
+        version: LOCK_VERSION,
+        repos: locked,
+    });
+    fs::write(repo_root.join(LOCK_FILE_NAME), formatted)?;
     Ok(CommandOutput {
         command: "lock".to_string(),
         ok: true,
@@ -508,6 +513,8 @@ pub(super) fn command_name(cmd: &Command) -> &'static str {
         Command::Uquery { .. } => "uquery",
         Command::Clean => "clean",
         Command::Lock => "lock",
+        Command::Repo(_) => "repo",
+        Command::Workspace(_) => "workspace",
         Command::State(_) => "state",
     }
 }
@@ -516,7 +523,12 @@ pub(super) fn should_commit(cmd: &Command, output: &CommandOutput) -> bool {
     match cmd {
         Command::Build { .. } | Command::Run { .. } => output.ok,
         Command::Test { .. } => !output.test_reports.is_empty(),
-        Command::Uquery { .. } | Command::Clean | Command::Lock | Command::State(_) => false,
+        Command::Uquery { .. }
+        | Command::Clean
+        | Command::Lock
+        | Command::Repo(_)
+        | Command::Workspace(_)
+        | Command::State(_) => false,
     }
 }
 

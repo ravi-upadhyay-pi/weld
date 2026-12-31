@@ -8,6 +8,7 @@ use anyhow::Result;
 use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::json;
 
 use crate::config::PlatformSpec;
 use crate::exec::local::run_subprocess;
@@ -261,7 +262,7 @@ pub fn compute_map_item_digest(
         };
         uncovered.insert(id.canonical_rel_path(), val);
     }
-    let payload = serde_json::json!({
+    let payload = json!({
         "map_name": spec.map_name,
         "run_cmd": spec.run_cmd,
         "env": spec.env,

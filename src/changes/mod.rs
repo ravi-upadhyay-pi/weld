@@ -24,9 +24,9 @@ use crate::model::RepoId;
 use crate::model::Stats;
 use crate::model::Value;
 use crate::model::label::parent_rel_dir;
+use crate::repo::manifest::REPO_MANIFEST_FILE;
 use crate::store::GraphStore;
 
-pub use crate::changes::git::is_git_ignored;
 pub use crate::changes::observe::discover_repo_packages;
 pub use crate::changes::observe::observe_dir;
 pub use crate::changes::observe::observe_file;
@@ -61,7 +61,7 @@ pub trait ChangeSource: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultChangeSource;
 
-/// Discovers the repository root from explicit override or walking up for `REPO.toml` or `.git`.
+/// Discovers the repository root from explicit override or walking up for `REPO.weld` or `.git`.
 pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return path
@@ -70,7 +70,7 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     }
     let mut cursor = cwd;
     loop {
-        if cursor.join("REPO.toml").exists() || cursor.join(".git").exists() {
+        if cursor.join(REPO_MANIFEST_FILE).exists() || cursor.join(".git").exists() {
             return cursor.canonicalize().map_err(Into::into);
         }
         let Some(parent) = cursor.parent() else {
@@ -79,7 +79,7 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
         cursor = parent;
     }
     bail!(
-        "could not locate repository root (no REPO.toml or .git found above '{}'); pass --repo",
+        "could not locate repository root (no {REPO_MANIFEST_FILE} or .git found above '{}'); pass --repo",
         cwd.display()
     );
 }
@@ -212,7 +212,7 @@ fn reconcile_git_delta(
         let mut dirs = BTreeSet::new();
         let mut check_packages = false;
         for path in saved.ignored_inputs.symmetric_difference(&ignored_inputs) {
-            check_packages |= is_build_path(path);
+            check_packages |= affects_repo_packages(path);
             insert_ancestor_dirs(path, &mut dirs);
         }
         changed.extend(recheck_dirs_and_packages(
@@ -270,7 +270,7 @@ fn recheck_candidate_paths(
             path: path.clone(),
         };
         let encoded = key.encode();
-        if is_build_path(path) {
+        if affects_repo_packages(path) {
             check_repo_packages = true;
             insert_ancestor_dirs(path, &mut dirs_to_check);
         }
@@ -403,8 +403,13 @@ fn collect_ignored_source_inputs(
     Ok(filter_git_ignored(repo_root, &observed_paths))
 }
 
-fn is_build_path(path: &str) -> bool {
-    path == "BUILD" || path.ends_with("/BUILD")
+fn affects_repo_packages(path: &str) -> bool {
+    path == "BUILD"
+        || path.ends_with("/BUILD")
+        || path == REPO_MANIFEST_FILE
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name == REPO_MANIFEST_FILE)
 }
 
 fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {

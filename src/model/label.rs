@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::result::Result as StdResult;
@@ -370,10 +371,19 @@ pub fn parent_rel_dir(rel_path: &str) -> String {
 
 /// Infers the package path for `cwd` relative to `repo_root`, defaulting to root (`""`).
 pub fn infer_current_package(repo_root: &Path, cwd: &Path) -> String {
-    let Ok(rel) = cwd.strip_prefix(repo_root) else {
-        return String::new();
+    let rel_buf = match cwd.strip_prefix(repo_root) {
+        Ok(path) => path.to_path_buf(),
+        Err(_) => {
+            let Some(canon) = fs::canonicalize(cwd).ok() else {
+                return String::new();
+            };
+            let Ok(path) = canon.strip_prefix(repo_root) else {
+                return String::new();
+            };
+            path.to_path_buf()
+        }
     };
-    let text = rel.to_string_lossy().replace('\\', "/");
+    let text = rel_buf.to_string_lossy().replace('\\', "/");
     if text == "." { String::new() } else { text }
 }
 

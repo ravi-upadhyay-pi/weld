@@ -18,7 +18,6 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use rusqlite::Connection;
 
-use crate::model::ActionResultValue;
 use crate::model::Baseline;
 use crate::model::Edge;
 use crate::model::Key;
@@ -36,13 +35,11 @@ use crate::store::schema::write_meta;
 use crate::store::sqlite::list_keys_by_kind;
 use crate::store::sqlite::mark_downstream_suspect_cte;
 use crate::store::sqlite::mark_keys_suspect;
-use crate::store::sqlite::read_action_result;
 use crate::store::sqlite::read_forward_edges;
 use crate::store::sqlite::read_node;
 use crate::store::sqlite::read_node_state;
 use crate::store::sqlite::read_reverse_dependents;
 use crate::store::sqlite::replace_edges;
-use crate::store::sqlite::upsert_action_result;
 use crate::store::sqlite::upsert_baseline;
 use crate::store::sqlite::upsert_node;
 
@@ -60,8 +57,6 @@ pub trait GraphStore: Send + Sync {
     fn set_baseline(&self, repo: RepoId, baseline: Baseline);
     fn list_baselines(&self) -> BTreeMap<RepoId, Baseline>;
     fn mark_downstream_suspect(&self, seed_keys: &[String]) -> Result<u64>;
-    fn get_action_result(&self, action_digest: &str) -> Result<Option<ActionResultValue>>;
-    fn put_action_result(&self, action_digest: &str, result: &ActionResultValue) -> Result<()>;
     fn update_observation_if_changed(
         &self,
         key: &Key,
@@ -102,8 +97,6 @@ pub struct GraphSession {
     dirty_suspect_keys: DashMap<String, ()>,
     baselines: DashMap<RepoId, Baseline>,
     dirty_baselines: DashMap<RepoId, ()>,
-    action_results: DashMap<String, ActionResultValue>,
-    dirty_actions: DashMap<String, ()>,
     counters: StoreCounters,
 }
 
@@ -142,10 +135,25 @@ impl GraphSession {
             dirty_suspect_keys: DashMap::new(),
             baselines,
             dirty_baselines: DashMap::new(),
-            action_results: DashMap::new(),
-            dirty_actions: DashMap::new(),
             counters: StoreCounters::default(),
         })
+    }
+
+    fn get_node_unlocked(&self, key: &str) -> Result<Option<NodeRecord>> {
+        if let Some(cached) = self.nodes.get(key) {
+            return Ok(Some(cached.clone()));
+        }
+        let Some(loaded) = read_node(&self.reader.lock(), key)? else {
+            return Ok(None);
+        };
+        let entry = self.nodes.entry(key.to_string()).or_insert_with(|| {
+            let mut record = loaded;
+            if self.dirty_suspect_keys.contains_key(key) {
+                record.state = NodeState::Suspect;
+            }
+            record
+        });
+        Ok(Some(entry.clone()))
     }
 
     fn alloc_rev_unlocked(&self) -> u64 {
@@ -282,17 +290,14 @@ impl GraphSession {
                 upsert_baseline(conn, entry.key(), &baseline)?;
             }
         }
-        for entry in self.dirty_actions.iter() {
-            if let Some(result) = self.action_results.get(entry.key()) {
-                upsert_action_result(conn, entry.key(), &result)?;
-            }
-        }
         let db_next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
         let next_rev = db_next_rev.max(self.next_rev.load(Ordering::Acquire));
         self.next_rev.fetch_max(next_rev, Ordering::AcqRel);
+        let db_next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
+        let next_run_id = db_next_run_id.max(self.run_id + 1);
         write_meta(conn, "repo_root", &self.repo_root)?;
         write_meta(conn, "next_rev", &next_rev.to_string())?;
-        write_meta(conn, "next_run_id", &(self.run_id + 1).to_string())?;
+        write_meta(conn, "next_run_id", &next_run_id.to_string())?;
         write_meta(conn, "checkpoint_complete", "1")?;
         Ok(())
     }
@@ -302,7 +307,6 @@ impl GraphSession {
         self.dirty_edge_keys.clear();
         self.dirty_suspect_keys.clear();
         self.dirty_baselines.clear();
-        self.dirty_actions.clear();
         self.dirty.store(false, Ordering::Release);
     }
 }
@@ -325,14 +329,8 @@ impl GraphStore for GraphSession {
         if let Some(cached) = self.nodes.get(key) {
             return Ok(Some(cached.clone()));
         }
-        let Some(loaded) = read_node(&self.reader.lock(), key)? else {
-            return Ok(None);
-        };
-        let mut entry = self.nodes.entry(key.to_string()).or_insert(loaded);
-        if self.dirty_suspect_keys.contains_key(key) {
-            entry.state = NodeState::Suspect;
-        }
-        Ok(Some(entry.clone()))
+        let _guard = self.commit_lock.read();
+        self.get_node_unlocked(key)
     }
 
     fn get_forward_edges(&self, node_key: &str) -> Result<Vec<Edge>> {
@@ -440,30 +438,6 @@ impl GraphStore for GraphSession {
         Ok(marked)
     }
 
-    fn get_action_result(&self, action_digest: &str) -> Result<Option<ActionResultValue>> {
-        if let Some(cached) = self.action_results.get(action_digest) {
-            return Ok(Some(cached.clone()));
-        }
-        let Some(loaded) = read_action_result(&self.reader.lock(), action_digest)? else {
-            return Ok(None);
-        };
-        let result = self
-            .action_results
-            .entry(action_digest.to_string())
-            .or_insert(loaded)
-            .clone();
-        Ok(Some(result))
-    }
-
-    fn put_action_result(&self, action_digest: &str, result: &ActionResultValue) -> Result<()> {
-        let _guard = self.commit_lock.read();
-        self.action_results
-            .insert(action_digest.to_string(), result.clone());
-        self.dirty_actions.insert(action_digest.to_string(), ());
-        self.dirty.store(true, Ordering::Release);
-        Ok(())
-    }
-
     fn update_observation_if_changed(
         &self,
         key: &Key,
@@ -471,7 +445,8 @@ impl GraphStore for GraphSession {
     ) -> Result<Option<NodeRecord>> {
         let _guard = self.commit_lock.read();
         let encoded = key.encode();
-        if let Some(existing) = self.get_node(&encoded)?
+        self.counters.nodes_read.fetch_add(1, Ordering::Relaxed);
+        if let Some(existing) = self.get_node_unlocked(&encoded)?
             && existing
                 .value
                 .as_ref()

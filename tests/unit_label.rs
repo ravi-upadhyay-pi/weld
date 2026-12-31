@@ -1,7 +1,15 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
+use tempfile::tempdir;
+
 use super::CanonicalLabel;
 use super::LabelRef;
 use super::RepoId;
 use super::TargetPattern;
+#[cfg(unix)]
+use super::infer_current_package;
 use super::join_repo_rel;
 use super::normalize_package;
 use super::normalize_rel_path;
@@ -239,4 +247,23 @@ fn unwrap_location_ref_valid_and_malformed_inputs_handled_strictly() {
             None
         ]
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn infer_current_package_symlinked_cwd_canonicalizes_and_strips_prefix() {
+    // Arrange: canonical repo directory with a package and a symlink pointing to the repo.
+    let tmp = tempdir().unwrap();
+    let real_repo = tmp.path().join("real");
+    let pkg_dir = real_repo.join("app/sub");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let canon_repo = fs::canonicalize(&real_repo).unwrap();
+    let link_repo = tmp.path().join("link");
+    symlink(&canon_repo, &link_repo).unwrap();
+
+    // Act: infer current package when cwd traverses the symlink.
+    let pkg = infer_current_package(&canon_repo, &link_repo.join("app/sub"));
+
+    // Assert: package is inferred cleanly instead of defaulting to root.
+    assert_eq!(pkg, "app/sub");
 }

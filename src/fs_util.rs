@@ -8,6 +8,8 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
@@ -24,7 +26,6 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use blake3::Hasher as Blake3Hasher;
 use sha2::Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
@@ -47,15 +48,6 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let size = stream_file(path, |chunk| hasher.update(chunk))?;
     Ok((hex_encode(&hasher.finalize()), size))
-}
-
-/// Streams a file in fixed chunks and returns `(blake3_hex, size_bytes)`.
-pub fn blake3_file(path: &Path) -> Result<(String, u64)> {
-    let mut hasher = Blake3Hasher::new();
-    let size = stream_file(path, |chunk| {
-        Blake3Hasher::update(&mut hasher, chunk);
-    })?;
-    Ok((Blake3Hasher::finalize(&hasher).to_hex().to_string(), size))
 }
 
 /// Encodes raw bytes as lowercase hexadecimal text.
@@ -133,7 +125,7 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     if !src_meta.is_file() {
         bail!("source is not a regular file: {}", src.display());
     }
-    if is_same_path(src, dest) {
+    if is_same_path(src, dest) || is_same_inode_and_mode(&src_meta, dest, executable) {
         return Ok(());
     }
     let parent = require_parent(dest)?;
@@ -282,9 +274,7 @@ fn try_hard_link_atomic(src: &Path, dest: &Path, parent: &Path) -> Result<bool> 
         }
     };
     let result = remove_if_dest_dir(dest).and_then(|()| rename_over_dest(&tmp_path, dest));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
+    let _ = fs::remove_file(&tmp_path);
     result.map(|()| true)
 }
 
@@ -336,6 +326,22 @@ fn rename_over_dest(tmp_path: &Path, dest: &Path) -> Result<()> {
             Err(err).with_context(|| format!("rename {} to {}", tmp_path.display(), dest.display()))
         }
     }
+}
+
+#[cfg(unix)]
+fn is_same_inode_and_mode(src_meta: &Metadata, dest: &Path, executable: bool) -> bool {
+    let Ok(dest_meta) = fs::symlink_metadata(dest) else {
+        return false;
+    };
+    dest_meta.is_file()
+        && dest_meta.dev() == src_meta.dev()
+        && dest_meta.ino() == src_meta.ino()
+        && is_executable(&dest_meta) == executable
+}
+
+#[cfg(not(unix))]
+fn is_same_inode_and_mode(_src_meta: &Metadata, _dest: &Path, _executable: bool) -> bool {
+    false
 }
 
 fn is_same_path(src: &Path, dest: &Path) -> bool {

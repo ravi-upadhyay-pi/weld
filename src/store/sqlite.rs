@@ -8,7 +8,6 @@ use rusqlite::Result as RusqliteResult;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 
-use crate::model::ActionResultValue;
 use crate::model::Baseline;
 use crate::model::Edge;
 use crate::model::NodeRecord;
@@ -228,33 +227,6 @@ pub(crate) fn upsert_baseline(conn: &Connection, repo: &RepoId, baseline: &Basel
          ON CONFLICT(repo_id) DO UPDATE SET baseline_json = excluded.baseline_json",
     )?;
     stmt.execute(params![repo.as_str(), serde_json::to_string(baseline)?])?;
-    Ok(())
-}
-
-/// Loads a cached `ActionResultValue` by action digest.
-pub(crate) fn read_action_result(
-    conn: &Connection,
-    action_digest: &str,
-) -> Result<Option<ActionResultValue>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT result_json FROM action_results WHERE action_digest = ?1")?;
-    let raw: Option<String> = stmt
-        .query_row(params![action_digest], |r| r.get(0))
-        .optional()?;
-    Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
-}
-
-/// Upserts an `ActionResultValue` keyed strictly by `action_digest`.
-pub(crate) fn upsert_action_result(
-    conn: &Connection,
-    action_digest: &str,
-    result: &ActionResultValue,
-) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "INSERT INTO action_results (action_digest, result_json) VALUES (?1, ?2)
-         ON CONFLICT(action_digest) DO UPDATE SET result_json = excluded.result_json",
-    )?;
-    stmt.execute(params![action_digest, serde_json::to_string(result)?])?;
     Ok(())
 }
 

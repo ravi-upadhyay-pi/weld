@@ -1157,3 +1157,27 @@ fn layered_cache_action_cache_fetches_remote_and_writes_through() {
     assert!(reader_cache.local().contains_blob(&blob).unwrap());
     assert_eq!(dl, Some(blob));
 }
+
+#[test]
+fn reapi_get_action_result_nonzero_exit_code_returns_none() {
+    // Arrange: seed mock ActionCache with an ActionResult carrying exit_code = 1.
+    let server = MockServer::start();
+    let action_digest = Digest {
+        sha256: sha256_bytes(b"failed-action"),
+        size_bytes: 0,
+    };
+    let mut encoded = Vec::new();
+    encode_varint_field(&mut encoded, 4, 1);
+    server
+        .state
+        .lock()
+        .action_results
+        .insert(action_digest.sha256.clone(), encoded);
+    let client = ReapiClient::connect(&server.addr, "", false).unwrap();
+
+    // Act: fetch the cached action result.
+    let fetched = client.get_action_result(&action_digest).unwrap();
+
+    // Assert: non-zero exit_code ActionResult is rejected as a cache miss.
+    assert!(fetched.is_none());
+}

@@ -158,7 +158,11 @@ pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
             args: run_args,
         } => session.run_executable(target, &current_pkg, run_args, cwd),
         Command::Uquery { expr } => session.run_uquery(expr, &current_pkg),
-        Command::Clean | Command::Lock | Command::State(_) => unreachable!(),
+        Command::Clean
+        | Command::Lock
+        | Command::Repo(_)
+        | Command::Workspace(_)
+        | Command::State(_) => unreachable!(),
     };
     let mut output = match outcome {
         Ok(res) => res,
@@ -283,7 +287,7 @@ impl Session {
             .ok_or_else(|| anyhow!("unknown repository '{repo_id}'"))
     }
 
-    /// Returns the declared `[repo] name` of the root repository (or `""` if unnamed).
+    /// Returns the declared `repo(name = ...)` of the root repository (or `""` if unnamed).
     pub fn root_repo_name(&self) -> &str {
         self.repo_graph
             .get(&self.repo_graph.root)

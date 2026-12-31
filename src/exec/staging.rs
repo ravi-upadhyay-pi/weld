@@ -51,8 +51,15 @@ pub fn stage_inputs_with_writable_cwd(
     cache: &LayeredCache,
     writable_cwd: Option<&ArtifactId>,
 ) -> Result<()> {
+    let writable_cwd_rel = writable_cwd
+        .map(|id| normalize_rel_path(&id.canonical_rel_path()))
+        .transpose()?;
+    let mut staged_dirs: Vec<String> = Vec::new();
     for (id, value) in inputs {
         let rel = normalize_rel_path(&id.canonical_rel_path())?;
+        if staged_dirs.iter().any(|dir| is_same_or_within(&rel, dir)) {
+            continue;
+        }
         let dest = exec_root.join(&rel);
         match value {
             ArtifactValue::File { digest, executable } => {
@@ -62,20 +69,31 @@ pub fn stage_inputs_with_writable_cwd(
             }
             ArtifactValue::Directory { manifest } => {
                 let tree_dir = cache.materialize_tree(manifest)?;
-                if writable_cwd == Some(id) {
+                let needs_writable = writable_cwd_rel
+                    .as_deref()
+                    .is_some_and(|cwd_rel| is_same_or_within(cwd_rel, &rel));
+                if needs_writable {
                     stage_dir_writable(&tree_dir, &dest)?;
-                    continue;
+                } else {
+                    let parent = dest
+                        .parent()
+                        .ok_or_else(|| anyhow!("destination has no parent: {}", dest.display()))?;
+                    fs::create_dir_all(parent)?;
+                    remove_if_exists(&dest)?;
+                    create_symlink(&tree_dir, &dest)?;
                 }
-                let parent = dest
-                    .parent()
-                    .ok_or_else(|| anyhow!("destination has no parent: {}", dest.display()))?;
-                fs::create_dir_all(parent)?;
-                remove_if_exists(&dest)?;
-                create_symlink(&tree_dir, &dest)?;
+                staged_dirs.push(rel);
             }
         }
     }
     Ok(())
+}
+
+fn is_same_or_within(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 /// Copies a directory tree into a writable staging location without hardlinking immutable storage.
@@ -395,7 +413,7 @@ fn materialize_dir_output(
     stats: &mut Stats,
 ) -> Result<()> {
     validate_manifest_symlinks(&manifest.entries)?;
-    if dest.is_symlink() {
+    if fs::symlink_metadata(dest).is_ok_and(|meta| !meta.is_dir()) {
         remove_if_exists(dest)?;
     }
     fs::create_dir_all(dest)?;
@@ -411,7 +429,11 @@ fn materialize_dir_output(
         if !seen.insert(rel.clone()) {
             bail!("duplicate entry '{rel}' in directory output manifest");
         }
-        let target_path = check_no_symlinks(dest, &rel)?;
+        let target_path = if let Some((ancestor_rel, file_name)) = rel.rsplit_once('/') {
+            check_no_symlinks(dest, ancestor_rel)?.join(file_name)
+        } else {
+            dest.join(&rel)
+        };
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }

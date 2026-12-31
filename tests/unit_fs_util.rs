@@ -10,7 +10,6 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use super::atomic_write_bytes;
-use super::blake3_file;
 #[cfg(unix)]
 use super::check_no_symlinks;
 use super::copy_dir_recursive;
@@ -35,22 +34,6 @@ fn sha256_file_multi_chunk_matches_in_memory_digest() {
 
     // Assert: digest and byte count match direct slice hashing.
     assert_eq!(digest, sha256_bytes(&data));
-    assert_eq!(size, data.len() as u64);
-}
-
-#[test]
-fn blake3_file_multi_chunk_matches_crate_hash() {
-    // Arrange: write a payload spanning multiple streaming chunks.
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("blob.bin");
-    let data = vec![b'z'; 140_000];
-    fs::write(&path, &data).unwrap();
-
-    // Act: compute the streaming BLAKE3 digest.
-    let (digest, size) = blake3_file(&path).unwrap();
-
-    // Assert: digest and size match direct blake3 hashing.
-    assert_eq!(digest, blake3::hash(&data).to_hex().to_string());
     assert_eq!(size, data.len() as u64);
 }
 
@@ -256,4 +239,35 @@ fn copy_dir_recursive_symlink_destination_returns_error() {
 
     // Assert: symlink destinations are rejected.
     assert!(result.is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn link_or_copy_file_existing_same_inode_leaves_no_orphan_temps() {
+    // Arrange: create a source file and pre-hardlink it to destination with identical mode.
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src.dat");
+    let dest_dir = dir.path().join("out");
+    let dest = dest_dir.join("item.dat");
+    fs::create_dir_all(&dest_dir).unwrap();
+    atomic_write_bytes(&src, b"same-inode", false).unwrap();
+    fs::hard_link(&src, &dest).unwrap();
+
+    // Act: link_or_copy_file over the existing hardlink and call atomic helper directly.
+    link_or_copy_file(&src, &dest, false).unwrap();
+    assert!(super::try_hard_link_atomic(&src, &dest, &dest_dir).unwrap());
+    let leftovers: Vec<_> = fs::read_dir(&dest_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".weld-link-")
+        })
+        .collect();
+
+    // Assert: no `.weld-link-*` orphan files remain even when POSIX rename is a no-op.
+    assert!(leftovers.is_empty());
+    assert_eq!(fs::read(&dest).unwrap(), b"same-inode");
 }

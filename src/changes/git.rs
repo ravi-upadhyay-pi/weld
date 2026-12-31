@@ -29,20 +29,6 @@ enum MappedGitPath {
     Invalid,
 }
 
-/// Checks whether a repo-relative file path is ignored by Git.
-pub fn is_git_ignored(repo_root: &Path, rel_path: &str) -> bool {
-    has_git_context(repo_root)
-        && Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["check-ignore", "-q", "--"])
-            .arg(rel_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-}
-
 pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
     if !has_git_context(repo_root) {
         return None;

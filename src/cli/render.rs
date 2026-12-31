@@ -5,6 +5,8 @@ use anyhow::Result;
 
 use crate::model::CommandOutput;
 use crate::model::TestOutcome;
+use crate::repo::RepoInspectReport;
+use crate::repo::WorkspaceStatusReport;
 
 /// Writes `output.stats` as pretty JSON to `path`, creating parent directories as needed.
 pub fn write_stats_json(path: &Path, output: &CommandOutput) -> Result<()> {
@@ -54,6 +56,55 @@ pub fn print_human_output(output: &CommandOutput, show_outputs: bool) {
     }
     if output.command == "lock" && output.ok {
         println!("Wrote REPO.lock");
+    }
+}
+
+/// Prints a concise human-readable summary of `REPO.weld`.
+pub fn print_repo_inspect(report: &RepoInspectReport) {
+    println!(
+        "Repo: {}",
+        if report.name.is_empty() {
+            "(unnamed)"
+        } else {
+            &report.name
+        }
+    );
+    for dep in &report.deps {
+        let target = dep.url.as_deref().or(dep.path.as_deref()).unwrap_or("");
+        let pin = dep
+            .rev
+            .as_deref()
+            .or(dep.branch.as_deref())
+            .map(|value| format!(" @{value}"))
+            .unwrap_or_default();
+        println!("  dep {} ({}): {target}{pin}", dep.name, dep.kind);
+    }
+    if !report.toolchains.is_empty() {
+        println!("  toolchains: {}", report.toolchains.join(", "));
+    }
+    if let Some(cache) = &report.remote_cache {
+        println!(
+            "  remote_cache: {} (upload={}, tls={})",
+            cache.address, cache.upload, cache.tls
+        );
+    }
+}
+
+/// Prints a concise human-readable summary of `WORKSPACE.weld` status and conflicts.
+pub fn print_workspace_status(report: &WorkspaceStatusReport) {
+    println!("Workspace: {}", report.root);
+    if !report.members.is_empty() {
+        println!("  members: {}", report.members.join(", "));
+    }
+    for repo in &report.repos {
+        let state = if repo.exists { "ok" } else { "missing" };
+        println!("  repo {} [{}]: {}", repo.name, state, repo.path);
+    }
+    for conflict in &report.conflicts {
+        println!("  conflict {}", conflict.canonical_origin);
+        for pin in &conflict.pins {
+            println!("    {} ({}): {}", pin.owner, pin.dep_name, pin.rev);
+        }
     }
 }
 

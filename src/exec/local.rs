@@ -1,11 +1,21 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::io::ErrorKind;
 use std::io::Read;
+#[cfg(unix)]
+use std::mem;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
@@ -37,6 +47,10 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     fn new(pid: u32) -> Self {
         Self { pgid: pid as i32 }
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = 0;
     }
 }
 
@@ -103,7 +117,7 @@ pub fn run_subprocess(
         .spawn()
         .with_context(|| format!("spawn '{}'", program.display()))?;
     #[cfg(unix)]
-    let _pg_guard = ProcessGroupGuard::new(child.id());
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let (stdout_bytes, stderr_bytes) = thread::scope(|scope| {
@@ -126,6 +140,9 @@ pub fn run_subprocess(
             err_handle.join().unwrap_or_default(),
         )
     });
+    #[cfg(unix)]
+    let status = wait_and_reap_group(&mut child, &mut pg_guard, &program)?;
+    #[cfg(not(unix))]
     let status = child
         .wait()
         .with_context(|| format!("wait '{}'", program.display()))?;
@@ -280,8 +297,37 @@ fn normalized_components(raw: &str) -> Vec<&str> {
 }
 
 #[cfg(unix)]
+fn wait_and_reap_group(
+    process: &mut Child,
+    pg_guard: &mut ProcessGroupGuard,
+    program: &Path,
+) -> Result<ExitStatus> {
+    let pid = process.id() as libc::id_t;
+    // Wait without reaping so the zombie pins `pid`/`pgid` while killing stragglers.
+    loop {
+        let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+        let rc =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("waitid '{}'", program.display()));
+    }
+    unsafe {
+        libc::killpg(pg_guard.pgid, libc::SIGKILL);
+    }
+    pg_guard.disarm();
+    process
+        .wait()
+        .with_context(|| format!("wait '{}'", program.display()))
+}
+
+#[cfg(unix)]
 fn configure_process_group(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 

@@ -277,7 +277,8 @@ impl CasStore for LayeredCache {
     }
 
     fn local_blob_path(&self, digest: &Digest) -> Option<PathBuf> {
-        self.local.verified_blob_path(&digest.sha256).ok().flatten()
+        let path = self.local.verified_blob_path(&digest.sha256).ok()??;
+        (fs::metadata(&path).ok()?.len() == digest.size_bytes).then_some(path)
     }
 }
 
@@ -347,13 +348,21 @@ fn remap_remote_outputs(
             if let Some(stripped) = path.strip_prefix(&exact_prefix) {
                 return (stripped.to_string(), val);
             }
-            if let Some(matched) = expected_short_paths.iter().find(|short| {
-                path == **short
-                    || path
-                        .strip_suffix(short.as_str())
+            if let Some(stripped) = strip_canonical_output_prefix(&path) {
+                return (stripped.to_string(), val);
+            }
+            if let Some(exact) = expected_short_paths.iter().find(|short| path == **short) {
+                return (exact.clone(), val);
+            }
+            if let Some(longest) = expected_short_paths
+                .iter()
+                .filter(|short| {
+                    path.strip_suffix(short.as_str())
                         .is_some_and(|head| head.ends_with('/'))
-            }) {
-                return (matched.clone(), val);
+                })
+                .max_by_key(|short| short.len())
+            {
+                return (longest.clone(), val);
             }
             (path, val)
         })
@@ -362,6 +371,20 @@ fn remap_remote_outputs(
         action_digest: result.action_digest,
         outputs,
     }
+}
+
+fn strip_canonical_output_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("weld-out/gen/")?;
+    let mut parts = rest.splitn(4, '/');
+    let _cfg = parts.next()?;
+    let _repo_hash = parts.next()?;
+    let depth: usize = parts.next()?.parse().ok()?;
+    let mut tail = parts.next()?;
+    for _ in 0..depth.max(1) + 1 {
+        let (_, after) = tail.split_once('/')?;
+        tail = after;
+    }
+    (!tail.is_empty()).then_some(tail)
 }
 
 #[cfg(test)]

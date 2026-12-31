@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
 
@@ -42,6 +43,32 @@ pub enum ArtifactId {
 }
 
 impl ArtifactId {
+    /// Computes the canonical repository- or output-tree-relative path for this artifact.
+    pub fn canonical_rel_path(&self) -> String {
+        match self {
+            Self::Source { repo, path, .. } if repo.is_root() => path.clone(),
+            Self::Source { repo, path, .. } => {
+                format!("weld-out/ext/{}/{path}", short_hash(repo.as_str()))
+            }
+            Self::Declared {
+                owner, short_path, ..
+            } => format!("{}/{short_path}", canonical_output_prefix(owner)),
+            Self::Projected { base, sub_path } => {
+                format!("{}/{sub_path}", base.canonical_rel_path())
+            }
+        }
+    }
+
+    /// Returns the package-relative path for sources, output short path for declared artifacts,
+    /// or projected subpath for projected artifacts.
+    pub fn short_path(&self) -> &str {
+        match self {
+            Self::Source { path, package, .. } => source_short_path(path, package),
+            Self::Declared { short_path, .. } => short_path.as_str(),
+            Self::Projected { sub_path, .. } => sub_path.as_str(),
+        }
+    }
+
     /// Returns the comparison key ignoring non-identifying `Source::package` display metadata.
     fn identity_key(&self) -> (u8, ArtifactIdentityKey<'_>) {
         match self {
@@ -121,34 +148,6 @@ pub enum ArtifactValue {
     Directory { manifest: TreeManifest },
 }
 
-impl ArtifactId {
-    /// Computes the canonical repository- or output-tree-relative path for this artifact.
-    pub fn canonical_rel_path(&self) -> String {
-        match self {
-            Self::Source { repo, path, .. } if repo.is_root() => path.clone(),
-            Self::Source { repo, path, .. } => {
-                format!("weld-out/ext/{}/{path}", short_hash(repo.as_str()))
-            }
-            Self::Declared {
-                owner, short_path, ..
-            } => format!("{}/{short_path}", canonical_output_prefix(owner)),
-            Self::Projected { base, sub_path } => {
-                format!("{}/{sub_path}", base.canonical_rel_path())
-            }
-        }
-    }
-
-    /// Returns the package-relative path for sources, output short path for declared artifacts,
-    /// or projected subpath for projected artifacts.
-    pub fn short_path(&self) -> &str {
-        match self {
-            Self::Source { path, package, .. } => source_short_path(path, package),
-            Self::Declared { short_path, .. } => short_path.as_str(),
-            Self::Projected { sub_path, .. } => sub_path.as_str(),
-        }
-    }
-}
-
 /// Returns the canonical `weld-out/gen/<cfg>/<owner>` prefix for a target's declared outputs.
 pub fn canonical_output_prefix(owner: &ConfiguredLabel) -> String {
     format!(
@@ -168,14 +167,32 @@ fn source_short_path<'a>(path: &'a str, package: &str) -> &'a str {
 }
 
 impl TreeManifest {
-    /// Sorts entries stably by `rel_path`, rejects duplicates, and computes the aggregate digest.
+    /// Sorts entries stably by `rel_path`, rejects duplicates and prefix collisions, and computes the digest.
     pub fn from_entries(mut entries: Vec<TreeEntry>) -> Result<Self> {
         entries.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
-        if let Some(pair) = entries
-            .windows(2)
-            .find(|pair| pair[0].rel_path == pair[1].rel_path)
-        {
-            bail!("duplicate tree manifest entry '{}'", pair[0].rel_path);
+        let mut files = HashSet::new();
+        let mut dirs = HashSet::new();
+        for entry in &entries {
+            if !files.insert(entry.rel_path.as_str()) {
+                bail!("duplicate tree manifest entry '{}'", entry.rel_path);
+            }
+            if dirs.contains(entry.rel_path.as_str()) {
+                bail!(
+                    "tree manifest entry '{}' collides with directory prefix",
+                    entry.rel_path
+                );
+            }
+            let mut cursor = entry.rel_path.as_str();
+            while let Some((prefix, _)) = cursor.rsplit_once('/') {
+                if files.contains(prefix) {
+                    bail!(
+                        "tree manifest entry '{}' collides with file '{prefix}'",
+                        entry.rel_path
+                    );
+                }
+                dirs.insert(prefix);
+                cursor = prefix;
+            }
         }
         let canonical = serde_json::to_vec(&entries).expect("tree entries serialize cleanly");
         let size_bytes = entries.iter().fold(0u64, |acc, entry| {

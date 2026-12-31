@@ -1,8 +1,8 @@
 pub mod git_fetch;
 pub mod manifest;
-pub mod toml;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
@@ -14,6 +14,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use serde::Serialize;
 
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::short_hash;
@@ -26,11 +27,16 @@ use crate::repo::git_fetch::current_branch;
 use crate::repo::git_fetch::normalize_git_origin;
 use crate::repo::manifest::BranchPolicy;
 use crate::repo::manifest::DepSpec;
+use crate::repo::manifest::LOCAL_CONFIG_FILE;
+use crate::repo::manifest::LOCK_FILE_NAME;
 use crate::repo::manifest::LocalConfig;
 use crate::repo::manifest::LockFile;
 use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::PathOverride;
+use crate::repo::manifest::REPO_MANIFEST_FILE;
+use crate::repo::manifest::RemoteCacheConfig;
 use crate::repo::manifest::RepoManifest;
+use crate::repo::manifest::WORKSPACE_MANIFEST_FILE;
 use crate::repo::manifest::WorkspaceManifest;
 use crate::repo::manifest::parse_local_config;
 use crate::repo::manifest::parse_lock_file;
@@ -68,6 +74,162 @@ pub struct RepoGraph {
 /// Boundary trait resolving a repository manifest tree into a `RepoGraph`.
 pub trait RepoResolver {
     fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph>;
+}
+
+/// Machine-readable report emitted by `weld repo inspect`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepoInspectReport {
+    pub name: String,
+    pub deps: Vec<InspectedDep>,
+    pub toolchains: Vec<String>,
+    pub ignore: Vec<String>,
+    pub config: BTreeMap<String, BTreeMap<String, String>>,
+    pub remote_cache: Option<RemoteCacheConfig>,
+}
+
+/// Single dependency summary entry inside `RepoInspectReport`.
+#[derive(Debug, Clone, Serialize)]
+pub struct InspectedDep {
+    pub name: String,
+    pub kind: &'static str,
+    pub url: Option<String>,
+    pub canonical_origin: Option<String>,
+    pub rev: Option<String>,
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub subdir: Option<String>,
+}
+
+/// Machine-readable report emitted by `weld workspace status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceStatusReport {
+    pub root: String,
+    pub members: Vec<String>,
+    pub repos: Vec<WorkspaceRepoStatus>,
+    pub conflicts: Vec<DepConflict>,
+}
+
+/// Single workspace repository check entry inside `WorkspaceStatusReport`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceRepoStatus {
+    pub name: String,
+    pub path: String,
+    pub exists: bool,
+    pub repo_name: Option<String>,
+}
+
+/// Cross-member dependency pin conflict grouped by canonical origin.
+#[derive(Debug, Clone, Serialize)]
+pub struct DepConflict {
+    pub canonical_origin: String,
+    pub pins: Vec<ConflictPin>,
+}
+
+/// One member's pinned revision participating in a `DepConflict`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictPin {
+    pub owner: String,
+    pub dep_name: String,
+    pub rev: String,
+}
+
+/// Parses `<dir>/REPO.weld` into a machine-readable inspection report.
+pub fn inspect_repo(dir: &Path) -> Result<RepoInspectReport> {
+    let manifest_path = dir.join(REPO_MANIFEST_FILE);
+    let manifest = load_required_file(&manifest_path, parse_repo_manifest)?;
+    let mut deps = Vec::with_capacity(manifest.deps.len());
+    for (name, spec) in manifest.deps {
+        deps.push(match spec {
+            DepSpec::Git {
+                url,
+                rev,
+                branch,
+                subdir,
+                ..
+            } => InspectedDep {
+                name,
+                kind: "git",
+                canonical_origin: Some(canonical_origin_with_subdir(&url, subdir.as_deref())?),
+                url: Some(url),
+                rev,
+                branch,
+                path: None,
+                subdir,
+            },
+            DepSpec::Path { path, subdir } => InspectedDep {
+                name,
+                kind: "path",
+                url: None,
+                canonical_origin: None,
+                rev: None,
+                branch: None,
+                path: Some(path),
+                subdir,
+            },
+        });
+    }
+    Ok(RepoInspectReport {
+        name: manifest.name,
+        deps,
+        toolchains: manifest.toolchains,
+        ignore: manifest.ignore,
+        config: manifest.config,
+        remote_cache: manifest.remote_cache,
+    })
+}
+
+/// Parses `<dir>/WORKSPACE.weld` and every member's `REPO.weld`, checking paths and pin conflicts.
+pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
+    let root = fs::canonicalize(dir)
+        .with_context(|| format!("canonicalize workspace root {}", dir.display()))?;
+    let ws = load_required_file(
+        &root.join(WORKSPACE_MANIFEST_FILE),
+        parse_workspace_manifest,
+    )?;
+    let mut scanned: BTreeMap<PathBuf, (String, RepoManifest)> = BTreeMap::new();
+    for member in &ws.members {
+        let member_dir = resolve_relative_dir(&root, member);
+        if member_dir.join(REPO_MANIFEST_FILE).is_file() {
+            let canonical = fs::canonicalize(&member_dir)?;
+            let manifest =
+                load_required_file(&canonical.join(REPO_MANIFEST_FILE), parse_repo_manifest)?;
+            let owner = if manifest.name.is_empty() {
+                member.clone()
+            } else {
+                manifest.name.clone()
+            };
+            scanned.entry(canonical).or_insert((owner, manifest));
+        }
+    }
+    let mut repos = Vec::with_capacity(ws.repos.len());
+    for (name, entry) in &ws.repos {
+        let resolved = resolve_override_path(&root, entry)?;
+        let exists = resolved.is_dir();
+        let mut repo_name = None;
+        if exists && resolved.join(REPO_MANIFEST_FILE).is_file() {
+            let canonical = fs::canonicalize(&resolved)?;
+            let manifest =
+                load_required_file(&canonical.join(REPO_MANIFEST_FILE), parse_repo_manifest)?;
+            if !manifest.name.is_empty() {
+                repo_name = Some(manifest.name.clone());
+            }
+            let owner = repo_name.clone().unwrap_or_else(|| name.clone());
+            scanned.entry(canonical).or_insert((owner, manifest));
+        }
+        repos.push(WorkspaceRepoStatus {
+            name: name.clone(),
+            path: resolved.to_string_lossy().to_string(),
+            exists,
+            repo_name,
+        });
+    }
+    let conflicts = collect_pin_conflicts(&scanned)?;
+    Ok(WorkspaceStatusReport {
+        root: root.to_string_lossy().to_string(),
+        members: ws.members,
+        repos,
+        conflicts,
+    })
 }
 
 /// Default filesystem + Git repository resolver implementing diamond unification and overrides.
@@ -141,17 +303,21 @@ impl RepoResolver for DefaultRepoResolver {
         let canonical_root = fs::canonicalize(root_dir)
             .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
         let mut root_manifest =
-            load_optional_file(&canonical_root, "REPO.toml", parse_repo_manifest)?;
-        let workspace =
-            load_optional_file(&canonical_root, "WORKSPACE.toml", parse_workspace_manifest)?;
-        let local_cfg =
-            load_optional_file(&canonical_root, ".weld.local.toml", parse_local_config)?;
+            load_optional_file(&canonical_root, REPO_MANIFEST_FILE, parse_repo_manifest)?;
+        let workspace = load_optional_file(
+            &canonical_root,
+            WORKSPACE_MANIFEST_FILE,
+            parse_workspace_manifest,
+        )?;
+        let local_cfg = load_optional_file(&canonical_root, LOCAL_CONFIG_FILE, parse_local_config)?;
         merge_local_config(&mut root_manifest, &local_cfg);
-        let lock_file = load_optional_file(&canonical_root, "REPO.lock", parse_lock_file)?;
+        let lock_file = load_optional_file(&canonical_root, LOCK_FILE_NAME, parse_lock_file)?;
         let branch = options
             .current_branch
             .clone()
             .or_else(|| current_branch(&canonical_root));
+        let root_override_origins =
+            collect_root_override_origins(&root_manifest, options, &local_cfg, &workspace)?;
         let mut ctx = ResolverState {
             git_cache: &self.git_cache,
             root_dir: canonical_root.clone(),
@@ -160,6 +326,7 @@ impl RepoResolver for DefaultRepoResolver {
             workspace,
             local_cfg,
             lock_file,
+            root_override_origins,
             repos: BTreeMap::new(),
             origin_to_id: BTreeMap::new(),
             allocated_ids: HashSet::from([RepoId::root()]),
@@ -194,6 +361,7 @@ struct ResolverState<'a> {
     workspace: WorkspaceManifest,
     local_cfg: LocalConfig,
     lock_file: LockFile,
+    root_override_origins: BTreeMap<String, String>,
     repos: BTreeMap<RepoId, RepoEntry>,
     origin_to_id: BTreeMap<String, RepoId>,
     allocated_ids: HashSet<RepoId>,
@@ -365,6 +533,12 @@ impl<'a> ResolverState<'a> {
             }
             return Ok(DepResolution::Existing(existing_id));
         }
+        if let Some(root_alias) = self.root_override_origins.get(&origin).cloned()
+            && let Some(mut dep) = self.resolve_root_override(&root_alias)?
+        {
+            dep.alias_origin = Some(origin);
+            return Ok(DepResolution::Fetched(Box::new(dep)));
+        }
         let selected_rev = self.select_git_rev(
             alias,
             url,
@@ -380,7 +554,7 @@ impl<'a> ResolverState<'a> {
         let canonical_checkout = fs::canonicalize(&checkout_root)
             .with_context(|| format!("canonicalize checkout {}", checkout_root.display()))?;
         let root_dir = apply_subdir(&canonical_checkout, subdir)?;
-        let manifest = load_optional_file(&root_dir, "REPO.toml", parse_repo_manifest)?;
+        let manifest = load_optional_file(&root_dir, REPO_MANIFEST_FILE, parse_repo_manifest)?;
         Ok(DepResolution::Fetched(Box::new(ResolvedDep {
             root_dir,
             origin,
@@ -411,7 +585,7 @@ impl<'a> ResolverState<'a> {
                 && entry.rev != pinned
             {
                 bail!(
-                    "locked revision drift for '{alias}': REPO.lock has '{}', REPO.toml pins '{pinned}'",
+                    "locked revision drift for '{alias}': {LOCK_FILE_NAME} has '{}', {REPO_MANIFEST_FILE} pins '{pinned}'",
                     entry.rev
                 );
             }
@@ -656,7 +830,7 @@ fn finish_local_dep(
         scope.root_dir = root_dir.clone();
     }
     let origin = canonical_origin_with_subdir(&root_dir.to_string_lossy(), None)?;
-    let manifest = load_optional_file(&root_dir, "REPO.toml", parse_repo_manifest)?;
+    let manifest = load_optional_file(&root_dir, REPO_MANIFEST_FILE, parse_repo_manifest)?;
     Ok(ResolvedDep {
         root_dir,
         origin,
@@ -704,6 +878,86 @@ fn canonical_origin_with_subdir(origin: &str, subdir: Option<&str>) -> Result<St
     Ok(format!("{norm_origin}#{}", normalize_rel_path(raw_subdir)?))
 }
 
+fn collect_root_override_origins(
+    root_manifest: &RepoManifest,
+    options: &ResolveOptions,
+    local_cfg: &LocalConfig,
+    workspace: &WorkspaceManifest,
+) -> Result<BTreeMap<String, String>> {
+    let mut origins = BTreeMap::new();
+    for (alias, dep_spec) in &root_manifest.deps {
+        let has_override = options.overrides.contains_key(alias)
+            || local_cfg.repos.contains_key(alias)
+            || workspace.repos.contains_key(alias);
+        if has_override && let Some(origin) = git_origin_of(dep_spec)? {
+            origins.entry(origin).or_insert_with(|| alias.clone());
+        }
+    }
+    Ok(origins)
+}
+
+fn collect_pin_conflicts(
+    scanned: &BTreeMap<PathBuf, (String, RepoManifest)>,
+) -> Result<Vec<DepConflict>> {
+    let mut pins_by_origin: BTreeMap<String, Vec<ConflictPin>> = BTreeMap::new();
+    for (owner, manifest) in scanned.values() {
+        for (dep_name, spec) in &manifest.deps {
+            if let DepSpec::Git {
+                url,
+                rev: Some(rev),
+                subdir,
+                ..
+            } = spec
+            {
+                let canonical_origin = canonical_origin_with_subdir(url, subdir.as_deref())?;
+                pins_by_origin
+                    .entry(canonical_origin)
+                    .or_default()
+                    .push(ConflictPin {
+                        owner: owner.clone(),
+                        dep_name: dep_name.clone(),
+                        rev: rev.clone(),
+                    });
+            }
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (canonical_origin, mut pins) in pins_by_origin {
+        let distinct_revs: BTreeSet<&str> = pins.iter().map(|pin| pin.rev.as_str()).collect();
+        if distinct_revs.len() > 1 {
+            pins.sort_by(|left, right| {
+                (&left.owner, &left.dep_name, &left.rev).cmp(&(
+                    &right.owner,
+                    &right.dep_name,
+                    &right.rev,
+                ))
+            });
+            conflicts.push(DepConflict {
+                canonical_origin,
+                pins,
+            });
+        }
+    }
+    Ok(conflicts)
+}
+
+fn resolve_override_path(root: &Path, entry: &PathOverride) -> Result<PathBuf> {
+    let base = resolve_relative_dir(root, &entry.path);
+    let Some(raw_subdir) = entry.subdir.as_deref() else {
+        return Ok(base);
+    };
+    let norm = normalize_rel_path(raw_subdir)?;
+    if base.is_dir() {
+        return check_no_symlinks(&base, &norm);
+    }
+    Ok(base.join(norm))
+}
+
+fn load_required_file<T>(path: &Path, parse: fn(&str) -> Result<T>) -> Result<T> {
+    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    parse(&content).with_context(|| format!("parse {}", path.display()))
+}
+
 fn load_optional_file<T: Default>(
     dir: &Path,
     filename: &str,
@@ -713,8 +967,7 @@ fn load_optional_file<T: Default>(
     if !path.is_file() {
         return Ok(T::default());
     }
-    let content = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    parse(&content).with_context(|| format!("parse {}", path.display()))
+    load_required_file(&path, parse)
 }
 
 #[cfg(test)]

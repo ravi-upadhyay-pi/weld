@@ -20,6 +20,7 @@ use tempfile::tempdir;
 use super::ActionContext;
 use super::ActionExecutor;
 use super::LocalExecutor;
+use super::archive::extract_archive_to_manifest;
 use super::compute_action_digest;
 use super::glob::glob_matches;
 use super::local::render_cmd_args;
@@ -33,6 +34,7 @@ use super::map_protocol::validate_manifest;
 use super::staging::capture_outputs;
 use super::staging::materialize_outputs;
 use super::staging::stage_inputs;
+use super::staging::stage_inputs_with_writable_cwd;
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
 use crate::cache::local::LocalCache;
@@ -1107,4 +1109,163 @@ fn compute_map_item_digest_sorts_case_inputs_and_rejects_missing_uncovered() {
     // Assert: case input order/duplicates normalize cleanly and missing uncovered input errors.
     assert_eq!(d1, d2);
     assert!(missing_err.is_err());
+}
+
+#[test]
+fn glob_matches_trailing_slash_wildcards_and_utf8_question_mark() {
+    // Arrange: trailing-slash wildcard patterns and a UTF-8 single-char wildcard pattern.
+    let node_pat = "**/node_modules/";
+    let build_pat = "build_*/";
+    let utf8_pat = "caf?.txt";
+
+    // Act & Assert: trailing-slash globs flow through DP and `?` matches Unicode scalar values.
+    assert!(glob_matches(node_pat, "node_modules"));
+    assert!(glob_matches(node_pat, "a/b/node_modules/pkg/index.js"));
+    assert!(!glob_matches(node_pat, "a/my_node_modules/x"));
+    assert!(glob_matches(build_pat, "build_opt/lib.a"));
+    assert!(!glob_matches(build_pat, "build/lib.a"));
+    assert!(glob_matches(utf8_pat, "café.txt"));
+    assert!(!glob_matches(utf8_pat, "caféx.txt"));
+}
+
+#[test]
+fn extract_archive_to_manifest_multi_member_gzip_extracts_all_entries() {
+    // Arrange: concatenate two independent gzip members representing a single tar stream.
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = TarBuilder::new(&mut tar_bytes);
+        for (name, body) in [
+            ("first.txt", b"one".as_slice()),
+            ("second.txt", b"two".as_slice()),
+        ] {
+            let mut header = TarHeader::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, body).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    let split = tar_bytes.len() / 2;
+    let mut multi_gz = Vec::new();
+    for chunk in [&tar_bytes[..split], &tar_bytes[split..]] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(chunk).unwrap();
+        multi_gz.extend_from_slice(&enc.finish().unwrap());
+    }
+    let archive_path = tmp.path().join("multi.tar.gz");
+    fs::write(&archive_path, multi_gz).unwrap();
+
+    // Act: extract the multi-member gzip archive.
+    let manifest =
+        extract_archive_to_manifest(&archive_path, "", None, &tmp.path().join("exec"), &cache)
+            .unwrap();
+
+    // Assert: both entries from across the member boundary are captured.
+    let paths: Vec<&str> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.rel_path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["first.txt", "second.txt"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn materialize_outputs_rematerializing_dir_with_leaf_symlink_succeeds() {
+    // Arrange: capture a directory output containing a regular file and a nested leaf symlink.
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let file_digest = cache.put_bytes(b"target").unwrap();
+    let link_target = "real.txt".to_string();
+    let manifest = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "sub/real.txt".to_string(),
+            digest: file_digest,
+            executable: false,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "sub/link.txt".to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(link_target.as_bytes()),
+                size_bytes: link_target.len() as u64,
+            },
+            executable: false,
+            symlink_target: Some(link_target),
+        },
+    ])
+    .unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::parse("//pkg:dir", &RepoId::root(), "").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let outputs = BTreeMap::from([("out_dir".to_string(), ArtifactValue::Directory { manifest })]);
+    let mut stats = Stats::default();
+
+    // Act: materialize the directory output twice into the same repository root.
+    let repo_root = tmp.path().join("repo");
+    materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut stats).unwrap();
+    let second = materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut stats);
+
+    // Assert: second materialization succeeds without flagging the existing leaf symlink.
+    assert!(second.is_ok(), "{second:?}");
+    let out_link = Path::new(&second.unwrap()[0].path).join("sub/link.txt");
+    assert_eq!(fs::read_link(&out_link).unwrap(), Path::new("real.txt"));
+}
+
+#[test]
+#[cfg(unix)]
+fn stage_inputs_with_writable_cwd_skips_projected_child_and_makes_base_dir_writable() {
+    // Arrange: a Declared directory input plus a Projected file input inside it, with writable_cwd on the Projected input.
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let file_digest = cache.put_bytes(b"hello").unwrap();
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "sub/tool.txt".to_string(),
+        digest: file_digest.clone(),
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::parse("//pkg:base", &RepoId::root(), "").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let base_dir = ArtifactId::Declared {
+        owner,
+        action_idx: 0,
+        short_path: "tree".to_string(),
+        is_dir: true,
+    };
+    let projected = ArtifactId::Projected {
+        base: Box::new(base_dir.clone()),
+        sub_path: "sub/tool.txt".to_string(),
+    };
+    let inputs = BTreeMap::from([
+        (base_dir.clone(), ArtifactValue::Directory { manifest }),
+        (
+            projected.clone(),
+            ArtifactValue::File {
+                digest: file_digest,
+                executable: false,
+            },
+        ),
+    ]);
+    let exec_root = tmp.path().join("exec");
+
+    // Act: stage inputs requesting writable_cwd inside the base directory.
+    stage_inputs_with_writable_cwd(&exec_root, &inputs, &cache, Some(&projected)).unwrap();
+
+    // Assert: base dir is materialized as a real writable directory instead of a symlink.
+    let staged_base = exec_root.join(base_dir.canonical_rel_path());
+    let meta = fs::symlink_metadata(&staged_base).unwrap();
+    assert!(meta.is_dir());
+    assert!(!meta.file_type().is_symlink());
+    assert_eq!(
+        fs::read_to_string(staged_base.join("sub/tool.txt")).unwrap(),
+        "hello"
+    );
 }

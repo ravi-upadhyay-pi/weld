@@ -36,6 +36,14 @@ pub struct ServerCapabilities {
 pub(crate) struct DecodedActionResult {
     pub(crate) files: Vec<(String, Digest, bool)>,
     pub(crate) directories: Vec<(String, Digest)>,
+    pub(crate) exit_code: i32,
+}
+
+pub(crate) struct BatchReadItem {
+    pub(crate) digest: Digest,
+    pub(crate) data: Vec<u8>,
+    pub(crate) code: i32,
+    pub(crate) message: String,
 }
 
 /// Serializes a `TreeManifest` into a REAPI v2 `Tree` protobuf blob and returns its digest.
@@ -114,17 +122,20 @@ pub(crate) fn decode_action_result(bytes: &[u8]) -> Result<DecodedActionResult> 
     let mut reader = ProtoReader::new(bytes);
     let mut files = Vec::new();
     let mut directories = Vec::new();
+    let mut exit_code = 0i32;
     while let Some((field, value)) = reader.next_field()? {
-        let WireValue::Bytes(raw) = value else {
-            continue;
-        };
-        match field {
-            2 => files.push(decode_file_node(raw)?),
-            3 => directories.push(decode_output_directory(raw)?),
+        match (field, value) {
+            (2, WireValue::Bytes(raw)) => files.push(decode_file_node(raw)?),
+            (3, WireValue::Bytes(raw)) => directories.push(decode_output_directory(raw)?),
+            (4, WireValue::Varint(code)) => exit_code = code as i32,
             _ => {}
         }
     }
-    Ok(DecodedActionResult { files, directories })
+    Ok(DecodedActionResult {
+        files,
+        directories,
+        exit_code,
+    })
 }
 
 pub(crate) fn decode_server_capabilities(bytes: &[u8]) -> Result<ServerCapabilities> {
@@ -201,7 +212,7 @@ pub(crate) fn verify_batch_update_response(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn decode_batch_read_response(bytes: &[u8]) -> Result<Vec<(Digest, Vec<u8>, i32)>> {
+pub(crate) fn decode_batch_read_response(bytes: &[u8]) -> Result<Vec<BatchReadItem>> {
     let mut reader = ProtoReader::new(bytes);
     let mut items = Vec::new();
     while let Some((field, value)) = reader.next_field()? {
@@ -215,16 +226,22 @@ pub(crate) fn decode_batch_read_response(bytes: &[u8]) -> Result<Vec<(Digest, Ve
         let mut digest = None;
         let mut data = Vec::new();
         let mut code = GRPC_OK;
+        let mut message = String::new();
         while let Some((item_field, item_value)) = item_reader.next_field()? {
             match (item_field, item_value) {
                 (1, WireValue::Bytes(d)) => digest = Some(decode_digest(d)?),
                 (2, WireValue::Bytes(b)) => data = b.to_vec(),
-                (3, WireValue::Bytes(s)) => code = decode_rpc_status(s)?.0,
+                (3, WireValue::Bytes(s)) => (code, message) = decode_rpc_status(s)?,
                 _ => {}
             }
         }
-        if let Some(d) = digest {
-            items.push((d, data, code));
+        if let Some(digest) = digest {
+            items.push(BatchReadItem {
+                digest,
+                data,
+                code,
+                message,
+            });
         }
     }
     Ok(items)

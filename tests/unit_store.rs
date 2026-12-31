@@ -162,8 +162,7 @@ fn open_incomplete_checkpoint_starts_cold() {
              node_key TEXT NOT NULL, ordinal INTEGER NOT NULL, dep_key TEXT NOT NULL,
              observed_rev INTEGER NOT NULL, PRIMARY KEY (node_key, ordinal)
          );
-         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);
-         CREATE TABLE action_results (action_digest TEXT PRIMARY KEY, result_json TEXT NOT NULL) WITHOUT ROWID;",
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);",
     )
     .unwrap();
     for (k, v) in [
@@ -240,8 +239,7 @@ fn open_mismatched_columns_discards_incompatible_graph() {
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE nodes (wrong_col TEXT PRIMARY KEY);
          CREATE TABLE edges (node_key TEXT, ordinal INTEGER, dep_key TEXT, observed_rev INTEGER);
-         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);
-         CREATE TABLE action_results (action_digest TEXT PRIMARY KEY, result_json TEXT NOT NULL);",
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);",
     )
     .unwrap();
     drop(conn);

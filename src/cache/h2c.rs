@@ -291,17 +291,19 @@ impl H2cConnection {
         self.write_frame(FRAME_HEADERS, FLAG_END_HEADERS, stream_id, &headers)?;
         self.writer.flush()?;
         let mut stream = StreamState::new(stream_id, self.peer_initial_window);
+        let mut client_ended = false;
         let mut pending = next_msg()?;
         if pending.is_none() {
             self.write_frame(FRAME_DATA, FLAG_END_STREAM, stream_id, &[])?;
             self.writer.flush()?;
+            client_ended = true;
         }
         // Peek one message ahead so the final DATA frame carries END_STREAM directly.
         while let Some(msg) = pending.take() {
             let next = next_msg()?;
             let is_last = next.is_none();
             let framed = frame_grpc_message(&msg);
-            self.send_data_frames(&mut stream, &framed, is_last, on_msg)?;
+            client_ended |= self.send_data_frames(&mut stream, &framed, is_last, on_msg)?;
             if stream.ended {
                 break;
             }
@@ -310,6 +312,9 @@ impl H2cConnection {
         while !stream.ended {
             let frame = self.read_frame()?;
             self.handle_stream_frame(frame, &mut stream, on_msg)?;
+        }
+        if stream.ended && !client_ended {
+            self.closed = true;
         }
         finalize_stream(&mut stream, on_msg)
     }
@@ -320,14 +325,15 @@ impl H2cConnection {
         data: &[u8],
         end_stream: bool,
         on_msg: &mut impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut offset = 0usize;
+        let mut sent_end = false;
         while offset < data.len() {
             while self.conn_send_window <= 0 || stream.send_window <= 0 {
                 let frame = self.read_frame()?;
                 self.handle_stream_frame(frame, stream, on_msg)?;
                 if stream.ended {
-                    return Ok(());
+                    return Ok(sent_end);
                 }
             }
             let budget = self
@@ -335,19 +341,17 @@ impl H2cConnection {
                 .min(self.conn_send_window as usize)
                 .min(stream.send_window as usize);
             let end = (offset + budget).min(data.len());
-            let flags = if end_stream && end == data.len() {
-                FLAG_END_STREAM
-            } else {
-                0
-            };
+            let is_final = end_stream && end == data.len();
+            let flags = if is_final { FLAG_END_STREAM } else { 0 };
             self.write_frame(FRAME_DATA, flags, stream.stream_id, &data[offset..end])?;
+            sent_end |= is_final;
             let sent = (end - offset) as i64;
             self.conn_send_window -= sent;
             stream.send_window -= sent;
             offset = end;
         }
         self.writer.flush()?;
-        Ok(())
+        Ok(sent_end)
     }
 
     fn handle_stream_frame(

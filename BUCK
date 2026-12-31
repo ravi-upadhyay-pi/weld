@@ -2,7 +2,6 @@ _DEPS = [
     "third_party//rust/allocative/0.3.7:allocative",
     "third_party//rust/anyhow/1.0.105:anyhow",
     "third_party//rust/base64/0.23.1:base64",
-    "third_party//rust/blake3/1.8.9:blake3",
     "third_party//rust/clap/4.6.10:clap",
     "third_party//rust/dashmap/6.2.1:dashmap",
     "third_party//rust/flate2/1.1.11:flate2",

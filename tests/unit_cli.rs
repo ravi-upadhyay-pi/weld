@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use clap::Parser;
 use clap::error::ErrorKind;
 
@@ -139,4 +141,30 @@ fn build_show_output_alias_sets_show_outputs_flag() {
     };
     assert_eq!(targets, ["//:app"]);
     assert!(show_outputs);
+}
+
+#[test]
+fn repo_inspect_and_workspace_status_parse_dir_and_json() {
+    // Arrange: command lines for repo inspect and workspace status with --dir and --json.
+    let repo_cli =
+        CliArgs::try_parse_from(["weld", "repo", "inspect", "--dir", "/tmp/r", "--json"]).unwrap();
+    let ws_cli =
+        CliArgs::try_parse_from(["weld", "workspace", "status", "--dir", "/tmp/w", "--json"])
+            .unwrap();
+
+    // Act: inspect parsed subcommands.
+    let repo_ok = matches!(
+        repo_cli.command,
+        Command::Repo(RepoCommand::Inspect { dir: Some(ref p) }) if p == Path::new("/tmp/r")
+    );
+    let ws_ok = matches!(
+        ws_cli.command,
+        Command::Workspace(WorkspaceCommand::Status { dir: Some(ref p) }) if p == Path::new("/tmp/w")
+    );
+
+    // Assert: both subcommands preserve --dir and global --json flags.
+    assert!(repo_cli.json);
+    assert!(ws_cli.json);
+    assert!(repo_ok);
+    assert!(ws_ok);
 }

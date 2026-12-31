@@ -86,11 +86,37 @@ pub enum Command {
     Uquery { expr: String },
     /// Remove local build outputs and cached graph state under `weld-out/`.
     Clean,
-    /// Resolve external repositories and write deterministic `REPO.lock`.
+    /// Resolve external repositories and write deterministic JSON `REPO.lock`.
     Lock,
+    /// Inspect repository metadata declared in `REPO.weld`.
+    #[command(subcommand)]
+    Repo(RepoCommand),
+    /// Inspect multi-repo workspace members and dependency conflicts.
+    #[command(subcommand)]
+    Workspace(WorkspaceCommand),
     /// Transfer a graph checkpoint separately from artifact storage.
     #[command(subcommand)]
     State(StateCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RepoCommand {
+    /// Parse `REPO.weld` and print its resolved declaration.
+    Inspect {
+        /// Directory containing `REPO.weld` (defaults to current repo root).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// Inspect `WORKSPACE.weld`, member paths, and cross-member pin conflicts.
+    Status {
+        /// Workspace root directory (defaults to nearest ancestor with `WORKSPACE.weld`).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

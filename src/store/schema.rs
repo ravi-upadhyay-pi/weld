@@ -90,11 +90,11 @@ pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
     let tables: u32 = conn.query_row(
         "SELECT count(*) FROM sqlite_master
          WHERE type = 'table'
-           AND name IN ('meta','nodes','edges','repo_baselines','action_results')",
+           AND name IN ('meta','nodes','edges','repo_baselines')",
         [],
         |row| row.get(0),
     )?;
-    if tables != 5 {
+    if tables != 4 {
         return Ok(false);
     }
     let expected_columns = [
@@ -105,7 +105,6 @@ pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
         ),
         ("edges", "node_key,ordinal,dep_key,observed_rev"),
         ("repo_baselines", "repo_id,baseline_json"),
-        ("action_results", "action_digest,result_json"),
     ];
     for (table, expected) in expected_columns {
         let actual: String = conn.query_row(
@@ -199,8 +198,7 @@ fn fresh_opened_state() -> OpenedState {
 
 fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
     conn.execute_batch(
-        "DROP TABLE IF EXISTS action_results;
-         DROP TABLE IF EXISTS repo_baselines;
+        "DROP TABLE IF EXISTS repo_baselines;
          DROP TABLE IF EXISTS edges;
          DROP TABLE IF EXISTS nodes;
          DROP TABLE IF EXISTS meta;
@@ -228,10 +226,6 @@ fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
              repo_id TEXT PRIMARY KEY,
              baseline_json TEXT NOT NULL
          );
-         CREATE TABLE action_results (
-             action_digest TEXT PRIMARY KEY,
-             result_json TEXT NOT NULL
-         ) WITHOUT ROWID;
          CREATE INDEX idx_edges_dep ON edges(dep_key, node_key);
          CREATE INDEX idx_nodes_kind ON nodes(kind);
          CREATE INDEX idx_nodes_state ON nodes(state);",

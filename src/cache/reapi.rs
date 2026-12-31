@@ -107,6 +107,9 @@ impl ReapiClient {
         }
         ensure_grpc_ok(resp.status, &resp.message, "GetActionResult")?;
         let decoded = decode_action_result(&resp.body)?;
+        if decoded.exit_code != 0 {
+            return Ok(None);
+        }
         let mut outputs = BTreeMap::new();
         for (path, digest, executable) in decoded.files {
             outputs.insert(path, ArtifactValue::File { digest, executable });
@@ -278,7 +281,7 @@ impl ReapiClient {
             let bytes = fs::read(path)?;
             return self.batch_update_blobs(&[(digest.clone(), bytes)]);
         }
-        let resource = self.upload_resource_name(digest);
+        let resource = RefCell::new(self.upload_resource_name(digest));
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let state = RefCell::new((file, 0u64, false));
         let mut buffer = vec![0u8; BYTESTREAM_CHUNK_BYTES];
@@ -289,6 +292,7 @@ impl ReapiClient {
                 guard.0.seek(SeekFrom::Start(0))?;
                 guard.1 = 0;
                 guard.2 = false;
+                *resource.borrow_mut() = self.upload_resource_name(digest);
                 Ok(())
             },
             || {
@@ -297,7 +301,7 @@ impl ReapiClient {
                     return Ok(None);
                 }
                 let count = guard.0.read(&mut buffer)?;
-                if count == 0 && guard.1 > 0 && guard.1 < digest.size_bytes {
+                if count == 0 && guard.1 < digest.size_bytes {
                     bail!(
                         "file '{}' truncated during ByteStream/Write ({} < {})",
                         path.display(),
@@ -307,7 +311,8 @@ impl ReapiClient {
                 }
                 let next_offset = guard.1 + count as u64;
                 let finish = next_offset >= digest.size_bytes || count == 0;
-                let req = encode_write_request(&resource, guard.1, finish, &buffer[..count]);
+                let req =
+                    encode_write_request(&resource.borrow(), guard.1, finish, &buffer[..count]);
                 guard.1 = next_offset;
                 if finish {
                     guard.2 = true;
@@ -355,13 +360,13 @@ impl ReapiClient {
             return Ok(());
         }
         ensure_grpc_ok(resp.status, &resp.message, "BatchReadBlobs")?;
-        for (digest, data, code) in decode_batch_read_response(&resp.body)? {
-            if code == GRPC_NOT_FOUND {
+        for item in decode_batch_read_response(&resp.body)? {
+            if item.code == GRPC_NOT_FOUND {
                 continue;
             }
-            ensure_grpc_ok(code, "", "BatchReadBlobs item")?;
-            verify_blob_integrity(&digest, &data)?;
-            out.insert(digest.sha256, data);
+            ensure_grpc_ok(item.code, &item.message, "BatchReadBlobs item")?;
+            verify_blob_integrity(&item.digest, &item.data)?;
+            out.insert(item.digest.sha256, item.data);
         }
         Ok(())
     }
@@ -396,12 +401,13 @@ impl ReapiClient {
     }
 
     fn put_blob_stream(&self, digest: &Digest, data: &[u8]) -> Result<()> {
-        let resource = self.upload_resource_name(digest);
+        let resource = RefCell::new(self.upload_resource_name(digest));
         let state = RefCell::new((0usize, false));
         let resp = self.pool.client_stream_fn(
             PATH_BYTESTREAM_WRITE,
             || {
                 *state.borrow_mut() = (0, false);
+                *resource.borrow_mut() = self.upload_resource_name(digest);
                 Ok(())
             },
             || {
@@ -412,8 +418,12 @@ impl ReapiClient {
                 let offset = guard.0;
                 let end = (offset + BYTESTREAM_CHUNK_BYTES).min(data.len());
                 let finish = end == data.len();
-                let req =
-                    encode_write_request(&resource, offset as u64, finish, &data[offset..end]);
+                let req = encode_write_request(
+                    &resource.borrow(),
+                    offset as u64,
+                    finish,
+                    &data[offset..end],
+                );
                 guard.0 = end;
                 if finish {
                     guard.1 = true;

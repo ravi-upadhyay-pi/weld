@@ -77,10 +77,16 @@ pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
         dest.display()
     );
     let staged = stage_candidate_db(src, state_dir)?;
-    let conn = Connection::open_with_flags(staged.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open checkpoint {}", src.display()))?;
-    validate_checkpoint(&conn)?;
-    drop(conn);
+    let validation = Connection::open_with_flags(staged.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open checkpoint {}", src.display()))
+        .and_then(|conn| {
+            let result = validate_checkpoint(&conn);
+            drop(conn);
+            result
+        });
+    let cleanup = remove_sidecar_files(staged.path());
+    validation?;
+    cleanup?;
     remove_sidecar_files(&dest)?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(&dest)?;

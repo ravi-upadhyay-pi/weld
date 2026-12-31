@@ -1,15 +1,41 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
+use starlark::any::ProvidesStaticType;
+use starlark::collections::SmallMap;
+use starlark::environment::Globals;
+use starlark::environment::GlobalsBuilder;
+use starlark::environment::Module;
+use starlark::eval::Evaluator;
+use starlark::starlark_module;
+use starlark::syntax::AstModule;
+use starlark::syntax::Dialect;
+use starlark::values::NoSerialize;
+use starlark::values::StarlarkValue;
+use starlark::values::Value;
+use starlark::values::ValueLike;
+use starlark::values::dict::DictRef;
+use starlark::values::list::ListRef;
+use starlark::values::none::NoneOr;
+use starlark::values::starlark_value;
 
-use crate::repo::toml::TomlValue;
-use crate::repo::toml::parse_toml;
+use crate::starlark::impl_simple_alloc;
 
-/// Parsed `REPO.toml` manifest describing repository identity, deps, toolchains, and config.
+pub const LOCK_VERSION: u32 = 1;
+pub const REPO_MANIFEST_FILE: &str = "REPO.weld";
+pub const WORKSPACE_MANIFEST_FILE: &str = "WORKSPACE.weld";
+pub const LOCAL_CONFIG_FILE: &str = ".weld.local";
+pub const LOCK_FILE_NAME: &str = "REPO.lock";
+
+/// Parsed `REPO.weld` manifest describing repository identity, deps, toolchains, and config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoManifest {
     pub name: String,
@@ -20,7 +46,7 @@ pub struct RepoManifest {
     pub remote_cache: Option<RemoteCacheConfig>,
 }
 
-/// Dependency declaration inside `[deps]`.
+/// Dependency declaration added via `git_dep(...)` or `local_dep(...)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepSpec {
     Git {
@@ -36,7 +62,7 @@ pub enum DepSpec {
     },
 }
 
-/// Declarative branch selection policy (`branches = { "pr" = "target", "*" = "*", default = "main" }`).
+/// Declarative branch selection policy (`branches = { "pr": "target", "*": "*", "default": "main" }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BranchPolicy {
     pub rules: BTreeMap<String, String>,
@@ -51,14 +77,14 @@ pub struct RemoteCacheConfig {
     pub tls: bool,
 }
 
-/// Local path override entry used in `WORKSPACE.toml` and `.weld.local.toml`.
+/// Local path override entry used in `WORKSPACE.weld` and `.weld.local`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathOverride {
     pub path: String,
     pub subdir: Option<String>,
 }
 
-/// Parsed `WORKSPACE.toml` multi-repo workspace manifest.
+/// Parsed `WORKSPACE.weld` multi-repo workspace manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceManifest {
     pub members: Vec<String>,
@@ -66,7 +92,8 @@ pub struct WorkspaceManifest {
 }
 
 /// Single locked external repository entry persisted in `REPO.lock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockedRepo {
     pub name: String,
     pub origin: String,
@@ -74,13 +101,24 @@ pub struct LockedRepo {
     pub rev: String,
 }
 
-/// Parsed `REPO.lock` file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Parsed JSON `REPO.lock` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockFile {
+    pub version: u32,
     pub repos: Vec<LockedRepo>,
 }
 
-/// Parsed optional gitignored `.weld.local.toml`.
+impl Default for LockFile {
+    fn default() -> Self {
+        Self {
+            version: LOCK_VERSION,
+            repos: Vec::new(),
+        }
+    }
+}
+
+/// Parsed optional gitignored `.weld.local`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalConfig {
     pub repos: BTreeMap<String, PathOverride>,
@@ -113,138 +151,366 @@ impl BranchPolicy {
     }
 }
 
-/// Parses a `REPO.toml` document, rejecting unknown sections and mistyped fields.
+/// Parses a declarative Starlark `REPO.weld` document.
 pub fn parse_repo_manifest(input: &str) -> Result<RepoManifest> {
-    let table = parse_toml(input)?;
-    reject_unknown_keys(
-        &table,
-        &[
-            "repo",
-            "deps",
-            "toolchains",
-            "config",
-            "project",
-            "remote_cache",
-        ],
-        "REPO.toml",
-    )?;
-    let name = match optional_table(&table, "repo", "REPO.toml")? {
-        Some(repo) => {
-            reject_unknown_keys(repo, &["name"], "[repo]")?;
-            optional_string(repo, "name")?.unwrap_or_default()
-        }
-        None => String::new(),
-    };
-    let deps = parse_deps(optional_table(&table, "deps", "REPO.toml")?)?;
-    let toolchains = match optional_table(&table, "toolchains", "REPO.toml")? {
-        Some(section) => {
-            reject_unknown_keys(section, &["register"], "[toolchains]")?;
-            parse_string_list(section, "register")?
-        }
-        None => Vec::new(),
-    };
-    let config = parse_config_sections(optional_table(&table, "config", "REPO.toml")?)?;
-    let ignore = match optional_table(&table, "project", "REPO.toml")? {
-        Some(section) => {
-            reject_unknown_keys(section, &["ignore"], "[project]")?;
-            parse_string_list(section, "ignore")?
-        }
-        None => Vec::new(),
-    };
-    let remote_cache = optional_table(&table, "remote_cache", "REPO.toml")?
-        .map(parse_remote_cache)
-        .transpose()?;
-    Ok(RepoManifest {
-        name,
-        deps,
-        toolchains,
-        config,
-        ignore,
-        remote_cache,
-    })
+    let state = RepoEvalState::default();
+    let globals = GlobalsBuilder::standard()
+        .with(register_repo_globals)
+        .build();
+    eval_manifest(REPO_MANIFEST_FILE, input, &globals, &state)?;
+    Ok(state.manifest.into_inner())
 }
 
-/// Parses a `WORKSPACE.toml` document, rejecting unknown sections and mistyped fields.
+/// Parses a declarative Starlark `WORKSPACE.weld` document.
 pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
-    let table = parse_toml(input)?;
-    reject_unknown_keys(&table, &["workspace", "repos"], "WORKSPACE.toml")?;
-    let members = match optional_table(&table, "workspace", "WORKSPACE.toml")? {
-        Some(section) => {
-            reject_unknown_keys(section, &["members"], "[workspace]")?;
-            parse_string_list(section, "members")?
-        }
-        None => Vec::new(),
-    };
-    let repos = parse_path_overrides(optional_table(&table, "repos", "WORKSPACE.toml")?)?;
-    Ok(WorkspaceManifest { members, repos })
+    let state = WorkspaceEvalState::default();
+    let globals = GlobalsBuilder::standard()
+        .with(register_workspace_globals)
+        .build();
+    eval_manifest(WORKSPACE_MANIFEST_FILE, input, &globals, &state)?;
+    Ok(state.manifest.into_inner())
 }
 
-/// Parses a `REPO.lock` document containing `[[repo]]` entries.
+/// Parses a declarative Starlark `.weld.local` document.
+pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
+    let state = LocalEvalState::default();
+    let globals = GlobalsBuilder::standard()
+        .with(register_local_globals)
+        .build();
+    eval_manifest(LOCAL_CONFIG_FILE, input, &globals, &state)?;
+    Ok(state.config.into_inner())
+}
+
+/// Parses a JSON `REPO.lock` document, rejecting unknown fields and unsupported versions.
 pub fn parse_lock_file(input: &str) -> Result<LockFile> {
-    let table = parse_toml(input)?;
-    reject_unknown_keys(&table, &["repo"], "REPO.lock")?;
-    let Some(raw_entries) = table.get("repo") else {
+    if input.trim().is_empty() {
         return Ok(LockFile::default());
-    };
-    let entries = raw_entries
-        .as_array()
-        .ok_or_else(|| anyhow!("REPO.lock 'repo' must be an array of tables"))?;
-    let mut repos = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let map = entry
-            .as_table()
-            .ok_or_else(|| anyhow!("REPO.lock [[repo]] entry must be a table"))?;
-        reject_unknown_keys(map, &["name", "origin", "subdir", "rev"], "[[repo]]")?;
-        repos.push(LockedRepo {
-            name: require_string(map, "name")?,
-            origin: require_string(map, "origin")?,
-            subdir: optional_string(map, "subdir")?,
-            rev: require_string(map, "rev")?,
-        });
     }
-    Ok(LockFile { repos })
+    let lock: LockFile =
+        serde_json::from_str(input).map_err(|err| anyhow!("invalid {LOCK_FILE_NAME}: {err}"))?;
+    if lock.version != LOCK_VERSION {
+        bail!(
+            "unsupported {LOCK_FILE_NAME} version {} (expected {LOCK_VERSION})",
+            lock.version
+        );
+    }
+    Ok(lock)
 }
 
-/// Serializes a `LockFile` deterministically sorted by `(name, origin, subdir)`.
+/// Serializes a `LockFile` deterministically as pretty-printed JSON sorted by `(name, origin, subdir)`.
 pub fn format_lock_file(lock: &LockFile) -> String {
-    let mut entries = lock.repos.clone();
-    entries.sort_by(|left, right| {
+    let mut repos = lock.repos.clone();
+    repos.sort_by(|left, right| {
         (&left.name, &left.origin, &left.subdir).cmp(&(&right.name, &right.origin, &right.subdir))
     });
-    let mut out = String::new();
-    for entry in entries {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("[[repo]]\n");
-        out.push_str(&format!("name = {}\n", quote_toml(&entry.name)));
-        out.push_str(&format!("origin = {}\n", quote_toml(&entry.origin)));
-        if let Some(subdir) = &entry.subdir {
-            out.push_str(&format!("subdir = {}\n", quote_toml(subdir)));
-        }
-        out.push_str(&format!("rev = {}\n", quote_toml(&entry.rev)));
-    }
+    let normalized = LockFile {
+        version: LOCK_VERSION,
+        repos,
+    };
+    let mut out = serde_json::to_string_pretty(&normalized).expect("lock file serializes to JSON");
+    out.push('\n');
     out
 }
 
-/// Parses an optional `.weld.local.toml` file, rejecting unknown sections and mistyped fields.
-pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
-    let table = parse_toml(input)?;
-    reject_unknown_keys(
-        &table,
-        &["repos", "remote_cache", "config"],
-        ".weld.local.toml",
-    )?;
-    let repos = parse_path_overrides(optional_table(&table, "repos", ".weld.local.toml")?)?;
-    let remote_cache = optional_table(&table, "remote_cache", ".weld.local.toml")?
-        .map(parse_remote_cache)
-        .transpose()?;
-    let config = parse_config_sections(optional_table(&table, "config", ".weld.local.toml")?)?;
-    Ok(LocalConfig {
-        repos,
-        remote_cache,
-        config,
+/// Starlark value returned by `cache(...)` inside `REPO.weld`.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize)]
+struct RemoteCacheValue {
+    config: RemoteCacheConfig,
+}
+
+impl Display for RemoteCacheValue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "cache({})", self.config.address)
+    }
+}
+
+#[starlark_value(type = "remote_cache")]
+impl<'v> StarlarkValue<'v> for RemoteCacheValue {}
+
+impl_simple_alloc!(RemoteCacheValue);
+
+#[derive(Default, ProvidesStaticType)]
+struct RepoEvalState {
+    repo_called: RefCell<bool>,
+    manifest: RefCell<RepoManifest>,
+}
+
+#[derive(Default, ProvidesStaticType)]
+struct WorkspaceEvalState {
+    workspace_called: RefCell<bool>,
+    manifest: RefCell<WorkspaceManifest>,
+}
+
+#[derive(Default, ProvidesStaticType)]
+struct LocalEvalState {
+    remote_cache_called: RefCell<bool>,
+    config: RefCell<LocalConfig>,
+}
+
+fn manifest_dialect() -> Dialect {
+    Dialect {
+        enable_def: false,
+        enable_lambda: false,
+        enable_load: false,
+        enable_load_reexport: false,
+        enable_top_level_stmt: true,
+        enable_keyword_only_arguments: true,
+        enable_f_strings: false,
+        ..Dialect::Standard
+    }
+}
+
+fn eval_manifest<'a, S: ProvidesStaticType<'a> + 'a>(
+    filename: &str,
+    input: &str,
+    globals: &Globals,
+    state: &'a S,
+) -> Result<()> {
+    let ast = AstModule::parse(filename, input.to_string(), &manifest_dialect())
+        .map_err(|err| anyhow!("{err}"))?;
+    Module::with_temp_heap(|module| {
+        let mut eval = Evaluator::new(&module);
+        eval.extra = Some(state);
+        eval.eval_module(ast, globals)
+            .map_err(|err| anyhow!("{err}"))?;
+        Ok(())
     })
+}
+
+fn require_state<'v, 'a, 'e, S: ProvidesStaticType<'e> + 'e>(
+    eval: &Evaluator<'v, 'a, 'e>,
+) -> starlark::Result<&'a S> {
+    eval.extra
+        .and_then(|extra| extra.downcast_ref::<S>())
+        .ok_or_else(|| starlark::Error::new_other(anyhow!("missing manifest evaluator state")))
+}
+
+#[starlark_module]
+fn register_repo_globals(builder: &mut GlobalsBuilder) {
+    fn cache(
+        address: &str,
+        #[starlark(default = false)] upload: bool,
+        #[starlark(default = NoneOr::None)] tls: NoneOr<bool>,
+    ) -> starlark::Result<RemoteCacheValue> {
+        Ok(RemoteCacheValue {
+            config: build_remote_cache(address, upload, tls).map_err(starlark::Error::new_other)?,
+        })
+    }
+
+    fn repo<'v>(
+        #[starlark(default = "")] name: &str,
+        #[starlark(default = NoneOr::None)] toolchains: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] ignore: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] config: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] remote_cache: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<RepoEvalState>(eval)?;
+        if *state.repo_called.borrow() {
+            return Err(starlark::Error::new_other(anyhow!(
+                "repo() may only be called once in {REPO_MANIFEST_FILE}"
+            )));
+        }
+        let parsed_toolchains =
+            unpack_opt_string_list(toolchains, "toolchains").map_err(starlark::Error::new_other)?;
+        let parsed_ignore =
+            unpack_opt_string_list(ignore, "ignore").map_err(starlark::Error::new_other)?;
+        let parsed_config = match config {
+            NoneOr::None => BTreeMap::new(),
+            NoneOr::Other(val) => unpack_config_dict(val).map_err(starlark::Error::new_other)?,
+        };
+        let parsed_cache = match remote_cache {
+            NoneOr::None => None,
+            NoneOr::Other(val) => Some(
+                val.downcast_ref::<RemoteCacheValue>()
+                    .map(|entry| entry.config.clone())
+                    .ok_or_else(|| {
+                        starlark::Error::new_other(anyhow!(
+                            "remote_cache must be created by cache()"
+                        ))
+                    })?,
+            ),
+        };
+        *state.repo_called.borrow_mut() = true;
+        let mut manifest = state.manifest.borrow_mut();
+        manifest.name = name.to_string();
+        manifest.toolchains = parsed_toolchains;
+        manifest.ignore = parsed_ignore;
+        manifest.config = parsed_config;
+        manifest.remote_cache = parsed_cache;
+        Ok(NoneOr::None)
+    }
+
+    fn git_dep<'v>(
+        name: &str,
+        url: &str,
+        #[starlark(default = NoneOr::None)] rev: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] branch: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] branches: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<RepoEvalState>(eval)?;
+        let rev_opt = none_or_to_opt(rev);
+        let branch_opt = none_or_to_opt(branch);
+        let branches_opt = match branches {
+            NoneOr::None => None,
+            NoneOr::Other(val) => {
+                Some(unpack_branch_policy(name, val).map_err(starlark::Error::new_other)?)
+            }
+        };
+        let selector_count = usize::from(rev_opt.is_some())
+            + usize::from(branch_opt.is_some())
+            + usize::from(branches_opt.is_some());
+        if selector_count > 1 {
+            return Err(starlark::Error::new_other(anyhow!(
+                "git_dep '{name}' cannot specify more than one of 'rev', 'branch', and 'branches'"
+            )));
+        }
+        let mut manifest = state.manifest.borrow_mut();
+        insert_unique_dep(
+            &mut manifest.deps,
+            name,
+            DepSpec::Git {
+                url: url.to_string(),
+                rev: rev_opt,
+                branch: branch_opt,
+                branches: branches_opt,
+                subdir: none_or_to_opt(subdir),
+            },
+        )
+        .map_err(starlark::Error::new_other)?;
+        Ok(NoneOr::None)
+    }
+
+    fn local_dep<'v>(
+        name: &str,
+        path: &str,
+        #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<RepoEvalState>(eval)?;
+        let mut manifest = state.manifest.borrow_mut();
+        insert_unique_dep(
+            &mut manifest.deps,
+            name,
+            DepSpec::Path {
+                path: path.to_string(),
+                subdir: none_or_to_opt(subdir),
+            },
+        )
+        .map_err(starlark::Error::new_other)?;
+        Ok(NoneOr::None)
+    }
+}
+
+#[starlark_module]
+fn register_workspace_globals(builder: &mut GlobalsBuilder) {
+    fn workspace<'v>(
+        #[starlark(default = NoneOr::None)] members: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] repos: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<WorkspaceEvalState>(eval)?;
+        if *state.workspace_called.borrow() {
+            return Err(starlark::Error::new_other(anyhow!(
+                "workspace() may only be called once in {WORKSPACE_MANIFEST_FILE}"
+            )));
+        }
+        let parsed_members =
+            unpack_opt_string_list(members, "members").map_err(starlark::Error::new_other)?;
+        let parsed_repos = match repos {
+            NoneOr::None => BTreeMap::new(),
+            NoneOr::Other(val) => unpack_repo_overrides(val).map_err(starlark::Error::new_other)?,
+        };
+        let mut manifest = state.manifest.borrow_mut();
+        for (name, entry) in parsed_repos {
+            insert_unique_override(&mut manifest.repos, &name, entry)
+                .map_err(starlark::Error::new_other)?;
+        }
+        manifest.members = parsed_members;
+        *state.workspace_called.borrow_mut() = true;
+        Ok(NoneOr::None)
+    }
+
+    fn local_repo<'v>(
+        name: &str,
+        path: &str,
+        #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<WorkspaceEvalState>(eval)?;
+        let mut manifest = state.manifest.borrow_mut();
+        insert_unique_override(
+            &mut manifest.repos,
+            name,
+            PathOverride {
+                path: path.to_string(),
+                subdir: none_or_to_opt(subdir),
+            },
+        )
+        .map_err(starlark::Error::new_other)?;
+        Ok(NoneOr::None)
+    }
+}
+
+#[starlark_module]
+fn register_local_globals(builder: &mut GlobalsBuilder) {
+    fn local_repo<'v>(
+        name: &str,
+        path: &str,
+        #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let mut config = state.config.borrow_mut();
+        insert_unique_override(
+            &mut config.repos,
+            name,
+            PathOverride {
+                path: path.to_string(),
+                subdir: none_or_to_opt(subdir),
+            },
+        )
+        .map_err(starlark::Error::new_other)?;
+        Ok(NoneOr::None)
+    }
+
+    fn remote_cache<'v>(
+        address: &str,
+        #[starlark(default = false)] upload: bool,
+        #[starlark(default = NoneOr::None)] tls: NoneOr<bool>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        if *state.remote_cache_called.borrow() {
+            return Err(starlark::Error::new_other(anyhow!(
+                "remote_cache() may only be called once in {LOCAL_CONFIG_FILE}"
+            )));
+        }
+        let parsed =
+            build_remote_cache(address, upload, tls).map_err(starlark::Error::new_other)?;
+        state.config.borrow_mut().remote_cache = Some(parsed);
+        *state.remote_cache_called.borrow_mut() = true;
+        Ok(NoneOr::None)
+    }
+
+    fn config<'v>(
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let mut cfg = state.config.borrow_mut();
+        for (section, raw_fields) in kwargs {
+            let values =
+                unpack_config_section(&section, raw_fields).map_err(starlark::Error::new_other)?;
+            let target = cfg.config.entry(section).or_default();
+            for (key, value) in values {
+                target.insert(key, value);
+            }
+        }
+        Ok(NoneOr::None)
+    }
 }
 
 fn expand_branch_target(target: &str, current: &str) -> String {
@@ -254,224 +520,171 @@ fn expand_branch_target(target: &str, current: &str) -> String {
     target.to_string()
 }
 
-fn parse_deps(table: Option<&BTreeMap<String, TomlValue>>) -> Result<BTreeMap<String, DepSpec>> {
-    let Some(table) = table else {
-        return Ok(BTreeMap::new());
+fn none_or_to_opt<T>(value: NoneOr<T>) -> Option<T> {
+    match value {
+        NoneOr::None => None,
+        NoneOr::Other(inner) => Some(inner),
+    }
+}
+
+fn build_remote_cache(address: &str, upload: bool, tls: NoneOr<bool>) -> Result<RemoteCacheConfig> {
+    let default_tls = address.starts_with("https://") || address.starts_with("grpcs://");
+    Ok(RemoteCacheConfig {
+        address: address.to_string(),
+        upload,
+        tls: none_or_to_opt(tls).unwrap_or(default_tls),
+    })
+}
+
+fn insert_unique_dep(
+    deps: &mut BTreeMap<String, DepSpec>,
+    name: &str,
+    spec: DepSpec,
+) -> Result<()> {
+    if name.is_empty() {
+        bail!("dependency name cannot be empty");
+    }
+    if deps.contains_key(name) {
+        bail!("duplicate dependency '{name}' in {REPO_MANIFEST_FILE}");
+    }
+    deps.insert(name.to_string(), spec);
+    Ok(())
+}
+
+fn insert_unique_override(
+    repos: &mut BTreeMap<String, PathOverride>,
+    name: &str,
+    entry: PathOverride,
+) -> Result<()> {
+    if name.is_empty() {
+        bail!("local_repo name cannot be empty");
+    }
+    if repos.contains_key(name) {
+        bail!("duplicate local repo override '{name}'");
+    }
+    repos.insert(name.to_string(), entry);
+    Ok(())
+}
+
+fn unpack_opt_string_list(value: NoneOr<Value<'_>>, field: &str) -> Result<Vec<String>> {
+    let NoneOr::Other(raw) = value else {
+        return Ok(Vec::new());
     };
-    let mut deps = BTreeMap::new();
-    for (alias, spec_value) in table {
-        let spec_table = spec_value
-            .as_table()
-            .ok_or_else(|| anyhow!("dependency '{alias}' must be a table"))?;
-        deps.insert(alias.clone(), parse_dep_spec(alias, spec_table)?);
-    }
-    Ok(deps)
+    let list =
+        ListRef::from_value(raw).ok_or_else(|| anyhow!("'{field}' must be a list of strings"))?;
+    list.iter()
+        .map(|item| {
+            item.unpack_str()
+                .map(ToString::to_string)
+                .ok_or_else(|| anyhow!("'{field}' elements must be strings"))
+        })
+        .collect()
 }
 
-fn parse_dep_spec(alias: &str, table: &BTreeMap<String, TomlValue>) -> Result<DepSpec> {
-    let git = optional_string(table, "git")?;
-    let path = optional_string(table, "path")?;
-    let subdir = optional_string(table, "subdir")?;
-    let context = format!("[deps.{alias}]");
-    match (git, path) {
-        (Some(_), Some(_)) => bail!("dependency '{alias}' cannot specify both 'git' and 'path'"),
-        (None, None) => bail!("dependency '{alias}' must specify either 'git' or 'path'"),
-        (None, Some(path)) => {
-            reject_unknown_keys(table, &["path", "subdir"], &context)?;
-            Ok(DepSpec::Path { path, subdir })
-        }
-        (Some(url), None) => {
-            reject_unknown_keys(
-                table,
-                &["git", "rev", "branch", "branches", "subdir"],
-                &context,
-            )?;
-            let rev = optional_string(table, "rev")?;
-            let branch = optional_string(table, "branch")?;
-            let branches = table
-                .get("branches")
-                .map(|raw| parse_branch_policy(alias, raw))
-                .transpose()?;
-            if branch.is_some() && branches.is_some() {
-                bail!("dependency '{alias}' cannot specify both 'branch' and 'branches'");
-            }
-            Ok(DepSpec::Git {
-                url,
-                rev,
-                branch,
-                branches,
-                subdir,
-            })
-        }
-    }
-}
-
-fn parse_branch_policy(alias: &str, raw: &TomlValue) -> Result<BranchPolicy> {
-    let table = raw
-        .as_table()
-        .ok_or_else(|| anyhow!("dependency '{alias}' branches must be a table"))?;
+fn unpack_branch_policy(alias: &str, value: Value<'_>) -> Result<BranchPolicy> {
+    let dict = DictRef::from_value(value)
+        .ok_or_else(|| anyhow!("git_dep '{alias}' branches must be a dict"))?;
     let mut rules = BTreeMap::new();
     let mut default = None;
-    for (key, value) in table {
-        let target = value
-            .as_str()
-            .ok_or_else(|| anyhow!("dependency '{alias}' branch rule '{key}' must be a string"))?;
+    for (raw_key, raw_target) in dict.iter() {
+        let key = raw_key
+            .unpack_str()
+            .ok_or_else(|| anyhow!("git_dep '{alias}' branch rule key must be a string"))?;
+        let target = raw_target
+            .unpack_str()
+            .ok_or_else(|| anyhow!("git_dep '{alias}' branch rule '{key}' must be a string"))?;
         if key == "default" {
             if target == "*" {
-                bail!("dependency '{alias}' branch policy default cannot be '*'");
+                bail!("git_dep '{alias}' branch policy default cannot be '*'");
             }
             default = Some(target.to_string());
         } else {
-            rules.insert(key.clone(), target.to_string());
+            rules.insert(key.to_string(), target.to_string());
         }
     }
     Ok(BranchPolicy { rules, default })
 }
 
-fn parse_path_overrides(
-    table: Option<&BTreeMap<String, TomlValue>>,
-) -> Result<BTreeMap<String, PathOverride>> {
-    let Some(table) = table else {
-        return Ok(BTreeMap::new());
-    };
-    let mut repos = BTreeMap::new();
-    for (alias, entry) in table {
-        let entry_table = entry
-            .as_table()
-            .ok_or_else(|| anyhow!("repo override '{alias}' must be a table"))?;
-        reject_unknown_keys(
-            entry_table,
-            &["path", "subdir"],
-            &format!("[repos.{alias}]"),
-        )?;
-        repos.insert(
-            alias.clone(),
-            PathOverride {
-                path: require_string(entry_table, "path")?,
-                subdir: optional_string(entry_table, "subdir")?,
-            },
-        );
-    }
-    Ok(repos)
-}
-
-fn parse_remote_cache(table: &BTreeMap<String, TomlValue>) -> Result<RemoteCacheConfig> {
-    reject_unknown_keys(table, &["address", "upload", "tls"], "[remote_cache]")?;
-    let address = require_string(table, "address")?;
-    let upload = optional_bool(table, "upload", "[remote_cache]")?.unwrap_or(false);
-    let default_tls = address.starts_with("https://") || address.starts_with("grpcs://");
-    let tls = optional_bool(table, "tls", "[remote_cache]")?.unwrap_or(default_tls);
-    Ok(RemoteCacheConfig {
-        address,
-        upload,
-        tls,
-    })
-}
-
-fn parse_config_sections(
-    sections: Option<&BTreeMap<String, TomlValue>>,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    let Some(sections) = sections else {
-        return Ok(BTreeMap::new());
-    };
+fn unpack_repo_overrides(value: Value<'_>) -> Result<BTreeMap<String, PathOverride>> {
+    let dict =
+        DictRef::from_value(value).ok_or_else(|| anyhow!("workspace 'repos' must be a dict"))?;
     let mut out = BTreeMap::new();
-    for (section, entry) in sections {
-        let fields = entry
-            .as_table()
-            .ok_or_else(|| anyhow!("[config.{section}] must be a table"))?;
-        let mut values = BTreeMap::new();
-        for (key, field_value) in fields {
-            values.insert(key.clone(), scalar_to_string(section, key, field_value)?);
-        }
-        out.insert(section.clone(), values);
+    for (raw_name, raw_entry) in dict.iter() {
+        let name = raw_name
+            .unpack_str()
+            .ok_or_else(|| anyhow!("workspace 'repos' keys must be strings"))?;
+        let entry = if let Some(path) = raw_entry.unpack_str() {
+            PathOverride {
+                path: path.to_string(),
+                subdir: None,
+            }
+        } else {
+            unpack_override_dict(name, raw_entry)?
+        };
+        insert_unique_override(&mut out, name, entry)?;
     }
     Ok(out)
 }
 
-fn parse_string_list(table: &BTreeMap<String, TomlValue>, key: &str) -> Result<Vec<String>> {
-    let Some(raw) = table.get(key) else {
-        return Ok(Vec::new());
-    };
-    let items = raw
-        .as_array()
-        .ok_or_else(|| anyhow!("'{key}' must be an array of strings"))?;
-    items
-        .iter()
-        .map(|item| {
-            item.as_str()
-                .map(ToString::to_string)
-                .ok_or_else(|| anyhow!("'{key}' elements must be strings"))
-        })
-        .collect()
-}
-
-fn optional_table<'a>(
-    table: &'a BTreeMap<String, TomlValue>,
-    key: &str,
-    context: &str,
-) -> Result<Option<&'a BTreeMap<String, TomlValue>>> {
-    let Some(raw) = table.get(key) else {
-        return Ok(None);
-    };
-    raw.as_table()
-        .map(Some)
-        .ok_or_else(|| anyhow!("{context} field '{key}' must be a table"))
-}
-
-fn optional_bool(
-    table: &BTreeMap<String, TomlValue>,
-    key: &str,
-    context: &str,
-) -> Result<Option<bool>> {
-    let Some(raw) = table.get(key) else {
-        return Ok(None);
-    };
-    raw.as_bool()
-        .map(Some)
-        .ok_or_else(|| anyhow!("{context}.{key} must be a boolean"))
-}
-
-fn require_string(table: &BTreeMap<String, TomlValue>, key: &str) -> Result<String> {
-    optional_string(table, key)?.ok_or_else(|| anyhow!("missing required string field '{key}'"))
-}
-
-fn optional_string(table: &BTreeMap<String, TomlValue>, key: &str) -> Result<Option<String>> {
-    let Some(raw) = table.get(key) else {
-        return Ok(None);
-    };
-    raw.as_str()
-        .map(|text| Some(text.to_string()))
-        .ok_or_else(|| anyhow!("field '{key}' must be a string"))
-}
-
-fn reject_unknown_keys(
-    table: &BTreeMap<String, TomlValue>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<()> {
-    for key in table.keys() {
-        if !allowed.contains(&key.as_str()) {
-            bail!("unknown key '{key}' in {context}");
+fn unpack_override_dict(name: &str, value: Value<'_>) -> Result<PathOverride> {
+    let dict = DictRef::from_value(value)
+        .ok_or_else(|| anyhow!("workspace repo '{name}' must be a string or dict"))?;
+    let mut path = None;
+    let mut subdir = None;
+    for (raw_key, raw_val) in dict.iter() {
+        let key = raw_key
+            .unpack_str()
+            .ok_or_else(|| anyhow!("workspace repo '{name}' keys must be strings"))?;
+        let text = raw_val
+            .unpack_str()
+            .ok_or_else(|| anyhow!("workspace repo '{name}'.{key} must be a string"))?;
+        match key {
+            "path" => path = Some(text.to_string()),
+            "subdir" => subdir = Some(text.to_string()),
+            other => bail!("unknown key '{other}' in workspace repo '{name}'"),
         }
     }
-    Ok(())
+    let path = path.ok_or_else(|| anyhow!("workspace repo '{name}' missing required 'path'"))?;
+    Ok(PathOverride { path, subdir })
 }
 
-fn scalar_to_string(section: &str, key: &str, value: &TomlValue) -> Result<String> {
-    match value {
-        TomlValue::Str(text) => Ok(text.clone()),
-        TomlValue::Int(num) => Ok(num.to_string()),
-        TomlValue::Bool(flag) => Ok(flag.to_string()),
-        _ => bail!("[config.{section}].{key} must be a scalar value"),
+fn unpack_config_dict(value: Value<'_>) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("'config' must be a dict"))?;
+    let mut out = BTreeMap::new();
+    for (raw_section, raw_fields) in dict.iter() {
+        let section = raw_section
+            .unpack_str()
+            .ok_or_else(|| anyhow!("'config' section names must be strings"))?;
+        out.insert(
+            section.to_string(),
+            unpack_config_section(section, raw_fields)?,
+        );
     }
+    Ok(out)
 }
 
-fn quote_toml(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t");
-    format!("\"{escaped}\"")
+fn unpack_config_section(section: &str, value: Value<'_>) -> Result<BTreeMap<String, String>> {
+    let dict = DictRef::from_value(value)
+        .ok_or_else(|| anyhow!("config section '{section}' must be a dict"))?;
+    let mut out = BTreeMap::new();
+    for (raw_key, raw_val) in dict.iter() {
+        let key = raw_key
+            .unpack_str()
+            .ok_or_else(|| anyhow!("config section '{section}' keys must be strings"))?;
+        out.insert(key.to_string(), scalar_to_string(section, key, raw_val)?);
+    }
+    Ok(out)
+}
+
+fn scalar_to_string(section: &str, key: &str, value: Value<'_>) -> Result<String> {
+    if let Some(text) = value.unpack_str() {
+        return Ok(text.to_string());
+    }
+    if let Some(flag) = value.unpack_bool() {
+        return Ok(flag.to_string());
+    }
+    if let Some(num) = value.unpack_i32() {
+        return Ok(num.to_string());
+    }
+    bail!("config.{section}.{key} must be a string, int, or bool")
 }

@@ -254,3 +254,37 @@ fn layered_cache_prefix_and_remap_canonical_outputs_round_trip() {
     );
     assert_eq!(remapped, raw);
 }
+
+#[test]
+fn remap_remote_outputs_strips_structured_prefix_and_prefers_longest_suffix() {
+    // Arrange: one output with a structured canonical path and one falling back to overlapping suffixes.
+    let digest = Digest {
+        sha256: sha256_bytes(b"x"),
+        size_bytes: 1,
+    };
+    let val = ArtifactValue::File {
+        digest,
+        executable: false,
+    };
+    let remote = ActionResultValue {
+        action_digest: sha256_bytes(b"act2"),
+        outputs: BTreeMap::from([
+            (
+                "weld-out/gen/cfg1/abcd1234/2/a/b/target/nested/out.bin".to_string(),
+                val.clone(),
+            ),
+            ("other/sub/item.txt".to_string(), val),
+        ]),
+    };
+
+    // Act: remap with a different owner prefix and overlapping expected short paths.
+    let remapped = remap_remote_outputs(
+        remote,
+        "weld-out/gen/cfg2/ffff0000/1/x/y",
+        &["item.txt".to_string(), "sub/item.txt".to_string()],
+    );
+
+    // Assert: structured prefix strips cleanly and fallback picks longest matching short path.
+    assert!(remapped.outputs.contains_key("nested/out.bin"));
+    assert!(remapped.outputs.contains_key("sub/item.txt"));
+}

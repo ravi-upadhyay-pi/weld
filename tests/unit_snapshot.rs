@@ -146,8 +146,7 @@ fn restore_snapshot_missing_edges_table_rejects_partial_graph() {
              node_key TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
              value_rev INTEGER NOT NULL, value_json TEXT, error_text TEXT, updated_run_id INTEGER NOT NULL
          );
-         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);
-         CREATE TABLE action_results (action_digest TEXT PRIMARY KEY, result_json TEXT NOT NULL);",
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);",
     )
     .unwrap();
     drop(conn);

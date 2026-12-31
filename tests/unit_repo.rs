@@ -14,13 +14,14 @@ use super::apply_subdir;
 use super::git_fetch::GitCache;
 use super::git_fetch::normalize_git_origin;
 use super::manifest::DepSpec;
+use super::manifest::LOCK_VERSION;
 use super::manifest::LockFile;
 use super::manifest::LockedRepo;
 use super::manifest::format_lock_file;
+use super::manifest::parse_local_config;
 use super::manifest::parse_lock_file;
 use super::manifest::parse_repo_manifest;
-use super::toml::TomlValue;
-use super::toml::parse_toml;
+use super::manifest::parse_workspace_manifest;
 use crate::model::CanonicalLabel;
 use crate::model::RepoId;
 
@@ -60,183 +61,25 @@ fn label(raw: &str) -> CanonicalLabel {
 }
 
 #[test]
-fn parse_toml_tables_arrays_escapes_and_comments_succeeds() {
-    // Arrange: representative TOML document covering Weld manifest syntax.
-    let doc = r#"
-# Top comment
-[repo]
-name = "demo" # inline comment
-enabled = true
-count = 1_024
-
-[deps]
-lib = { git = "https://github.com/org/lib.git", branches = { "pr" = "target", "*" = "*", default = "main" } }
-local.path = '../local'
-
-[[items]]
-name = "first\nline"
-tags = [
-    "a",
-    'b',
-]
-"#;
-
-    // Act: parse the document.
-    let parsed = parse_toml(doc).unwrap();
-
-    // Assert: nested tables, inline tables, dotted keys, arrays, and escapes decode cleanly.
-    assert_eq!(
-        parsed["repo"].as_table().unwrap()["name"].as_str(),
-        Some("demo")
-    );
-    assert_eq!(
-        parsed["repo"].as_table().unwrap()["count"],
-        TomlValue::Int(1024)
-    );
-    assert_eq!(
-        parsed["repo"].as_table().unwrap()["enabled"].as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        parsed["deps"].as_table().unwrap()["local"]
-            .as_table()
-            .unwrap()["path"]
-            .as_str(),
-        Some("../local")
-    );
-    assert_eq!(
-        parsed["items"].as_array().unwrap()[0].as_table().unwrap()["name"].as_str(),
-        Some("first\nline")
-    );
-}
-
-#[test]
-fn parse_toml_multiline_basic_and_literal_strings_succeed() {
-    // Arrange: TOML document with multiline basic (with line-ending escape) and literal strings.
-    let doc = "basic = \"\"\"\nhello \\\n   world\"\"\"\nlit = '''\nline1\n\\nline2'''\n";
-
-    // Act: parse the document.
-    let parsed = parse_toml(doc).unwrap();
-
-    // Assert: leading newline is trimmed, escapes apply only to basic multiline strings.
-    assert_eq!(parsed["basic"].as_str(), Some("hello world"));
-    assert_eq!(parsed["lit"].as_str(), Some("line1\n\\nline2"));
-}
-
-#[test]
-fn parse_toml_duplicate_table_returns_error() {
-    // Arrange: TOML document redefining `[repo]`.
-    let doc = "[repo]\nname = \"a\"\n[repo]\nname = \"b\"\n";
-
-    // Act: attempt to parse duplicate table headers.
-    let result = parse_toml(doc);
-
-    // Assert: duplicate `[table]` definition is rejected.
-    assert!(result.is_err());
-}
-
-#[test]
-fn parse_toml_reopen_array_table_as_table_returns_error() {
-    // Arrange: `[[items]]` followed by `[items]`.
-    let doc = "[[items]]\nname = \"a\"\n[items]\nname = \"b\"\n";
-
-    // Act: attempt to parse the conflicting header.
-    let result = parse_toml(doc);
-
-    // Assert: reopening an array of tables as a plain table is rejected.
-    assert!(result.is_err());
-}
-
-#[test]
-fn parse_toml_append_array_table_to_scalar_array_returns_error() {
-    // Arrange: a static array followed by `[[items]]`.
-    let doc = "items = [1, 2]\n[[items]]\nname = \"a\"\n";
-
-    // Act: attempt to parse the conflicting array-of-tables header.
-    let result = parse_toml(doc);
-
-    // Assert: appending `[[items]]` to a static array is rejected.
-    assert!(result.is_err());
-}
-
-#[test]
-fn parse_toml_mutate_inline_table_returns_error() {
-    // Arrange: an inline table mutated by a dotted key afterward.
-    let doc = "meta = { a = 1 }\nmeta.b = 2\n";
-
-    // Act: attempt to parse the document.
-    let result = parse_toml(doc);
-
-    // Assert: mutating an inline table is rejected.
-    assert!(result.is_err());
-}
-
-#[test]
-fn parse_toml_array_of_tables_allows_repeated_subtable_across_items() {
-    // Arrange: two `[[items]]` entries each declaring `[items.meta]`.
-    let doc = "[[items]]\n[items.meta]\nk = \"one\"\n[[items]]\n[items.meta]\nk = \"two\"\n";
-
-    // Act: parse the document.
-    let parsed = parse_toml(doc).unwrap();
-
-    // Assert: each array element owns its own independent `meta` subtable.
-    let items = parsed["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(
-        items[0].as_table().unwrap()["meta"].as_table().unwrap()["k"].as_str(),
-        Some("one")
-    );
-    assert_eq!(
-        items[1].as_table().unwrap()["meta"].as_table().unwrap()["k"].as_str(),
-        Some("two")
-    );
-}
-
-#[test]
-fn parse_toml_duplicate_key_reports_exact_key_line() {
-    // Arrange: duplicate key on line 3 followed by a trailing line.
-    let doc = "[repo]\nname = \"a\"\nname = \"b\"\n";
-
-    // Act: parse the invalid document.
-    let message = parse_toml(doc).unwrap_err().to_string();
-
-    // Assert: error points at line 3 rather than line 4.
-    assert!(message.starts_with("line 3:"), "unexpected: {message}");
-}
-
-#[test]
-fn parse_toml_malformed_ints_return_error() {
-    // Arrange: integers with double underscore, trailing underscore, or leading zero.
-    let cases = ["x = 1__2\n", "x = 1_\n", "x = _1\n", "x = 0123\n"];
-
-    // Act: attempt to parse each document.
-    let results: Vec<_> = cases.into_iter().map(parse_toml).collect();
-
-    // Assert: all malformed integer literals are rejected.
-    assert!(results.iter().all(Result::is_err));
-}
-
-#[test]
 fn manifest_and_lock_round_trip_preserve_entries() {
-    // Arrange: a REPO.toml with branch policy and a REPO.lock with unsorted entries.
+    // Arrange: a REPO.weld with branch policy and a REPO.lock with unsorted entries.
     let manifest_text = r#"
-[repo]
-name = "app"
-
-[deps]
-core = { git = "https://github.com/org/core.git", branches = { "pr" = "target", "*" = "*", default = "main" } }
-
-[toolchains]
-register = ["//tc:rust"]
-
-[config.rust]
-opt_level = 3
-
-[remote_cache]
-address = "https://cache.example.com"
-upload = true
+repo(
+    name = "app",
+    toolchains = ["//tc:rust"],
+    ignore = ["dist/"],
+    config = {"rust": {"opt_level": 3}},
+    remote_cache = cache("https://cache.example.com", upload = True),
+)
+git_dep(
+    name = "core",
+    url = "https://github.com/org/core.git",
+    branches = {"pr": "target", "*": "*", "default": "main"},
+)
+local_dep(name = "helper", path = "../helper", subdir = "sub")
 "#;
     let lock = LockFile {
+        version: LOCK_VERSION,
         repos: vec![
             LockedRepo {
                 name: "zeta".to_string(),
@@ -253,55 +96,131 @@ upload = true
         ],
     };
 
-    // Act: parse manifest and round-trip lock file.
+    // Act: parse manifest and round-trip JSON lock file.
     let manifest = parse_repo_manifest(manifest_text).unwrap();
     let encoded_lock = format_lock_file(&lock);
     let decoded_lock = parse_lock_file(&encoded_lock).unwrap();
 
-    // Assert: manifest sections parse accurately and lock entries are sorted deterministically.
+    // Assert: manifest sections parse accurately and lock entries are sorted JSON with version 1.
     assert_eq!(manifest.name, "app");
     assert_eq!(manifest.toolchains, vec!["//tc:rust"]);
+    assert_eq!(manifest.ignore, vec!["dist/"]);
     assert_eq!(manifest.config["rust"]["opt_level"], "3");
     assert!(manifest.remote_cache.unwrap().tls);
+    assert_eq!(decoded_lock.version, 1);
     assert_eq!(decoded_lock.repos[0].name, "alpha");
     assert_eq!(decoded_lock.repos[1].name, "zeta");
+    assert!(encoded_lock.trim_start().starts_with('{'));
+}
+
+#[test]
+fn parse_repo_manifest_rejects_duplicate_repo_duplicate_dep_and_conflicting_selectors() {
+    // Arrange: invalid REPO.weld snippets exercising strict declarative invariants.
+    let double_repo = "repo(name = \"a\")\nrepo(name = \"b\")\n";
+    let dup_dep = "local_dep(\"x\", \"../a\")\ngit_dep(\"x\", \"https://example.com/x.git\")\n";
+    let rev_and_branch =
+        "git_dep(\"x\", \"https://example.com/x.git\", rev = \"abc\", branch = \"main\")\n";
+    let branch_and_branches = "git_dep(\"x\", \"https://example.com/x.git\", branch = \"main\", branches = {\"default\": \"main\"})\n";
+    let rev_and_branches = "git_dep(\"x\", \"https://example.com/x.git\", rev = \"abc\", branches = {\"default\": \"main\"})\n";
+
+    // Act: attempt to parse each invalid manifest.
+    let results = [
+        parse_repo_manifest(double_repo),
+        parse_repo_manifest(dup_dep),
+        parse_repo_manifest(rev_and_branch),
+        parse_repo_manifest(branch_and_branches),
+        parse_repo_manifest(rev_and_branches),
+    ];
+
+    // Assert: every invalid declaration is rejected.
+    assert!(results.iter().all(Result::is_err));
+}
+
+#[test]
+fn parse_workspace_manifest_supports_workspace_dict_and_flat_local_repo() {
+    // Arrange: WORKSPACE.weld combining workspace(members, repos) and flat local_repo() calls.
+    let doc = r#"
+workspace(
+    members = ["app", "lib"],
+    repos = {
+        "a": "../a",
+        "b": {"path": "../b", "subdir": "pkg"},
+    },
+)
+local_repo("c", "../c", subdir = "sub")
+"#;
+
+    // Act: parse the workspace manifest.
+    let ws = parse_workspace_manifest(doc).unwrap();
+
+    // Assert: members and all repo override forms parse cleanly.
+    assert_eq!(ws.members, vec!["app", "lib"]);
+    assert_eq!(ws.repos["a"].path, "../a");
+    assert_eq!(ws.repos["a"].subdir, None);
+    assert_eq!(ws.repos["b"].path, "../b");
+    assert_eq!(ws.repos["b"].subdir.as_deref(), Some("pkg"));
+    assert_eq!(ws.repos["c"].path, "../c");
+    assert_eq!(ws.repos["c"].subdir.as_deref(), Some("sub"));
+}
+
+#[test]
+fn parse_local_config_parses_repos_remote_cache_and_config_kwargs() {
+    // Arrange: .weld.local using local_repo, remote_cache, and config(**kwargs).
+    let doc = r#"
+local_repo("core", "../core-local")
+remote_cache("127.0.0.1:9090", upload = True, tls = False)
+config(build = {"profile": "release", "jobs": 4}, extra = {"flag": True})
+"#;
+
+    // Act: parse local configuration.
+    let cfg = parse_local_config(doc).unwrap();
+
+    // Assert: local overrides, cache settings, and config sections decode cleanly.
+    assert_eq!(cfg.repos["core"].path, "../core-local");
+    let cache = cfg.remote_cache.unwrap();
+    assert_eq!(cache.address, "127.0.0.1:9090");
+    assert!(cache.upload);
+    assert!(!cache.tls);
+    assert_eq!(cfg.config["build"]["profile"], "release");
+    assert_eq!(cfg.config["build"]["jobs"], "4");
+    assert_eq!(cfg.config["extra"]["flag"], "true");
+}
+
+#[test]
+fn parse_lock_file_rejects_wrong_version_and_unknown_fields() {
+    // Arrange: lock JSON with unsupported version and an unexpected extra field.
+    let bad_version = r#"{"version": 2, "repos": []}"#;
+    let bad_field = r#"{"version": 1, "repos": [], "extra": true}"#;
+
+    // Act: attempt to parse both lock files.
+    let res_version = parse_lock_file(bad_version);
+    let res_field = parse_lock_file(bad_field);
+
+    // Assert: version mismatch and unknown fields fail strictly.
+    assert!(res_version.is_err());
+    assert!(res_field.is_err());
 }
 
 #[test]
 fn parse_repo_manifest_mistyped_section_returns_error() {
-    // Arrange: manifests with mistyped top-level sections.
-    let bad_toolchains = "toolchains = [\"//tc:rust\"]\n";
-    let bad_repo = "repo = \"app\"\n";
+    // Arrange: manifests with mistyped argument types or unknown globals.
+    let bad_toolchains = "repo(toolchains = \"//tc:rust\")\n";
+    let bad_global = "bogus(flag = True)\n";
 
     // Act: parse both invalid manifests.
     let res_a = parse_repo_manifest(bad_toolchains);
-    let res_b = parse_repo_manifest(bad_repo);
+    let res_b = parse_repo_manifest(bad_global);
 
-    // Assert: mistyped sections fail fast instead of defaulting silently.
+    // Assert: mistyped fields and unknown globals fail fast.
     assert!(res_a.is_err());
     assert!(res_b.is_err());
 }
 
 #[test]
-fn parse_repo_manifest_unknown_section_and_dep_field_return_error() {
-    // Arrange: manifests with an unknown top-level section and an unknown dep key.
-    let bad_section = "[bogus]\nflag = true\n";
-    let bad_dep = "[deps]\nlib = { path = \"../lib\", rev = \"abc\" }\n";
-
-    // Act: parse both manifests.
-    let res_section = parse_repo_manifest(bad_section);
-    let res_dep = parse_repo_manifest(bad_dep);
-
-    // Assert: unknown sections and invalid dep fields are rejected.
-    assert!(res_section.is_err());
-    assert!(res_dep.is_err());
-}
-
-#[test]
 fn parse_repo_manifest_branch_policy_wildcard_default_returns_error() {
-    // Arrange: branch policy with disallowed `default = "*"`.
+    // Arrange: branch policy with disallowed `"default": "*"`.
     let doc =
-        "[deps]\nlib = { git = \"https://example.com/lib.git\", branches = { default = \"*\" } }\n";
+        "git_dep(\"lib\", \"https://example.com/lib.git\", branches = {\"default\": \"*\"})\n";
 
     // Act: attempt to parse the manifest.
     let result = parse_repo_manifest(doc);
@@ -314,10 +233,7 @@ fn parse_repo_manifest_branch_policy_wildcard_default_returns_error() {
 fn branch_policy_resolve_candidates_exact_has_no_fallback() {
     // Arrange: branch policy with exact, wildcard, and default rules.
     let manifest = parse_repo_manifest(
-        r#"
-[deps]
-core = { git = "https://example.com/core.git", branches = { "pr" = "target", "*" = "*", default = "main" } }
-"#,
+        "git_dep(\"core\", \"https://example.com/core.git\", branches = {\"pr\": \"target\", \"*\": \"*\", \"default\": \"main\"})\n",
     )
     .unwrap();
     let DepSpec::Git {
@@ -372,14 +288,8 @@ fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
         &shared_dir,
         &[
             (
-                "REPO.toml",
-                r#"
-[repo]
-name = "shared"
-
-[toolchains]
-register = ["//tc:shared"]
-"#,
+                "REPO.weld",
+                "repo(name = \"shared\", toolchains = [\"//tc:shared\"])\n",
             ),
             ("lib.txt", "v1"),
         ],
@@ -387,48 +297,23 @@ register = ["//tc:shared"]
     let shared_file_url = format!("file://{}", shared_dir.display());
     let dep_a_dir = tmp.path().join("dep_a");
     let dep_a_manifest = format!(
-        r#"
-[repo]
-name = "dep_a"
-
-[deps]
-shared = {{ git = "{shared_file_url}", rev = "{shared_rev}" }}
-
-[toolchains]
-register = ["//tc:a"]
-"#
+        "repo(name = \"dep_a\", toolchains = [\"//tc:a\"])\ngit_dep(\"shared\", \"{shared_file_url}\", rev = \"{shared_rev}\")\n"
     );
-    init_git_repo(&dep_a_dir, &[("REPO.toml", &dep_a_manifest)]);
+    init_git_repo(&dep_a_dir, &[("REPO.weld", &dep_a_manifest)]);
     let dep_b_dir = tmp.path().join("dep_b");
     let dep_b_manifest = format!(
-        r#"
-[repo]
-name = "dep_b"
-
-[deps]
-shared = {{ git = "{}", rev = "{shared_rev}" }}
-"#,
+        "repo(name = \"dep_b\")\ngit_dep(\"shared\", \"{}\", rev = \"{shared_rev}\")\n",
         shared_dir.display()
     );
-    init_git_repo(&dep_b_dir, &[("REPO.toml", &dep_b_manifest)]);
+    init_git_repo(&dep_b_dir, &[("REPO.weld", &dep_b_manifest)]);
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     let root_manifest = format!(
-        r#"
-[repo]
-name = "root"
-
-[deps]
-a = {{ path = "{}" }}
-b = {{ path = "{}" }}
-
-[toolchains]
-register = ["//tc:root"]
-"#,
+        "repo(name = \"root\", toolchains = [\"//tc:root\"])\nlocal_dep(\"a\", \"{}\")\nlocal_dep(\"b\", \"{}\")\n",
         dep_a_dir.display(),
         dep_b_dir.display()
     );
-    fs::write(root_dir.join("REPO.toml"), root_manifest).unwrap();
+    fs::write(root_dir.join("REPO.weld"), root_manifest).unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
     let options = ResolveOptions {
         trusted_branch_fetch: true,
@@ -471,9 +356,9 @@ fn resolve_git_branch_wildcard_missing_branch_falls_back_to_default() {
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     fs::write(
-        root_dir.join("REPO.toml"),
+        root_dir.join("REPO.weld"),
         format!(
-            "[deps]\ndep = {{ git = \"file://{}\", branches = {{ \"*\" = \"*\", default = \"main\" }} }}\n",
+            "git_dep(\"dep\", \"file://{}\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
             dep_dir.display()
         ),
     )
@@ -503,9 +388,9 @@ fn resolve_git_branch_network_error_does_not_fall_back_to_default() {
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     fs::write(
-        root_dir.join("REPO.toml"),
+        root_dir.join("REPO.weld"),
         format!(
-            "[deps]\ndep = {{ git = \"file://{}/does-not-exist\", branches = {{ \"*\" = \"*\", default = \"main\" }} }}\n",
+            "git_dep(\"dep\", \"file://{}/does-not-exist\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
             tmp.path().display()
         ),
     )
@@ -529,20 +414,21 @@ fn resolve_git_branch_network_error_does_not_fall_back_to_default() {
 
 #[test]
 fn resolve_git_locked_drift_against_pinned_rev_returns_error() {
-    // Arrange: REPO.toml pins one commit while REPO.lock locks a different commit.
+    // Arrange: REPO.weld pins one commit while REPO.lock locks a different commit.
     let tmp = TempDir::new().unwrap();
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     let pinned = "a".repeat(40);
     let locked = "b".repeat(40);
     fs::write(
-        root_dir.join("REPO.toml"),
-        format!("[deps]\ndep = {{ git = \"https://example.com/dep.git\", rev = \"{pinned}\" }}\n"),
+        root_dir.join("REPO.weld"),
+        format!("git_dep(\"dep\", \"https://example.com/dep.git\", rev = \"{pinned}\")\n"),
     )
     .unwrap();
     fs::write(
         root_dir.join("REPO.lock"),
         format_lock_file(&LockFile {
+            version: LOCK_VERSION,
             repos: vec![LockedRepo {
                 name: "dep".to_string(),
                 origin: "example.com/dep".to_string(),
@@ -577,9 +463,9 @@ fn resolve_git_offline_missing_mirror_returns_error() {
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     fs::write(
-        root_dir.join("REPO.toml"),
+        root_dir.join("REPO.weld"),
         format!(
-            "[deps]\ndep = {{ git = \"file://{}\", rev = \"{dep_rev}\" }}\n",
+            "git_dep(\"dep\", \"file://{}\", rev = \"{dep_rev}\")\n",
             dep_dir.display()
         ),
     )
@@ -610,18 +496,18 @@ fn resolve_nested_same_named_repos_allocate_distinct_ids() {
     fs::create_dir_all(&inner).unwrap();
     fs::create_dir_all(&outer).unwrap();
     fs::create_dir_all(&root).unwrap();
-    fs::write(inner.join("REPO.toml"), "[repo]\nname = \"dup\"\n").unwrap();
+    fs::write(inner.join("REPO.weld"), "repo(name = \"dup\")\n").unwrap();
     fs::write(
-        outer.join("REPO.toml"),
+        outer.join("REPO.weld"),
         format!(
-            "[repo]\nname = \"dup\"\n[deps]\ninner = {{ path = \"{}\" }}\n",
+            "repo(name = \"dup\")\nlocal_dep(\"inner\", \"{}\")\n",
             inner.display()
         ),
     )
     .unwrap();
     fs::write(
-        root.join("REPO.toml"),
-        format!("[deps]\nouter = {{ path = \"{}\" }}\n", outer.display()),
+        root.join("REPO.weld"),
+        format!("local_dep(\"outer\", \"{}\")\n", outer.display()),
     )
     .unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
@@ -662,16 +548,16 @@ fn resolve_remote_git_path_dep_escape_returns_error() {
     let rev = init_git_repo(
         &remote,
         &[(
-            "REPO.toml",
-            "[repo]\nname = \"remote\"\n[deps]\nevil = { path = \"../outside\" }\n",
+            "REPO.weld",
+            "repo(name = \"remote\")\nlocal_dep(\"evil\", \"../outside\")\n",
         )],
     );
     let root = tmp.path().join("root");
     fs::create_dir_all(&root).unwrap();
     fs::write(
-        root.join("REPO.toml"),
+        root.join("REPO.weld"),
         format!(
-            "[deps]\nremote = {{ git = \"file://{}\", rev = \"{rev}\" }}\n",
+            "git_dep(\"remote\", \"file://{}\", rev = \"{rev}\")\n",
             remote.display()
         ),
     )
@@ -694,18 +580,14 @@ fn resolve_root_override_unifies_transitive_git_dep() {
     let tmp = TempDir::new().unwrap();
     let local_lib = tmp.path().join("local_lib");
     fs::create_dir_all(&local_lib).unwrap();
-    fs::write(
-        local_lib.join("REPO.toml"),
-        "[repo]\nname = \"local_lib\"\n",
-    )
-    .unwrap();
+    fs::write(local_lib.join("REPO.weld"), "repo(name = \"local_lib\")\n").unwrap();
     let mid = tmp.path().join("mid");
     fs::create_dir_all(&mid).unwrap();
     let unreachable = "https://example.invalid/unreachable.git";
     fs::write(
-        mid.join("REPO.toml"),
+        mid.join("REPO.weld"),
         format!(
-            "[repo]\nname = \"mid\"\n[deps]\nlib = {{ git = \"{unreachable}\", rev = \"{}\" }}\n",
+            "repo(name = \"mid\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
             "0".repeat(40)
         ),
     )
@@ -713,11 +595,11 @@ fn resolve_root_override_unifies_transitive_git_dep() {
     let root = tmp.path().join("root");
     fs::create_dir_all(&root).unwrap();
     fs::write(
-        root.join("REPO.toml"),
+        root.join("REPO.weld"),
         format!(
-            "[deps]\nlib = {{ git = \"{unreachable}\", rev = \"{}\" }}\nmid = {{ path = \"{}\" }}\n",
+            "local_dep(\"app\", \"{}\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
+            mid.display(),
             "0".repeat(40),
-            mid.display()
         ),
     )
     .unwrap();
@@ -727,7 +609,7 @@ fn resolve_root_override_unifies_transitive_git_dep() {
         ..ResolveOptions::default()
     };
 
-    // Act: resolve the graph with the root CLI override.
+    // Act: resolve the graph where alphabetical key "app" precedes overridden "lib".
     let graph = resolver.resolve(&root, &options).unwrap();
     let from_root = graph.resolve_alias(&RepoId::root(), "lib").unwrap();
     let from_mid = graph
@@ -748,47 +630,43 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
     fs::create_dir_all(&cyc_a).unwrap();
     fs::create_dir_all(&cyc_b).unwrap();
     fs::write(
-        cyc_a.join("REPO.toml"),
+        cyc_a.join("REPO.weld"),
         format!(
-            "[repo]\nname = \"a\"\n[deps]\nb = {{ path = \"{}\" }}\n",
+            "repo(name = \"a\")\nlocal_dep(\"b\", \"{}\")\n",
             cyc_b.display()
         ),
     )
     .unwrap();
     fs::write(
-        cyc_b.join("REPO.toml"),
+        cyc_b.join("REPO.weld"),
         format!(
-            "[repo]\nname = \"b\"\n[deps]\na = {{ path = \"{}\" }}\n",
+            "repo(name = \"b\")\nlocal_dep(\"a\", \"{}\")\n",
             cyc_a.display()
         ),
     )
     .unwrap();
     let local_dep = tmp.path().join("local_dep");
     fs::create_dir_all(&local_dep).unwrap();
-    fs::write(
-        local_dep.join("REPO.toml"),
-        "[repo]\nname = \"local_dep\"\n",
-    )
-    .unwrap();
+    fs::write(local_dep.join("REPO.weld"), "repo(name = \"local_dep\")\n").unwrap();
     let ws_root = tmp.path().join("ws_root");
     fs::create_dir_all(&ws_root).unwrap();
     fs::write(
-        ws_root.join("REPO.toml"),
+        ws_root.join("REPO.weld"),
         format!(
-            "[deps]\nlib = {{ git = \"https://example.invalid/unreachable.git\", rev = \"{}\" }}\n",
+            "git_dep(\"lib\", \"https://example.invalid/unreachable.git\", rev = \"{}\")\n",
             "0".repeat(40)
         ),
     )
     .unwrap();
     fs::write(
-        ws_root.join("WORKSPACE.toml"),
-        format!("[repos]\nlib = {{ path = \"{}\" }}\n", local_dep.display()),
+        ws_root.join("WORKSPACE.weld"),
+        format!("local_repo(\"lib\", \"{}\")\n", local_dep.display()),
     )
     .unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
     let cli_dep = tmp.path().join("cli_dep");
     fs::create_dir_all(&cli_dep).unwrap();
-    fs::write(cli_dep.join("REPO.toml"), "[repo]\nname = \"cli_dep\"\n").unwrap();
+    fs::write(cli_dep.join("REPO.weld"), "repo(name = \"cli_dep\")\n").unwrap();
     let cli_overrides = BTreeMap::from([("lib".to_string(), cli_dep)]);
 
     // Act: trigger cycle error, workspace override, and CLI override precedence.
@@ -809,7 +687,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
         )
         .unwrap();
 
-    // Assert: cycle reported clearly and CLI override beats WORKSPACE.toml which beats remote git.
+    // Assert: cycle reported clearly and CLI override beats WORKSPACE.weld which beats remote git.
     assert!(cycle_err.contains("cycle detected"));
     assert_eq!(
         ws_graph.resolve_alias(&RepoId::root(), "lib").unwrap(),
@@ -823,38 +701,24 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
 
 #[test]
 fn resolve_local_config_overrides_remote_cache_and_layers_config_sections() {
-    // Arrange: REPO.toml defines base remote_cache and config; .weld.local.toml overrides both.
+    // Arrange: REPO.weld defines base remote_cache and config; .weld.local overrides both.
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("app");
     fs::create_dir_all(&root).unwrap();
     fs::write(
-        root.join("REPO.toml"),
-        r#"[repo]
-name = "app"
-
-[remote_cache]
-address = "old.invalid:8980"
-upload = false
-tls = true
-
-[config.build]
-profile = "debug"
-jobs = "2"
+        root.join("REPO.weld"),
+        r#"repo(
+    name = "app",
+    remote_cache = cache("old.invalid:8980", upload = False, tls = True),
+    config = {"build": {"profile": "debug", "jobs": "2"}},
+)
 "#,
     )
     .unwrap();
     fs::write(
-        root.join(".weld.local.toml"),
-        r#"[remote_cache]
-address = "127.0.0.1:9999"
-upload = true
-tls = false
-
-[config.build]
-profile = "release"
-
-[config.extra]
-flag = "on"
+        root.join(".weld.local"),
+        r#"remote_cache("127.0.0.1:9999", upload = True, tls = False)
+config(build = {"profile": "release"}, extra = {"flag": "on"})
 "#,
     )
     .unwrap();
@@ -863,7 +727,7 @@ flag = "on"
     // Act: resolve the repository graph.
     let graph = resolver.resolve(&root, &ResolveOptions::default()).unwrap();
 
-    // Assert: remote_cache is overridden and config keys merge over REPO.toml defaults.
+    // Assert: remote_cache is overridden and config keys merge over REPO.weld defaults.
     let manifest = &graph.get(&RepoId::root()).unwrap().manifest;
     let remote = manifest.remote_cache.as_ref().unwrap();
     assert_eq!(remote.address, "127.0.0.1:9999");
@@ -872,4 +736,19 @@ flag = "on"
     assert_eq!(manifest.config["build"]["profile"], "release");
     assert_eq!(manifest.config["build"]["jobs"], "2");
     assert_eq!(manifest.config["extra"]["flag"], "on");
+}
+
+#[test]
+fn checkout_rev_uppercase_sha_returns_error() {
+    // Arrange: an uppercase 40-character hex commit SHA.
+    let tmp = TempDir::new().unwrap();
+    let cache = GitCache::new(tmp.path().join("cache"));
+    let upper_sha = "A".repeat(40);
+
+    // Act: attempt to check out the uppercase SHA.
+    let result = cache.checkout_rev("https://example.invalid/repo.git", &upper_sha, true);
+
+    // Assert: uppercase hex SHAs are rejected strictly.
+    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("lowercase"));
 }

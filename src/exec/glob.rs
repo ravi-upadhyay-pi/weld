@@ -1,21 +1,22 @@
 /// Returns true when `path` matches segment-aware glob `pattern` supporting `*`, `**`, `?`, and dir prefixes.
 pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix('/') {
-        let norm_prefix = prefix.trim_matches('/');
-        let norm_path = path.trim_matches('/');
-        return norm_prefix.is_empty()
-            || norm_path == norm_prefix
-            || norm_path.starts_with(&format!("{norm_prefix}/"));
-    }
-    let pat_segs: Vec<&str> = pattern
+    let is_dir_prefix = pattern.ends_with('/');
+    let mut pat_segs: Vec<&str> = pattern
         .trim_matches('/')
         .split('/')
         .filter(|seg| !seg.is_empty())
         .collect();
-    let path_segs: Vec<&str> = path
+    if is_dir_prefix {
+        if pat_segs.is_empty() {
+            return true;
+        }
+        pat_segs.push("**");
+    }
+    let path_segs: Vec<Vec<char>> = path
         .trim_matches('/')
         .split('/')
         .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.chars().collect())
         .collect();
     let mut dp = vec![false; path_segs.len() + 1];
     dp[0] = true;
@@ -27,9 +28,9 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
                 next[j] = dp[j] || next[j - 1];
             }
         } else {
+            let pat_chars: Vec<char> = pat_seg.chars().collect();
             for j in 1..=path_segs.len() {
-                next[j] =
-                    dp[j - 1] && match_segment(pat_seg.as_bytes(), path_segs[j - 1].as_bytes());
+                next[j] = dp[j - 1] && match_segment(&pat_chars, &path_segs[j - 1]);
             }
         }
         dp = next;
@@ -37,17 +38,17 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
     dp[path_segs.len()]
 }
 
-fn match_segment(pat: &[u8], text: &[u8]) -> bool {
+fn match_segment(pat: &[char], text: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == b'?') {
+        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == '?') {
             pi += 1;
             ti += 1;
             continue;
         }
-        if pi < pat.len() && pat[pi] == b'*' {
+        if pi < pat.len() && pat[pi] == '*' {
             pi += 1;
             star_pi = Some(pi);
             star_ti = ti;
@@ -61,7 +62,7 @@ fn match_segment(pat: &[u8], text: &[u8]) -> bool {
         }
         return false;
     }
-    while pi < pat.len() && pat[pi] == b'*' {
+    while pi < pat.len() && pat[pi] == '*' {
         pi += 1;
     }
     pi == pat.len()

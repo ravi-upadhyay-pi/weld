@@ -98,7 +98,7 @@ fn build_deep_chain_512_targets_completes_without_stack_overflow() {
     // Arrange: a repository with a 512-deep chain of alias targets.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"deep\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"deep\")\n");
     write_text(&repo.join("in.txt"), "root-value\n");
     let mut build = String::from("export_file(name = \"n0\", src = \"in.txt\")\n");
     for idx in 1..=512 {
@@ -125,7 +125,7 @@ fn uquery_deps_rdeps_kind_and_set_ops_work_across_select_branches() {
     // Arrange: a small graph with a select() branch edge and multiple rule kinds.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"qry\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"qry\")\n");
     write_text(&repo.join("a.txt"), "hello\n");
     write_text(
         &repo.join("BUILD"),
@@ -198,7 +198,7 @@ fn build_recursive_skips_incompatible_target_and_explicit_errors() {
     // Arrange: one compatible target and one incompatible target gated by an opposite OS constraint.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"compat\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"compat\")\n");
     write_text(&repo.join("ok.txt"), "ok\n");
     let incompatible_os = if cfg!(target_os = "windows") {
         "@weld//os:linux"
@@ -248,15 +248,15 @@ fn build_multi_repo_override_resolves_external_target_and_scopes_recursive() {
     let dir = tempdir().unwrap();
     let root_repo = dir.path().join("root");
     let dep_repo = dir.path().join("dep");
-    write_text(&dep_repo.join("REPO.toml"), "[repo]\nname = \"dep\"\n");
+    write_text(&dep_repo.join("REPO.weld"), "repo(name = \"dep\")\n");
     write_text(&dep_repo.join("msg.txt"), "from-dep\n");
     write_text(
         &dep_repo.join("BUILD"),
         "export_file(name = \"msg\", src = \"msg.txt\", visibility = [\"PUBLIC\"])\n",
     );
     write_text(
-        &root_repo.join("REPO.toml"),
-        "[repo]\nname = \"root\"\n[deps]\ndep = { path = \"../dep\" }\n",
+        &root_repo.join("REPO.weld"),
+        "repo(name = \"root\")\nlocal_dep(name = \"dep\", path = \"../dep\")\n",
     );
     write_text(
         &root_repo.join("BUILD"),
@@ -405,7 +405,7 @@ fn build_json_load_imports_value_and_invalidates_on_edit() {
     // Arrange: a repo loading data.json into a .bzl macro used by BUILD.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"jsload\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"jsload\")\n");
     write_text(&repo.join("data.json"), "{\"msg\": \"hello-v1\"}");
     write_text(
         &repo.join("defs.bzl"),
@@ -447,7 +447,7 @@ fn build_dynamic_output_reads_input_and_materializes_generated_output() {
     // Arrange: a rule emitting a dynamic_output callback that reads a generated file.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"dyn\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"dyn\")\n");
     write_text(&repo.join("in.txt"), "dynamic-payload");
     write_text(
         &repo.join("dyn.bzl"),
@@ -485,13 +485,13 @@ dyn_rule = rule(impl = _dyn_impl, attrs = {"src": attrs.source()})
 }
 
 #[test]
-fn build_toolchain_dep_resolves_from_repo_toml_registry() {
-    // Arrange: a repo registering a toolchain in REPO.toml and a rule omitting its toolchain_dep attr.
+fn build_toolchain_dep_resolves_from_repo_weld_registry() {
+    // Arrange: a repo registering a toolchain in REPO.weld and a rule omitting its toolchain_dep attr.
     let dir = tempdir().unwrap();
     let repo = dir.path();
     write_text(
-        &repo.join("REPO.toml"),
-        "[repo]\nname = \"tcdemo\"\n[toolchains]\nregister = [\"//tc:my_tc\"]\n",
+        &repo.join("REPO.weld"),
+        "repo(name = \"tcdemo\", toolchains = [\"//tc:my_tc\"])\n",
     );
     write_text(
         &repo.join("tc/defs.bzl"),
@@ -526,7 +526,7 @@ use_tc = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers = 
     // Act: build the consumer target.
     let out = execute(&args, repo).unwrap();
 
-    // Assert: toolchain resolved automatically from REPO.toml and supplied MyTcInfo.
+    // Assert: toolchain resolved automatically from REPO.weld and supplied MyTcInfo.
     assert!(out.ok, "{:?}", out.error);
     assert_eq!(
         fs::read_to_string(&out.materialized[0].path).unwrap(),
@@ -539,7 +539,7 @@ fn build_bzl_impl_edit_and_top_level_config_invalidate_target() {
     // Arrange: a custom rule reading config at top level in .bzl and writing output in impl.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"bzlinv\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"bzlinv\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -603,7 +603,7 @@ fn build_ordinal_verify_suspect_handles_deleted_dep_after_edge_removal() {
     // Arrange: consumer depends on doomed; build, then delete doomed and remove edge from consumer.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"ord\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"ord\")\n");
     write_text(&repo.join("a.txt"), "hello");
     write_text(
         &repo.join("BUILD"),
@@ -634,7 +634,7 @@ fn build_transitive_validation_info_blocks_consumer_build() {
     // Arrange: transitive dependency attaches a failing ValidationInfo action.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"val\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"val\")\n");
     write_text(&repo.join("a.txt"), "ok");
     write_text(
         &repo.join("defs.bzl"),
@@ -675,7 +675,7 @@ fn build_directory_output_rebuild_preserves_directory_contents() {
     // Arrange: a rule declaring a directory output populated with a file.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"dirout\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"dirout\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -730,7 +730,7 @@ fn build_attrs_source_unwraps_single_output_and_host_select_and_transitive_incom
     } else {
         "@weld//os:windows"
     };
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"srcsel\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"srcsel\")\n");
     write_text(&repo.join("a.txt"), "ok");
     write_text(
         &repo.join("defs.bzl"),
@@ -798,7 +798,7 @@ fn uquery_hyphenated_labels_precedence_rdeps_outside_universe_and_comma_set() {
     // Arrange: hyphenated package and target names exercising `^` precedence, commas in `set`, and `rdeps`.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"hq\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"hq\")\n");
     write_text(&repo.join("my-pkg/a.txt"), "a");
     write_text(
         &repo.join("my-pkg/BUILD"),
@@ -841,7 +841,7 @@ fn test_empty_suite_and_export_file_copy_and_filegroup_dedup_work_cleanly() {
     // Arrange: empty test_suite, export_file(out=..., mode="copy"), and filegroup across packages sharing basename.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.toml"), "[repo]\nname = \"misc\"\n");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"misc\")\n");
     write_text(&repo.join("p1/data.txt"), "one");
     write_text(&repo.join("p2/data.txt"), "two");
     write_text(

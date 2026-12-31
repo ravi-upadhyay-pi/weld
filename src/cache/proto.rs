@@ -25,7 +25,11 @@ impl<'a> ProtoReader<'a> {
         let Some(tag) = self.read_varint_opt()? else {
             return Ok(None);
         };
-        let field = (tag >> 3) as u32;
+        let field_num = tag >> 3;
+        if field_num == 0 || field_num > 536_870_911 {
+            bail!("invalid protobuf field number {field_num}");
+        }
+        let field = u32::try_from(field_num).expect("validated protobuf field number");
         let wire_type = tag & 0x07;
         let value = match wire_type {
             0 => WireValue::Varint(self.read_varint()?),

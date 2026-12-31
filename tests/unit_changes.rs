@@ -83,18 +83,18 @@ fn record_repo_packages(repo: &Path, store: &dyn GraphStore) -> String {
 }
 
 #[test]
-fn find_repo_root_nested_package_with_repo_toml_selects_root() {
-    // Arrange: create a root containing REPO.toml and a nested package directory.
+fn find_repo_root_nested_package_with_repo_weld_selects_root() {
+    // Arrange: create a root containing REPO.weld and a nested package directory.
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    fs::write(root.join("REPO.toml"), "name = \"demo\"\n").unwrap();
+    fs::write(root.join("REPO.weld"), "repo(name = \"demo\")\n").unwrap();
     let nested = root.join("a/b/c");
     fs::create_dir_all(&nested).unwrap();
 
     // Act: discover repository root from the nested directory.
     let found = find_repo_root(None, &nested).unwrap();
 
-    // Assert: discovery walks up to the REPO.toml root.
+    // Assert: discovery walks up to the REPO.weld root.
     assert_eq!(found, root);
 }
 
@@ -190,7 +190,7 @@ fn observe_file_fifo_returns_missing_without_blocking() {
 }
 
 #[test]
-fn reconcile_repo_subdir_repo_toml_detects_dirty_and_committed_edits() {
+fn reconcile_repo_subdir_repo_weld_detects_dirty_and_committed_edits() {
     // Arrange: Git repo with a Weld root in subdirectory `proj/` and diff.relative=true.
     let dir = tempdir().unwrap();
     let git_root = dir.path().canonicalize().unwrap();
@@ -198,7 +198,7 @@ fn reconcile_repo_subdir_repo_toml_detects_dirty_and_committed_edits() {
     run_git(&git_root, &["config", "diff.relative", "true"]);
     let proj = git_root.join("proj");
     fs::create_dir_all(&proj).unwrap();
-    fs::write(proj.join("REPO.toml"), "name = \"proj\"\n").unwrap();
+    fs::write(proj.join("REPO.weld"), "repo(name = \"proj\")\n").unwrap();
     fs::write(proj.join("a.txt"), "v1").unwrap();
     commit_all(&git_root, "init");
     let db_path = proj.join("weld-out/state/graph.db");
@@ -572,17 +572,17 @@ fn reconcile_repo_unreachable_saved_head_falls_back_to_rehash() {
 }
 
 #[test]
-fn discover_repo_packages_skips_nested_repo_toml_boundary() {
-    // Arrange: root repo with a regular package and a nested fixture repo declaring REPO.toml.
+fn discover_repo_packages_skips_nested_repo_weld_boundary() {
+    // Arrange: root repo with a regular package and a nested fixture repo declaring REPO.weld.
     let dir = tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap();
-    fs::write(repo.join("REPO.toml"), "[repo]\nname = \"root\"\n").unwrap();
+    fs::write(repo.join("REPO.weld"), "repo(name = \"root\")\n").unwrap();
     fs::create_dir_all(repo.join("pkg")).unwrap();
     fs::write(repo.join("pkg/BUILD"), "").unwrap();
     fs::create_dir_all(repo.join("fixtures/subrepo/inner")).unwrap();
     fs::write(
-        repo.join("fixtures/subrepo/REPO.toml"),
-        "[repo]\nname = \"sub\"\n",
+        repo.join("fixtures/subrepo/REPO.weld"),
+        "repo(name = \"sub\")\n",
     )
     .unwrap();
     fs::write(repo.join("fixtures/subrepo/BUILD"), "").unwrap();
@@ -591,8 +591,46 @@ fn discover_repo_packages_skips_nested_repo_toml_boundary() {
     // Act: discover packages inside the root repository.
     let packages = discover_repo_packages(&repo).unwrap();
 
-    // Assert: root package is discovered while nested REPO.toml subtree is skipped entirely.
+    // Assert: root package is discovered while nested REPO.weld subtree is skipped entirely.
     assert_eq!(packages, vec!["pkg"]);
+}
+
+#[test]
+fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
+    // Arrange: git repo with `pkg/BUILD`, recorded RepoPackages baseline, then a new `pkg/REPO.weld`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("REPO.weld"), "repo(name = \"root\")\n").unwrap();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::write(repo.join("pkg/BUILD"), "").unwrap();
+    commit_all(&repo, "init");
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    let pkg_key = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let key = record_repo_packages(&repo, &store);
+        store.commit().unwrap();
+        key
+    };
+    fs::write(repo.join("pkg/REPO.weld"), "repo(name = \"nested\")\n").unwrap();
+
+    // Act: reconcile after adding the nested REPO.weld marker.
+    let store = GraphSession::open(&db_path, &repo_str).unwrap();
+    let mut stats = Stats::default();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+
+    // Assert: RepoPackages is invalidated and drops `pkg`.
+    assert!(outcome.changed_keys.contains(&pkg_key));
+    let node = store.get_node(&pkg_key).unwrap().unwrap();
+    assert_eq!(
+        node.value,
+        Some(Value::RepoPackages {
+            packages: Vec::new(),
+        })
+    );
 }
 
 #[test]

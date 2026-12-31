@@ -98,13 +98,6 @@ impl GitCache {
         Ok(Self::new(default_cache_dir()?))
     }
 
-    /// Ensures a bare mirror exists locally for `url` and returns its path.
-    pub fn ensure_bare_mirror(&self, url: &str, offline: bool) -> Result<PathBuf> {
-        let origin_hash = sha256_bytes(normalize_git_origin(url).as_bytes());
-        let _lock = self.lock_mirror(&origin_hash)?;
-        self.ensure_bare_mirror_unlocked(url, &origin_hash, offline)
-    }
-
     /// Resolves an exact remote branch ref to its commit SHA via `git ls-remote`.
     /// Returns `Ok(None)` when the remote responds cleanly without that branch.
     pub fn resolve_remote_ref(&self, url: &str, branch: &str) -> Result<Option<String>> {
@@ -273,8 +266,12 @@ fn validate_branch_name(branch: &str) -> Result<()> {
 
 fn validate_commit_sha(rev: &str) -> Result<()> {
     let valid_len = rev.len() == 40 || rev.len() == 64;
-    if !valid_len || !rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("invalid commit SHA '{rev}': expected 40 or 64 hex characters");
+    if !valid_len
+        || !rev
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        bail!("invalid commit SHA '{rev}': expected 40 or 64 lowercase hex characters");
     }
     Ok(())
 }

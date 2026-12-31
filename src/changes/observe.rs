@@ -14,6 +14,7 @@ use crate::model::Stats;
 use crate::model::label::is_ignored_repo_entry;
 use crate::model::label::join_repo_rel;
 use crate::model::label::normalize_rel_path;
+use crate::repo::manifest::REPO_MANIFEST_FILE;
 
 struct RawEntry {
     name: String,
@@ -99,7 +100,7 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
             if !obs.exists {
                 continue;
             }
-            if !pkg.is_empty() && repo_root.join(&pkg).join("REPO.toml").exists() {
+            if !pkg.is_empty() && repo_root.join(&pkg).join(REPO_MANIFEST_FILE).exists() {
                 continue;
             }
             if obs.has_build_file {

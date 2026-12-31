@@ -7,6 +7,7 @@ use std::process::Command;
 use std::process::Output;
 
 use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
@@ -79,7 +80,7 @@ fn write_file(path: &Path, content: &str) {
 
 fn create_weld_repo() -> TempDir {
     let dir = tempdir().unwrap();
-    write_file(&dir.path().join("REPO.toml"), "");
+    write_file(&dir.path().join("REPO.weld"), "");
     dir
 }
 
@@ -375,7 +376,7 @@ mapped_test_rule(
 
 #[test]
 fn build_non_git_repo_falls_back_to_rehash_and_detects_edits() {
-    // Arrange: a directory with REPO.toml and no .git folder.
+    // Arrange: a directory with REPO.weld and no .git folder.
     let dir = create_weld_repo();
     let repo = dir.path();
     let fixture = fixture_arg();
@@ -1540,4 +1541,103 @@ genrule(
             >= 1
     );
     assert_eq!(fs::read_to_string(&top_out).unwrap(), "TOP:new-value\n");
+}
+
+#[test]
+fn repo_inspect_json_reports_manifest_deps_and_cache() {
+    // Arrange: repository containing REPO.weld with git dep, local dep, toolchains, and cache.
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("REPO.weld"),
+        r#"
+repo(
+    name = "demo",
+    toolchains = ["//tc:rust"],
+    ignore = ["dist/"],
+    config = {"mode": {"opt": True}},
+    remote_cache = cache("127.0.0.1:8980", upload = True, tls = False),
+)
+git_dep("core", "git@github.com:Org/Core.git", rev = "0123456789abcdef0123456789abcdef01234567")
+local_dep("util", "../util", subdir = "pkg")
+"#,
+    );
+
+    // Act: run `weld repo inspect --dir <DIR> --json`.
+    let output = Command::new(weld_bin())
+        .args(["repo", "inspect", "--dir"])
+        .arg(dir.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    // Assert: parsed metadata and normalized canonical_origin match REPO.weld.
+    assert!(output.status.success(), "{json}");
+    assert_eq!(json["name"], "demo");
+    assert_eq!(json["toolchains"][0], "//tc:rust");
+    assert_eq!(json["ignore"][0], "dist/");
+    assert_eq!(json["config"]["mode"]["opt"], "true");
+    assert_eq!(json["remote_cache"]["address"], "127.0.0.1:8980");
+    assert_eq!(json["deps"][0]["name"], "core");
+    assert_eq!(json["deps"][0]["kind"], "git");
+    assert_eq!(json["deps"][0]["canonical_origin"], "github.com/Org/Core");
+    assert_eq!(json["deps"][1]["name"], "util");
+    assert_eq!(json["deps"][1]["kind"], "path");
+    assert_eq!(json["deps"][1]["subdir"], "pkg");
+}
+
+#[test]
+fn workspace_status_json_detects_missing_repo_and_pin_conflicts() {
+    // Arrange: workspace with two members pinning different revisions of the same git origin and one missing repo.
+    let ws = tempdir().unwrap();
+    let app = ws.path().join("app");
+    let lib = ws.path().join("lib");
+    write_file(
+        &app.join("REPO.weld"),
+        r#"
+repo(name = "app")
+git_dep("shared", "https://github.com/Org/Shared.git", rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+"#,
+    );
+    write_file(
+        &lib.join("REPO.weld"),
+        r#"
+repo(name = "lib")
+git_dep("shared", "git@github.com:Org/Shared.git", rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+"#,
+    );
+    write_file(
+        &ws.path().join("WORKSPACE.weld"),
+        r#"
+workspace(members = ["app", "lib"])
+local_repo("app", "app")
+local_repo("missing", "does-not-exist")
+"#,
+    );
+
+    // Act: run `weld workspace status --dir <WS> --json`.
+    let output = Command::new(weld_bin())
+        .args(["workspace", "status", "--dir"])
+        .arg(ws.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+
+    // Assert: status reports repo existence and deduplicates conflict across members and repos.
+    assert!(output.status.success(), "{json}");
+    assert_eq!(json["members"], json!(["app", "lib"]));
+    let repos = json["repos"].as_array().unwrap();
+    assert_eq!(repos[0]["name"], "app");
+    assert_eq!(repos[0]["exists"], true);
+    assert_eq!(repos[0]["repo_name"], "app");
+    assert_eq!(repos[1]["name"], "missing");
+    assert_eq!(repos[1]["exists"], false);
+    let conflicts = json["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["canonical_origin"], "github.com/Org/Shared");
+    let pins = conflicts[0]["pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0]["owner"], "app");
+    assert_eq!(pins[1]["owner"], "lib");
 }

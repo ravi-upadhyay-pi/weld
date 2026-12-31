@@ -229,6 +229,26 @@ fn tree_manifest_from_entries_duplicate_rel_path_returns_error() {
 }
 
 #[test]
+fn tree_manifest_from_entries_file_and_dir_prefix_collision_returns_error() {
+    // Arrange: file "a", unrelated sibling "a-mid" sorting in between, and nested "a/b".
+    let make = |rel: &str| TreeEntry {
+        rel_path: rel.to_string(),
+        digest: Digest {
+            sha256: "aaa".to_string(),
+            size_bytes: 1,
+        },
+        executable: false,
+        symlink_target: None,
+    };
+
+    // Act: construct manifest with the colliding paths.
+    let result = TreeManifest::from_entries(vec![make("a"), make("a-mid"), make("a/b")]);
+
+    // Assert: file-vs-directory prefix collision is rejected despite intervening sibling.
+    assert!(result.is_err());
+}
+
+#[test]
 fn tree_manifest_from_entries_large_sizes_saturates_without_overflow() {
     // Arrange: two entries whose byte sizes exceed `u64::MAX`.
     let first = TreeEntry {
