@@ -825,27 +825,49 @@ fn build_corrupt_and_truncated_graph_db_recovers_cold() {
     assert_eq!(j2["stats"]["cold_start"], true);
 }
 
+fn host_true_bin() -> &'static str {
+    if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
+fn host_false_bin() -> &'static str {
+    if Path::new("/usr/bin/false").exists() {
+        "/usr/bin/false"
+    } else {
+        "/bin/false"
+    }
+}
+
+fn write_exec_script(path: &Path, body: &str) {
+    let _ = fs::remove_file(path);
+    write_file(path, body);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn test_single_test_rule_tool_change_invalidates_stale_pass() {
-    // Arrange: test_rule passes using /bin/true.
+    // Arrange: test_rule passes using the platform's host `true` binary.
     let dir = create_git_weld_repo();
     let repo = dir.path();
     write_file(
         &repo.join("BUILD"),
-        r#"test_rule(name = "t", tool = "/bin/true")"#,
+        &format!(r#"test_rule(name = "t", tool = "{}")"#, host_true_bin()),
     );
     git_commit_all(repo, "initial");
     let (r1, j1) = run_weld(repo, &["test", "//:t"]);
     assert!(r1.status.success(), "{j1}");
 
-    // Act: switch tool to /bin/false and rerun without --rerun.
+    // Act: switch tool to host `false` and rerun without --rerun.
     write_file(
         &repo.join("BUILD"),
-        r#"test_rule(name = "t", tool = "/bin/false")"#,
+        &format!(r#"test_rule(name = "t", tool = "{}")"#, host_false_bin()),
     );
     let (r2, j2) = run_weld(repo, &["test", "//:t"]);
 
-    // Assert: TargetDecl edge invalidates the cached pass and /bin/false fails.
+    // Assert: TargetDecl edge invalidates the cached pass and host `false` fails.
     assert!(!r2.status.success(), "{j2}");
     assert_eq!(j2["stats"]["map_items_reused"], 0);
 }
@@ -1006,13 +1028,12 @@ mapped_test_rule(
 
 #[test]
 fn build_and_test_host_tool_update_invalidates_clean_noop() {
-    // Arrange: copy real host binaries outside the repo and use them as absolute tool paths.
+    // Arrange: place real host executables outside the repo and use them as absolute tool paths.
     let dir = create_git_weld_repo();
     let host_dir = tempdir().unwrap();
     let repo = dir.path();
     let host_test_tool = host_dir.path().join("host_check");
-    fs::copy("/bin/true", &host_test_tool).unwrap();
-    fs::set_permissions(&host_test_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(&host_test_tool, "#!/bin/sh\nexit 0\n");
     let host_build_tool = host_dir.path().join("host_gen");
     fs::copy(fixture_bin(), &host_build_tool).unwrap();
     fs::set_permissions(&host_build_tool, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1040,12 +1061,10 @@ test_rule(
     assert!(run_weld(repo, &["build", "//:app"]).0.status.success());
     assert!(run_weld(repo, &["test", "//:check"]).0.status.success());
 
-    // Act: replace both absolute host tools in place and rerun build + test with no repo edits.
-    fs::copy("/bin/false", &host_test_tool).unwrap();
-    fs::set_permissions(&host_test_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    // Act: replace both absolute host tools and rerun build + test with no repo edits.
+    write_exec_script(&host_test_tool, "#!/bin/sh\nexit 1\n");
     let (test_res, test_json) = run_weld(repo, &["test", "//:check"]);
-    fs::copy("/bin/false", &host_build_tool).unwrap();
-    fs::set_permissions(&host_build_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec_script(&host_build_tool, "#!/bin/sh\nexit 1\n");
     let (build_res, build_json) = run_weld(repo, &["build", "//:app"]);
 
     // Assert: both test and build detect the host tool replacement on no-op and fail.

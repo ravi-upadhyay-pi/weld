@@ -8,16 +8,20 @@ use std::ptr;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use libc::c_char;
 use libc::c_void;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::changes::observe::is_ignored_repo_path;
@@ -63,7 +67,9 @@ const OVERFLOW_FLAGS: FSEventStreamEventFlags = K_FS_EVENT_STREAM_EVENT_FLAG_MUS
 const DIR_TREE_INVALIDATION_FLAGS: FSEventStreamEventFlags =
     K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED | K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_REMOVED;
 const RUN_LOOP_SLICE_SECS: CFTimeInterval = 0.2;
-const LATENCY_SECS: CFTimeInterval = 0.05;
+const LATENCY_SECS: CFTimeInterval = 0.01;
+const BARRIER_PREFIX: &str = "weld-out/.weld-fs-barrier-";
+const BARRIER_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[repr(C)]
 struct FSEventStreamContext {
@@ -127,18 +133,28 @@ unsafe extern "C" {
         run_loop_mode: CFRunLoopMode,
     );
     fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> Boolean;
-    fn FSEventStreamFlushSync(stream_ref: FSEventStreamRef);
+    fn FSEventStreamFlushAsync(stream_ref: FSEventStreamRef) -> FSEventStreamEventId;
     fn FSEventStreamStop(stream_ref: FSEventStreamRef);
     fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
     fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
 }
 
+struct BarrierSync {
+    seen_seq: Mutex<u64>,
+    ready: Condvar,
+}
+
 struct CallbackContext {
     repo_root: PathBuf,
     dirty: Arc<Mutex<DirtySet>>,
+    barrier: Arc<BarrierSync>,
 }
 
 pub(super) struct FSEventsWatcher {
+    repo_root: PathBuf,
+    dirty: Arc<Mutex<DirtySet>>,
+    barrier: Arc<BarrierSync>,
+    barrier_seq: AtomicU64,
     stream: usize,
     run_loop: usize,
     context_ptr: usize,
@@ -149,6 +165,13 @@ pub(super) struct FSEventsWatcher {
 impl FSEventsWatcher {
     pub(super) fn start(repo_root: PathBuf, dirty: Arc<Mutex<DirtySet>>) -> Result<Self> {
         let canonical_root = fs::canonicalize(&repo_root).unwrap_or(repo_root);
+        let watcher_root = canonical_root.clone();
+        let watcher_dirty = Arc::clone(&dirty);
+        let barrier = Arc::new(BarrierSync {
+            seen_seq: Mutex::new(0),
+            ready: Condvar::new(),
+        });
+        let thread_barrier = Arc::clone(&barrier);
         let root_c = CString::new(canonical_root.as_os_str().as_bytes())?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -157,6 +180,7 @@ impl FSEventsWatcher {
             let ctx_box = Box::new(CallbackContext {
                 repo_root: canonical_root,
                 dirty,
+                barrier: thread_barrier,
             });
             let ctx_ptr = Box::into_raw(ctx_box);
             let mut stream_ctx = FSEventStreamContext {
@@ -250,6 +274,10 @@ impl FSEventsWatcher {
         });
         match ready_rx.recv() {
             Ok(Ok((stream, run_loop, context_ptr))) => Ok(Self {
+                repo_root: watcher_root,
+                dirty: watcher_dirty,
+                barrier,
+                barrier_seq: AtomicU64::new(0),
                 stream,
                 run_loop,
                 context_ptr,
@@ -270,9 +298,41 @@ impl FSEventsWatcher {
 
 impl PlatformWatcher for FSEventsWatcher {
     fn drain_pending(&self) {
+        let seq = self.barrier_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let barrier_path = self.repo_root.join(format!("{BARRIER_PREFIX}{seq}"));
+        if fs::write(&barrier_path, b"").is_err() {
+            self.dirty.lock().overflowed = true;
+            return;
+        }
+        let _ = fs::remove_file(&barrier_path);
         let stream = self.stream as FSEventStreamRef;
-        // SAFETY: `stream` is started and alive until `Drop` stops and joins the run loop.
-        unsafe { FSEventStreamFlushSync(stream) };
+        let run_loop = self.run_loop as CFRunLoopRef;
+        // SAFETY: `stream` and `run_loop` remain alive until `Drop` stops and joins the thread.
+        unsafe {
+            let _ = FSEventStreamFlushAsync(stream);
+            CFRunLoopWakeUp(run_loop);
+        }
+        let deadline = Instant::now() + BARRIER_TIMEOUT;
+        let mut seen = self.barrier.seen_seq.lock();
+        while *seen < seq {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                drop(seen);
+                self.dirty.lock().overflowed = true;
+                return;
+            }
+            if self
+                .barrier
+                .ready
+                .wait_for(&mut seen, remaining)
+                .timed_out()
+                && *seen < seq
+            {
+                drop(seen);
+                self.dirty.lock().overflowed = true;
+                return;
+            }
+        }
     }
 }
 
@@ -316,44 +376,60 @@ extern "C" fn on_fs_event(
     // SAFETY: FSEvents passes `num_events` C string pointers and `num_events` flags.
     let paths = unsafe { slice::from_raw_parts(event_paths as *const *const c_char, num_events) };
     let flags = unsafe { slice::from_raw_parts(event_flags, num_events) };
-    let mut dirty = ctx.dirty.lock();
-    for (raw_path, flag) in paths.iter().zip(flags.iter()) {
-        if flag & OVERFLOW_FLAGS != 0 {
-            dirty.overflowed = true;
-            dirty.paths.clear();
-            continue;
+    let mut max_barrier_seen = 0u64;
+    {
+        let mut dirty = ctx.dirty.lock();
+        for (raw_path, flag) in paths.iter().zip(flags.iter()) {
+            if flag & OVERFLOW_FLAGS != 0 {
+                dirty.overflowed = true;
+                dirty.paths.clear();
+                continue;
+            }
+            if raw_path.is_null() {
+                continue;
+            }
+            // SAFETY: FSEvents provides valid NUL-terminated UTF-8 path strings.
+            let Ok(path_str) = (unsafe { CStr::from_ptr(*raw_path) }).to_str() else {
+                dirty.overflowed = true;
+                dirty.paths.clear();
+                continue;
+            };
+            let event_path = Path::new(path_str);
+            if event_path == ctx.repo_root {
+                dirty.overflowed = true;
+                dirty.paths.clear();
+                continue;
+            }
+            let Some(rel_path) = relativize_event_path(&ctx.repo_root, event_path) else {
+                continue;
+            };
+            if let Some(seq_str) = rel_path.strip_prefix(BARRIER_PREFIX)
+                && let Ok(seq) = seq_str.parse::<u64>()
+            {
+                max_barrier_seen = max_barrier_seen.max(seq);
+                continue;
+            }
+            if is_ignored_repo_path(&rel_path) {
+                continue;
+            }
+            if rel_path == ".gitignore"
+                || rel_path.ends_with("/.gitignore")
+                || (flag & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR != 0
+                    && flag & DIR_TREE_INVALIDATION_FLAGS != 0)
+            {
+                dirty.overflowed = true;
+                dirty.paths.clear();
+                continue;
+            }
+            record_dirty_path(&mut dirty, rel_path);
         }
-        if raw_path.is_null() {
-            continue;
+    }
+    if max_barrier_seen > 0 {
+        let mut seen = ctx.barrier.seen_seq.lock();
+        if max_barrier_seen > *seen {
+            *seen = max_barrier_seen;
+            ctx.barrier.ready.notify_all();
         }
-        // SAFETY: FSEvents provides valid NUL-terminated UTF-8 path strings.
-        let Ok(path_str) = (unsafe { CStr::from_ptr(*raw_path) }).to_str() else {
-            dirty.overflowed = true;
-            dirty.paths.clear();
-            continue;
-        };
-        let event_path = Path::new(path_str);
-        if event_path == ctx.repo_root {
-            dirty.overflowed = true;
-            dirty.paths.clear();
-            continue;
-        }
-        let Some(rel_path) = relativize_event_path(&ctx.repo_root, event_path) else {
-            continue;
-        };
-        if is_ignored_repo_path(&rel_path) {
-            continue;
-        }
-        if rel_path == ".gitignore"
-            || rel_path.ends_with("/.gitignore")
-            || (flag & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR != 0
-                && flag & DIR_TREE_INVALIDATION_FLAGS != 0)
-        {
-            dirty.overflowed = true;
-            dirty.paths.clear();
-            continue;
-        }
-        record_dirty_path(&mut dirty, rel_path);
     }
 }
 
