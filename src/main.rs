@@ -18,44 +18,39 @@ use model::TestOutcome;
 
 fn main() -> ExitCode {
     let parsed = cli::CliArgs::parse();
-    let cwd = match env::current_dir() {
-        Ok(dir) => dir,
+    match run(&parsed) {
+        Ok(code) => code,
         Err(err) => {
-            eprintln!("error: failed to determine working directory: {err}");
-            return ExitCode::from(1);
+            if parsed.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": format!("{err:#}")})
+                );
+            } else {
+                eprintln!("error: {err:#}");
+            }
+            ExitCode::FAILURE
         }
-    };
-    let output = match engine::execute(&parsed, &cwd) {
-        Ok(out) => out,
-        Err(err) => {
-            eprintln!("error: {err:#}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Some(stats_path) = &parsed.stats_json
-        && let Err(err) = write_stats_json(stats_path, &output)
-    {
-        eprintln!("error: failed to write stats JSON: {err:#}");
-        return ExitCode::from(1);
+    }
+}
+
+fn run(parsed: &cli::CliArgs) -> anyhow::Result<ExitCode> {
+    let output = engine::execute(parsed, &env::current_dir()?)?;
+    if let Some(stats_path) = &parsed.stats_json {
+        write_stats_json(stats_path, &output)?;
     }
     if parsed.json {
-        match serde_json::to_string_pretty(&output) {
-            Ok(rendered) => println!("{rendered}"),
-            Err(err) => {
-                eprintln!("error: failed to encode JSON output: {err}");
-                return ExitCode::from(1);
-            }
-        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         print_human_output(&output);
     }
-    if output.ok {
+    Ok(if output.ok {
         ExitCode::SUCCESS
     } else if let Some(code) = output.run_exit_code {
         ExitCode::from(code.clamp(1, 255) as u8)
     } else {
-        ExitCode::from(1)
-    }
+        ExitCode::FAILURE
+    })
 }
 
 fn write_stats_json(path: &std::path::Path, output: &CommandOutput) -> anyhow::Result<()> {
