@@ -948,3 +948,33 @@ fn reconcile_repo_corrupt_vcs_state_falls_back_to_rehash_and_detects_edit() {
     assert_eq!(outcome.mode, "rehash_fallback");
     assert!(outcome.changed_keys.contains(&file_key));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_repo_with_existing_gitignore_uses_watcher_clean() {
+    // Arrange: git repo containing a pre-existing .gitignore file.
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    init_git_repo(&root);
+    fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+    fs::write(root.join("a.txt"), "v1").unwrap();
+    commit_all(&root, "init");
+    let db_path = root.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &root.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+    let _ = record_source_file(&root, &store, "a.txt");
+    store.commit().unwrap();
+
+    // Act: reconcile a second time without any file edits.
+    let second = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+
+    // Assert: pre-existing .gitignore does not overflow initial watch registration.
+    assert_eq!(second.mode, "watcher_clean");
+    assert!(second.changed_keys.is_empty());
+}

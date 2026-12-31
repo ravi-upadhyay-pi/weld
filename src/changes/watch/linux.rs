@@ -187,7 +187,7 @@ impl WatcherCore {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == ".gitignore" {
+            if record_entries && name == ".gitignore" {
                 self.dirty.lock().overflowed = true;
             }
             let Ok(entry_rel) = join_repo_rel(rel, &name) else {
