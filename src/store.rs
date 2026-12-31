@@ -50,17 +50,7 @@ impl GraphStore {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .with_context(|| format!("create state dir {}", parent.display()))?;
-        let lock_path = parent.join("graph.lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("open lock file {}", lock_path.display()))?;
-        lock_file
-            .lock()
-            .with_context(|| format!("lock graph state {}", lock_path.display()))?;
+        let lock_file = lock_state(parent)?;
         let opened = match try_open_db(db_path, repo_root) {
             Ok(state) => state,
             Err(err) if is_sqlite_corruption(&err) => {
@@ -219,13 +209,7 @@ impl GraphStore {
 
     /// Updates baseline metadata to be saved when the transaction commits.
     pub fn set_baseline(&mut self, baseline: Baseline) {
-        if self.baseline.git_head != baseline.git_head
-            || self.baseline.dirty_paths != baseline.dirty_paths
-            || self.baseline.untracked_paths != baseline.untracked_paths
-            || self.baseline.ignored_inputs != baseline.ignored_inputs
-            || self.baseline.repo_root != baseline.repo_root
-            || self.baseline.is_shallow != baseline.is_shallow
-        {
+        if self.baseline != baseline {
             self.dirty = true;
         }
         self.baseline = baseline;
@@ -257,9 +241,8 @@ impl GraphStore {
                 batch.push(next);
             }
             let placeholders = sql_placeholders(batch.len());
-            let sql = format!(
-                "SELECT DISTINCT node_key FROM edges WHERE dep_key IN ({placeholders})"
-            );
+            let sql =
+                format!("SELECT DISTINCT node_key FROM edges WHERE dep_key IN ({placeholders})");
             let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(batch.iter()), |r| r.get::<_, String>(0))?;
             for row in rows {
@@ -334,6 +317,19 @@ struct OpenedDb {
     cold_start: bool,
     rehomed: bool,
     dirty: bool,
+}
+
+pub(crate) fn lock_state(dir: &Path) -> Result<File> {
+    let path = dir.join("graph.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open graph lock {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
 }
 
 fn try_open_db(db_path: &Path, repo_root: &str) -> Result<OpenedDb> {
@@ -430,7 +426,9 @@ fn remove_corrupt_db_files(db_path: &Path) -> Result<()> {
 }
 
 fn configure_connection(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(std::time::Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS as u64))?;
+    conn.busy_timeout(std::time::Duration::from_millis(
+        SQLITE_BUSY_TIMEOUT_MS as u64,
+    ))?;
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = DELETE;
          PRAGMA synchronous = FULL;
@@ -440,7 +438,7 @@ fn configure_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn has_compatible_schema(conn: &Connection) -> Result<bool> {
+pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
     let table_exists: Option<String> = conn
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'",

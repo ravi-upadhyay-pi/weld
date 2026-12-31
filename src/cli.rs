@@ -41,12 +41,23 @@ pub enum Command {
         #[arg(long)]
         rerun: bool,
     },
+    /// Transfer a graph checkpoint separately from artifact storage.
+    #[command(subcommand)]
+    State(StateCommand),
     /// Build and run an executable. Pass arguments after `--`.
     Run {
         target: String,
         #[arg(last = true)]
         args: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StateCommand {
+    /// Export a consistent checkpoint to a new file.
+    Save { file: PathBuf },
+    /// Seed an empty checkout from a trusted checkpoint.
+    Restore { file: PathBuf },
 }
 
 #[cfg(test)]

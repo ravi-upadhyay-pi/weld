@@ -17,6 +17,9 @@ pub enum Key {
     SourceFile {
         path: String,
     },
+    HostFile {
+        path: String,
+    },
     PackageDir {
         package: String,
     },
@@ -49,6 +52,7 @@ impl Key {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::SourceFile { .. } => "source_file",
+            Self::HostFile { .. } => "host_file",
             Self::PackageDir { .. } => "package_dir",
             Self::RepoPackages => "repo_packages",
             Self::BzlModule { .. } => "bzl_module",
@@ -176,6 +180,8 @@ pub enum TargetDecl {
         run_tool: String,
         run_args: Vec<String>,
         srcs: Vec<String>,
+        #[serde(default)]
+        fingerprint_covered_srcs: Vec<String>,
         deps: Vec<String>,
         env: BTreeMap<String, String>,
         batch: bool,
@@ -355,7 +361,7 @@ pub struct Edge {
 }
 
 /// Persisted repository baseline used for Git delta and safe rehash fallback.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
     pub repo_root: String,
     pub git_head: Option<String>,
@@ -363,6 +369,8 @@ pub struct Baseline {
     pub dirty_paths: BTreeSet<String>,
     pub untracked_paths: BTreeSet<String>,
     pub ignored_inputs: BTreeSet<String>,
+    #[serde(default)]
+    pub ignore_rules_digest: Option<String>,
 }
 
 /// Structured execution statistics emitted via `--json` or `--stats-json`.

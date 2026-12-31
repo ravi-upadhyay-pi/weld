@@ -22,9 +22,9 @@ use starlark::values::dict::UnpackDictEntries;
 use starlark::values::list::UnpackList;
 use starlark::values::none::NoneType;
 
+use crate::changes::observe_dir;
 use crate::label::LabelRef;
 use crate::label::TargetLabel;
-use crate::label::is_ignored_repo_entry;
 use crate::label::normalize_rel_path;
 use crate::label::resolve_bzl_load;
 use crate::label::resolve_package_path;
@@ -223,43 +223,26 @@ impl BuildContext {
         let mut stack = vec![String::new()];
         while let Some(rel_dir) = stack.pop() {
             let repo_dir = join_repo_rel(&self.package, &rel_dir);
-            self.observed_dirs.borrow_mut().insert(repo_dir);
+            // Observe visited and skipped subpackage dirs so adding, removing, or ignoring BUILD invalidates this glob.
+            self.observed_dirs.borrow_mut().insert(repo_dir.clone());
+            let obs = observe_dir(&self.repo_root, &repo_dir)?;
+            if !obs.exists || (!rel_dir.is_empty() && obs.has_build_file) {
+                continue;
+            }
             let abs_dir = if rel_dir.is_empty() {
                 pkg_dir.clone()
             } else {
                 pkg_dir.join(&rel_dir)
             };
-            if !abs_dir.is_dir() {
-                continue;
-            }
-            let mut entries = Vec::new();
-            for entry in fs::read_dir(&abs_dir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                if is_ignored_repo_entry(&name) {
-                    continue;
+            for entry in obs.entries {
+                if fs::symlink_metadata(abs_dir.join(&entry.name))?
+                    .file_type()
+                    .is_symlink()
+                {
+                    bail!("symlinks are not supported inside globbed directory '{repo_dir}'");
                 }
-                let file_type = entry.file_type()?;
-                if file_type.is_symlink() {
-                    bail!(
-                        "symlinks are not supported inside globbed directory '{}'",
-                        join_repo_rel(&self.package, &rel_dir)
-                    );
-                }
-                entries.push((name, file_type.is_dir()));
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (name, is_dir) in entries {
-                let child_rel = join_repo_rel(&rel_dir, &name);
-                if is_dir {
-                    let sub_build = abs_dir.join(&name).join("BUILD");
-                    if fs::symlink_metadata(&sub_build).is_ok_and(|m| m.is_file()) {
-                        // Observe skipped subpackage directories so deleting their BUILD invalidates this glob.
-                        self.observed_dirs
-                            .borrow_mut()
-                            .insert(join_repo_rel(&self.package, &child_rel));
-                        continue;
-                    }
+                let child_rel = join_repo_rel(&rel_dir, &entry.name);
+                if entry.is_dir {
                     stack.push(child_rel);
                     continue;
                 }
@@ -464,6 +447,8 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
         discover_args: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] run_args: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] srcs: UnpackList<String>,
+        #[starlark(require = named, default = UnpackList::default())]
+        fingerprint_covered_srcs: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] deps: UnpackList<String>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         env: UnpackDictEntries<String, String>,
@@ -485,6 +470,19 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
             .iter()
             .map(|s| ctx.resolve_src(s))
             .collect::<starlark::Result<Vec<_>>>()?;
+        let src_set: BTreeSet<&str> = resolved_srcs.iter().map(String::as_str).collect();
+        let resolved_covered = fingerprint_covered_srcs
+            .items
+            .iter()
+            .map(|s| ctx.resolve_src(s))
+            .collect::<starlark::Result<Vec<_>>>()?;
+        for covered in &resolved_covered {
+            if !src_set.contains(covered.as_str()) {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "mapped_test_rule '{name}' fingerprint_covered_srcs entry '{covered}' must also appear in srcs"
+                )));
+            }
+        }
         let resolved_deps = deps
             .items
             .iter()
@@ -498,6 +496,7 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
             run_tool: resolved_run,
             run_args: run_args.items,
             srcs: resolved_srcs,
+            fingerprint_covered_srcs: resolved_covered,
             deps: resolved_deps,
             env: env_map,
             batch,

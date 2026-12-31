@@ -17,6 +17,7 @@ use anyhow::bail;
 use starlark::environment::FrozenModule;
 
 use crate::cas::Cas;
+use crate::cas::hash_file;
 use crate::cas::sha256_hex;
 use crate::changes::discover_repo_packages;
 use crate::changes::find_repo_root;
@@ -29,6 +30,7 @@ use crate::cli::Command as CliCommand;
 use crate::executor::StagedInput;
 use crate::executor::compute_action_digest;
 use crate::executor::compute_map_item_digest;
+use crate::executor::is_abs_host_path;
 use crate::executor::load_safe_source_input;
 use crate::executor::run_discover;
 use crate::executor::run_genrule;
@@ -78,7 +80,10 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
     let out_dir = repo_root.join("weld-out").join("out");
     let scratch_root = state_dir.join("scratch");
     let cas = Cas::open(&state_dir)?;
-    let store = GraphStore::open(&state_dir.join("graph.db"), &canon_repo_root.to_string_lossy())?;
+    let store = GraphStore::open(
+        &state_dir.join("graph.db"),
+        &canon_repo_root.to_string_lossy(),
+    )?;
     let stats = Stats {
         schema_version: SCHEMA_VERSION,
         semantics_version: SEMANTICS_VERSION,
@@ -95,6 +100,7 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
         store,
         stats,
         bzl_cache: HashMap::new(),
+        host_file_cache: HashMap::new(),
         active_stack: Vec::new(),
         active_set: HashSet::new(),
         recovered_producers: HashSet::new(),
@@ -102,10 +108,12 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
     };
     let reconciled = reconcile(&engine.repo_root, &mut engine.store, &mut engine.stats)?;
     engine.stats.baseline_mode = reconciled.mode.to_string();
-    if !reconciled.changed_keys.is_empty() {
+    let mut changed_keys = reconciled.changed_keys;
+    changed_keys.extend(engine.recheck_host_files()?);
+    if !changed_keys.is_empty() {
         engine
             .store
-            .mark_downstream_suspect(&reconciled.changed_keys, &mut engine.stats)?;
+            .mark_downstream_suspect(&changed_keys, &mut engine.stats)?;
     }
     if let CliCommand::Run { target, args } = &cli.command {
         let prepared = engine.prepare_run(target, &current_package);
@@ -139,7 +147,7 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
     let command_name = match &cli.command {
         CliCommand::Build { .. } => "build",
         CliCommand::Test { .. } => "test",
-        CliCommand::Run { .. } => unreachable!(),
+        CliCommand::Run { .. } | CliCommand::State(_) => unreachable!(),
     };
     let outcome = match &cli.command {
         CliCommand::Build { targets } => {
@@ -165,7 +173,7 @@ pub fn execute(cli: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
             case_filter,
             rerun,
         } => engine.cmd_test(targets, &current_package, case_filter.as_deref(), *rerun),
-        CliCommand::Run { .. } => unreachable!(),
+        CliCommand::Run { .. } | CliCommand::State(_) => unreachable!(),
     };
     let commit_res = if should_commit(&outcome) {
         engine.store.commit(&mut engine.stats)
@@ -262,6 +270,7 @@ struct Engine {
     store: GraphStore,
     stats: Stats,
     bzl_cache: HashMap<String, FrozenModule>,
+    host_file_cache: HashMap<String, FileObservation>,
     active_stack: Vec<String>,
     active_set: HashSet<String>,
     recovered_producers: HashSet<String>,
@@ -484,7 +493,8 @@ impl Engine {
                 if matches!(key, Key::TargetBuild { .. }) {
                     self.stats.targets_early_cutoff += 1;
                 }
-                self.store.put_node(promoted.clone(), None, &mut self.stats)?;
+                self.store
+                    .put_node(promoted.clone(), None, &mut self.stats)?;
                 return Ok(promoted);
             }
         }
@@ -519,13 +529,15 @@ impl Engine {
             error,
             updated_run_id: self.store.run_id,
         };
-        self.store.put_node(record.clone(), Some(new_edges), &mut self.stats)?;
+        self.store
+            .put_node(record.clone(), Some(new_edges), &mut self.stats)?;
         Ok(record)
     }
 
     fn compute_key(&mut self, key: &Key) -> Result<(Value, Vec<Edge>)> {
         match key {
             Key::SourceFile { path } => self.compute_source_file(path),
+            Key::HostFile { path } => self.compute_host_file(path),
             Key::PackageDir { package } => self.compute_package_dir(package),
             Key::RepoPackages => self.compute_repo_packages(),
             Key::BzlModule { path } => self.compute_bzl_module(path),
@@ -549,6 +561,74 @@ impl Engine {
         Ok((Value::SourceFile(obs), Vec::new()))
     }
 
+    fn compute_host_file(&mut self, path: &str) -> Result<(Value, Vec<Edge>)> {
+        let obs = self.observe_host_file_cached(path)?;
+        Ok((Value::SourceFile(obs), Vec::new()))
+    }
+
+    fn observe_host_file_cached(&mut self, path: &str) -> Result<FileObservation> {
+        if let Some(obs) = self.host_file_cache.get(path) {
+            return Ok(obs.clone());
+        }
+        let target = Path::new(path);
+        let obs = match fs::metadata(target) {
+            Ok(meta) if meta.is_file() => {
+                let (sha256, executable) = hash_file(target)?;
+                self.stats.files_hashed += 1;
+                FileObservation::File { sha256, executable }
+            }
+            Ok(_) => FileObservation::Directory,
+            Err(_) => FileObservation::Missing,
+        };
+        self.host_file_cache.insert(path.to_string(), obs.clone());
+        Ok(obs)
+    }
+
+    fn recheck_host_files(&mut self) -> Result<Vec<String>> {
+        let host_keys = self.store.list_keys_by_kind("host_file", &mut self.stats)?;
+        let mut changed = Vec::new();
+        for key in host_keys {
+            let Some(Key::HostFile { path }) = Key::decode(&key) else {
+                continue;
+            };
+            let Some(existing) = self.store.get_node(&key, &mut self.stats)? else {
+                continue;
+            };
+            let new_value = Value::SourceFile(self.observe_host_file_cached(&path)?);
+            let same = existing
+                .value
+                .as_ref()
+                .is_some_and(|v| v.semantic_eq(&new_value));
+            if !same {
+                let rev = self.store.alloc_rev();
+                self.store.put_node(
+                    NodeRecord {
+                        key: key.clone(),
+                        kind: existing.kind,
+                        state: NodeState::Valid,
+                        value_rev: rev,
+                        value: Some(new_value),
+                        error: None,
+                        updated_run_id: self.store.run_id,
+                    },
+                    Some(Vec::new()),
+                    &mut self.stats,
+                )?;
+                changed.push(key);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn host_tool_obs(&mut self, tool: &str) -> Result<Option<FileObservation>> {
+        let inner = unwrap_location_ref(tool);
+        if is_abs_host_path(inner) {
+            Ok(Some(self.observe_host_file_cached(inner)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn compute_package_dir(&mut self, package: &str) -> Result<(Value, Vec<Edge>)> {
         let obs = observe_dir(&self.repo_root, package)?;
         Ok((Value::PackageDir(obs), Vec::new()))
@@ -563,7 +643,8 @@ impl Engine {
         let src_rec = self.demand_key(&Key::SourceFile {
             path: path.to_string(),
         })?;
-        let Some(Value::SourceFile(FileObservation::File { ref sha256, .. })) = src_rec.value else {
+        let Some(Value::SourceFile(FileObservation::File { ref sha256, .. })) = src_rec.value
+        else {
             bail!("missing .bzl file '{path}'");
         };
         let sha256 = sha256.clone();
@@ -680,10 +761,13 @@ impl Engine {
         let Some(Value::BuildPackage { targets, .. }) = pkg_rec.value.as_ref() else {
             bail!("invalid package record for '{}'", parsed.package);
         };
-        let decl = targets
-            .get(&parsed.canonical())
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("target '{}' not found in package '{}'", parsed.canonical(), parsed.package))?;
+        let decl = targets.get(&parsed.canonical()).cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "target '{}' not found in package '{}'",
+                parsed.canonical(),
+                parsed.package
+            )
+        })?;
         Ok((Value::TargetDecl(decl), vec![edge(0, &pkg_rec)]))
     }
 
@@ -780,7 +864,9 @@ impl Engine {
                 ))
             }
             TargetDecl::Alias { actual, .. } => {
-                let has_subtarget = LabelRef::parse(&actual, &parsed.package)?.subtarget.is_some();
+                let has_subtarget = LabelRef::parse(&actual, &parsed.package)?
+                    .subtarget
+                    .is_some();
                 let (actual_rec, actual_arts) = self.demand_dep_ref(&actual, &parsed.package)?;
                 edges.push(edge(edges.len(), &actual_rec));
                 let (is_test, subtargets, run_executable, map_name) =
@@ -828,6 +914,10 @@ impl Engine {
                     &parsed.package,
                     &mut edges,
                 )?;
+                let host_obs = match cmd.first() {
+                    Some(first) => self.host_tool_obs(first)?,
+                    None => None,
+                };
                 let action_digest = compute_action_digest(
                     label,
                     &cmd,
@@ -836,6 +926,7 @@ impl Engine {
                     &staged_deps,
                     &outs,
                     executable,
+                    host_obs.as_ref(),
                 )?;
                 let exec = run_genrule(
                     &self.scratch_root,
@@ -1001,6 +1092,7 @@ impl Engine {
                     &parsed.package,
                     &mut edges,
                 )?;
+                let host_obs = self.host_tool_obs(&tool)?;
                 let input_digest = compute_action_digest(
                     label,
                     &[vec![tool.clone()], args.clone()].concat(),
@@ -1009,6 +1101,7 @@ impl Engine {
                     &staged_deps,
                     &[],
                     false,
+                    host_obs.as_ref(),
                 )?;
                 let item_key = Key::MapItem {
                     label: label.to_string(),
@@ -1106,6 +1199,7 @@ impl Engine {
             run_tool,
             run_args,
             srcs,
+            fingerprint_covered_srcs,
             deps,
             env,
             batch,
@@ -1131,9 +1225,7 @@ impl Engine {
             }
             None => discover.cases.values().cloned().collect(),
         };
-        if !rerun
-            && let Some(clean_cases) = self.try_reuse_clean_mapped_cases(label, &selected)?
-        {
+        if !rerun && let Some(clean_cases) = self.try_reuse_clean_mapped_cases(label, &selected)? {
             self.stats.map_items_reused += clean_cases.len() as u64;
             let passed = clean_cases.iter().all(|c| c.outcome == TestOutcome::Pass);
             return Ok(TargetTestReport {
@@ -1151,6 +1243,7 @@ impl Engine {
             &parsed.package,
             &mut common_edges,
         )?;
+        let host_obs = self.host_tool_obs(&run_tool)?;
         let mut reports: BTreeMap<String, TestCaseReport> = BTreeMap::new();
         let mut misses: Vec<(TestCaseSpec, String, Option<NodeRecord>)> = Vec::new();
         for spec in selected {
@@ -1161,7 +1254,9 @@ impl Engine {
                 &env,
                 &spec,
                 &staged_srcs,
+                &fingerprint_covered_srcs,
                 &staged_deps,
+                host_obs.as_ref(),
             )?;
             let item_key = Key::MapItem {
                 label: label.to_string(),
@@ -1347,13 +1442,21 @@ impl Engine {
                 all_deps.push(dep.clone());
             }
         }
+        let mut seen_hosts: BTreeSet<String> = BTreeSet::new();
         for raw_tool in tool_refs {
             let inner = unwrap_location_ref(raw_tool);
             if inner.starts_with("//") || inner.starts_with(':') {
                 if seen_deps.insert(inner.to_string()) {
                     all_deps.push(inner.to_string());
                 }
-            } else if !inner.starts_with('/') {
+            } else if is_abs_host_path(inner) {
+                if seen_hosts.insert(inner.to_string()) {
+                    let host_rec = self.demand_key(&Key::HostFile {
+                        path: inner.to_string(),
+                    })?;
+                    edges.push(edge(edges.len(), &host_rec));
+                }
+            } else {
                 let resolved = normalize_rel_path(inner)?;
                 if seen_srcs.insert(resolved.clone()) {
                     all_srcs.push(resolved);
@@ -1401,14 +1504,10 @@ impl Engine {
             for art in artifacts {
                 let bytes = self.load_artifact_bytes_with_recovery(&art)?;
                 let mut ref_keys = vec![format!("{canonical_dep}[{}]", art.rel_path)];
-                if dep_rec
-                    .value
-                    .as_ref()
-                    .and_then(|v| match v {
-                        Value::TargetBuild(tb) => Some(tb.outputs.len()),
-                        _ => None,
-                    })
-                    == Some(1)
+                if dep_rec.value.as_ref().and_then(|v| match v {
+                    Value::TargetBuild(tb) => Some(tb.outputs.len()),
+                    _ => None,
+                }) == Some(1)
                 {
                     ref_keys.push(canonical_dep.clone());
                 }
@@ -1512,7 +1611,10 @@ impl Engine {
                 .cas
                 .materialize_to(&art.sha256, &dest, art.executable, &mut self.stats)?
             {
-                bail!("failed to materialize recovered output '{}'", dest.display());
+                bail!(
+                    "failed to materialize recovered output '{}'",
+                    dest.display()
+                );
             }
             materialized.push(dest.to_string_lossy().to_string());
         }

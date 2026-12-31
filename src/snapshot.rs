@@ -1,0 +1,54 @@
+//! Graph-only checkpoints. Artifact bytes remain in the local content store.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use tempfile::NamedTempFile;
+
+use crate::cli::StateCommand;
+use crate::store::{has_compatible_schema, lock_state};
+
+pub fn transfer(repo: &Path, command: &StateCommand) -> Result<PathBuf> {
+    let state = repo.join("weld-out/state");
+    let graph = state.join("graph.db");
+    let (source, destination) = match command {
+        StateCommand::Save { file } => (&graph, file),
+        StateCommand::Restore { file } => (file, &graph),
+    };
+    fs::create_dir_all(&state)?;
+    let _lock = lock_state(&state)?;
+    ensure!(
+        !destination.try_exists()?,
+        "refusing to replace {}",
+        destination.display()
+    );
+    let dir = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = NamedTempFile::new_in(dir)?;
+    let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open checkpoint {}", source.display()))?;
+    ensure!(
+        has_compatible_schema(&db)?,
+        "incomplete or incompatible Weld checkpoint"
+    );
+    // Export through SQLite, not by copying a database with a possible live journal.
+    db.execute(
+        "VACUUM INTO ?1",
+        [staged
+            .path()
+            .to_str()
+            .context("non-UTF-8 snapshot directory")?],
+    )?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(destination)?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(destination.clone())
+}
+
+#[cfg(test)]
+#[path = "../tests/unit_snapshot.rs"]
+mod tests;

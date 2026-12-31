@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::process::Command;
 
 use tempfile::tempdir;
 
@@ -111,4 +112,44 @@ fn glob_matches_recursive_and_wildcard_patterns_obeys_boundaries() {
     assert!(rec_deep);
     assert!(single_hit);
     assert!(!single_miss);
+}
+
+#[test]
+fn eval_build_file_glob_excludes_gitignored_files_dirs_and_ignored_subpackage_build() {
+    // Arrange: Git repo with gitignored file, gitignored dir, and a gitignored sub/BUILD next to a kept file.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        repo.join(".gitignore"),
+        "*.gen\nignored_dir/\nsub/BUILD\n",
+    )
+    .unwrap();
+    fs::write(repo.join("keep.txt"), "ok").unwrap();
+    fs::write(repo.join("drop.gen"), "ignored").unwrap();
+    fs::create_dir_all(repo.join("ignored_dir")).unwrap();
+    fs::write(repo.join("ignored_dir/nested.txt"), "ignored").unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/BUILD"), "").unwrap();
+    fs::write(repo.join("sub/keep_in_sub.txt"), "ok").unwrap();
+    let build_src = r#"filegroup(name = "all", srcs = glob(["**/*.txt", "**/*.gen"]))"#;
+    let (ast, _) = parse_module("BUILD", build_src, "", false).unwrap();
+
+    // Act: evaluate BUILD file with glob inside the Git repo.
+    let out = eval_build_file(ast, repo, "", &HashMap::new()).unwrap();
+
+    // Assert: gitignored files/dirs are excluded while non-ignored file next to gitignored sub/BUILD is included.
+    let json = serde_json::to_string(&out.targets["//:all"]).unwrap();
+    assert!(json.contains("keep.txt"));
+    assert!(json.contains("sub/keep_in_sub.txt"));
+    assert!(!json.contains("drop.gen"));
+    assert!(!json.contains("nested.txt"));
 }

@@ -104,7 +104,7 @@ fn build_fresh_second_process_noop_skips_starlark_and_actions() {
     // Arrange: a committed git repo with a .bzl macro and genrule action.
     let dir = create_git_weld_repo();
     let repo = dir.path();
-    let fixture = fixture_arg();
+    let fixture_rel = install_repo_fixture(repo);
     write_file(&repo.join("in.txt"), "hello\n");
     write_file(
         &repo.join("defs.bzl"),
@@ -113,9 +113,9 @@ fn build_fresh_second_process_noop_skips_starlark_and_actions() {
 def upper(name, src, out):
     genrule(
         name = name,
-        srcs = [src],
+        srcs = [src, "{fixture_rel}"],
         outs = [out],
-        cmd = [{fixture}, "upper", "$(location " + src + ")", "$(OUT " + out + ")"],
+        cmd = ["{fixture_rel}", "upper", "$(location " + src + ")", "$(OUT " + out + ")"],
     )
 "#
         ),
@@ -324,6 +324,7 @@ mapped_test_rule(
     run_tool = {fixture},
     run_args = ["run-cases"],
     srcs = ["cases.json"],
+    fingerprint_covered_srcs = ["cases.json"],
     env = {{"SRC": "in/cases.json"}},
     batch = True,
 )
@@ -754,7 +755,10 @@ fn build_genrule_cmd0_location_label_executes_built_tool() {
     let dir = create_git_weld_repo();
     let repo = dir.path();
     install_repo_fixture(repo);
-    write_file(&repo.join("tools/BUILD"), r#"export_file(name = "formatter", src = "fixture_tool", executable = True)"#);
+    write_file(
+        &repo.join("tools/BUILD"),
+        r#"export_file(name = "formatter", src = "fixture_tool", executable = True)"#,
+    );
     write_file(&repo.join("in.txt"), "hello");
     write_file(
         &repo.join("BUILD"),
@@ -889,6 +893,7 @@ mapped_test_rule(
     run_tool = {fixture},
     run_args = ["run-cases"],
     srcs = ["cases.json"],
+    fingerprint_covered_srcs = ["cases.json"],
     env = {{"SRC": "in/cases.json"}},
     batch = True,
 )
@@ -942,4 +947,137 @@ fn build_prunes_stale_output_when_genrule_outs_changes() {
     assert!(res.status.success(), "{json}");
     assert!(!old_out.exists());
     assert_eq!(fs::read_to_string(&new_out).unwrap(), "hello");
+}
+
+#[test]
+fn test_mapped_test_uncovered_src_invalidates_without_fingerprint_change() {
+    // Arrange: fixture.txt is in srcs but NOT in fingerprint_covered_srcs.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(
+        &repo.join("cases.json"),
+        r#"{"tst1": {"fp": "A", "pass": true}}"#,
+    );
+    write_file(&repo.join("fixture.txt"), "v1");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+mapped_test_rule(
+    name = "suite",
+    discover_tool = {fixture},
+    discover_args = ["discover-json"],
+    run_tool = {fixture},
+    run_args = ["run-cases"],
+    srcs = ["cases.json", "fixture.txt"],
+    fingerprint_covered_srcs = ["cases.json"],
+    env = {{"SRC": "in/cases.json"}},
+    batch = True,
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    let (r1, j1) = run_weld(repo, &["test", "//:suite"]);
+    assert!(r1.status.success(), "{j1}");
+
+    // Act: modify uncovered fixture.txt without changing cases.json fingerprint.
+    write_file(&repo.join("fixture.txt"), "v2");
+    let (r2, j2) = run_weld(repo, &["test", "//:suite"]);
+
+    // Assert: uncovered runtime fixture invalidates the test instead of serving a stale hit.
+    assert!(r2.status.success(), "{j2}");
+    assert_eq!(j2["stats"]["map_items_executed"], 1);
+    assert_eq!(j2["stats"]["map_items_reused"], 0);
+}
+
+#[test]
+fn build_and_test_host_tool_update_invalidates_clean_noop() {
+    // Arrange: copy real host binaries outside the repo and use them as absolute tool paths.
+    let dir = create_git_weld_repo();
+    let host_dir = tempdir().unwrap();
+    let repo = dir.path();
+    let host_test_tool = host_dir.path().join("host_check");
+    fs::copy("/bin/true", &host_test_tool).unwrap();
+    fs::set_permissions(&host_test_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let host_build_tool = host_dir.path().join("host_gen");
+    fs::copy(fixture_bin(), &host_build_tool).unwrap();
+    fs::set_permissions(&host_build_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let host_test_str = serde_json::to_string(host_test_tool.to_str().unwrap()).unwrap();
+    let host_build_str = serde_json::to_string(host_build_tool.to_str().unwrap()).unwrap();
+    write_file(&repo.join("in.txt"), "hello");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "app",
+    srcs = ["in.txt"],
+    outs = ["out.txt"],
+    cmd = [{host_build_str}, "copy", "$(location in.txt)", "$(OUT out.txt)"],
+)
+test_rule(
+    name = "check",
+    tool = {host_test_str},
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    assert!(run_weld(repo, &["build", "//:app"]).0.status.success());
+    assert!(run_weld(repo, &["test", "//:check"]).0.status.success());
+
+    // Act: replace both absolute host tools in place and rerun build + test with no repo edits.
+    fs::copy("/bin/false", &host_test_tool).unwrap();
+    fs::set_permissions(&host_test_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let (test_res, test_json) = run_weld(repo, &["test", "//:check"]);
+    fs::copy("/bin/false", &host_build_tool).unwrap();
+    fs::set_permissions(&host_build_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let (build_res, build_json) = run_weld(repo, &["build", "//:app"]);
+
+    // Assert: both test and build detect the host tool replacement on no-op and fail.
+    assert!(!test_res.status.success(), "{test_json}");
+    assert_eq!(test_json["stats"]["map_items_reused"], 0);
+    assert!(!build_res.status.success(), "{build_json}");
+}
+
+#[test]
+fn state_graph_only_transfer_reuses_verdict_and_reproduces_missing_output() {
+    // Arrange: two checkouts with matching sources but separate artifact stores.
+    let source = create_git_weld_repo();
+    let destination = create_git_weld_repo();
+    let fixture = fixture_arg();
+    let rules = format!(
+        r#"
+genrule(name = "index", srcs = ["in.txt"], outs = ["index.txt"], cmd = [{fixture}, "upper", "$(location in.txt)", "$(OUT index.txt)"])
+test_rule(name = "check", tool = {fixture}, args = ["exit-with", "0"], deps = [":index"])
+"#
+    );
+    for repo in [source.path(), destination.path()] {
+        write_file(&repo.join("BUILD"), &rules);
+        write_file(&repo.join("in.txt"), "hello");
+        git_commit_all(repo, "initial");
+    }
+    let baseline = source.path().join("weld-out/baseline.sqlite");
+    let file = baseline.to_str().unwrap();
+    let (first, report) = run_weld(source.path(), &["test", "//:check"]);
+    assert!(first.status.success(), "{report}");
+
+    // Act: restore only the graph, request the verdict, then ask for the actual file.
+    for (repo, operation) in [(source.path(), "save"), (destination.path(), "restore")] {
+        let (result, json) = run_weld(repo, &["state", operation, file]);
+        assert!(result.status.success(), "{json}");
+    }
+    let (test, verdict) = run_weld(destination.path(), &["test", "//:check"]);
+    let (build, output) = run_weld(destination.path(), &["build", "//:index"]);
+
+    // Assert: reuse the test without recompiling, then regenerate just the missing bytes.
+    assert!(test.status.success(), "{verdict}");
+    assert_eq!(verdict["test_reports"][0]["cases"][0]["cached"], true);
+    assert_eq!(verdict["stats"]["actions_executed"], 0);
+    assert!(build.status.success(), "{output}");
+    assert_eq!(output["stats"]["cas_evictions_recovered"], 1);
+    let path = output["materialized"][0].as_str().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "HELLO");
 }

@@ -5,6 +5,7 @@ mod engine;
 mod executor;
 mod label;
 mod model;
+mod snapshot;
 mod starlark_eval;
 mod store;
 
@@ -35,7 +36,22 @@ fn main() -> ExitCode {
 }
 
 fn run(parsed: &cli::CliArgs) -> anyhow::Result<ExitCode> {
-    let output = engine::execute(parsed, &env::current_dir()?)?;
+    let cwd = env::current_dir()?;
+    if let cli::Command::State(command) = &parsed.command {
+        anyhow::ensure!(
+            parsed.stats_json.is_none(),
+            "--stats-json requires build, test or run"
+        );
+        let repo = changes::find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
+        let path = snapshot::transfer(&repo, command)?;
+        if parsed.json {
+            println!("{}", serde_json::json!({"ok": true, "path": path}));
+        } else {
+            println!("{}", path.display());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let output = engine::execute(parsed, &cwd)?;
     if let Some(stats_path) = &parsed.stats_json {
         write_stats_json(stats_path, &output)?;
     }

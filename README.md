@@ -59,9 +59,30 @@ The initial rule set includes `export_file`, `filegroup`, `alias`, `genrule`, `t
 - The discovery tool writes `WELD_MANIFEST`. Each case has a stable `id`, a `fingerprint` and optionally a list of declared `inputs`.
 - The runner reads `WELD_REQUEST`. It writes `WELD_REPORT` with one result per requested ID. Each result contains `id`, `outcome` (`pass` or `fail`) and optional `diagnostics`, `stdout`, `stderr` and `duration_ms`.
 - Use `--case ID` to select a case. Use `--rerun` to bypass Weld's verdict reuse. Test tools must not independently skip requested cases.
-- Use `batch = True` only if each item gives the same result alone and alongside other items. The adapter must account for every relevant input when it reports a fingerprint.
+- Use `batch = True` only if each item gives the same result alone and alongside other items.
+- By default, every `srcs` file affects every case. A trusted discovery adapter may declare `fingerprint_covered_srcs` as a subset of `srcs`. Its per-case fingerprint must fully account for those sources. Weld still hashes the other sources, explicit case inputs, tool, arguments, environment and dependencies.
 
 See [integration tests](tests/cli_integration.rs) and the [Rust fixture tool](tests/fixture_tool.rs) for the complete protocol examples.
+
+## Transfer a local checkpoint
+
+After building in checkout A, choose a new file outside the checkout:
+
+```console
+weld state save ../baseline.sqlite
+```
+
+In a fresh checkout B of the same project, using the same Weld binary:
+
+```console
+weld state restore ../baseline.sqlite
+weld test //examples/catalog:check --json
+weld build //examples/catalog:index --json
+```
+
+Only restore trusted files. The graph can contain commands, paths, environment values and test output. This is not a public artifact. Save refuses to overwrite a file. Restore requires an empty graph destination. These commands copy the last committed graph, not the working tree or the artifact store.
+
+A relocated checkout rechecks its observations. It can reuse a passing test without downloading the output. Requesting the actual index may run the producer again if its bytes are missing. Without a remote artifact store, the graph alone cannot eliminate that work.
 
 ## State and limits
 

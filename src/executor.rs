@@ -17,12 +17,12 @@ use serde::Serialize;
 use tempfile::tempdir_in;
 
 use crate::cas::Cas;
-use crate::cas::hash_file;
 use crate::cas::sha256_hex;
 use crate::label::LabelRef;
 use crate::label::TargetLabel;
 use crate::label::normalize_rel_path;
 use crate::model::Artifact;
+use crate::model::FileObservation;
 use crate::model::TestCaseSpec;
 use crate::model::TestOutcome;
 use crate::model::TestVerdict;
@@ -377,6 +377,7 @@ pub fn run_test_batch(
 }
 
 /// Computes a stable semantic fingerprint for an action command, env, and inputs.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_action_digest(
     label: &str,
     argv: &[String],
@@ -385,6 +386,7 @@ pub fn compute_action_digest(
     dep_inputs: &[StagedInput],
     outs: &[String],
     executable: bool,
+    host_tool_obs: Option<&FileObservation>,
 ) -> Result<String> {
     let mut payload = serde_json::json!({
         "label": label,
@@ -396,16 +398,17 @@ pub fn compute_action_digest(
         "deps": summarize_inputs(dep_inputs),
     });
     if let Some(first) = argv.first()
-        && is_abs_host_path(first)
+        && is_abs_host_path(unwrap_location_ref(first))
     {
-        let (tool_hash, _) = hash_file(Path::new(first))
-            .with_context(|| format!("hash declared absolute tool '{first}'"))?;
-        payload["host_tool_sha256"] = serde_json::Value::String(tool_hash);
+        let obs = host_tool_obs
+            .ok_or_else(|| anyhow::anyhow!("missing observation for host tool '{first}'"))?;
+        payload["host_tool"] = serde_json::to_value(obs)?;
     }
     Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
 
 /// Computes the independent logical cache digest for one `mapped_test_rule` case.
+/// Declared `srcs` are hashed unless explicitly listed in `fingerprint_covered_srcs`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_map_item_digest(
     label: &str,
@@ -414,7 +417,9 @@ pub fn compute_map_item_digest(
     env: &BTreeMap<String, String>,
     case: &TestCaseSpec,
     srcs: &[StagedInput],
+    fingerprint_covered_srcs: &[String],
     dep_inputs: &[StagedInput],
+    host_tool_obs: Option<&FileObservation>,
 ) -> Result<String> {
     let mut case_input_hashes: Vec<(&str, &str, bool)> = Vec::with_capacity(case.inputs.len());
     for inp in &case.inputs {
@@ -428,6 +433,19 @@ pub fn compute_map_item_digest(
             _ => bail!("case '{}' input '{inp}' is ambiguous", case.id),
         }
     }
+    let covered_set: BTreeSet<&str> = fingerprint_covered_srcs.iter().map(String::as_str).collect();
+    let uncovered_srcs: Vec<(&[String], &str, &str, bool)> = srcs
+        .iter()
+        .filter(|s| !s.ref_keys.iter().any(|k| covered_set.contains(k.as_str())))
+        .map(|s| {
+            (
+                s.ref_keys.as_slice(),
+                s.staged_rel.as_str(),
+                s.sha256.as_str(),
+                s.executable,
+            )
+        })
+        .collect();
     let unwrapped_tool = unwrap_location_ref(run_tool);
     let mut payload = serde_json::json!({
         "label": label,
@@ -437,12 +455,14 @@ pub fn compute_map_item_digest(
         "case_id": case.id,
         "fingerprint": case.fingerprint,
         "case_inputs": case_input_hashes,
+        "uncovered_srcs": uncovered_srcs,
         "deps": summarize_inputs(dep_inputs),
     });
     if is_abs_host_path(unwrapped_tool) {
-        let (tool_hash, _) = hash_file(Path::new(unwrapped_tool))
-            .with_context(|| format!("hash declared test tool '{unwrapped_tool}'"))?;
-        payload["host_tool_sha256"] = serde_json::Value::String(tool_hash);
+        let obs = host_tool_obs.ok_or_else(|| {
+            anyhow::anyhow!("missing observation for host test tool '{unwrapped_tool}'")
+        })?;
+        payload["host_tool"] = serde_json::to_value(obs)?;
     } else if !unwrapped_tool.starts_with("//") && !unwrapped_tool.starts_with(':') {
         let matches: Vec<&StagedInput> = srcs
             .iter()
@@ -610,7 +630,8 @@ fn stage_inputs(
     Ok(all)
 }
 
-fn is_abs_host_path(raw: &str) -> bool {
+/// Returns true when `raw` names an absolute host path rather than a `//` target label.
+pub fn is_abs_host_path(raw: &str) -> bool {
     raw.starts_with('/') && !raw.starts_with("//")
 }
 
@@ -739,13 +760,19 @@ fn resolve_location(
     }
 }
 
-fn summarize_inputs(inputs: &[StagedInput]) -> Vec<(&str, &str, bool)> {
-    let mut rows: Vec<(&str, &str, bool)> = inputs
+fn summarize_inputs(inputs: &[StagedInput]) -> Vec<(&[String], &str, &str, bool)> {
+    // Preserve declared order and ref mappings because $(SRCS) and $(location ...) depend on them.
+    inputs
         .iter()
-        .map(|i| (i.staged_rel.as_str(), i.sha256.as_str(), i.executable))
-        .collect();
-    rows.sort();
-    rows
+        .map(|i| {
+            (
+                i.ref_keys.as_slice(),
+                i.staged_rel.as_str(),
+                i.sha256.as_str(),
+                i.executable,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

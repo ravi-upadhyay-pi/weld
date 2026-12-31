@@ -98,3 +98,50 @@ fn validate_batch_report_mixed_pass_and_fail_exact_ids_succeeds() {
     assert_eq!(parsed["tst1"].outcome, TestOutcome::Fail);
     assert_eq!(parsed["tst2"].outcome, TestOutcome::Pass);
 }
+
+#[test]
+fn compute_action_digest_reordered_srcs_changes_digest() {
+    // Arrange: same two inputs in reversed declaration order with $(SRCS).
+    let a = StagedInput {
+        ref_keys: vec!["a.txt".to_string()],
+        staged_rel: "in/a.txt".to_string(),
+        sha256: "111".to_string(),
+        executable: false,
+        source_bytes: Vec::new(),
+    };
+    let b = StagedInput {
+        ref_keys: vec!["b.txt".to_string()],
+        staged_rel: "in/b.txt".to_string(),
+        sha256: "222".to_string(),
+        executable: false,
+        source_bytes: Vec::new(),
+    };
+    let argv = vec!["tool".to_string(), "$(SRCS)".to_string()];
+
+    // Act: compute action digests for [a, b] vs [b, a].
+    let d1 = super::compute_action_digest(
+        "//:app",
+        &argv,
+        &Default::default(),
+        &[a.clone(), b.clone()],
+        &[],
+        &["out.txt".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+    let d2 = super::compute_action_digest(
+        "//:app",
+        &argv,
+        &Default::default(),
+        &[b, a],
+        &[],
+        &["out.txt".to_string()],
+        false,
+        None,
+    )
+    .unwrap();
+
+    // Assert: declaration order affects the digest.
+    assert_ne!(d1, d2);
+}
