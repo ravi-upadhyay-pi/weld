@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -29,7 +30,6 @@ use tempfile::PathPersistError;
 use crate::cache::stamps::BlobStamp;
 use crate::cache::stamps::HostFileStamp;
 use crate::cache::stamps::STAMP_CACHE_FILE;
-use crate::cache::stamps::load_verified_stamps;
 use crate::fs_util::hex_encode;
 use crate::fs_util::is_executable;
 use crate::fs_util::is_same_inode_and_mode;
@@ -65,6 +65,11 @@ struct ActionCacheEntry {
     tree_manifests: BTreeMap<String, TreeManifest>,
 }
 
+pub(super) struct StampTables {
+    pub(super) verified_blobs: DashMap<PathBuf, BlobStamp>,
+    pub(super) host_stamps: DashMap<String, HostFileStamp>,
+}
+
 /// Local content-addressed blob store, immutable `TreeCache`, action cache, and download cache.
 pub struct LocalCache {
     pub(super) cas_dir: PathBuf,
@@ -76,8 +81,7 @@ pub struct LocalCache {
     ac_root: PathBuf,
     pub(super) stamps_path: PathBuf,
     download_cache_dir: Option<PathBuf>,
-    pub(super) verified_blobs: DashMap<PathBuf, BlobStamp>,
-    pub(super) host_stamps: DashMap<String, HostFileStamp>,
+    pub(super) stamps: OnceLock<StampTables>,
     pub(super) stamps_dirty: AtomicBool,
     pub(super) force_verify: bool,
 }
@@ -105,11 +109,6 @@ impl LocalCache {
         }
         let stamps_path = cas_dir.join(STAMP_CACHE_FILE);
         let force_verify = env::var_os("WELD_VERIFY_CAS").is_some_and(|val| val == "1");
-        let (verified_blobs, host_stamps) = if force_verify {
-            (DashMap::new(), DashMap::new())
-        } else {
-            load_verified_stamps(&cas_dir, &stamps_path)
-        };
         Ok(Self {
             cas_dir,
             cas_root,
@@ -120,8 +119,7 @@ impl LocalCache {
             ac_root,
             stamps_path,
             download_cache_dir: default_download_cache_dir(),
-            verified_blobs,
-            host_stamps,
+            stamps: OnceLock::new(),
             stamps_dirty: AtomicBool::new(false),
             force_verify,
         })
@@ -130,9 +128,9 @@ impl LocalCache {
     /// Overrides whether CAS and host reads bypass the stat-backed verification cache (primarily for tests).
     pub fn with_force_verify(mut self, force_verify: bool) -> Self {
         self.force_verify = force_verify;
-        if force_verify {
-            self.verified_blobs.clear();
-            self.host_stamps.clear();
+        if force_verify && let Some(tables) = self.stamps.get() {
+            tables.verified_blobs.clear();
+            tables.host_stamps.clear();
         }
         self
     }
@@ -185,7 +183,11 @@ impl LocalCache {
         }
         if !self.force_verify
             && stamp.mtime.is_some()
-            && self.verified_blobs.get(&path).is_some_and(|s| *s == stamp)
+            && self
+                .stamp_tables()
+                .verified_blobs
+                .get(&path)
+                .is_some_and(|s| *s == stamp)
         {
             return Ok(Some((path, meta)));
         }
@@ -204,12 +206,14 @@ impl LocalCache {
     }
 
     fn insert_verified_stamp(&self, path: PathBuf, stamp: BlobStamp) {
-        self.verified_blobs.insert(path, stamp);
+        self.stamp_tables().verified_blobs.insert(path, stamp);
         self.stamps_dirty.store(true, Ordering::Release);
     }
 
     pub(super) fn remove_verified_stamp(&self, path: &Path) {
-        if self.verified_blobs.remove(path).is_some() {
+        if let Some(tables) = self.stamps.get()
+            && tables.verified_blobs.remove(path).is_some()
+        {
             self.stamps_dirty.store(true, Ordering::Release);
         }
     }

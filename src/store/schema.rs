@@ -26,6 +26,7 @@ use crate::store::sqlite::load_all_baselines;
 pub(crate) const SQL_CHUNK_SIZE: usize = 500;
 pub(crate) const SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
 const SQLITE_CACHE_KB: i64 = -32_768;
+const SQLITE_MMAP_BYTES: i64 = 67_108_864;
 const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const INCREMENTAL_VACUUM_PAGES: u32 = 256;
 
@@ -35,6 +36,7 @@ pub(crate) struct OpenedState {
     pub(crate) baselines: BTreeMap<RepoId, Baseline>,
     pub(crate) cold_start: bool,
     pub(crate) rehomed: bool,
+    pub(crate) read_conn: Option<Connection>,
 }
 
 /// Acquires an exclusive advisory lock guarding DB open, commit, and snapshot transfer.
@@ -54,18 +56,17 @@ pub(crate) fn lock_state(dir: &Path) -> Result<File> {
 
 /// Opens an existing compatible WAL database or recreates a fresh schema on cold/corrupt state.
 pub(crate) fn open_or_init_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
+    match try_open_readonly_fast(db_path, repo_root) {
+        Ok(Some(state)) => return Ok(state),
+        Ok(None) => {}
+        Err(err) if is_sqlite_corruption(&err) => return recreate_fresh_db(db_path, repo_root),
+        Err(err) => return Err(err),
+    }
     match try_open_or_init(db_path, repo_root) {
         Ok(state) => Ok(state),
         Err(err) if is_sqlite_corruption(&err) => recreate_fresh_db(db_path, repo_root),
         Err(err) => Err(err),
     }
-}
-
-/// Opens a read-write SQLite connection configured with Weld's WAL pragmas.
-pub(crate) fn open_write_conn(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
-    configure_connection(&conn)?;
-    Ok(conn)
 }
 
 /// Opens a read-only SQLite connection suitable for lock-free concurrent reads in WAL mode.
@@ -75,6 +76,8 @@ pub(crate) fn open_read_conn(db_path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     conn.execute_batch(&format!(
         "PRAGMA cache_size = {SQLITE_CACHE_KB};
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = {SQLITE_MMAP_BYTES};
          PRAGMA foreign_keys = OFF;"
     ))?;
     Ok(conn)
@@ -175,6 +178,70 @@ pub(crate) fn remove_sidecar_files(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a read-write SQLite connection configured with Weld's WAL pragmas.
+pub(crate) fn open_write_conn(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
+    configure_connection(&conn)?;
+    Ok(conn)
+}
+
+/// Reads all key-value pairs from `meta` in a single query.
+pub(crate) fn read_all_meta(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut stmt = conn.prepare_cached("SELECT key, value FROM meta")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<OpenedState>> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = open_read_conn(db_path)?;
+    let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if user_version != SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let meta = read_all_meta(&conn)?;
+    let schema_ok = meta
+        .get("schema_version")
+        .and_then(|v| v.parse::<u32>().ok())
+        == Some(SCHEMA_VERSION);
+    let semantics_ok = meta
+        .get("semantics_version")
+        .and_then(|v| v.parse::<u32>().ok())
+        == Some(SEMANTICS_VERSION);
+    let complete_ok = meta.get("checkpoint_complete").map(String::as_str) == Some("1");
+    let next_rev = meta.get("next_rev").and_then(|v| v.parse::<u64>().ok());
+    let run_id = meta.get("next_run_id").and_then(|v| v.parse::<u64>().ok());
+    if !schema_ok || !semantics_ok || !complete_ok {
+        return Ok(None);
+    }
+    let (Some(next_rev), Some(run_id)) = (next_rev.filter(|n| *n > 0), run_id.filter(|n| *n > 0))
+    else {
+        return Ok(None);
+    };
+    let saved_root = meta
+        .get("repo_root")
+        .map(String::as_str)
+        .unwrap_or_default();
+    let baselines = load_all_baselines(&conn)?;
+    Ok(Some(OpenedState {
+        next_rev,
+        run_id,
+        baselines,
+        cold_start: false,
+        rehomed: saved_root != repo_root,
+        read_conn: Some(conn),
+    }))
+}
+
 fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     let conn = open_write_conn(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -183,9 +250,19 @@ fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
         drop(conn);
         return recreate_fresh_db(db_path, repo_root);
     }
-    let next_rev = read_meta_u64(&conn, "next_rev")?.unwrap_or(1);
-    let run_id = read_meta_u64(&conn, "next_run_id")?.unwrap_or(1);
-    let saved_root = read_meta(&conn, "repo_root")?.unwrap_or_default();
+    let meta = read_all_meta(&conn)?;
+    let next_rev = meta
+        .get("next_rev")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1);
+    let run_id = meta
+        .get("next_run_id")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1);
+    let saved_root = meta
+        .get("repo_root")
+        .map(String::as_str)
+        .unwrap_or_default();
     let baselines = load_all_baselines(&conn)?;
     conn.execute_batch("ROLLBACK;")?;
     Ok(OpenedState {
@@ -194,6 +271,7 @@ fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
         baselines,
         cold_start: false,
         rehomed: saved_root != repo_root,
+        read_conn: None,
     })
 }
 
@@ -211,6 +289,7 @@ fn recreate_fresh_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
         baselines: BTreeMap::new(),
         cold_start: true,
         rehomed: false,
+        read_conn: None,
     })
 }
 
@@ -252,6 +331,7 @@ fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
          CREATE INDEX idx_edges_dep ON edges(dep_id, node_id);
          CREATE INDEX idx_nodes_kind ON nodes(kind);",
     )?;
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     write_meta(conn, "schema_version", &SCHEMA_VERSION.to_string())?;
     write_meta(conn, "semantics_version", &SEMANTICS_VERSION.to_string())?;
     write_meta(conn, "repo_root", repo_root)?;
@@ -267,6 +347,8 @@ fn configure_connection(conn: &Connection) -> Result<()> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = {SQLITE_CACHE_KB};
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = {SQLITE_MMAP_BYTES};
          PRAGMA foreign_keys = OFF;"
     ))?;
     Ok(())

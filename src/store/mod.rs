@@ -53,6 +53,7 @@ use crate::store::sqlite::read_forward_edges;
 use crate::store::sqlite::read_node_id;
 use crate::store::sqlite::read_node_raw;
 use crate::store::sqlite::read_node_state;
+use crate::store::sqlite::read_nodes_by_kind;
 use crate::store::sqlite::read_reverse_dependents;
 use crate::store::sqlite::read_tree_manifest_raw;
 use crate::store::sqlite::read_tset_node_raw;
@@ -96,6 +97,7 @@ pub trait GraphStore: Send + Sync {
     fn get_node_state(&self, key: &[u8]) -> Result<Option<NodeState>>;
     fn get_forward_edges(&self, node_key: &[u8]) -> Result<Arc<[Edge]>>;
     fn list_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<Vec<u8>>>;
+    fn list_nodes_by_kind(&self, kind: KeyKind) -> Result<Vec<NodeRecord>>;
     fn alloc_rev(&self) -> u64;
     fn put_node(&self, record: NodeRecord, edges: Option<Arc<[Edge]>>) -> Result<()>;
     fn promote_node_valid(&self, key: &[u8], updated_run_id: u64) -> Result<()>;
@@ -128,11 +130,14 @@ struct PooledReader<'a> {
 }
 
 impl ReaderPool {
-    fn new(db_path: PathBuf, max_idle: usize) -> Result<Self> {
-        let initial = open_read_conn(&db_path)?;
+    fn new(db_path: PathBuf, max_idle: usize, initial: Option<Connection>) -> Result<Self> {
+        let conn = match initial {
+            Some(existing) => existing,
+            None => open_read_conn(&db_path)?,
+        };
         Ok(Self {
             db_path,
-            idle: Mutex::new(vec![initial]),
+            idle: Mutex::new(vec![conn]),
             max_idle: max_idle.clamp(1, MAX_READER_POOL),
         })
     }
@@ -176,6 +181,7 @@ struct DbFingerprint {
     next_run_id: u64,
     next_rev: u64,
     data_version: i64,
+    from_monitor: bool,
 }
 
 #[derive(Default)]
@@ -203,8 +209,8 @@ pub struct GraphSession {
     // Serializes `commit()` against concurrent overlay mutations without blocking parallel workers.
     commit_lock: RwLock<()>,
     reader_pool: ReaderPool,
-    monitor_conn: Mutex<Connection>,
-    last_fingerprint: Mutex<DbFingerprint>,
+    monitor_conn: Mutex<Option<Connection>>,
+    last_fingerprint: Mutex<Option<DbFingerprint>>,
     node_ids: DashMap<Vec<u8>, i64>,
     nodes: DashMap<Vec<u8>, NodeRecord>,
     cached_config_keys: Mutex<Option<BTreeSet<Vec<u8>>>>,
@@ -231,16 +237,18 @@ impl GraphSession {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let opened = {
+        let mut opened = {
             let _lock = lock_state(&state_dir)?;
             open_or_init_db(db_path, repo_root)?
         };
+        let initial_conn = opened.read_conn.take();
+        let initial_fp = initial_conn.as_ref().and_then(|conn| {
+            read_initial_fingerprint(db_path, conn, opened.run_id, opened.next_rev).ok()
+        });
         let pool_size = thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4);
-        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size)?;
-        let monitor_conn = open_read_conn(db_path)?;
-        let last_fingerprint = read_db_fingerprint(db_path, &monitor_conn)?;
+        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size, initial_conn)?;
         let baselines = DashMap::new();
         for (repo, baseline) in opened.baselines {
             baselines.insert(repo, baseline);
@@ -257,8 +265,8 @@ impl GraphSession {
             dirty: AtomicBool::new(opened.cold_start),
             commit_lock: RwLock::new(()),
             reader_pool,
-            monitor_conn: Mutex::new(monitor_conn),
-            last_fingerprint: Mutex::new(last_fingerprint),
+            monitor_conn: Mutex::new(None),
+            last_fingerprint: Mutex::new(initial_fp),
             node_ids: DashMap::new(),
             nodes: DashMap::new(),
             cached_config_keys: Mutex::new(None),
@@ -339,8 +347,8 @@ impl GraphSession {
         conn.execute_batch("COMMIT;")
             .with_context(|| format!("commit graph {}", self.db_path.display()))?;
         maybe_checkpoint_and_vacuum(&conn, &self.db_path)?;
-        if let Ok(fingerprint) = read_db_fingerprint(&self.db_path, &self.monitor_conn.lock()) {
-            *self.last_fingerprint.lock() = fingerprint;
+        if let Ok(fingerprint) = self.refresh_monitor_fingerprint() {
+            *self.last_fingerprint.lock() = Some(fingerprint);
         }
         self.clear_dirty();
         self.counters
@@ -349,12 +357,28 @@ impl GraphSession {
         Ok(true)
     }
 
+    fn refresh_monitor_fingerprint(&self) -> Result<DbFingerprint> {
+        let mut monitor = self.monitor_conn.lock();
+        if monitor.is_none() {
+            *monitor = Some(open_read_conn(&self.db_path)?);
+        }
+        read_db_fingerprint(&self.db_path, monitor.as_ref().expect("initialized"))
+    }
+
     fn external_modification_detected(&self) -> bool {
-        let monitor = self.monitor_conn.lock();
-        let Ok(current) = read_db_fingerprint(&self.db_path, &monitor) else {
+        let Ok(current) = self.refresh_monitor_fingerprint() else {
             return true;
         };
-        current != *self.last_fingerprint.lock()
+        let mut last = self.last_fingerprint.lock();
+        let Some(prev) = last.as_ref() else {
+            *last = Some(current);
+            return false;
+        };
+        let modified = !fingerprints_match(prev, &current);
+        if !modified {
+            *last = Some(current);
+        }
+        modified
     }
 
     fn reload_from_disk_locked(&self) -> Result<u64> {
@@ -363,12 +387,15 @@ impl GraphSession {
     }
 
     fn reload_from_disk_under_lock(&self) -> Result<u64> {
-        let opened = open_or_init_db(&self.db_path, &self.repo_root)?;
+        let mut opened = open_or_init_db(&self.db_path, &self.repo_root)?;
         self.reader_pool.idle.lock().clear();
+        if let Some(conn) = opened.read_conn.take() {
+            self.reader_pool.idle.lock().push(conn);
+        }
         let fresh_monitor = open_read_conn(&self.db_path)?;
         let fingerprint = read_db_fingerprint(&self.db_path, &fresh_monitor)?;
-        *self.monitor_conn.lock() = fresh_monitor;
-        *self.last_fingerprint.lock() = fingerprint;
+        *self.monitor_conn.lock() = Some(fresh_monitor);
+        *self.last_fingerprint.lock() = Some(fingerprint);
         self.node_ids.clear();
         self.nodes.clear();
         *self.cached_config_keys.lock() = None;
@@ -583,6 +610,28 @@ impl GraphSession {
             frontier = next;
         }
         Ok(visited)
+    }
+
+    fn mark_known_non_suspect(&self, key: &[u8]) -> bool {
+        if let Some(mut cached) = self.nodes.get_mut(key) {
+            if cached.state == NodeState::Suspect {
+                return false;
+            }
+            cached.state = NodeState::Suspect;
+            self.dirty_promoted_keys.remove(key);
+            self.dirty_suspect_keys.insert(key.to_vec(), ());
+            return true;
+        }
+        self.dirty_promoted_keys.remove(key);
+        let newly_marked = self.dirty_suspect_keys.insert(key.to_vec(), ()).is_none();
+        if let Some(mut cached) = self.nodes.get_mut(key) {
+            if cached.state == NodeState::Suspect {
+                return false;
+            }
+            cached.state = NodeState::Suspect;
+            return true;
+        }
+        newly_marked
     }
 
     fn mark_single_suspect(&self, key: &[u8]) -> Result<bool> {
@@ -809,6 +858,56 @@ impl GraphStore for GraphSession {
         Ok(out)
     }
 
+    fn list_nodes_by_kind(&self, kind: KeyKind) -> Result<Vec<NodeRecord>> {
+        let _guard = self.commit_lock.read();
+        let rows = {
+            let reader = self.reader_pool.checkout()?;
+            read_nodes_by_kind(reader.conn(), kind)?
+        };
+        let mut by_key = BTreeMap::new();
+        for (key, row) in rows {
+            if let Some(cached) = self.nodes.get(&key) {
+                by_key.insert(key, cached.clone());
+                continue;
+            }
+            self.node_ids.insert(key.clone(), row.node_id);
+            let value = row
+                .value_blob
+                .as_deref()
+                .map(|blob| decode_value_blob(&key, blob, &|sha| self.get_tree_manifest(sha)))
+                .transpose()?;
+            let mut record = NodeRecord {
+                key: key.clone(),
+                kind: row.kind,
+                state: row.state,
+                value_rev: row.value_rev,
+                value,
+                error: row.error,
+                updated_run_id: row.updated_run_id,
+            };
+            if self.dirty_suspect_keys.contains_key(&key) {
+                record.state = NodeState::Suspect;
+            } else if let Some(run_id) = self.dirty_promoted_keys.get(&key) {
+                record.state = NodeState::Valid;
+                record.error = None;
+                record.updated_run_id = *run_id;
+            }
+            let entry = self.nodes.entry(key.clone()).or_insert(record);
+            by_key.insert(key, entry.clone());
+        }
+        for entry in self.dirty_node_keys.iter() {
+            if let Some(record) = self.nodes.get(entry.key())
+                && record.kind == kind
+            {
+                by_key.insert(entry.key().clone(), record.clone());
+            }
+        }
+        self.counters
+            .nodes_read
+            .fetch_add(by_key.len() as u64, Ordering::Relaxed);
+        Ok(by_key.into_values().collect())
+    }
+
     fn alloc_rev(&self) -> u64 {
         let _guard = self.commit_lock.read();
         self.alloc_rev_unlocked()
@@ -919,7 +1018,9 @@ impl GraphStore for GraphSession {
         }
         let _guard = self.commit_lock.read();
         let (dirty_edge_snapshot, overlay_reverse) = self.snapshot_dirty_edges();
-        let affected = if dirty_edge_snapshot.is_empty() {
+        let seed_set: HashSet<&[u8]> = seed_keys.iter().map(Vec::as_slice).collect();
+        let mut marked = 0u64;
+        if dirty_edge_snapshot.is_empty() {
             let mut seed_ids = Vec::new();
             for key in seed_keys {
                 if let Some(id) = self.lookup_node_id(key)? {
@@ -935,24 +1036,29 @@ impl GraphStore for GraphSession {
             self.counters
                 .reverse_edges_read
                 .fetch_add(db_downstream.len() as u64, Ordering::Relaxed);
-            db_downstream
-                .into_iter()
-                .map(|(id, key)| {
-                    self.node_ids.insert(key.clone(), id);
-                    key
-                })
-                .collect::<HashSet<Vec<u8>>>()
-        } else {
-            self.collect_downstream_with_overlay(seed_keys, &dirty_edge_snapshot, &overlay_reverse)?
-        };
-        let seed_set: HashSet<&[u8]> = seed_keys.iter().map(Vec::as_slice).collect();
-        let mut marked = 0u64;
-        for key in affected {
-            if seed_set.contains(key.as_slice()) {
-                continue;
+            for (id, key) in db_downstream {
+                self.node_ids.insert(key.clone(), id);
+                if seed_set.contains(key.as_slice()) {
+                    continue;
+                }
+                // CTE already filters `state != Suspect`, avoiding N+1 `read_node_state` queries.
+                if self.mark_known_non_suspect(&key) {
+                    marked += 1;
+                }
             }
-            if self.mark_single_suspect(&key)? {
-                marked += 1;
+        } else {
+            let affected = self.collect_downstream_with_overlay(
+                seed_keys,
+                &dirty_edge_snapshot,
+                &overlay_reverse,
+            )?;
+            for key in affected {
+                if seed_set.contains(key.as_slice()) {
+                    continue;
+                }
+                if self.mark_single_suspect(&key)? {
+                    marked += 1;
+                }
             }
         }
         self.counters
@@ -993,7 +1099,8 @@ impl GraphStore for GraphSession {
             error: None,
             updated_run_id: current_run_id,
         };
-        self.put_node_unlocked(record.clone(), Some(Arc::from([])));
+        // Leaf observation nodes carry no forward edges; passing `None` keeps `dirty_edge_keys` empty so the SQLite CTE stays active.
+        self.put_node_unlocked(record.clone(), None);
         Ok(Some(record))
     }
 
@@ -1009,6 +1116,41 @@ impl GraphStore for GraphSession {
         stats.reverse_edges_read += self.counters.reverse_edges_read.load(Ordering::Relaxed);
         stats.checkpoint_written |= self.counters.checkpoint_written.load(Ordering::Relaxed);
     }
+}
+
+fn read_initial_fingerprint(
+    db_path: &Path,
+    conn: &Connection,
+    next_run_id: u64,
+    next_rev: u64,
+) -> Result<DbFingerprint> {
+    #[cfg(unix)]
+    let (dev, ino) = {
+        let meta = fs::metadata(db_path)?;
+        (meta.dev(), meta.ino())
+    };
+    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
+    Ok(DbFingerprint {
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        next_run_id,
+        next_rev,
+        data_version,
+        from_monitor: false,
+    })
+}
+
+fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) -> bool {
+    #[cfg(unix)]
+    if prev.dev != current.dev || prev.ino != current.ino {
+        return false;
+    }
+    if prev.next_run_id != current.next_run_id || prev.next_rev != current.next_rev {
+        return false;
+    }
+    !prev.from_monitor || prev.data_version == current.data_version
 }
 
 fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {
@@ -1028,6 +1170,7 @@ fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprin
         next_run_id,
         next_rev,
         data_version,
+        from_monitor: true,
     })
 }
 

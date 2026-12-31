@@ -217,8 +217,10 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         });
     }
     if matches!(parsed.command, Command::Run { .. }) {
+        let repo = repo_root.as_deref().expect("run command has repo root");
         let guard = ProgressFinishGuard::start(&progress);
-        let (output, run_exec) = engine::prepare_run_with_progress(parsed, &cwd, &progress)?;
+        let (output, run_exec) =
+            engine::prepare_run_with_progress_in_root(repo, parsed, &cwd, &progress)?;
         drop(guard);
         if let Some(run_exec) = run_exec {
             return exec_prepared_run(parsed, &cwd, Some(output), run_exec);
@@ -231,12 +233,15 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
             ui_ctx,
             show_outputs,
             progress.error_reported(),
-            repo_root.as_deref(),
+            Some(repo),
         );
         return Ok(ExitCode::FAILURE);
     }
     let guard = ProgressFinishGuard::start(&progress);
-    let output = engine::execute_with_progress(parsed, &cwd, &progress)?;
+    let output = match repo_root.as_deref() {
+        Some(repo) => engine::execute_with_progress_in_root(repo, parsed, &cwd, &progress)?,
+        None => engine::execute_with_progress(parsed, &cwd, &progress)?,
+    };
     drop(guard);
     if let Some(stats_path) = &parsed.stats_json {
         write_stats_json(stats_path, &output)?;

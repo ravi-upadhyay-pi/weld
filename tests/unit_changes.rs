@@ -18,6 +18,7 @@ use super::observe_file;
 use super::observe_host_file;
 use super::parse_porcelain_z;
 use super::reconcile_repo;
+use super::record_ignored_inputs_delta;
 use super::refresh_ignored_inputs;
 use crate::model::FileObservation;
 use crate::model::Key;
@@ -308,6 +309,41 @@ fn reconcile_repo_already_gitignored_input_detects_later_edit() {
     };
 
     // Assert: already-gitignored input was tracked in baseline and edit invalidates it.
+    assert_eq!(outcome.mode, "git_delta");
+    assert_eq!(outcome.changed_keys, vec![key]);
+}
+
+#[test]
+fn reconcile_repo_missing_to_gitignored_file_under_git_delta_detects_transition() {
+    // Arrange: a SourceFile initially missing that matches `.gitignore` rules.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "ignored.gen\n").unwrap();
+    commit_all(&repo, "init");
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    let key = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+        let k = record_source_file(&repo, &store, "ignored.gen");
+        record_ignored_inputs_delta(&RepoId::root(), &repo, &["ignored.gen".to_string()], &store);
+        store.commit().unwrap();
+        k
+    };
+
+    // Act: create the ignored file on disk without editing .gitignore, then reconcile.
+    fs::write(repo.join("ignored.gen"), "generated").unwrap();
+    let outcome = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+        store.commit().unwrap();
+        out
+    };
+
+    // Assert: git_delta still tracks ignored Missing->File transitions and reports the changed key.
     assert_eq!(outcome.mode, "git_delta");
     assert_eq!(outcome.changed_keys, vec![key]);
 }

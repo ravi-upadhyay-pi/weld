@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -15,6 +14,7 @@ use crate::fs_util::sha256_bytes;
 use crate::model::Baseline;
 use crate::model::label::BUILTIN_IGNORED_DIRS;
 use crate::model::label::normalize_rel_path;
+use crate::repo::FileStamp;
 
 pub(super) struct GitSnapshot {
     pub(super) head: String,
@@ -144,43 +144,52 @@ pub(super) fn compute_git_candidates(
     Ok(Some(paths))
 }
 
-/// Returns all repo-relative files matching `.gitignore` (tracked or untracked) in one Git call.
-pub fn list_git_ignored(repo_root: &Path) -> HashSet<String> {
+/// Returns the subset of `paths` ignored by Git according to `.gitignore`, info/exclude, and index state.
+pub fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+    filter_git_ignored_impl(repo_root, paths, false)
+}
+
+/// Returns the subset of `paths` matching `.gitignore`/exclude rules even if already tracked in the index.
+pub fn filter_git_ignored_rules(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+    filter_git_ignored_impl(repo_root, paths, true)
+}
+
+/// Resolves and stamps `.git/info/exclude` and global `core.excludesFile` for watcher invalidation.
+pub(super) fn ignore_config_stamps(repo_root: &Path) -> Vec<(PathBuf, Option<FileStamp>)> {
     if !has_git_context(repo_root) {
-        return HashSet::new();
+        return Vec::new();
     }
-    let mut args = vec![
-        "ls-files",
-        "--ignored",
-        "--exclude-standard",
-        "--cached",
-        "--others",
-        "-z",
-        "--",
-        ".",
-    ];
-    let excludes: Vec<String> = BUILTIN_IGNORED_DIRS
-        .iter()
-        .map(|dir| format!(":!{dir}"))
-        .collect();
-    args.extend(excludes.iter().map(String::as_str));
-    let Some(raw) = run_git_stdout(repo_root, &args) else {
-        return HashSet::new();
-    };
-    raw.split('\0')
-        .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| normalize_rel_path(entry).ok())
+    let exclude_path = run_git_stdout(repo_root, &["rev-parse", "--git-path", "info/exclude"])
+        .and_then(|raw| resolve_repo_path(repo_root, &raw));
+    let global_path = run_git_stdout(
+        repo_root,
+        &["config", "--path", "--get", "core.excludesFile"],
+    )
+    .map(|raw| resolve_repo_path(repo_root, &raw))
+    .unwrap_or_else(default_global_excludes_path);
+    [exclude_path, global_path]
+        .into_iter()
+        .flatten()
+        .map(|path| {
+            let stamp = FileStamp::from_path(&path);
+            (path, stamp)
+        })
         .collect()
 }
 
-pub(super) fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -> BTreeSet<String> {
     if paths.is_empty() || !has_git_context(repo_root) {
         return BTreeSet::new();
     }
+    let args: &[&str] = if no_index {
+        &["check-ignore", "--no-index", "-z", "--stdin"]
+    } else {
+        &["check-ignore", "-z", "--stdin"]
+    };
     let Ok(mut child) = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["check-ignore", "-z", "--stdin"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

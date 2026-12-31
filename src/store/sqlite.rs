@@ -55,6 +55,45 @@ pub(crate) struct RawNodeRow {
     pub(crate) updated_run_id: u64,
 }
 
+/// Reads all raw rows matching `kind` in one query so callers avoid N+1 `get_node` lookups.
+pub(crate) fn read_nodes_by_kind(
+    conn: &Connection,
+    kind: KeyKind,
+) -> Result<Vec<(Vec<u8>, RawNodeRow)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT node_id, key_blob, state, value_rev, value_blob, error_text, updated_run_id
+         FROM nodes WHERE kind = ?1 ORDER BY key_blob",
+    )?;
+    let rows = stmt.query_map(params![kind.as_i64()], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<Vec<u8>>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (node_id, key_blob, state_raw, value_rev, value_blob, error, updated_run_id) = row?;
+        out.push((
+            key_blob,
+            RawNodeRow {
+                node_id,
+                kind,
+                state: NodeState::from_i64(state_raw).unwrap_or(NodeState::Suspect),
+                value_rev: value_rev as u64,
+                value_blob,
+                error,
+                updated_run_id: updated_run_id as u64,
+            },
+        ));
+    }
+    Ok(out)
+}
+
 /// Reads the raw serialized row for `key_blob` so callers can release the reader before decoding.
 pub(crate) fn read_node_raw(conn: &Connection, key_blob: &[u8]) -> Result<Option<RawNodeRow>> {
     let mut stmt = conn.prepare_cached(
@@ -184,7 +223,8 @@ pub(crate) fn read_reverse_dependents(
             "SELECT DISTINCT n.node_id, n.key_blob
              FROM edges e
              JOIN nodes n ON n.node_id = e.node_id
-             WHERE e.dep_id IN ({placeholders})"
+             WHERE e.dep_id IN ({placeholders}) AND n.state != {suspect}",
+            suspect = NodeState::Suspect.as_i64()
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
@@ -224,9 +264,12 @@ pub(crate) fn mark_downstream_suspect_cte(
          )
          SELECT n.node_id, n.key_blob
          FROM downstream d
-         JOIN nodes n ON n.node_id = d.id",
+         JOIN nodes n ON n.node_id = d.id
+         WHERE n.state != ?1",
     )?;
-    let rows = query.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    let rows = query.query_map(params![NodeState::Suspect.as_i64()], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
     Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 

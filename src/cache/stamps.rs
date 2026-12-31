@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::cache::local::LocalCache;
+use crate::cache::local::StampTables;
 use crate::fs_util::atomic_write_bytes;
 use crate::fs_util::is_executable;
 use crate::fs_util::sha256_file;
@@ -68,19 +69,36 @@ impl BlobStamp {
 }
 
 impl LocalCache {
+    pub(super) fn stamp_tables(&self) -> &StampTables {
+        self.stamps.get_or_init(|| {
+            let (verified_blobs, host_stamps) = if self.force_verify {
+                (DashMap::new(), DashMap::new())
+            } else {
+                load_verified_stamps(&self.cas_dir, &self.stamps_path)
+            };
+            StampTables {
+                verified_blobs,
+                host_stamps,
+            }
+        })
+    }
+
     /// Atomically persists newly verified CAS and host file stamps when modified.
     pub fn flush_stamps(&self) -> Result<()> {
         if !self.stamps_dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let mut entries = Vec::with_capacity(self.verified_blobs.len());
-        for entry in self.verified_blobs.iter() {
+        let Some(tables) = self.stamps.get() else {
+            return Ok(());
+        };
+        let mut entries = Vec::with_capacity(tables.verified_blobs.len());
+        for entry in tables.verified_blobs.iter() {
             if let Ok(rel) = entry.key().strip_prefix(&self.cas_dir) {
                 entries.push((rel.to_string_lossy().replace('\\', "/"), *entry.value()));
             }
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut host_entries: Vec<(String, HostFileStamp)> = self
+        let mut host_entries: Vec<(String, HostFileStamp)> = tables
             .host_stamps
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
@@ -116,7 +134,7 @@ impl LocalCache {
         let stamp = BlobStamp::from_meta(&meta);
         if !self.force_verify
             && stamp.mtime.is_some()
-            && let Some(cached) = self.host_stamps.get(path)
+            && let Some(cached) = self.stamp_tables().host_stamps.get(path)
             && cached.stamp == stamp
         {
             return Ok(FileObservation::File {
@@ -127,7 +145,7 @@ impl LocalCache {
         let (sha256, _size) = sha256_file(Path::new(path))?;
         stats.files_hashed += 1;
         let executable = is_executable(&meta);
-        self.host_stamps.insert(
+        self.stamp_tables().host_stamps.insert(
             path.to_string(),
             HostFileStamp {
                 stamp,
@@ -140,14 +158,16 @@ impl LocalCache {
     }
 
     fn remove_host_stamp(&self, path: &str) {
-        if self.host_stamps.remove(path).is_some() {
+        if let Some(tables) = self.stamps.get()
+            && tables.host_stamps.remove(path).is_some()
+        {
             self.stamps_dirty.store(true, Ordering::Release);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn verified_stamp_count(&self) -> usize {
-        self.verified_blobs.len()
+        self.stamp_tables().verified_blobs.len()
     }
 }
 

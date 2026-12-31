@@ -3,10 +3,12 @@
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -54,9 +56,9 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
         .context("non-UTF-8 snapshot directory")?;
     conn.execute("VACUUM INTO ?1", [vacuum_path])?;
     drop(conn);
-    let mut raw_reader = File::open(&vacuum_file)?;
+    let mut raw_reader = BufReader::new(File::open(&vacuum_file)?);
     let gz_tmp = NamedTempFile::new_in(dest_dir)?;
-    let mut encoder = GzEncoder::new(BufWriter::new(gz_tmp.as_file()), Compression::default());
+    let mut encoder = GzEncoder::new(BufWriter::new(gz_tmp.as_file()), Compression::fast());
     io::copy(&mut raw_reader, &mut encoder)?;
     encoder.finish()?;
     gz_tmp.as_file().sync_all()?;
@@ -103,13 +105,20 @@ fn stage_candidate_db(src: &Path, dest_dir: &Path) -> Result<NamedTempFile> {
         .with_context(|| format!("rewind {}", src.display()))?;
     let mut staged = NamedTempFile::new_in(dest_dir)?;
     if is_gzip {
-        let mut decoder = GzDecoder::new(input);
-        io::copy(&mut decoder, staged.as_file_mut())
+        let mut decoder = GzDecoder::new(BufReader::new(input));
+        let mut writer = BufWriter::new(staged.as_file_mut());
+        io::copy(&mut decoder, &mut writer)
             .with_context(|| format!("decompress snapshot {}", src.display()))?;
+        writer.flush()?;
+        drop(writer);
         return Ok(staged);
     }
-    io::copy(&mut input, staged.as_file_mut())
+    let mut reader = BufReader::new(input);
+    let mut writer = BufWriter::new(staged.as_file_mut());
+    io::copy(&mut reader, &mut writer)
         .with_context(|| format!("copy snapshot {}", src.display()))?;
+    writer.flush()?;
+    drop(writer);
     Ok(staged)
 }
 

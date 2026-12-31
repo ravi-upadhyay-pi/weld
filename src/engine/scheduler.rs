@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 #[cfg(test)]
@@ -62,7 +63,8 @@ pub struct ComputedNode {
 
 /// Parallel demand-driven DAG scheduler with single-flight deduplication and exact DICE verification.
 pub struct Scheduler {
-    pool: ThreadPool,
+    jobs: usize,
+    pool: OnceLock<ThreadPool>,
     in_flight: DashMap<Vec<u8>, Arc<InFlightSlot>>,
     wait_graph: Mutex<HashMap<Vec<u8>, HashSet<Vec<u8>>>>,
 }
@@ -171,34 +173,47 @@ impl Drop for InFlightGuard<'_> {
 }
 
 impl Scheduler {
-    /// Creates a scheduler backed by a bounded `rayon` pool with `jobs` worker threads.
+    /// Creates a scheduler whose `rayon` pool spawns lazily on first parallel fan-out.
     pub fn new(jobs: usize) -> Result<Self> {
-        let threads = jobs.max(1);
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|idx| format!("weld-worker-{idx}"))
-            .build()
-            .map_err(|err| anyhow!("create worker pool: {err}"))?;
         Ok(Self {
-            pool,
+            jobs: jobs.max(1),
+            pool: OnceLock::new(),
             in_flight: DashMap::new(),
             wait_graph: Mutex::new(HashMap::new()),
         })
     }
 
+    fn worker_pool(&self) -> &ThreadPool {
+        self.pool.get_or_init(|| {
+            ThreadPoolBuilder::new()
+                .num_threads(self.jobs)
+                .thread_name(|idx| format!("weld-worker-{idx}"))
+                .build()
+                .expect("create worker pool")
+        })
+    }
+
     /// Returns the configured maximum worker concurrency for this scheduler.
     pub fn jobs(&self) -> usize {
-        self.pool.current_num_threads()
+        self.jobs
     }
 
     /// Returns true when called from a thread already executing inside this scheduler's pool.
     pub fn in_worker_pool(&self) -> bool {
-        self.pool.current_thread_index().is_some()
+        self.pool
+            .get()
+            .is_some_and(|pool| pool.current_thread_index().is_some())
     }
 
     /// Runs `worker_count` concurrent worker invocations inside the bounded worker pool.
     pub fn scope_workers(&self, worker_count: usize, worker: impl Fn() + Sync) {
-        self.pool.scope(|scope| {
+        if worker_count <= 1 {
+            if worker_count == 1 {
+                worker();
+            }
+            return;
+        }
+        self.worker_pool().scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|_| worker());
             }
@@ -213,10 +228,10 @@ impl Scheduler {
         R: Send,
         F: Fn(T) -> Result<R> + Sync + Send,
     {
-        if items.len() <= 1 || self.pool.current_thread_index().is_some() {
+        if items.len() <= 1 || self.in_worker_pool() {
             return items.into_iter().map(func).collect();
         }
-        self.pool
+        self.worker_pool()
             .install(|| items.into_par_iter().map(func).collect())
     }
 

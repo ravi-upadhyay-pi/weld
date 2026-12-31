@@ -1,5 +1,6 @@
 use std::fs;
 use std::fs::OpenOptions;
+use std::slice;
 use std::sync::Arc;
 use std::thread;
 
@@ -753,4 +754,80 @@ fn commit_external_db_modification_rejects_stale_overlay_and_reloads() {
     // Assert: commit refuses to overwrite newer DB state and reloads the external record.
     assert!(commit_err.is_err());
     assert_eq!(reloaded.value_rev, ext_rev);
+}
+
+#[test]
+fn update_observation_if_changed_keeps_dirty_edges_empty_for_sqlite_cte() {
+    // Arrange: persisted source -> target edge chain in SQLite reopened fresh.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let src_key = Key::SourceFile {
+        repo: RepoId::root(),
+        path: "a.txt".to_string(),
+    };
+    let src_encoded = src_key.encode();
+    let dst_encoded = b"target:a".to_vec();
+    {
+        let store = GraphSession::open(&db_path, "/repo").unwrap();
+        let (run_id, _) = store.begin_run().unwrap();
+        let src_rev = store.alloc_rev();
+        store
+            .put_node(
+                NodeRecord {
+                    key: src_encoded.clone(),
+                    kind: KeyKind::SourceFile,
+                    state: NodeState::Valid,
+                    value_rev: src_rev,
+                    value: Some(Arc::new(Value::SourceFile(FileObservation::File {
+                        sha256: "h1".to_string(),
+                        executable: false,
+                    }))),
+                    error: None,
+                    updated_run_id: run_id,
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .put_node(
+                valid_node(
+                    dst_encoded.clone(),
+                    KeyKind::TargetAnalysis,
+                    store.alloc_rev(),
+                    run_id,
+                ),
+                Some(Arc::from([Edge {
+                    ordinal: 0,
+                    dep_key: src_encoded.clone(),
+                    observed_rev: src_rev,
+                }])),
+            )
+            .unwrap();
+        store.commit().unwrap();
+    }
+
+    // Act: reopen, update leaf observation, and mark downstream suspect.
+    let store = GraphSession::open(&db_path, "/repo").unwrap();
+    let _ = store.begin_run().unwrap();
+    let updated = store
+        .update_observation_if_changed(
+            &src_key,
+            Value::SourceFile(FileObservation::File {
+                sha256: "h2".to_string(),
+                executable: false,
+            }),
+        )
+        .unwrap();
+    let marked = store
+        .mark_downstream_suspect(slice::from_ref(&src_encoded))
+        .unwrap();
+
+    // Assert: leaf update leaves dirty_edge_keys empty so the SQLite CTE marks downstream directly.
+    assert!(updated.is_some());
+    assert!(store.dirty_edge_keys.is_empty());
+    assert_eq!(marked, 1);
+    assert_eq!(
+        store.get_node_state(&dst_encoded).unwrap(),
+        Some(NodeState::Suspect)
+    );
 }

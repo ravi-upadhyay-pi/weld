@@ -388,6 +388,9 @@ impl CommandSession<'_> {
                 else {
                     bail!("missing source file '{repo}//{path}'");
                 };
+                if self.rechecked_ignore_repos.contains(repo) {
+                    self.ensure_source_not_gitignored(repo, path)?;
+                }
                 let full_path = self.repo_root_of(repo)?.join(path);
                 let digest = self.ensure_source_blob(&full_path, sha256)?;
                 if digest.sha256 != *sha256 {

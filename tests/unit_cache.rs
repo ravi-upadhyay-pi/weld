@@ -341,21 +341,21 @@ fn local_cache_flush_and_reopen_reuses_persisted_stamps_and_ignores_corrupt_file
     // Act: flush stamps, reopen cleanly, then reopen with force_verify and after corrupting stamps.
     local.flush_stamps().unwrap();
     let reopened = LocalCache::open(dir.path()).unwrap();
+    let reopened_count = reopened.verified_stamp_count();
+    let reopened_hit = reopened
+        .verified_blob_path(&digest.sha256)
+        .unwrap()
+        .is_some();
     let forced = LocalCache::open(dir.path())
         .unwrap()
         .with_force_verify(true);
     fs::write(&stamps_path, b"corrupt-postcard").unwrap();
     let after_corrupt = LocalCache::open(dir.path()).unwrap();
 
-    // Assert: valid stamps reload on reopen, force_verify clears them, and corruption is ignored safely.
+    // Assert: valid stamps reload lazily on reopen, force_verify clears them, and corruption is ignored safely.
     assert!(stamps_path.is_file());
-    assert_eq!(reopened.verified_stamp_count(), 1);
-    assert!(
-        reopened
-            .verified_blob_path(&digest.sha256)
-            .unwrap()
-            .is_some()
-    );
+    assert_eq!(reopened_count, 1);
+    assert!(reopened_hit);
     assert_eq!(forced.verified_stamp_count(), 0);
     assert_eq!(after_corrupt.verified_stamp_count(), 0);
     assert!(

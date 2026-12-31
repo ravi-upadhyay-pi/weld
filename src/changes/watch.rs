@@ -10,6 +10,8 @@ use parking_lot::Mutex;
 use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::ReconcileOutcome;
+use crate::changes::git::filter_git_ignored;
+use crate::changes::git::ignore_config_stamps;
 use crate::changes::recheck_candidate_paths;
 use crate::changes::recheck_dirs_and_packages;
 use crate::model::DirObservation;
@@ -17,6 +19,7 @@ use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::RepoId;
 use crate::model::Stats;
+use crate::repo::FileStamp;
 use crate::store::GraphStore;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -32,6 +35,8 @@ struct DirtySet {
 struct RepoWatchState {
     repo_root: PathBuf,
     dirty: Arc<Mutex<DirtySet>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ignore_files: Vec<(PathBuf, Option<FileStamp>)>,
     #[cfg(target_os = "linux")]
     watcher: Option<linux::InotifyWatcher>,
     #[cfg(target_os = "macos")]
@@ -58,6 +63,8 @@ impl WatchChangeSource {
                 Arc::new(Mutex::new(RepoWatchState {
                     repo_root: repo_root.to_path_buf(),
                     dirty: Arc::new(Mutex::new(DirtySet::default())),
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    ignore_files: Vec::new(),
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     watcher: None,
                 }))
@@ -126,12 +133,21 @@ impl ChangeSource for WatchChangeSource {
         if let Some(watcher) = &state.watcher {
             watcher.drain_pending();
         }
+        let ignore_changed = state
+            .ignore_files
+            .iter()
+            .any(|(path, expected)| FileStamp::from_path(path) != *expected);
         let needs_full = {
             let dirty = state.dirty.lock();
-            root_changed || saved.is_none() || !dirty.initialized || dirty.overflowed
+            root_changed
+                || saved.is_none()
+                || !dirty.initialized
+                || dirty.overflowed
+                || ignore_changed
         };
         if needs_full {
             state.repo_root = repo_root.to_path_buf();
+            state.ignore_files = ignore_config_stamps(repo_root);
             state.watcher = None;
             let mut dirty = state.dirty.lock();
             dirty.initialized = false;
@@ -207,9 +223,20 @@ impl ChangeSource for WatchChangeSource {
                 }
             }
         }
-        // Record watcher-observed paths into baseline dirty_paths so one-shot Git fallback stays sound.
+        // Record watcher-observed paths and ignore transitions so Git fallback stays sound.
         if let Some(mut baseline) = saved {
+            let delta_list: Vec<String> = paths.iter().cloned().collect();
+            let now_ignored = if baseline.git_head.is_some() {
+                filter_git_ignored(repo_root, &delta_list)
+            } else {
+                BTreeSet::new()
+            };
             for path in paths {
+                if now_ignored.contains(&path) {
+                    baseline.ignored_inputs.insert(path.clone());
+                } else {
+                    baseline.ignored_inputs.remove(&path);
+                }
                 baseline.dirty_paths.insert(path);
             }
             if baseline.dirty_paths.len() > MAX_TRACKED_DIRTY_PATHS {

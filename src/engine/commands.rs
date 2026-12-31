@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -37,6 +38,8 @@ use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::Key;
 use crate::model::KeyKind;
+use crate::model::NodeRecord;
+use crate::model::NodeState;
 use crate::model::ProviderValue;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
@@ -382,19 +385,34 @@ impl CommandSession<'_> {
 
     pub(super) fn reconcile_config_values(&self) -> Result<Vec<Vec<u8>>> {
         let mut changed = Vec::new();
-        for encoded in self.store.list_keys_by_kind(KeyKind::ConfigValue)? {
-            let Ok(Key::ConfigValue { repo, section, key }) = Key::decode(&encoded) else {
+        for record in self.store.list_nodes_by_kind(KeyKind::ConfigValue)? {
+            let Ok(Key::ConfigValue { repo, section, key }) = Key::decode(&record.key) else {
                 continue;
             };
-            let current = self.read_config_key(repo.as_ref(), &section, &key);
-            let k = Key::ConfigValue { repo, section, key };
-            if self
-                .store
-                .update_observation_if_changed(&k, Value::ConfigValue { value: current })?
-                .is_some()
+            let current = Value::ConfigValue {
+                value: self.read_config_key(repo.as_ref(), &section, &key),
+            };
+            if record
+                .value
+                .as_deref()
+                .is_some_and(|prev| prev.semantic_eq(&current))
             {
-                changed.push(encoded);
+                if record.state != NodeState::Valid {
+                    self.store
+                        .promote_node_valid(&record.key, self.store.run_id())?;
+                }
+                continue;
             }
+            let updated = NodeRecord {
+                state: NodeState::Valid,
+                value_rev: self.store.alloc_rev(),
+                value: Some(Arc::new(current)),
+                error: None,
+                updated_run_id: self.store.run_id(),
+                ..record
+            };
+            changed.push(updated.key.clone());
+            self.store.put_node(updated, None)?;
         }
         Ok(changed)
     }
@@ -402,19 +420,32 @@ impl CommandSession<'_> {
     pub(super) fn reconcile_host_files(&self) -> Result<Vec<Vec<u8>>> {
         let mut changed = Vec::new();
         let mut stats = Stats::default();
-        for encoded in self.store.list_keys_by_kind(KeyKind::HostFile)? {
-            let Ok(Key::HostFile { path }) = Key::decode(&encoded) else {
+        for record in self.store.list_nodes_by_kind(KeyKind::HostFile)? {
+            let Ok(Key::HostFile { path }) = Key::decode(&record.key) else {
                 continue;
             };
-            let obs = self.cache.local().observe_host_file(&path, &mut stats)?;
-            let k = Key::HostFile { path };
-            if self
-                .store
-                .update_observation_if_changed(&k, Value::HostFile(obs))?
-                .is_some()
+            let current = Value::HostFile(self.cache.local().observe_host_file(&path, &mut stats)?);
+            if record
+                .value
+                .as_deref()
+                .is_some_and(|prev| prev.semantic_eq(&current))
             {
-                changed.push(encoded);
+                if record.state != NodeState::Valid {
+                    self.store
+                        .promote_node_valid(&record.key, self.store.run_id())?;
+                }
+                continue;
             }
+            let updated = NodeRecord {
+                state: NodeState::Valid,
+                value_rev: self.store.alloc_rev(),
+                value: Some(Arc::new(current)),
+                error: None,
+                updated_run_id: self.store.run_id(),
+                ..record
+            };
+            changed.push(updated.key.clone());
+            self.store.put_node(updated, None)?;
         }
         self.counters
             .files_hashed

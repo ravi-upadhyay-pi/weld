@@ -2177,13 +2177,53 @@ fn build_adding_existing_input_to_gitignore_fails_on_rebuild() {
 
     // Act: add src/secret.txt to .gitignore and rebuild incrementally.
     write_text(&repo.join(".gitignore"), "weld-out/\nsrc/secret.txt\n");
-    let err = execute(&args, repo).unwrap_err().to_string();
+    let second = execute(&args, repo).unwrap();
+    let err = second.error.unwrap_or_default();
 
-    // Assert: rebuild detects the newly ignored explicit input and fails fast.
+    // Assert: rebuild detects the newly ignored active input and fails fast.
+    assert!(!second.ok);
     assert!(
         err.contains("src/secret.txt") && err.contains("ignored by .gitignore"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn build_removed_file_added_to_gitignore_succeeds_cleanly() {
+    // Arrange: repo builds old.txt once, recording its SourceFile node in graph.db.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"]);
+    run_git(repo, &["config", "user.name", "Test User"]);
+    run_git(repo, &["config", "user.email", "test@example.com"]);
+    write_text(&repo.join("WELD"), "repo(name = \"removed_ignored\")\n");
+    write_text(&repo.join(".gitignore"), "weld-out/\n");
+    write_text(&repo.join("old.txt"), "legacy");
+    write_text(&repo.join("keep.txt"), "active");
+    write_text(
+        &repo.join("BUILD"),
+        "export_file(name = \"old\", src = \"old.txt\")\nexport_file(name = \"keep\", src = \"keep.txt\")\n",
+    );
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-q", "-m", "init"]);
+    let build_old =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:old"])
+            .unwrap();
+    assert!(execute(&build_old, repo).unwrap().ok);
+
+    // Act: remove old.txt from BUILD, ignore old.txt in .gitignore, and build //:keep.
+    write_text(
+        &repo.join("BUILD"),
+        "export_file(name = \"keep\", src = \"keep.txt\")\n",
+    );
+    write_text(&repo.join(".gitignore"), "weld-out/\nold.txt\n");
+    let build_keep =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:keep"])
+            .unwrap();
+    let out = execute(&build_keep, repo).unwrap();
+
+    // Assert: historical ignored SourceFile node in graph.db does not brick subsequent builds.
+    assert!(out.ok, "{:?}", out.error);
 }
 
 #[test]

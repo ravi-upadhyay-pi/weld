@@ -10,7 +10,6 @@ pub mod scheduler;
 pub mod testing;
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -40,9 +39,9 @@ use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::WatchChangeSource;
 use crate::changes::WatcherMode;
+use crate::changes::filter_git_ignored_rules;
 use crate::changes::find_repo_root;
-use crate::changes::list_git_ignored;
-use crate::changes::refresh_ignored_inputs;
+use crate::changes::record_ignored_inputs_delta;
 use crate::changes::resolve_watcher_mode;
 use crate::cli::CliArgs;
 use crate::cli::Command;
@@ -67,7 +66,6 @@ use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::FileObservation;
 use crate::model::Key;
-use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::RepoId;
 use crate::model::Stats;
@@ -183,9 +181,10 @@ pub struct CommandSession<'rt> {
     pub toolchain_candidates: Vec<CanonicalLabel>,
     pub toolchain_registry: OnceLock<ResolvedToolchainRegistry>,
     pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
-    pub dirty_or_new_source_repos: DashSet<RepoId>,
+    pub new_source_paths: DashSet<(RepoId, String)>,
+    pub rechecked_ignore_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<Vec<u8>>,
-    git_ignored_cache: DashMap<RepoId, Arc<HashSet<String>>>,
+    git_ignored_checks: DashMap<(RepoId, String), bool>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
     pub offline: bool,
@@ -203,15 +202,25 @@ pub fn execute_with_progress(
     cwd: &Path,
     progress: &ProgressReporter,
 ) -> Result<CommandOutput> {
-    let start = Instant::now();
     let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
+    execute_with_progress_in_root(&repo_root, args, cwd, progress)
+}
+
+/// Executes a parsed CLI command against a fresh one-shot `WorkspaceRuntime` using a pre-resolved `repo_root`.
+pub fn execute_with_progress_in_root(
+    repo_root: &Path,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+) -> Result<CommandOutput> {
+    let start = Instant::now();
     if matches!(args.command, Command::Clean) {
-        return run_clean(&repo_root, start);
+        return run_clean(repo_root, start);
     }
     if matches!(args.command, Command::Lock) {
-        return run_lock(&repo_root, args, start);
+        return run_lock(repo_root, args, start);
     }
-    let runtime = WorkspaceRuntime::open(&repo_root, false, args.jobs)?;
+    let runtime = WorkspaceRuntime::open(repo_root, false, args.jobs)?;
     execute_on_runtime_with_policy(&runtime, args, cwd, progress, start, true)
 }
 
@@ -221,8 +230,18 @@ pub fn prepare_run_with_progress(
     cwd: &Path,
     progress: &ProgressReporter,
 ) -> Result<(CommandOutput, Option<(String, Vec<String>, Vec<String>)>)> {
-    let start = Instant::now();
     let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
+    prepare_run_with_progress_in_root(&repo_root, args, cwd, progress)
+}
+
+/// Builds and materializes a `weld run` target in one-shot mode using a pre-resolved `repo_root`.
+pub fn prepare_run_with_progress_in_root(
+    repo_root: &Path,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+) -> Result<(CommandOutput, Option<(String, Vec<String>, Vec<String>)>)> {
+    let start = Instant::now();
     let Command::Run {
         target,
         args: run_args,
@@ -230,7 +249,7 @@ pub fn prepare_run_with_progress(
     else {
         unreachable!("prepare_run_with_progress requires Command::Run");
     };
-    let runtime = WorkspaceRuntime::open(&repo_root, false, args.jobs)?;
+    let runtime = WorkspaceRuntime::open(repo_root, false, args.jobs)?;
     progress.set_phase(BuildPhase::Resolving);
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
@@ -329,9 +348,16 @@ fn commit_session_state_with_policy(
     if !should_commit(command, output) {
         return Ok(());
     }
-    for (repo_id, entry) in &session.repo_graph.repos {
-        if session.dirty_or_new_source_repos.contains(repo_id) {
-            refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
+    let mut by_repo: BTreeMap<RepoId, Vec<String>> = BTreeMap::new();
+    for entry in session.new_source_paths.iter() {
+        by_repo
+            .entry(entry.key().0.clone())
+            .or_default()
+            .push(entry.key().1.clone());
+    }
+    for (repo_id, paths) in by_repo {
+        if let Some(entry) = session.repo_graph.get(&repo_id) {
+            record_ignored_inputs_delta(&repo_id, &entry.root_dir, &paths, session.store.as_ref());
         }
     }
     if force_persist {
@@ -488,9 +514,10 @@ impl WorkspaceRuntime {
             toolchain_candidates,
             toolchain_registry: OnceLock::new(),
             recovery_slots: DashMap::new(),
-            dirty_or_new_source_repos: DashSet::new(),
+            new_source_paths: DashSet::new(),
+            rechecked_ignore_repos: DashSet::new(),
             counted_clean_targets: DashSet::new(),
-            git_ignored_cache: DashMap::new(),
+            git_ignored_checks: DashMap::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
             offline: args.offline,
@@ -591,17 +618,12 @@ impl WorkspaceRuntime {
                 });
         let mut mode = String::from("cold");
         for item in reconcile_results {
-            let (repo_id, root_dir, outcome, local_stats) = item?;
+            let (repo_id, _root_dir, outcome, local_stats) = item?;
             if repo_id == session.repo_graph.root {
                 mode = outcome.mode.to_string();
             }
             if outcome.mode == "rehash_fallback" {
-                session.check_existing_sources_not_gitignored(&repo_id, &root_dir)?;
-            }
-            if !outcome.changed_keys.is_empty()
-                || matches!(outcome.mode, "cold" | "rehash_fallback")
-            {
-                session.dirty_or_new_source_repos.insert(repo_id);
+                session.rechecked_ignore_repos.insert(repo_id);
             }
             if !outcome.changed_keys.is_empty() {
                 session
@@ -711,34 +733,20 @@ impl CommandSession<'_> {
             .unwrap_or("")
     }
 
-    fn git_ignored_set(&self, repo_id: &RepoId, repo_root: &Path) -> Arc<HashSet<String>> {
-        self.git_ignored_cache
-            .entry(repo_id.clone())
-            .or_insert_with(|| Arc::new(list_git_ignored(repo_root)))
-            .clone()
-    }
-
-    fn check_existing_sources_not_gitignored(
-        &self,
-        repo_id: &RepoId,
-        repo_root: &Path,
-    ) -> Result<()> {
-        let ignored = self.git_ignored_set(repo_id, repo_root);
-        if ignored.is_empty() {
-            return Ok(());
-        }
-        for encoded in self.store.list_keys_by_kind(KeyKind::SourceFile)? {
-            let Ok(Key::SourceFile { repo, path }) = Key::decode(&encoded) else {
-                continue;
-            };
-            if repo == *repo_id
-                && ignored.contains(&path)
-                && fs::symlink_metadata(repo_root.join(&path)).is_ok()
-            {
-                bail!(
-                    "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
-                );
-            }
+    pub(super) fn ensure_source_not_gitignored(&self, repo_id: &RepoId, path: &str) -> Result<()> {
+        let key = (repo_id.clone(), path.to_string());
+        let ignored = if let Some(cached) = self.git_ignored_checks.get(&key) {
+            *cached
+        } else {
+            let root = self.repo_root_of(repo_id)?;
+            let found = filter_git_ignored_rules(&root, &[path.to_string()]).contains(path);
+            self.git_ignored_checks.insert(key, found);
+            found
+        };
+        if ignored {
+            bail!(
+                "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
+            );
         }
         Ok(())
     }
@@ -823,19 +831,15 @@ impl CommandSession<'_> {
     fn compute_node(&self, key: &Key, stack: &CallStack) -> Result<ComputedNode> {
         match key {
             Key::SourceFile { repo, path } => {
-                self.dirty_or_new_source_repos.insert(repo.clone());
+                self.new_source_paths.insert((repo.clone(), path.clone()));
                 let root = self.repo_root_of(repo)?;
                 let mut stats = Stats::default();
                 let obs = self.change_source.observe_file(&root, path, &mut stats)?;
                 self.counters
                     .files_hashed
                     .fetch_add(stats.files_hashed, Ordering::Relaxed);
-                if !matches!(obs, FileObservation::Missing)
-                    && self.git_ignored_set(repo, &root).contains(path)
-                {
-                    bail!(
-                        "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
-                    );
+                if !matches!(obs, FileObservation::Missing) {
+                    self.ensure_source_not_gitignored(repo, path)?;
                 }
                 Ok(ComputedNode {
                     value: Value::SourceFile(obs),

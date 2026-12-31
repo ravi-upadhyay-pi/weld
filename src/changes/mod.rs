@@ -14,7 +14,6 @@ use serde::Serialize;
 
 use crate::changes::git::build_baseline;
 use crate::changes::git::compute_git_candidates;
-use crate::changes::git::filter_git_ignored;
 use crate::changes::git::inspect_git;
 #[cfg(test)]
 use crate::changes::git::parse_porcelain_z;
@@ -32,7 +31,8 @@ use crate::repo::manifest::MANIFEST_FILE;
 use crate::repo::manifest::ParsedManifest;
 use crate::store::GraphStore;
 
-pub use crate::changes::git::list_git_ignored;
+pub use crate::changes::git::filter_git_ignored;
+pub use crate::changes::git::filter_git_ignored_rules;
 pub use crate::changes::observe::discover_repo_packages;
 pub use crate::changes::observe::is_ignored_repo_path;
 pub use crate::changes::observe::observe_dir;
@@ -160,6 +160,36 @@ pub fn reconcile_repo(
     stats: &mut Stats,
 ) -> Result<ReconcileOutcome> {
     DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
+}
+
+/// Updates `baseline.ignored_inputs` incrementally for newly observed `paths` without scanning the full graph.
+pub fn record_ignored_inputs_delta(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    paths: &[String],
+    store: &dyn GraphStore,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(mut baseline) = store.get_baseline(repo_id) else {
+        return;
+    };
+    if baseline.git_head.is_none() {
+        return;
+    }
+    let ignored = filter_git_ignored(repo_root, paths);
+    let mut changed = false;
+    for path in paths {
+        if ignored.contains(path) {
+            changed |= baseline.ignored_inputs.insert(path.clone());
+        } else {
+            changed |= baseline.ignored_inputs.remove(path);
+        }
+    }
+    if changed {
+        store.set_baseline(repo_id.clone(), baseline);
+    }
 }
 
 /// Refreshes `baseline.ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
@@ -290,11 +320,21 @@ fn reconcile_git_delta(
     stats.git_delta_paths += paths.len() as u64;
     stats.dirty_rechecked_paths += saved.dirty_paths.union(&saved.untracked_paths).count() as u64;
     let mut changed = recheck_candidate_paths(repo_id, repo_root, store, &paths, stats)?;
-    let ignored_inputs = if has_git {
-        collect_ignored_source_inputs(repo_id, repo_root, store)?
+    // Ignore rules digest and `.gitignore` files are unchanged on the delta path; check only `paths`.
+    let mut ignored_inputs = saved.ignored_inputs.clone();
+    if has_git {
+        let delta_list: Vec<String> = paths.iter().cloned().collect();
+        let now_ignored = filter_git_ignored(repo_root, &delta_list);
+        for path in &paths {
+            if now_ignored.contains(path) {
+                ignored_inputs.insert(path.clone());
+            } else {
+                ignored_inputs.remove(path);
+            }
+        }
     } else {
-        BTreeSet::new()
-    };
+        ignored_inputs.clear();
+    }
     if ignored_inputs != saved.ignored_inputs {
         // Tracked/ignored transitions change directory visibility without changing file bytes.
         let mut dirs = BTreeSet::new();
