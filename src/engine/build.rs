@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -27,15 +28,43 @@ use crate::model::TargetBuildValue;
 use crate::model::TargetDecl;
 use crate::model::Value;
 
+pub(super) fn target_build_dep_labels(decl: &TargetDecl, package: &str) -> Result<Vec<String>> {
+    match decl {
+        TargetDecl::ExportFile { .. } => Ok(Vec::new()),
+        TargetDecl::Filegroup { deps, .. } => collect_dep_labels(deps, &[], package),
+        TargetDecl::Alias { actual, .. } => {
+            Ok(vec![LabelRef::parse(actual, package)?.label.canonical()])
+        }
+        TargetDecl::Genrule {
+            deps, tools, cmd, ..
+        } => {
+            let mut tool_refs: Vec<&str> = tools.iter().map(String::as_str).collect();
+            if let Some(first) = cmd.first() {
+                tool_refs.push(first.as_str());
+            }
+            collect_dep_labels(deps, &tool_refs, package)
+        }
+        TargetDecl::TestRule { tool, deps, .. } => {
+            collect_dep_labels(deps, &[tool.as_str()], package)
+        }
+        TargetDecl::MappedTestRule {
+            discover_tool,
+            run_tool,
+            deps,
+            ..
+        } => collect_dep_labels(deps, &[discover_tool.as_str(), run_tool.as_str()], package),
+    }
+}
+
 impl Engine {
-    pub(super) fn compute_target_build(&mut self, label: &str) -> Result<(Value, Vec<Edge>)> {
+    pub(super) fn compute_target_build_from_decl(
+        &mut self,
+        label: &str,
+        decl_rec: NodeRecord,
+        decl: TargetDecl,
+        dep_records: &HashMap<String, NodeRecord>,
+    ) -> Result<(Value, Vec<Edge>)> {
         self.stats.targets_analyzed += 1;
-        let decl_rec = self.demand_key(&Key::TargetDecl {
-            label: label.to_string(),
-        })?;
-        let Some(Value::TargetDecl(decl)) = decl_rec.value.clone() else {
-            bail!("missing declaration for '{label}'");
-        };
         let parsed = TargetLabel::parse(label, "")?;
         let producer_key = Key::TargetBuild {
             label: label.to_string(),
@@ -54,38 +83,27 @@ impl Engine {
                 &mut edges,
             )?,
             TargetDecl::Filegroup { srcs, deps, .. } => self.build_filegroup(
-                label,
-                &parsed.package,
-                &srcs,
-                &deps,
-                &producer_key,
-                &mut edges,
-            )?,
-            TargetDecl::Alias { actual, .. } => {
-                self.build_alias(label, &parsed.package, &actual, &mut edges)?
-            }
-            TargetDecl::Genrule { .. } => {
-                self.build_genrule(label, &parsed.package, producer_key, decl, &mut edges)?
-            }
-            TargetDecl::TestRule {
-                tool, srcs, deps, ..
-            } => {
-                self.build_test_prereqs(&parsed, &srcs, &deps, &[tool.as_str()], None, &mut edges)?
-            }
-            TargetDecl::MappedTestRule {
-                discover_tool,
-                run_tool,
-                srcs,
-                deps,
-                ..
-            } => self.build_test_prereqs(
                 &parsed,
                 &srcs,
                 &deps,
-                &[discover_tool.as_str(), run_tool.as_str()],
-                Some(MAP_NAME_CASES),
+                &producer_key,
+                dep_records,
                 &mut edges,
             )?,
+            TargetDecl::Alias { actual, .. } => {
+                self.build_alias(label, &parsed.package, &actual, dep_records, &mut edges)?
+            }
+            TargetDecl::Genrule { .. } => self.build_genrule(
+                label,
+                &parsed.package,
+                producer_key,
+                decl,
+                dep_records,
+                &mut edges,
+            )?,
+            TargetDecl::TestRule { .. } | TargetDecl::MappedTestRule { .. } => {
+                self.build_test_prereqs(&parsed, decl, dep_records, &mut edges)?
+            }
         };
         Ok((Value::TargetBuild(build), edges))
     }
@@ -112,18 +130,18 @@ impl Engine {
 
     fn build_filegroup(
         &mut self,
-        label: &str,
-        package: &str,
+        parsed: &TargetLabel,
         srcs: &[String],
         deps: &[String],
         producer_key: &str,
+        dep_records: &HashMap<String, NodeRecord>,
         edges: &mut Vec<Edge>,
     ) -> Result<TargetBuildValue> {
         let mut outputs = Vec::new();
         for src in srcs {
             let art = self.stage_source_artifact(
                 src,
-                package,
+                &parsed.package,
                 src.clone(),
                 false,
                 producer_key.to_string(),
@@ -132,14 +150,14 @@ impl Engine {
             outputs.push(art);
         }
         for dep in deps {
-            let dep_ref = LabelRef::parse(dep, package)?;
-            let (dep_rec, dep_arts) = self.demand_dep_ref(&dep_ref)?;
+            let dep_ref = LabelRef::parse(dep, &parsed.package)?;
+            let (dep_rec, dep_arts) = self.demand_dep_ref(&dep_ref, Some(dep_records))?;
             edges.push(edge(edges.len(), &dep_rec));
             outputs.extend(dep_arts);
         }
         Ok(TargetBuildValue {
             outputs,
-            ..empty_target_build(label, false)
+            ..empty_target_build(&parsed.canonical(), false)
         })
     }
 
@@ -148,11 +166,12 @@ impl Engine {
         label: &str,
         package: &str,
         actual: &str,
+        dep_records: &HashMap<String, NodeRecord>,
         edges: &mut Vec<Edge>,
     ) -> Result<TargetBuildValue> {
         let actual_ref = LabelRef::parse(actual, package)?;
         let has_subtarget = actual_ref.subtarget.is_some();
-        let (actual_rec, actual_arts) = self.demand_dep_ref(&actual_ref)?;
+        let (actual_rec, actual_arts) = self.demand_dep_ref(&actual_ref, Some(dep_records))?;
         edges.push(edge(edges.len(), &actual_rec));
         let (is_test, subtargets, run_executable, map_name) =
             match (has_subtarget, actual_rec.value.as_ref()) {
@@ -179,6 +198,7 @@ impl Engine {
         package: &str,
         producer_key: String,
         decl: TargetDecl,
+        dep_records: &HashMap<String, NodeRecord>,
         edges: &mut Vec<Edge>,
     ) -> Result<TargetBuildValue> {
         let TargetDecl::Genrule {
@@ -199,7 +219,7 @@ impl Engine {
             tool_refs.push(first.as_str());
         }
         let (staged_srcs, staged_deps) =
-            self.collect_rule_inputs(&srcs, &deps, &tool_refs, package, edges)?;
+            self.collect_rule_inputs(&srcs, &deps, &tool_refs, package, Some(dep_records), edges)?;
         let mut host_tools = Vec::new();
         for tool in tool_refs {
             if let Some(observation) = self.host_tool_obs(tool)? {
@@ -252,13 +272,36 @@ impl Engine {
     fn build_test_prereqs(
         &mut self,
         parsed: &TargetLabel,
-        srcs: &[String],
-        deps: &[String],
-        tool_refs: &[&str],
-        map_name: Option<&str>,
+        decl: TargetDecl,
+        dep_records: &HashMap<String, NodeRecord>,
         edges: &mut Vec<Edge>,
     ) -> Result<TargetBuildValue> {
-        let _ = self.collect_rule_inputs(srcs, deps, tool_refs, &parsed.package, edges)?;
+        let (srcs, deps, tool_refs, map_name) = match &decl {
+            TargetDecl::TestRule {
+                tool, srcs, deps, ..
+            } => (srcs.as_slice(), deps.as_slice(), vec![tool.as_str()], None),
+            TargetDecl::MappedTestRule {
+                discover_tool,
+                run_tool,
+                srcs,
+                deps,
+                ..
+            } => (
+                srcs.as_slice(),
+                deps.as_slice(),
+                vec![discover_tool.as_str(), run_tool.as_str()],
+                Some(MAP_NAME_CASES),
+            ),
+            _ => unreachable!(),
+        };
+        let _ = self.collect_rule_inputs(
+            srcs,
+            deps,
+            &tool_refs,
+            &parsed.package,
+            Some(dep_records),
+            edges,
+        )?;
         Ok(TargetBuildValue {
             map_name: map_name.map(str::to_string),
             isolation: Some("staged_local".to_string()),
@@ -296,6 +339,7 @@ impl Engine {
         deps: &[String],
         tool_refs: &[&str],
         package: &str,
+        preloaded_deps: Option<&HashMap<String, NodeRecord>>,
         edges: &mut Vec<Edge>,
     ) -> Result<(Vec<StagedInput>, Vec<StagedInput>)> {
         let mut all_srcs = Vec::new();
@@ -331,7 +375,7 @@ impl Engine {
         }
         let staged_srcs = self.collect_src_inputs(&all_srcs, package, edges)?;
         let mut staged_deps = self.collect_src_inputs(&extra_src_tools, package, edges)?;
-        staged_deps.extend(self.collect_dep_inputs(&all_deps, package, edges)?);
+        staged_deps.extend(self.collect_dep_inputs(&all_deps, package, preloaded_deps, edges)?);
         Ok((staged_srcs, staged_deps))
     }
 
@@ -359,13 +403,14 @@ impl Engine {
         &mut self,
         deps: &[String],
         package: &str,
+        preloaded_deps: Option<&HashMap<String, NodeRecord>>,
         edges: &mut Vec<Edge>,
     ) -> Result<Vec<StagedInput>> {
         let mut inputs = Vec::new();
         for raw_dep in deps {
             let parsed = LabelRef::parse(raw_dep, package)?;
             let canonical_dep = parsed.label.canonical();
-            let (dep_rec, artifacts) = self.demand_dep_ref(&parsed)?;
+            let (dep_rec, artifacts) = self.demand_dep_ref(&parsed, preloaded_deps)?;
             edges.push(edge(edges.len(), &dep_rec));
             let label_dir = parsed.label.out_rel_dir();
             let single_output = matches!(
@@ -390,11 +435,16 @@ impl Engine {
         Ok(inputs)
     }
 
-    fn demand_dep_ref(&mut self, parsed: &LabelRef) -> Result<(NodeRecord, Vec<Artifact>)> {
+    fn demand_dep_ref(
+        &mut self,
+        parsed: &LabelRef,
+        preloaded_deps: Option<&HashMap<String, NodeRecord>>,
+    ) -> Result<(NodeRecord, Vec<Artifact>)> {
         let label = parsed.label.canonical();
-        let rec = self.demand_key(&Key::TargetBuild {
-            label: label.clone(),
-        })?;
+        let rec = match preloaded_deps.and_then(|deps| deps.get(&label)) {
+            Some(cached) => cached.clone(),
+            None => self.demand_target_build_node(&label, false)?,
+        };
         let Some(Value::TargetBuild(tb)) = rec.value.as_ref() else {
             bail!("missing build value for dependency '{label}'");
         };
@@ -408,6 +458,23 @@ impl Engine {
         };
         Ok((rec, artifacts))
     }
+}
+
+fn collect_dep_labels(deps: &[String], tool_refs: &[&str], package: &str) -> Result<Vec<String>> {
+    let mut labels = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dep in deps {
+        let canonical = LabelRef::parse(dep, package)?.label.canonical();
+        push_unique(&mut labels, &mut seen, canonical);
+    }
+    for raw_tool in tool_refs {
+        let inner = unwrap_location_ref(raw_tool);
+        if inner.starts_with("//") || inner.starts_with(':') {
+            let canonical = LabelRef::parse(inner, package)?.label.canonical();
+            push_unique(&mut labels, &mut seen, canonical);
+        }
+    }
+    Ok(labels)
 }
 
 fn empty_target_build(label: &str, is_test: bool) -> TargetBuildValue {

@@ -195,6 +195,7 @@ struct Engine {
     store: GraphStore,
     stats: Stats,
     bzl_cache: HashMap<String, FrozenModule>,
+    bzl_eval_depth: usize,
     host_file_cache: HashMap<String, FileObservation>,
     active_stack: Vec<String>,
     active_set: HashSet<String>,
@@ -231,6 +232,7 @@ impl Engine {
             store,
             stats,
             bzl_cache: HashMap::new(),
+            bzl_eval_depth: 0,
             host_file_cache: HashMap::new(),
             active_stack: Vec::new(),
             active_set: HashSet::new(),
@@ -344,20 +346,19 @@ impl Engine {
 
     fn resolve_test_target(&mut self, label: &str) -> Result<(String, TargetDecl)> {
         let mut current = label.to_string();
-        let mut visited = Vec::new();
+        let mut visited_order = Vec::new();
+        let mut visited_set = HashSet::new();
         loop {
-            if let Some(pos) = visited.iter().position(|seen| seen == &current) {
-                let mut cycle = visited[pos..].to_vec();
+            if !visited_set.insert(current.clone()) {
+                let pos = visited_order
+                    .iter()
+                    .position(|seen| seen == &current)
+                    .unwrap_or(0);
+                let mut cycle = visited_order[pos..].to_vec();
                 cycle.push(current);
                 bail!("dependency cycle detected: {}", cycle.join(" -> "));
             }
-            if visited.len() >= graph::MAX_DEMAND_DEPTH {
-                bail!(
-                    "dependency depth limit ({}) exceeded while resolving alias '{current}'",
-                    graph::MAX_DEMAND_DEPTH
-                );
-            }
-            visited.push(current.clone());
+            visited_order.push(current.clone());
             let decl = self.demand_target_decl(&current)?;
             match decl {
                 TargetDecl::TestRule { .. } | TargetDecl::MappedTestRule { .. } => {

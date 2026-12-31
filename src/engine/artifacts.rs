@@ -32,19 +32,24 @@ impl Engine {
         self.stats.cas_evictions_recovered += 1;
         let producer = Key::decode(&art.producer_key)
             .ok_or_else(|| anyhow!("invalid producer key '{}'", art.producer_key))?;
-        let prev = self.store.get_node(&art.producer_key, &mut self.stats)?;
-        if self.active_set.contains(&art.producer_key) {
-            bail!(
-                "dependency cycle detected while recovering '{}'",
-                art.producer_key
-            );
-        }
-        self.active_stack.push(art.producer_key.clone());
-        self.active_set.insert(art.producer_key.clone());
-        let rebuilt_res = self.recompute_node(&producer, prev);
-        self.active_stack.pop();
-        self.active_set.remove(&art.producer_key);
-        let rebuilt = rebuilt_res?;
+        let rebuilt = match producer {
+            Key::TargetBuild { label } => self.demand_target_build_node(&label, true)?,
+            other => {
+                let prev = self.store.get_node(&art.producer_key, &mut self.stats)?;
+                if self.active_set.contains(&art.producer_key) {
+                    bail!(
+                        "dependency cycle detected while recovering '{}'",
+                        art.producer_key
+                    );
+                }
+                self.active_stack.push(art.producer_key.clone());
+                self.active_set.insert(art.producer_key.clone());
+                let rebuilt_res = self.recompute_node(&other, prev);
+                self.active_stack.pop();
+                self.active_set.remove(&art.producer_key);
+                rebuilt_res?
+            }
+        };
         if let Some(bytes) = self.cas.get_verified_bytes(&art.sha256)? {
             return Ok(bytes);
         }

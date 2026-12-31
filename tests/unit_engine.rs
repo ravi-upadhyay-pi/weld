@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 use super::Engine;
 use super::execute;
-use super::graph::MAX_DEMAND_DEPTH;
+use super::loading::MAX_BZL_DEPTH;
 use crate::cas::sha256_hex;
 use crate::cli::CliArgs;
 use crate::cli::Command as CliCommand;
@@ -16,18 +16,18 @@ use crate::model::Stats;
 use crate::model::Value;
 use crate::store::GraphStore;
 
-fn false_bin() -> &'static str {
-    ["/usr/bin/false", "/bin/false"]
-        .into_iter()
-        .find(|path| Path::new(path).is_file())
-        .expect("missing standard false binary")
-}
-
 fn true_bin() -> &'static str {
     ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|path| Path::new(path).is_file())
         .expect("missing standard true binary")
+}
+
+fn false_bin() -> &'static str {
+    ["/usr/bin/false", "/bin/false"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .expect("missing standard false binary")
 }
 
 fn write_repo_file(path: &Path, content: &str) {
@@ -192,6 +192,7 @@ fn collect_rule_inputs_relative_tool_stays_out_of_staged_srcs() {
             &[],
             &["tools/runner"],
             "",
+            None,
             &mut edges,
         )
         .unwrap();
@@ -202,6 +203,7 @@ fn collect_rule_inputs_relative_tool_stays_out_of_staged_srcs() {
             &[],
             &["tools/runner"],
             "",
+            None,
             &mut dup_edges,
         )
         .unwrap();
@@ -306,9 +308,9 @@ test_rule(name = "t2", tool = "{tool}", deps = [":shared"])
 }
 
 #[test]
-fn build_deep_dependency_chain_returns_depth_limit_error() {
-    // Arrange: an alias chain deeper than MAX_DEMAND_DEPTH.
-    let depth = MAX_DEMAND_DEPTH + 10;
+fn build_deep_alias_chain_512_nodes_cold_warm_changed_and_cutoff() {
+    // Arrange: a 512-hop alias chain over an export_file on the default test thread stack.
+    let depth = 512;
     let mut build = String::from("export_file(name = \"n0\", src = \"in.txt\")\n");
     for i in 1..=depth {
         build.push_str(&format!(
@@ -317,75 +319,218 @@ fn build_deep_dependency_chain_returns_depth_limit_error() {
         ));
     }
     let dir = create_repo(&build);
-    write_repo_file(&dir.path().join("in.txt"), "leaf\n");
-
-    // Act: demand the top of the chain.
-    let out = execute(
-        &cli_args(
-            dir.path(),
-            CliCommand::Build {
-                targets: vec![format!("//:n{depth}")],
-            },
-        ),
+    write_repo_file(&dir.path().join("in.txt"), "v1\n");
+    let args = cli_args(
         dir.path(),
-    )
-    .unwrap();
-
-    // Assert: returns a bounded depth diagnostic instead of overflowing the stack.
-    assert!(!out.ok);
-    assert!(
-        out.error
-            .as_deref()
-            .unwrap_or("")
-            .contains("dependency depth limit"),
-        "{:?}",
-        out.error
+        CliCommand::Build {
+            targets: vec![format!("//:n{depth}")],
+        },
     );
+
+    // Act: build cold, build warm, edit leaf source, then add an unrelated neighbor target.
+    let cold = execute(&args, dir.path()).unwrap();
+    let cold_bytes = fs::read_to_string(&cold.materialized[0]).unwrap();
+    let warm = execute(&args, dir.path()).unwrap();
+    write_repo_file(&dir.path().join("in.txt"), "v2\n");
+    let changed = execute(&args, dir.path()).unwrap();
+    let changed_bytes = fs::read_to_string(&changed.materialized[0]).unwrap();
+    build.push_str("export_file(name = \"neighbor\", src = \"in.txt\")\n");
+    write_repo_file(&dir.path().join("BUILD"), &build);
+    let cutoff = execute(&args, dir.path()).unwrap();
+
+    // Assert: all 513 nodes build iteratively, warm skips without descending, edit propagates, neighbor cuts off.
+    assert!(cold.ok, "{:?}", cold.error);
+    assert_eq!(cold.stats.targets_analyzed, (depth + 1) as u64);
+    assert_eq!(cold.stats.targets_skipped_clean, 0);
+    assert_eq!(cold_bytes, "v1\n");
+    assert!(warm.ok, "{:?}", warm.error);
+    assert_eq!(warm.stats.targets_skipped_clean, 1);
+    assert_eq!(warm.stats.targets_analyzed, 0);
+    assert!(changed.ok, "{:?}", changed.error);
+    assert_eq!(changed.stats.targets_analyzed, (depth + 1) as u64);
+    assert_eq!(changed_bytes, "v2\n");
+    assert!(cutoff.ok, "{:?}", cutoff.error);
+    assert_eq!(cutoff.stats.targets_analyzed, 0);
+    assert_eq!(cutoff.stats.targets_early_cutoff, (depth + 1) as u64);
 }
 
 #[test]
-fn build_deep_genrule_chain_returns_depth_limit_error() {
-    // Arrange: a genrule dependency chain deeper than MAX_DEMAND_DEPTH.
-    let tool = true_bin();
-    let depth = MAX_DEMAND_DEPTH + 10;
-    let mut build = String::from("export_file(name = \"g0\", src = \"in.txt\")\n");
+fn build_deep_filegroup_chain_512_nodes_handles_cold_warm_and_change() {
+    // Arrange: a 512-hop filegroup chain with a shared leaf export_file.
+    let depth = 512;
+    let mut build = String::from("export_file(name = \"fg0\", src = \"leaf.txt\")\n");
     for i in 1..=depth {
         build.push_str(&format!(
-            "genrule(name = \"g{i}\", deps = [\":g{}\"], outs = [\"o{i}\"], cmd = [\"{tool}\"])\n",
+            "filegroup(name = \"fg{i}\", deps = [\":fg{}\"])\n",
             i - 1
         ));
     }
     let dir = create_repo(&build);
-    write_repo_file(&dir.path().join("in.txt"), "leaf\n");
+    write_repo_file(&dir.path().join("leaf.txt"), "alpha\n");
+    let args = cli_args(
+        dir.path(),
+        CliCommand::Build {
+            targets: vec![format!("//:fg{depth}")],
+        },
+    );
 
-    // Act: demand the top of the genrule chain.
-    let out = execute(
+    // Act: build cold, build warm, then update the leaf and rebuild.
+    let cold = execute(&args, dir.path()).unwrap();
+    let cold_bytes = fs::read_to_string(&cold.materialized[0]).unwrap();
+    let warm = execute(&args, dir.path()).unwrap();
+    write_repo_file(&dir.path().join("leaf.txt"), "beta\n");
+    let updated = execute(&args, dir.path()).unwrap();
+    let updated_bytes = fs::read_to_string(&updated.materialized[0]).unwrap();
+
+    // Assert: iterative evaluation handles 513 nodes cleanly across cold, warm, and edited runs.
+    assert!(cold.ok, "{:?}", cold.error);
+    assert_eq!(cold.stats.targets_analyzed, (depth + 1) as u64);
+    assert_eq!(cold_bytes, "alpha\n");
+    assert!(warm.ok, "{:?}", warm.error);
+    assert_eq!(warm.stats.targets_skipped_clean, 1);
+    assert_eq!(warm.stats.targets_analyzed, 0);
+    assert!(updated.ok, "{:?}", updated.error);
+    assert_eq!(updated_bytes, "beta\n");
+}
+
+#[test]
+fn build_suspect_target_does_not_demand_removed_dependency() {
+    // Arrange: build `app` depending on `old_dep`, then delete `old_dep` and switch `app` to `new_dep`.
+    let dir = create_repo(
+        r#"
+export_file(name = "old_dep", src = "old.txt")
+export_file(name = "new_dep", src = "new.txt")
+filegroup(name = "app", deps = [":old_dep"])
+"#,
+    );
+    write_repo_file(&dir.path().join("old.txt"), "old\n");
+    write_repo_file(&dir.path().join("new.txt"), "new\n");
+    let args = cli_args(
+        dir.path(),
+        CliCommand::Build {
+            targets: vec!["//:app".to_string()],
+        },
+    );
+    let first = execute(&args, dir.path()).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    write_repo_file(
+        &dir.path().join("BUILD"),
+        r#"
+export_file(name = "new_dep", src = "new.txt")
+filegroup(name = "app", deps = [":new_dep"])
+"#,
+    );
+    fs::remove_file(dir.path().join("old.txt")).unwrap();
+
+    // Act: rebuild `app` while its persisted suspect edges still reference the deleted `old_dep`.
+    let rebuilt = execute(&args, dir.path()).unwrap();
+
+    // Assert: loading current TargetDecl first drops stale edges and builds `new_dep` cleanly.
+    assert!(rebuilt.ok, "{:?}", rebuilt.error);
+    assert_eq!(rebuilt.materialized.len(), 1);
+    assert_eq!(
+        fs::read_to_string(&rebuilt.materialized[0]).unwrap(),
+        "new\n"
+    );
+}
+
+#[test]
+fn build_diamond_dag_and_target_cycle_behave_correctly_iteratively() {
+    // Arrange: a diamond DAG sharing `:shared` and a 3-node cycle in the same BUILD file.
+    let dir = create_repo(
+        r#"
+export_file(name = "shared", src = "in.txt")
+filegroup(name = "left", deps = [":shared"])
+filegroup(name = "right", deps = [":shared"])
+filegroup(name = "top", deps = [":left", ":right"])
+alias(name = "cyc_a", actual = ":cyc_b")
+alias(name = "cyc_b", actual = ":cyc_c")
+alias(name = "cyc_c", actual = ":cyc_a")
+"#,
+    );
+    write_repo_file(&dir.path().join("in.txt"), "shared-bytes\n");
+
+    // Act: build the diamond DAG, then attempt to build the cyclic target.
+    let dag = execute(
         &cli_args(
             dir.path(),
             CliCommand::Build {
-                targets: vec![format!("//:g{depth}")],
+                targets: vec!["//:top".to_string()],
+            },
+        ),
+        dir.path(),
+    )
+    .unwrap();
+    let cycle = execute(
+        &cli_args(
+            dir.path(),
+            CliCommand::Build {
+                targets: vec!["//:cyc_a".to_string()],
             },
         ),
         dir.path(),
     )
     .unwrap();
 
-    // Assert: returns a bounded depth diagnostic instead of overflowing the stack.
-    assert!(!out.ok);
+    // Assert: shared dependency is analyzed once and skipped clean on the second branch; cycle errors cleanly.
+    assert!(dag.ok, "{:?}", dag.error);
+    assert_eq!(dag.stats.targets_analyzed, 4);
+    assert_eq!(dag.stats.targets_skipped_clean, 1);
+    assert!(!cycle.ok);
     assert!(
-        out.error
+        cycle
+            .error
             .as_deref()
             .unwrap_or("")
-            .contains("dependency depth limit"),
+            .contains("dependency cycle detected"),
         "{:?}",
-        out.error
+        cycle.error
     );
 }
 
 #[test]
-fn load_bzl_into_memory_cycle_and_depth_limit_return_errors() {
-    // Arrange: a two-file .bzl cycle and a deep .bzl chain exceeding MAX_DEMAND_DEPTH.
-    let dir = create_repo("");
+fn cmd_test_deep_alias_chain_512_nodes_resolves_and_runs() {
+    // Arrange: a 512-hop alias chain pointing to a test_rule.
+    let tool = true_bin();
+    let depth = 512;
+    let mut build = format!("test_rule(name = \"t0\", tool = \"{tool}\")\n");
+    for i in 1..=depth {
+        build.push_str(&format!(
+            "alias(name = \"t{i}\", actual = \":t{}\")\n",
+            i - 1
+        ));
+    }
+    let dir = create_repo(&build);
+
+    // Act: run the test through the 512-hop alias chain.
+    let out = execute(
+        &cli_args(
+            dir.path(),
+            CliCommand::Test {
+                targets: vec![format!("//:t{depth}")],
+                case_filter: None,
+                rerun: false,
+            },
+        ),
+        dir.path(),
+    )
+    .unwrap();
+
+    // Assert: iterative alias resolution reaches `t0` and reports under the requested alias.
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.test_reports.len(), 1);
+    assert_eq!(out.test_reports[0].label, format!("//:t{depth}"));
+    assert!(out.test_reports[0].passed);
+}
+
+#[test]
+fn bzl_load_cycle_and_depth_limit_guarded_separately() {
+    // Arrange: a .bzl cycle and a .bzl chain exceeding MAX_BZL_DEPTH loaded via BUILD and memory warm-up.
+    let depth = MAX_BZL_DEPTH + 5;
+    let dir = create_repo(&format!(
+        "load(\"//:d{depth}.bzl\", \"V\")\nexport_file(name = \"leaf\", src = \"in.txt\")\n"
+    ));
+    write_repo_file(&dir.path().join("in.txt"), "ok\n");
     write_repo_file(
         &dir.path().join("a.bzl"),
         "load(\"//:b.bzl\", \"B\")\nA = B\n",
@@ -394,7 +539,6 @@ fn load_bzl_into_memory_cycle_and_depth_limit_return_errors() {
         &dir.path().join("b.bzl"),
         "load(\"//:a.bzl\", \"A\")\nB = A\n",
     );
-    let depth = MAX_DEMAND_DEPTH + 5;
     write_repo_file(&dir.path().join("d0.bzl"), "V = 0\n");
     for i in 1..=depth {
         write_repo_file(
@@ -402,15 +546,35 @@ fn load_bzl_into_memory_cycle_and_depth_limit_return_errors() {
             &format!("load(\"//:d{}.bzl\", \"V\")\n", i - 1),
         );
     }
-    let (mut engine, _) = Engine::open(Some(dir.path()), dir.path()).unwrap();
 
-    // Act: load the cycle and the deep chain directly into memory.
+    // Act: trigger BUILD evaluation against the deep .bzl chain, then exercise load_bzl_into_memory directly.
+    let build_out = execute(
+        &cli_args(
+            dir.path(),
+            CliCommand::Build {
+                targets: vec!["//:leaf".to_string()],
+            },
+        ),
+        dir.path(),
+    )
+    .unwrap();
+    let (mut engine, _) = Engine::open(Some(dir.path()), dir.path()).unwrap();
     let cycle_err = engine.load_bzl_into_memory("a.bzl").unwrap_err();
-    let depth_err = engine
+    let mem_depth_err = engine
         .load_bzl_into_memory(&format!("d{depth}.bzl"))
         .unwrap_err();
 
-    // Assert: both fail cleanly without runaway recursion.
+    // Assert: .bzl depth and cycle guards fail cleanly without affecting target chain depth.
+    assert!(!build_out.ok);
+    assert!(
+        build_out
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("bzl load depth limit"),
+        "{:?}",
+        build_out.error
+    );
     assert!(format!("{cycle_err:#}").contains("dependency cycle detected"));
-    assert!(format!("{depth_err:#}").contains("dependency depth limit"));
+    assert!(format!("{mem_depth_err:#}").contains("bzl load depth limit"));
 }

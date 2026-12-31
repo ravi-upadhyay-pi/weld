@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -5,6 +6,7 @@ use anyhow::Result;
 use anyhow::bail;
 
 use super::Engine;
+use super::build::target_build_dep_labels;
 use crate::cas::hash_file;
 use crate::changes::discover_repo_packages;
 use crate::changes::is_git_ignored;
@@ -12,6 +14,7 @@ use crate::changes::observe_dir;
 use crate::changes::observe_file;
 use crate::executor::is_abs_host_path;
 use crate::executor::unwrap_location_ref;
+use crate::label::TargetLabel;
 use crate::model::Edge;
 use crate::model::FileObservation;
 use crate::model::Key;
@@ -22,7 +25,16 @@ use crate::model::TargetDecl;
 use crate::model::TestOutcome;
 use crate::model::Value;
 
-pub(super) const MAX_DEMAND_DEPTH: usize = 64;
+struct TargetBuildFrame {
+    label: String,
+    existing: Option<NodeRecord>,
+    decl_rec: NodeRecord,
+    decl: TargetDecl,
+    pending_deps: Vec<String>,
+    next_dep_idx: usize,
+    dep_records: HashMap<String, NodeRecord>,
+    suspect_edges: Option<Vec<Edge>>,
+}
 
 impl Engine {
     pub(super) fn demand_target_decl(&mut self, label: &str) -> Result<TargetDecl> {
@@ -36,42 +48,43 @@ impl Engine {
     }
 
     pub(super) fn demand_target_build(&mut self, label: &str) -> Result<TargetBuildValue> {
-        let rec = self.demand_key(&Key::TargetBuild {
-            label: label.to_string(),
-        })?;
+        let rec = self.demand_target_build_node(label, false)?;
         match rec.value {
             Some(Value::TargetBuild(val)) => Ok(val),
             _ => bail!("missing target build value for '{label}'"),
         }
     }
 
+    pub(super) fn demand_target_build_node(
+        &mut self,
+        root_label: &str,
+        force_recompute_root: bool,
+    ) -> Result<NodeRecord> {
+        let base_depth = self.active_stack.len();
+        let result = self.run_target_build_loop(root_label, force_recompute_root);
+        while self.active_stack.len() > base_depth {
+            if let Some(popped) = self.active_stack.pop() {
+                self.active_set.remove(&popped);
+            }
+        }
+        result
+    }
+
     pub(super) fn demand_key(&mut self, key: &Key) -> Result<NodeRecord> {
+        if let Key::TargetBuild { label } = key {
+            return self.demand_target_build_node(label, false);
+        }
         let encoded = key.encode();
         if self.active_set.contains(&encoded) {
-            let start_idx = self
-                .active_stack
-                .iter()
-                .position(|k| k == &encoded)
-                .unwrap_or(0);
-            let mut cycle = self.active_stack[start_idx..].to_vec();
-            cycle.push(encoded);
-            bail!("dependency cycle detected: {}", cycle.join(" -> "));
+            bail!("dependency cycle detected: {}", self.format_cycle(&encoded));
         }
         let existing = self.store.get_node(&encoded, &mut self.stats)?;
         let rec = if let Some(rec) = &existing
             && rec.state == NodeState::Valid
             && rec.value.is_some()
         {
-            if matches!(key, Key::TargetBuild { .. }) {
-                self.stats.targets_skipped_clean += 1;
-            }
             rec.clone()
         } else {
-            if self.active_stack.len() >= MAX_DEMAND_DEPTH {
-                bail!(
-                    "dependency depth limit ({MAX_DEMAND_DEPTH}) exceeded while evaluating '{encoded}'"
-                );
-            }
             self.active_stack.push(encoded.clone());
             self.active_set.insert(encoded.clone());
             let result = if let Some(rec) = &existing
@@ -79,7 +92,7 @@ impl Engine {
                 && rec.value.is_some()
                 && !matches!(key, Key::MapItem { .. })
             {
-                match self.try_promote_suspect(key, rec) {
+                match self.try_promote_suspect(rec) {
                     Ok(Some(promoted)) => Ok(promoted),
                     Ok(None) => self.recompute_node(key, existing),
                     Err(err) => Err(err),
@@ -105,13 +118,174 @@ impl Engine {
         existing: Option<NodeRecord>,
     ) -> Result<NodeRecord> {
         let (new_value, new_edges) = self.compute_key(key)?;
+        self.store_computed_node(key, existing.as_ref(), new_value, new_edges)
+    }
+
+    fn run_target_build_loop(
+        &mut self,
+        root_label: &str,
+        force_recompute_root: bool,
+    ) -> Result<NodeRecord> {
+        let mut frames = Vec::new();
+        if let Some(rec) =
+            self.push_or_skip_target_build(root_label, force_recompute_root, &mut frames)?
+        {
+            return Ok(rec);
+        }
+        loop {
+            let next_dep = {
+                let top = frames.last_mut().expect("target build stack non-empty");
+                if top.next_dep_idx < top.pending_deps.len() {
+                    let dep = top.pending_deps[top.next_dep_idx].clone();
+                    top.next_dep_idx += 1;
+                    Some(dep)
+                } else {
+                    None
+                }
+            };
+            if let Some(dep_label) = next_dep {
+                if let Some(rec) = self.push_or_skip_target_build(&dep_label, false, &mut frames)? {
+                    let top = frames.last_mut().expect("target build stack non-empty");
+                    top.dep_records.insert(dep_label, rec);
+                }
+                continue;
+            }
+            let frame = frames.pop().expect("target build stack non-empty");
+            let completed_label = frame.label.clone();
+            let rec = self.finish_target_build_frame(frame)?;
+            if let Some(popped) = self.active_stack.pop() {
+                self.active_set.remove(&popped);
+            }
+            if let Some(parent) = frames.last_mut() {
+                parent.dep_records.insert(completed_label, rec);
+            } else {
+                return Ok(rec);
+            }
+        }
+    }
+
+    fn push_or_skip_target_build(
+        &mut self,
+        label: &str,
+        force_recompute: bool,
+        frames: &mut Vec<TargetBuildFrame>,
+    ) -> Result<Option<NodeRecord>> {
+        let encoded = Key::TargetBuild {
+            label: label.to_string(),
+        }
+        .encode();
+        if self.active_set.contains(&encoded) {
+            bail!("dependency cycle detected: {}", self.format_cycle(&encoded));
+        }
+        let existing = self.store.get_node(&encoded, &mut self.stats)?;
+        if !force_recompute
+            && let Some(rec) = &existing
+            && rec.state == NodeState::Valid
+            && rec.value.is_some()
+        {
+            self.stats.targets_skipped_clean += 1;
+            return Ok(Some(rec.clone()));
+        }
+        let decl_rec = self.demand_key(&Key::TargetDecl {
+            label: label.to_string(),
+        })?;
+        let Some(Value::TargetDecl(decl)) = decl_rec.value.clone() else {
+            bail!("missing declaration for '{label}'");
+        };
+        let parsed = TargetLabel::parse(label, "")?;
+        let pending_deps = target_build_dep_labels(&decl, &parsed.package)?;
+        // Only keep suspect edges when TargetDecl kept its revision; otherwise removed deps are dropped.
+        let suspect_edges = if !force_recompute
+            && let Some(rec) = &existing
+            && rec.state == NodeState::Suspect
+            && rec.value.is_some()
+        {
+            let prev_edges = self.store.get_forward_edges(&rec.key, &mut self.stats)?;
+            let decl_unchanged = prev_edges
+                .first()
+                .is_some_and(|e| e.dep_key == decl_rec.key && e.observed_rev == decl_rec.value_rev);
+            decl_unchanged.then_some(prev_edges)
+        } else {
+            None
+        };
+        self.active_stack.push(encoded.clone());
+        self.active_set.insert(encoded);
+        frames.push(TargetBuildFrame {
+            label: label.to_string(),
+            existing,
+            decl_rec,
+            decl,
+            pending_deps,
+            next_dep_idx: 0,
+            dep_records: HashMap::new(),
+            suspect_edges,
+        });
+        Ok(None)
+    }
+
+    fn finish_target_build_frame(&mut self, frame: TargetBuildFrame) -> Result<NodeRecord> {
+        if let Some(prev_edges) = &frame.suspect_edges
+            && let Some(existing_rec) = &frame.existing
+            && self.can_promote_target_build(prev_edges, &frame.dep_records)?
+        {
+            let mut promoted = existing_rec.clone();
+            promoted.state = NodeState::Valid;
+            self.stats.targets_early_cutoff += 1;
+            self.store
+                .put_node(promoted.clone(), None, &mut self.stats)?;
+            return Ok(promoted);
+        }
+        let key = Key::TargetBuild {
+            label: frame.label.clone(),
+        };
+        let (new_value, new_edges) = self.compute_target_build_from_decl(
+            &frame.label,
+            frame.decl_rec,
+            frame.decl,
+            &frame.dep_records,
+        )?;
+        self.store_computed_node(&key, frame.existing.as_ref(), new_value, new_edges)
+    }
+
+    fn can_promote_target_build(
+        &mut self,
+        prev_edges: &[Edge],
+        dep_records: &HashMap<String, NodeRecord>,
+    ) -> Result<bool> {
+        for prev_edge in prev_edges.iter().skip(1) {
+            let Some(dep_key) = Key::decode(&prev_edge.dep_key) else {
+                return Ok(false);
+            };
+            let dep_rev = match &dep_key {
+                Key::TargetBuild { label } => {
+                    let Some(dep_rec) = dep_records.get(label) else {
+                        return Ok(false);
+                    };
+                    dep_rec.value_rev
+                }
+                _ => self.demand_key(&dep_key)?.value_rev,
+            };
+            if dep_rev != prev_edge.observed_rev {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn store_computed_node(
+        &mut self,
+        key: &Key,
+        existing: Option<&NodeRecord>,
+        new_value: Value,
+        new_edges: Vec<Edge>,
+    ) -> Result<NodeRecord> {
         let (state, error) = match &new_value {
             Value::MapItem(verdict) if verdict.outcome == TestOutcome::Fail => {
                 (NodeState::Failed, Some(verdict.diagnostics.clone()))
             }
             _ => (NodeState::Valid, None),
         };
-        let value_rev = match retained_value_rev(existing.as_ref(), &new_value) {
+        let value_rev = match retained_value_rev(existing, &new_value) {
             Some(rev) => {
                 if matches!(key, Key::TargetBuild { .. }) {
                     self.stats.targets_early_cutoff += 1;
@@ -134,7 +308,7 @@ impl Engine {
         Ok(record)
     }
 
-    fn try_promote_suspect(&mut self, key: &Key, rec: &NodeRecord) -> Result<Option<NodeRecord>> {
+    fn try_promote_suspect(&mut self, rec: &NodeRecord) -> Result<Option<NodeRecord>> {
         let prev_edges = self.store.get_forward_edges(&rec.key, &mut self.stats)?;
         for prev_edge in &prev_edges {
             let Some(dep_key) = Key::decode(&prev_edge.dep_key) else {
@@ -147,12 +321,20 @@ impl Engine {
         }
         let mut promoted = rec.clone();
         promoted.state = NodeState::Valid;
-        if matches!(key, Key::TargetBuild { .. }) {
-            self.stats.targets_early_cutoff += 1;
-        }
         self.store
             .put_node(promoted.clone(), None, &mut self.stats)?;
         Ok(Some(promoted))
+    }
+
+    fn format_cycle(&self, repeated: &str) -> String {
+        let start_idx = self
+            .active_stack
+            .iter()
+            .position(|k| k == repeated)
+            .unwrap_or(0);
+        let mut cycle = self.active_stack[start_idx..].to_vec();
+        cycle.push(repeated.to_string());
+        cycle.join(" -> ")
     }
 
     fn compute_key(&mut self, key: &Key) -> Result<(Value, Vec<Edge>)> {
@@ -164,7 +346,7 @@ impl Engine {
             Key::BzlModule { path } => self.compute_bzl_module(path),
             Key::BuildPackage { package } => self.compute_build_package(package),
             Key::TargetDecl { label } => self.compute_target_decl(label),
-            Key::TargetBuild { label } => self.compute_target_build(label),
+            Key::TargetBuild { .. } => unreachable!("TargetBuild is evaluated iteratively"),
             Key::MapDiscover { label, map_name } => self.compute_map_discover(label, map_name),
             Key::MapItem {
                 label,

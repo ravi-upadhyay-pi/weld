@@ -9,7 +9,6 @@ use starlark::environment::FrozenModule;
 use starlark::syntax::AstModule;
 
 use super::Engine;
-use super::graph::MAX_DEMAND_DEPTH;
 use super::graph::edge;
 use crate::cas::sha256_hex;
 use crate::label::TargetLabel;
@@ -22,8 +21,20 @@ use crate::starlark_eval::eval_build_file;
 use crate::starlark_eval::eval_bzl_module;
 use crate::starlark_eval::parse_module;
 
+pub(super) const MAX_BZL_DEPTH: usize = 64;
+
 impl Engine {
     pub(super) fn compute_bzl_module(&mut self, path: &str) -> Result<(Value, Vec<Edge>)> {
+        if self.bzl_eval_depth >= MAX_BZL_DEPTH {
+            bail!("bzl load depth limit ({MAX_BZL_DEPTH}) exceeded while loading '{path}'");
+        }
+        self.bzl_eval_depth += 1;
+        let result = self.compute_bzl_module_inner(path);
+        self.bzl_eval_depth -= 1;
+        result
+    }
+
+    fn compute_bzl_module_inner(&mut self, path: &str) -> Result<(Value, Vec<Edge>)> {
         let src_rec = self.demand_key(&Key::SourceFile {
             path: path.to_string(),
         })?;
@@ -61,8 +72,8 @@ impl Engine {
             cycle.push(path.to_string());
             bail!("dependency cycle detected: {}", cycle.join(" -> "));
         }
-        if visiting.len() >= MAX_DEMAND_DEPTH {
-            bail!("dependency depth limit ({MAX_DEMAND_DEPTH}) exceeded while loading '{path}'");
+        if visiting.len() >= MAX_BZL_DEPTH {
+            bail!("bzl load depth limit ({MAX_BZL_DEPTH}) exceeded while loading '{path}'");
         }
         visiting.push(path.to_string());
         let result = (|| {

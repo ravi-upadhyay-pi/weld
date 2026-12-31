@@ -58,6 +58,7 @@ impl Engine {
             &deps,
             &[discover_tool.as_str()],
             &parsed.package,
+            None,
             &mut edges,
         )?;
         let argv = build_argv(&discover_tool, &discover_args);
@@ -105,8 +106,14 @@ impl Engine {
             bail!("single map item evaluation only supports test_rule for '{label}'");
         };
         let mut edges = vec![edge(0, &decl_rec)];
-        let (staged_srcs, staged_deps) =
-            self.collect_rule_inputs(&srcs, &deps, &[tool.as_str()], &parsed.package, &mut edges)?;
+        let (staged_srcs, staged_deps) = self.collect_rule_inputs(
+            &srcs,
+            &deps,
+            &[tool.as_str()],
+            &parsed.package,
+            None,
+            &mut edges,
+        )?;
         let host = self.host_tool_obs(&tool)?.map(|obs| (tool.as_str(), obs));
         let argv = build_argv(&tool, &args);
         let staged = StagedCommand {
@@ -221,6 +228,7 @@ impl Engine {
             &deps,
             &[run_tool.as_str()],
             &parsed.package,
+            None,
             &mut common_edges,
         )?;
         let host_obs = self.host_tool_obs(&run_tool)?;
