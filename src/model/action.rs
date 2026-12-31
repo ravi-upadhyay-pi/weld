@@ -1,0 +1,142 @@
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::model::artifact::ArtifactId;
+use crate::model::artifact::ArtifactValue;
+use crate::model::label::RepoId;
+use crate::model::provider::CmdArgsSpec;
+use crate::model::provider::ProviderValue;
+
+/// Single declared action produced during target analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionSpec {
+    pub idx: u32,
+    pub category: String,
+    pub identifier: String,
+    pub outputs: Vec<DeclaredOutput>,
+    pub kind: ActionKind,
+}
+
+/// Output path declared by an action relative to the owner's output directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredOutput {
+    pub short_path: String,
+    pub is_dir: bool,
+}
+
+/// Payload for `ActionKind::Write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "val", rename_all = "snake_case")]
+pub enum WriteContent {
+    Text(String),
+    CmdArgs(CmdArgsSpec),
+}
+
+/// Concrete execution strategy for an action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionKind {
+    Run {
+        cmd: CmdArgsSpec,
+        env: BTreeMap<String, CmdArgsSpec>,
+        cwd: Option<ArtifactId>,
+        local_only: bool,
+        allow_cache_upload: bool,
+    },
+    Write {
+        output_idx: usize,
+        content: WriteContent,
+        executable: bool,
+        with_inputs: bool,
+    },
+    WriteJson {
+        output_idx: usize,
+        value: serde_json::Value,
+        inputs: Vec<ArtifactId>,
+        pretty: bool,
+    },
+    CopyFile {
+        src: ArtifactId,
+        output_idx: usize,
+    },
+    SymlinkedDir {
+        entries: BTreeMap<String, ArtifactId>,
+        output_idx: usize,
+    },
+    CopiedDir {
+        entries: BTreeMap<String, ArtifactId>,
+        output_idx: usize,
+    },
+    FilteredDir {
+        src_dir: ArtifactId,
+        subdir: String,
+        include: Vec<String>,
+        exclude: Vec<String>,
+        output_idx: usize,
+    },
+    MergedDir {
+        dirs: Vec<ArtifactId>,
+        exclude: Vec<String>,
+        output_idx: usize,
+    },
+    DownloadFile {
+        urls: Vec<String>,
+        sha256: String,
+        size_bytes: Option<u64>,
+        executable: bool,
+        output_idx: usize,
+    },
+    ExtractArchive {
+        archive: ArtifactId,
+        strip_prefix: String,
+        format: Option<String>,
+        output_idx: usize,
+    },
+}
+
+/// Keyed incremental map specification emitted by `ctx.actions.map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapSpec {
+    pub map_name: String,
+    pub discover_cmd: CmdArgsSpec,
+    pub run_cmd: CmdArgsSpec,
+    pub env: BTreeMap<String, CmdArgsSpec>,
+    pub inputs: Vec<ArtifactId>,
+    pub fingerprint_covered_inputs: Vec<ArtifactId>,
+    pub batch: bool,
+    pub max_batch_size: usize,
+    pub is_test: bool,
+}
+
+/// Deferred dynamic-output callback emitted by `ctx.actions.dynamic_output`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicSpec {
+    pub dynamic_idx: u32,
+    pub inputs: Vec<ArtifactId>,
+    pub outputs: Vec<DeclaredOutput>,
+    pub callback_id: String,
+    pub bzl_path: String,
+    pub repo: RepoId,
+    pub captured_args: BTreeMap<String, ProviderValue>,
+}
+
+/// Stored execution result for a single action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionResultValue {
+    pub action_digest: String,
+    pub outputs: BTreeMap<String, ArtifactValue>,
+}
+
+impl ActionResultValue {
+    /// Compares observable outputs, allowing early cutoff when action digest changes but bytes match.
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.outputs.len() == other.outputs.len()
+            && self
+                .outputs
+                .iter()
+                .zip(other.outputs.iter())
+                .all(|((lk, lv), (rk, rv))| lk == rk && lv.semantic_eq(rv))
+    }
+}

@@ -1,0 +1,66 @@
+pub mod action;
+pub mod artifact;
+pub mod decl;
+pub mod key;
+pub mod label;
+pub mod provider;
+pub mod report;
+
+pub use action::ActionKind;
+pub use action::ActionResultValue;
+pub use action::ActionSpec;
+pub use action::DeclaredOutput;
+pub use action::DynamicSpec;
+pub use action::MapSpec;
+pub use action::WriteContent;
+pub use artifact::ArtifactId;
+pub use artifact::ArtifactValue;
+pub use artifact::Digest;
+pub use artifact::TreeEntry;
+pub use artifact::TreeManifest;
+pub use decl::AnalysisResult;
+pub use decl::Baseline;
+pub use decl::DirEntryInfo;
+pub use decl::DirObservation;
+pub use decl::Edge;
+pub use decl::FileObservation;
+pub use decl::MapDiscoverValue;
+pub use decl::NodeRecord;
+pub use decl::NodeState;
+pub use decl::RawAttrValue;
+pub use decl::RuleId;
+pub use decl::SelectExpr;
+pub use decl::TargetDecl;
+pub use decl::TestCaseSpec;
+pub use decl::Value;
+pub use decl::Visibility;
+pub use key::Key;
+pub use label::CanonicalLabel;
+pub use label::ConfiguredLabel;
+pub use label::LabelRef;
+pub use label::RepoId;
+pub use label::TargetPattern;
+pub use provider::CanonicalProviderId;
+pub use provider::CmdArgPart;
+pub use provider::CmdArgsSpec;
+pub use provider::ProviderMap;
+pub use provider::ProviderValue;
+pub use provider::TSetNode;
+pub use provider::TraversalOrder;
+pub use report::BuiltOutput;
+pub use report::CommandOutput;
+pub use report::Stats;
+pub use report::TargetTestReport;
+pub use report::TestCaseReport;
+pub use report::TestOutcome;
+pub use report::TestVerdict;
+
+/// Persisted SQLite graph schema version.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Evaluation and action semantics version; bump when invalidating cached graphs.
+pub const SEMANTICS_VERSION: u32 = 2;
+
+#[cfg(test)]
+#[path = "../../tests/unit_model.rs"]
+mod tests;
