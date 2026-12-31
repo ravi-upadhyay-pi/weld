@@ -384,47 +384,67 @@ impl CommandSession<'_> {
     }
 
     pub(super) fn reconcile_config_values(&self) -> Result<Vec<Vec<u8>>> {
-        let mut changed = Vec::new();
-        for record in self.store.list_nodes_by_kind(KeyKind::ConfigValue)? {
-            let Ok(Key::ConfigValue { repo, section, key }) = Key::decode(&record.key) else {
-                continue;
+        self.reconcile_nodes_by_kind(KeyKind::ConfigValue, |key| {
+            let Key::ConfigValue { repo, section, key } = key else {
+                return Ok(None);
             };
-            let current = Value::ConfigValue {
+            Ok(Some(Value::ConfigValue {
                 value: self.read_config_key(repo.as_ref(), &section, &key),
-            };
-            if record
-                .value
-                .as_deref()
-                .is_some_and(|prev| prev.semantic_eq(&current))
-            {
-                if record.state != NodeState::Valid {
-                    self.store
-                        .promote_node_valid(&record.key, self.store.run_id())?;
-                }
-                continue;
+            }))
+        })
+    }
+
+    pub(super) fn reconcile_repo_toolchains(&self) -> Result<Vec<Vec<u8>>> {
+        self.reconcile_nodes_by_kind(KeyKind::RepoToolchains, |key| {
+            if !matches!(key, Key::RepoToolchains) {
+                return Ok(None);
             }
-            let updated = NodeRecord {
-                state: NodeState::Valid,
-                value_rev: self.store.alloc_rev(),
-                value: Some(Arc::new(current)),
-                error: None,
-                updated_run_id: self.store.run_id(),
-                ..record
+            Ok(Some(Value::RepoToolchains(
+                self.toolchain_candidates.clone(),
+            )))
+        })
+    }
+
+    pub(super) fn reconcile_repo_aliases(&self) -> Result<Vec<Vec<u8>>> {
+        self.reconcile_nodes_by_kind(KeyKind::RepoAlias, |key| {
+            let Key::RepoAlias { repo, alias } = key else {
+                return Ok(None);
             };
-            changed.push(updated.key.clone());
-            self.store.put_node(updated, None)?;
-        }
-        Ok(changed)
+            Ok(Some(Value::RepoAlias(
+                self.resolve_repo_alias_value(&repo, &alias),
+            )))
+        })
     }
 
     pub(super) fn reconcile_host_files(&self) -> Result<Vec<Vec<u8>>> {
-        let mut changed = Vec::new();
         let mut stats = Stats::default();
-        for record in self.store.list_nodes_by_kind(KeyKind::HostFile)? {
-            let Ok(Key::HostFile { path }) = Key::decode(&record.key) else {
+        let changed = self.reconcile_nodes_by_kind(KeyKind::HostFile, |key| {
+            let Key::HostFile { path } = key else {
+                return Ok(None);
+            };
+            Ok(Some(Value::HostFile(
+                self.cache.local().observe_host_file(&path, &mut stats)?,
+            )))
+        })?;
+        self.counters
+            .files_hashed
+            .fetch_add(stats.files_hashed, Ordering::Relaxed);
+        Ok(changed)
+    }
+
+    fn reconcile_nodes_by_kind(
+        &self,
+        kind: KeyKind,
+        mut compute_current: impl FnMut(Key) -> Result<Option<Value>>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut changed = Vec::new();
+        for record in self.store.list_nodes_by_kind(kind)? {
+            let Ok(key) = Key::decode(&record.key) else {
                 continue;
             };
-            let current = Value::HostFile(self.cache.local().observe_host_file(&path, &mut stats)?);
+            let Some(current) = compute_current(key)? else {
+                continue;
+            };
             if record
                 .value
                 .as_deref()
@@ -447,9 +467,6 @@ impl CommandSession<'_> {
             changed.push(updated.key.clone());
             self.store.put_node(updated, None)?;
         }
-        self.counters
-            .files_hashed
-            .fetch_add(stats.files_hashed, Ordering::Relaxed);
         Ok(changed)
     }
 

@@ -25,6 +25,7 @@ use crate::model::NodeRecord;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
+use crate::model::RepoId;
 use crate::model::SelectExpr;
 use crate::model::TargetDecl;
 use crate::starlark::AttrKind;
@@ -143,6 +144,7 @@ pub fn gather_config_prereqs(
     session: &CommandSession<'_>,
     decl: &TargetDecl,
     _rule: &RuleValue,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
 ) -> Result<Vec<(String, CanonicalLabel)>> {
     let mut conditions = BTreeSet::new();
     for val in decl.attrs.values() {
@@ -157,7 +159,9 @@ pub fn gather_config_prereqs(
     let mut select_conds = Vec::new();
     for raw in conditions {
         if raw != DEFAULT_SELECT_KEY {
-            let target = session.resolve_dep_label(&decl.label, &raw)?.target;
+            let target = session
+                .resolve_dep_label_tracked(&decl.label, &raw, alias_reads)?
+                .target;
             select_conds.push((raw, target));
         }
     }
@@ -192,6 +196,7 @@ pub fn collect_compat_labels(
     session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: Option<&RawAttrValue>,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
 ) -> Result<Vec<CanonicalLabel>> {
     let Some(RawAttrValue::List(items)) = raw else {
         return Ok(Vec::new());
@@ -200,7 +205,9 @@ pub fn collect_compat_labels(
     for item in items {
         if let RawAttrValue::Str(text) = item {
             labels.push(normalize_constraint_label(
-                session.resolve_dep_label(owner, text)?.target,
+                session
+                    .resolve_dep_label_tracked(owner, text, alias_reads)?
+                    .target,
             ));
         }
     }
@@ -269,13 +276,14 @@ pub fn config_setting_from_fields(
 }
 
 /// Resolves omitted `AttrKind::ToolchainDep` attributes from the session's `ToolchainRegistry`,
-/// recording `TargetDecl` and probed `TargetAnalysis` edges for every candidate inspected.
+/// recording `TargetDecl`, `RepoToolchains`, and probed `TargetAnalysis` edges for every candidate inspected.
 pub fn resolve_missing_toolchain_deps(
     session: &CommandSession<'_>,
     decl: &TargetDecl,
     rule: &RuleValue,
     resolved_attrs: &mut BTreeMap<String, RawAttrValue>,
     edges: &mut Vec<Edge>,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
     stack: &CallStack,
 ) -> Result<()> {
     let mut missing = Vec::new();
@@ -296,7 +304,9 @@ pub fn resolve_missing_toolchain_deps(
     let explicit_type = resolved_attrs
         .get("toolchain_type")
         .and_then(|val| match val {
-            RawAttrValue::Str(raw) => session.resolve_dep_label(&decl.label, raw).ok(),
+            RawAttrValue::Str(raw) => session
+                .resolve_dep_label_tracked(&decl.label, raw, alias_reads)
+                .ok(),
             _ => None,
         })
         .map(|label_ref| label_ref.target);
@@ -354,8 +364,13 @@ fn ensure_toolchain_registry<'a, 'rt>(
         if let Some(bzl_rec) = rule_bzl_rec {
             push_unique_prereq(&mut prereqs, &mut seen_prereqs, bzl_rec);
         }
+        let mut tc_alias_reads = BTreeSet::new();
         let toolchain_type = match decl.attrs.get("toolchain_type") {
-            Some(RawAttrValue::Str(raw)) => session.resolve_dep_label(label, raw)?.target,
+            Some(RawAttrValue::Str(raw)) => {
+                session
+                    .resolve_dep_label_tracked(label, raw, &mut tc_alias_reads)?
+                    .target
+            }
             _ => label.clone(),
         };
         let mut exec_compatible_with = resolve_compat_labels_with_select(
@@ -364,12 +379,15 @@ fn ensure_toolchain_registry<'a, 'rt>(
             decl.exec_compatible_with.as_ref(),
             &exec_config,
             stack,
+            &mut tc_alias_reads,
             &mut prereqs,
             &mut seen_prereqs,
         )?;
         for raw_rule_exec in &rule.exec_compatible_with {
             exec_compatible_with.push(normalize_constraint_label(
-                session.resolve_dep_label(label, raw_rule_exec)?.target,
+                session
+                    .resolve_dep_label_tracked(label, raw_rule_exec, &mut tc_alias_reads)?
+                    .target,
             ));
         }
         let target_compatible_with = resolve_compat_labels_with_select(
@@ -378,9 +396,20 @@ fn ensure_toolchain_registry<'a, 'rt>(
             decl.target_compatible_with.as_ref(),
             &session.config,
             stack,
+            &mut tc_alias_reads,
             &mut prereqs,
             &mut seen_prereqs,
         )?;
+        for (alias_repo, alias) in tc_alias_reads {
+            let alias_rec = session.demand_node(
+                &Key::RepoAlias {
+                    repo: alias_repo,
+                    alias,
+                },
+                stack,
+            )?;
+            push_unique_prereq(&mut prereqs, &mut seen_prereqs, alias_rec);
+        }
         prereqs_by_label.insert(label.clone(), prereqs);
         registry.register(ToolchainSpec {
             label: label.clone(),
@@ -421,12 +450,14 @@ fn append_toolchain_prereqs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_compat_labels_with_select(
     session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: Option<&RawAttrValue>,
     config: &ConfigContext,
     stack: &CallStack,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
     prereqs: &mut Vec<NodeRecord>,
     seen_prereqs: &mut BTreeSet<Vec<u8>>,
 ) -> Result<Vec<CanonicalLabel>> {
@@ -441,7 +472,9 @@ fn resolve_compat_labels_with_select(
         if cond == DEFAULT_SELECT_KEY {
             continue;
         }
-        let cond_label = session.resolve_dep_label(owner, &cond)?.target;
+        let cond_label = session
+            .resolve_dep_label_tracked(owner, &cond, alias_reads)?
+            .target;
         let (analysis, cond_rec) = session.demand_target_analysis(
             &ConfiguredLabel {
                 target: cond_label.clone(),
@@ -467,7 +500,7 @@ fn resolve_compat_labels_with_select(
         settings.insert(cond.clone(), spec);
     }
     let resolved = resolve_attr_value(expr, &settings, config)?;
-    collect_compat_labels(session, owner, Some(&resolved))
+    collect_compat_labels(session, owner, Some(&resolved), alias_reads)
 }
 
 fn find_matching_toolchain_by_type(
@@ -477,6 +510,8 @@ fn find_matching_toolchain_by_type(
     edges: &mut Vec<Edge>,
     stack: &CallStack,
 ) -> Result<Option<CanonicalLabel>> {
+    let tc_rec = session.demand_node(&Key::RepoToolchains, stack)?;
+    edges.push(make_edge(edges.len(), &tc_rec));
     for spec in resolved.registry.entries() {
         let (_, decl_rec) = session.demand_target_decl(&spec.label, stack)?;
         edges.push(make_edge(edges.len(), &decl_rec));
@@ -496,6 +531,8 @@ fn find_matching_toolchain_by_providers(
     edges: &mut Vec<Edge>,
     stack: &CallStack,
 ) -> Result<Option<CanonicalLabel>> {
+    let tc_rec = session.demand_node(&Key::RepoToolchains, stack)?;
+    edges.push(make_edge(edges.len(), &tc_rec));
     let required_ids: Vec<CanonicalProviderId> = required_providers
         .iter()
         .map(ProviderRef::resolve)

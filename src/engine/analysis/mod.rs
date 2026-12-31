@@ -46,6 +46,7 @@ use crate::model::NodeState;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
+use crate::model::RepoId;
 use crate::model::TargetDecl;
 use crate::model::Value;
 use crate::starlark::RuleValue;
@@ -390,13 +391,26 @@ impl CommandSession<'_> {
             .as_ref()
             .map(|raw| resolve_attr_value(raw, &settings, &effective_config))
             .transpose()?;
-        let target_compat_labels =
-            collect_compat_labels(self, &decl.label, target_compat_raw.as_ref())?;
-        let mut exec_compat_labels =
-            collect_compat_labels(self, &decl.label, exec_compat_raw.as_ref())?;
+        let mut alias_reads = BTreeSet::new();
+        let target_compat_labels = collect_compat_labels(
+            self,
+            &decl.label,
+            target_compat_raw.as_ref(),
+            &mut alias_reads,
+        )?;
+        let mut exec_compat_labels = collect_compat_labels(
+            self,
+            &decl.label,
+            exec_compat_raw.as_ref(),
+            &mut alias_reads,
+        )?;
         for raw_rule_exec in &rule.exec_compatible_with {
-            exec_compat_labels.push(self.resolve_dep_label(&decl.label, raw_rule_exec)?.target);
+            exec_compat_labels.push(
+                self.resolve_dep_label_tracked(&decl.label, raw_rule_exec, &mut alias_reads)?
+                    .target,
+            );
         }
+        self.record_alias_edges(&alias_reads, &step_stack, &mut edges)?;
         let needed: Vec<ConfiguredLabel> = target_compat_labels
             .iter()
             .chain(exec_compat_labels.iter())
@@ -471,19 +485,30 @@ impl CommandSession<'_> {
             return Ok(None);
         }
         let step_stack = make_stack(&state.active_order, &state.active_set);
+        let mut alias_reads = BTreeSet::new();
         resolve_missing_toolchain_deps(
             self,
             &decl,
             &rule,
             &mut resolved_attrs,
             &mut edges,
+            &mut alias_reads,
             &step_stack,
         )?;
         let mut dep_refs: BTreeMap<String, (LabelRef, bool)> = BTreeMap::new();
         for (attr_name, val) in &resolved_attrs {
             let attr_kind = rule.attrs.get(attr_name).map(|spec| &spec.kind);
-            collect_dep_refs_for_attr(self, &decl.label, attr_name, val, attr_kind, &mut dep_refs)?;
+            collect_dep_refs_for_attr(
+                self,
+                &decl.label,
+                attr_name,
+                val,
+                attr_kind,
+                &mut alias_reads,
+                &mut dep_refs,
+            )?;
         }
+        self.record_alias_edges(&alias_reads, &step_stack, &mut edges)?;
         let exec_cfg = self.exec_config_id();
         let dep_entries: Vec<(String, LabelRef, bool)> = dep_refs
             .into_iter()
@@ -493,7 +518,7 @@ impl CommandSession<'_> {
             .iter()
             .map(|(_, label_ref, _)| label_ref.target.clone())
             .collect();
-        let resolved_decls = if decl_targets.len() > 1 && !self.scheduler.in_worker_pool() {
+        let resolved_decls = if decl_targets.len() > 1 && self.scheduler.has_idle_workers() {
             self.scheduler
                 .map_parallel(decl_targets, |target| {
                     self.demand_target_decl(&target, &step_stack)
@@ -595,7 +620,7 @@ impl CommandSession<'_> {
             state.last_result = Some(rec);
             return Ok(());
         }
-        let host = SessionEvalHost { session: self };
+        let host = SessionEvalHost::new(self);
         self.counters
             .targets_analyzed
             .fetch_add(1, Ordering::Relaxed);
@@ -628,6 +653,8 @@ impl CommandSession<'_> {
                 .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
         }
         let step_stack = make_stack(&state.active_order, &state.active_set);
+        let alias_reads = host.take_alias_reads();
+        self.record_alias_edges(&alias_reads, &step_stack, &mut edges)?;
         for host_path in eval_out.host_files {
             let rec = self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
             edges.push(make_edge(edges.len(), &rec));
@@ -703,20 +730,34 @@ impl CommandSession<'_> {
     }
 
     pub(super) fn resolve_dep_label(&self, owner: &CanonicalLabel, raw: &str) -> Result<LabelRef> {
+        let mut ignored = BTreeSet::new();
+        self.resolve_dep_label_tracked(owner, raw, &mut ignored)
+    }
+
+    pub(super) fn resolve_dep_label_tracked(
+        &self,
+        owner: &CanonicalLabel,
+        raw: &str,
+        alias_reads: &mut BTreeSet<(RepoId, String)>,
+    ) -> Result<LabelRef> {
         let parsed = LabelRef::parse(raw, &owner.repo, &owner.package)?;
         if parsed.target.repo == owner.repo || parsed.target.repo.as_str() == VIRTUAL_REPO {
             return Ok(parsed);
         }
-        let resolved_repo = self
-            .repo_graph
-            .resolve_alias(&owner.repo, parsed.target.repo.as_str())
-            .or_else(|err| {
+        let raw_alias = parsed.target.repo.as_str();
+        let resolved_repo = match self.repo_graph.resolve_alias(&owner.repo, raw_alias) {
+            Ok(resolved) => {
+                alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
+                resolved
+            }
+            Err(err) => {
                 if self.repo_graph.get(&parsed.target.repo).is_some() {
-                    Ok(parsed.target.repo)
+                    parsed.target.repo
                 } else {
-                    Err(err)
+                    return Err(err);
                 }
-            })?;
+            }
+        };
         Ok(LabelRef {
             target: CanonicalLabel {
                 repo: resolved_repo,
@@ -737,7 +778,9 @@ impl CommandSession<'_> {
         if let Some(rec) = bzl_rec {
             edges.push(make_edge(edges.len(), &rec));
         }
-        let select_conds = gather_config_prereqs(self, &decl, &rule)?;
+        let mut alias_reads = BTreeSet::new();
+        let select_conds = gather_config_prereqs(self, &decl, &rule, &mut alias_reads)?;
+        self.record_alias_edges(&alias_reads, step_stack, &mut edges)?;
         let needed: Vec<ConfiguredLabel> = select_conds
             .iter()
             .map(|(_, cond_label)| ConfiguredLabel {
@@ -1002,7 +1045,7 @@ fn push_missing_targets(
         }
         missing.push(label);
     }
-    if missing.len() > 1 && !session.scheduler.in_worker_pool() {
+    if missing.len() > 1 && session.scheduler.has_idle_workers() {
         let step_stack = make_stack(active_order, active_set);
         let outcomes = session.scheduler.map_parallel(missing, |label| {
             session.demand_target_analysis_iterative(&label, &step_stack)

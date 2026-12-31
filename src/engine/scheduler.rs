@@ -3,9 +3,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::OnceLock;
-#[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-#[cfg(test)]
 use std::sync::atomic::Ordering;
 
 use anyhow::Error;
@@ -17,8 +15,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rayon::ThreadPool;
 use rayon::ThreadPoolBuilder;
-use rayon::prelude::IntoParallelIterator;
-use rayon::prelude::ParallelIterator;
+use rayon::scope;
 
 use crate::engine::EvictionDigestChanged;
 use crate::model::ActionFailure;
@@ -64,9 +61,25 @@ pub struct ComputedNode {
 /// Parallel demand-driven DAG scheduler with single-flight deduplication and exact DICE verification.
 pub struct Scheduler {
     jobs: usize,
+    active_workers: AtomicUsize,
     pool: OnceLock<ThreadPool>,
     in_flight: DashMap<Vec<u8>, Arc<InFlightSlot>>,
     wait_graph: Mutex<HashMap<Vec<u8>, HashSet<Vec<u8>>>>,
+}
+
+struct WorkerPermit<'a> {
+    scheduler: &'a Scheduler,
+    count: usize,
+}
+
+impl Drop for WorkerPermit<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.scheduler
+                .active_workers
+                .fetch_sub(self.count, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Owned single-flight slot guard; publishes an error and wakes waiters if dropped before completing.
@@ -177,6 +190,7 @@ impl Scheduler {
     pub fn new(jobs: usize) -> Result<Self> {
         Ok(Self {
             jobs: jobs.max(1),
+            active_workers: AtomicUsize::new(0),
             pool: OnceLock::new(),
             in_flight: DashMap::new(),
             wait_graph: Mutex::new(HashMap::new()),
@@ -205,22 +219,61 @@ impl Scheduler {
             .is_some_and(|pool| pool.current_thread_index().is_some())
     }
 
+    /// Returns true when at least one worker slot below `jobs` is currently idle.
+    pub fn has_idle_workers(&self) -> bool {
+        self.active_workers.load(Ordering::Acquire) < self.jobs
+    }
+
     /// Runs `worker_count` concurrent worker invocations inside the bounded worker pool.
     pub fn scope_workers(&self, worker_count: usize, worker: impl Fn() + Sync) {
-        if worker_count <= 1 {
-            if worker_count == 1 {
-                worker();
-            }
+        if worker_count == 0 {
             return;
         }
-        self.worker_pool().scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|_| worker());
+        if worker_count == 1 {
+            worker();
+            return;
+        }
+        if self.in_worker_pool() {
+            let extra = self.try_reserve_up_to(worker_count - 1);
+            if extra == 0 {
+                worker();
+                return;
+            }
+            scope(|s| {
+                for _ in 0..extra {
+                    let permit = WorkerPermit {
+                        scheduler: self,
+                        count: 1,
+                    };
+                    s.spawn(|_| {
+                        let _permit = permit;
+                        worker();
+                    });
+                }
+                worker();
+            });
+            return;
+        }
+        let reserved = self.try_reserve_up_to(worker_count);
+        if reserved == 0 {
+            worker();
+            return;
+        }
+        self.worker_pool().scope(|s| {
+            for _ in 0..reserved {
+                let permit = WorkerPermit {
+                    scheduler: self,
+                    count: 1,
+                };
+                s.spawn(|_| {
+                    let _permit = permit;
+                    worker();
+                });
             }
         });
     }
 
-    /// Evaluates independent `items` in parallel inside the bounded worker pool.
+    /// Evaluates independent `items` in parallel using only currently idle worker slots below `jobs`.
     /// Waiters only ever block on actively running slot owners, never on queued tasks.
     pub fn map_parallel<T, R, F>(&self, items: Vec<T>, func: F) -> Vec<Result<R>>
     where
@@ -228,11 +281,98 @@ impl Scheduler {
         R: Send,
         F: Fn(T) -> Result<R> + Sync + Send,
     {
-        if items.len() <= 1 || self.in_worker_pool() {
+        if items.len() <= 1 {
+            return items.into_iter().map(func).collect();
+        }
+        if self.in_worker_pool() {
+            let extra = self.try_reserve_up_to(items.len() - 1);
+            if extra == 0 {
+                return items.into_iter().map(func).collect();
+            }
+            return self.run_bounded_items(items, extra, false, func);
+        }
+        let reserved = self.try_reserve_up_to(items.len());
+        if reserved <= 1 {
+            let _permit = WorkerPermit {
+                scheduler: self,
+                count: reserved,
+            };
             return items.into_iter().map(func).collect();
         }
         self.worker_pool()
-            .install(|| items.into_par_iter().map(func).collect())
+            .install(|| self.run_bounded_items(items, reserved - 1, true, func))
+    }
+
+    fn try_reserve_up_to(&self, max: usize) -> usize {
+        if max == 0 {
+            return 0;
+        }
+        let mut current = self.active_workers.load(Ordering::Acquire);
+        while current < self.jobs {
+            let grant = (self.jobs - current).min(max);
+            match self.active_workers.compare_exchange_weak(
+                current,
+                current + grant,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return grant,
+                Err(actual) => current = actual,
+            }
+        }
+        0
+    }
+
+    fn run_bounded_items<T, R, F>(
+        &self,
+        items: Vec<T>,
+        extra_workers: usize,
+        owns_coordinator: bool,
+        func: F,
+    ) -> Vec<Result<R>>
+    where
+        T: Send,
+        R: Send,
+        F: Fn(T) -> Result<R> + Sync + Send,
+    {
+        let _coordinator = WorkerPermit {
+            scheduler: self,
+            count: usize::from(owns_coordinator),
+        };
+        let total = items.len();
+        let slots: Vec<Mutex<Option<T>>> = items
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        let results: Vec<Mutex<Option<Result<R>>>> = (0..total).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        let run_worker = || {
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    return;
+                }
+                let item = slots[idx].lock().take().expect("work item claimed once");
+                *results[idx].lock() = Some(func(item));
+            }
+        };
+        scope(|s| {
+            for _ in 0..extra_workers {
+                let permit = WorkerPermit {
+                    scheduler: self,
+                    count: 1,
+                };
+                s.spawn(|_| {
+                    let _permit = permit;
+                    run_worker();
+                });
+            }
+            run_worker();
+        });
+        results
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("work item completed"))
+            .collect()
     }
 
     /// Demands `key` with single-flight deduplication and cycle checking (no `Suspect` verifier).

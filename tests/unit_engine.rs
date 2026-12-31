@@ -3029,3 +3029,439 @@ dyn_tset = rule(impl = _dyn_impl, attrs = {"spec": attrs.source()})
     let path = &out.materialized[0].path;
     assert_eq!(fs::read_to_string(path).unwrap(), "hello-dyn");
 }
+
+#[test]
+fn build_editing_weld_toolchains_invalidates_toolchain_consumer_only() {
+    // Arrange: one toolchain consumer and one unrelated plain target with two registered toolchains.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"tcorder\", toolchains = [\"//tc:first\", \"//tc:second\"])\n",
+    );
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+TcInfo = provider(fields = ["tag"])
+
+def _tc_impl(ctx):
+    return [DefaultInfo(), TcInfo(tag = ctx.attrs.tag)]
+
+def _use_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs._tc[TcInfo].tag)
+    return [DefaultInfo(default_output = out)]
+
+def _plain_impl(ctx):
+    out = ctx.actions.declare_output("plain.txt")
+    ctx.actions.write(out, "plain")
+    return [DefaultInfo(default_output = out)]
+
+my_tc = rule(impl = _tc_impl, attrs = {"tag": attrs.string()}, is_toolchain = True)
+use_tc = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers = [TcInfo])})
+plain = rule(impl = _plain_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("tc/BUILD"),
+        r#"
+load("//:defs.bzl", "my_tc")
+my_tc(name = "first", tag = "first", visibility = ["PUBLIC"])
+my_tc(name = "second", tag = "second", visibility = ["PUBLIC"])
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"plain\", \"use_tc\")\nuse_tc(name = \"consumer\")\nplain(name = \"plain\")\n",
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//:consumer",
+        "//:plain",
+        "//tc:second",
+    ])
+    .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    let first_consumer = first
+        .materialized
+        .iter()
+        .find(|m| m.label == "//:consumer")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&first_consumer.path).unwrap(), "first");
+
+    // Act: reorder toolchains in WELD and rebuild all targets.
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"tcorder\", toolchains = [\"//tc:second\", \"//tc:first\"])\n",
+    );
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: only :consumer re-analyzes and picks "second"; :plain and //tc:second stay Valid.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.targets_analyzed, 1);
+    let second_consumer = second
+        .materialized
+        .iter()
+        .find(|m| m.label == "//:consumer")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&second_consumer.path).unwrap(), "second");
+}
+
+#[test]
+fn build_repointing_weld_git_dep_alias_invalidates_alias_consumer_only() {
+    // Arrange: root repo with an alias consumer (@foo//:msg), an unrelated target, and two local git repos.
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root");
+    let repo_a = dir.path().join("repo_a");
+    let repo_b = dir.path().join("repo_b");
+    let repo_unused = dir.path().join("repo_unused");
+    for (path, name, content) in [
+        (&repo_a, "dep_a", "from-a"),
+        (&repo_b, "dep_b", "from-b"),
+        (&repo_unused, "dep_unused", "unused"),
+    ] {
+        write_text(&path.join("WELD"), &format!("repo(name = \"{name}\")\n"));
+        write_text(&path.join("msg.txt"), content);
+        write_text(
+            &path.join("BUILD"),
+            "export_file(name = \"msg\", src = \"msg.txt\", visibility = [\"PUBLIC\"])\n",
+        );
+        run_git(path, &["init"]);
+        run_git(path, &["config", "user.name", "Test"]);
+        run_git(path, &["config", "user.email", "test@example.com"]);
+        run_git(path, &["add", "."]);
+        run_git(path, &["commit", "-m", "init"]);
+    }
+    let git_rev = |path: &Path| {
+        let out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let rev_a = git_rev(&repo_a);
+    let rev_b = git_rev(&repo_b);
+    let rev_unused = git_rev(&repo_unused);
+    write_text(
+        &root.join("WELD"),
+        &format!(
+            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"file://{}\", rev = \"{rev_a}\")\n",
+            repo_a.display()
+        ),
+    );
+    write_text(&root.join("plain.txt"), "ok");
+    write_text(
+        &root.join("BUILD"),
+        r#"
+alias(name = "consumer", actual = "@foo//:msg")
+export_file(name = "plain", src = "plain.txt")
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        root.to_str().unwrap(),
+        "build",
+        "//:consumer",
+        "//:plain",
+    ])
+    .unwrap();
+    let first = execute(&args, &root).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    let first_consumer = first
+        .materialized
+        .iter()
+        .find(|m| m.label == "//:consumer")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&first_consumer.path).unwrap(), "from-a");
+
+    // Act: add an unrelated git_dep, rebuild, then repoint @foo from repo_a to repo_b and rebuild.
+    write_text(
+        &root.join("WELD"),
+        &format!(
+            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"file://{}\", rev = \"{rev_a}\")\ngit_dep(name = \"other\", url = \"file://{}\", rev = \"{rev_unused}\")\n",
+            repo_a.display(),
+            repo_unused.display()
+        ),
+    );
+    let unrelated = execute(&args, &root).unwrap();
+    write_text(
+        &root.join("WELD"),
+        &format!(
+            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"file://{}\", rev = \"{rev_b}\")\ngit_dep(name = \"other\", url = \"file://{}\", rev = \"{rev_unused}\")\n",
+            repo_b.display(),
+            repo_unused.display()
+        ),
+    );
+    let repointed = execute(&args, &root).unwrap();
+
+    // Assert: adding an unrelated git_dep re-analyzes 0 targets; repointing @foo updates :consumer and its new target only.
+    assert!(unrelated.ok, "{:?}", unrelated.error);
+    assert_eq!(unrelated.stats.targets_analyzed, 0);
+    assert_eq!(unrelated.stats.starlark_build_evals, 0);
+    assert!(repointed.ok, "{:?}", repointed.error);
+    assert_eq!(repointed.stats.targets_analyzed, 2);
+    assert_eq!(repointed.stats.targets_skipped_clean, 2);
+    assert_eq!(repointed.stats.actions_executed, 0);
+    let repointed_consumer = repointed
+        .materialized
+        .iter()
+        .find(|m| m.label == "//:consumer")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&repointed_consumer.path).unwrap(),
+        "from-b"
+    );
+}
+
+#[test]
+fn build_bzl_comment_edit_cuts_off_at_bzl_export_with_zero_build_or_analysis_evals() {
+    // Arrange: a rule loaded from defs.bzl and built once.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"bzlcmt\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "hello")
+    return [DefaultInfo(default_output = out)]
+
+my_rule = rule(impl = _impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"my_rule\")\nmy_rule(name = \"app\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+
+    // Act: edit only comments and blank lines in defs.bzl and rebuild.
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+# Updated documentation comment.
+
+def _impl(ctx):
+    # Another comment inside the implementation.
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "hello")
+    return [DefaultInfo(default_output = out)]
+
+
+my_rule = rule(impl = _impl, attrs = {})
+"#,
+    );
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: BzlModule re-evals once, but BzlExport cuts off with 0 BUILD evals and 0 analyses.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.starlark_bzl_evals, 1);
+    assert_eq!(second.stats.starlark_build_evals, 0);
+    assert_eq!(second.stats.targets_analyzed, 0);
+    assert_eq!(second.stats.actions_executed, 0);
+}
+
+#[test]
+fn build_bzl_unrelated_export_edit_skips_unaffected_build_and_analysis() {
+    // Arrange: two packages loading distinct rules from one shared defs.bzl.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"bzlexp\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _a_impl(ctx):
+    out = ctx.actions.declare_output("a.txt")
+    ctx.actions.write(out, "a-v1")
+    return [DefaultInfo(default_output = out)]
+
+def _b_impl(ctx):
+    out = ctx.actions.declare_output("b.txt")
+    ctx.actions.write(out, "b-v1")
+    return [DefaultInfo(default_output = out)]
+
+rule_a = rule(impl = _a_impl, attrs = {})
+rule_b = rule(impl = _b_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("a/BUILD"),
+        "load(\"//:defs.bzl\", \"rule_a\")\nrule_a(name = \"t\")\n",
+    );
+    write_text(
+        &repo.join("b/BUILD"),
+        "load(\"//:defs.bzl\", \"rule_b\")\nrule_b(name = \"t\")\n",
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//a:t",
+        "//b:t",
+    ])
+    .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+
+    // Act: modify only _a_impl and rebuild both targets.
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _a_impl(ctx):
+    out = ctx.actions.declare_output("a.txt")
+    ctx.actions.write(out, "a-v2")
+    return [DefaultInfo(default_output = out)]
+
+def _b_impl(ctx):
+    out = ctx.actions.declare_output("b.txt")
+    ctx.actions.write(out, "b-v1")
+    return [DefaultInfo(default_output = out)]
+
+rule_a = rule(impl = _a_impl, attrs = {})
+rule_b = rule(impl = _b_impl, attrs = {})
+"#,
+    );
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: only //a:t's BUILD and analysis rerun; //b:t is untouched.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.starlark_build_evals, 1);
+    assert_eq!(second.stats.targets_analyzed, 1);
+    let a_out = second
+        .materialized
+        .iter()
+        .find(|m| m.label == "//a:t")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&a_out.path).unwrap(), "a-v2");
+}
+
+#[test]
+fn build_bzl_private_helper_edit_propagates_only_to_referencing_export() {
+    // Arrange: two rules referencing distinct private helpers in the same defs.bzl.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"bzlhelp\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _helper_a():
+    return "ha-v1"
+
+def _helper_b():
+    return "hb-v1"
+
+def _a_impl(ctx):
+    out = ctx.actions.declare_output("a.txt")
+    ctx.actions.write(out, _helper_a())
+    return [DefaultInfo(default_output = out)]
+
+def _b_impl(ctx):
+    out = ctx.actions.declare_output("b.txt")
+    ctx.actions.write(out, _helper_b())
+    return [DefaultInfo(default_output = out)]
+
+rule_a = rule(impl = _a_impl, attrs = {})
+rule_b = rule(impl = _b_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("a/BUILD"),
+        "load(\"//:defs.bzl\", \"rule_a\")\nrule_a(name = \"t\")\n",
+    );
+    write_text(
+        &repo.join("b/BUILD"),
+        "load(\"//:defs.bzl\", \"rule_b\")\nrule_b(name = \"t\")\n",
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//a:t",
+        "//b:t",
+    ])
+    .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+
+    // Act: modify only _helper_a and rebuild both targets.
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _helper_a():
+    return "ha-v2"
+
+def _helper_b():
+    return "hb-v1"
+
+def _a_impl(ctx):
+    out = ctx.actions.declare_output("a.txt")
+    ctx.actions.write(out, _helper_a())
+    return [DefaultInfo(default_output = out)]
+
+def _b_impl(ctx):
+    out = ctx.actions.declare_output("b.txt")
+    ctx.actions.write(out, _helper_b())
+    return [DefaultInfo(default_output = out)]
+
+rule_a = rule(impl = _a_impl, attrs = {})
+rule_b = rule(impl = _b_impl, attrs = {})
+"#,
+    );
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: transitive reference closure invalidates only //a:t while skipping //b:t.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.starlark_build_evals, 1);
+    assert_eq!(second.stats.targets_analyzed, 1);
+    let a_out = second
+        .materialized
+        .iter()
+        .find(|m| m.label == "//a:t")
+        .unwrap();
+    assert_eq!(fs::read_to_string(&a_out.path).unwrap(), "ha-v2");
+}
+
+#[test]
+fn scheduler_nested_map_parallel_fans_out_across_idle_workers() {
+    // Arrange: a 4-worker scheduler where a single outer task nests 2 parallel subtasks.
+    let scheduler = Scheduler::new(4).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+
+    // Act: nest map_parallel inside an outer worker and synchronize both inner items on a Barrier(2).
+    let outer = scheduler.map_parallel(vec![0usize], |_| {
+        let inner = scheduler.map_parallel(vec![0usize, 1usize], |idx| {
+            barrier.wait();
+            Ok(idx)
+        });
+        inner.into_iter().collect::<Result<Vec<_>>>()
+    });
+    let nested_results = scheduler.map_parallel(vec![0usize, 1usize], |outer_idx| {
+        if outer_idx == 0 {
+            let inner = scheduler.map_parallel(vec![0usize, 1usize], |idx| {
+                barrier.wait();
+                Ok(idx)
+            });
+            return inner.into_iter().collect::<Result<Vec<_>>>();
+        }
+        Ok(vec![outer_idx])
+    });
+
+    // Assert: nested map_parallel utilized idle workers so both barrier waiters met without deadlocking.
+    assert_eq!(outer[0].as_ref().unwrap(), &vec![0usize, 1usize]);
+    assert_eq!(nested_results[0].as_ref().unwrap(), &vec![0usize, 1usize]);
+    assert_eq!(nested_results[1].as_ref().unwrap(), &vec![1usize]);
+}

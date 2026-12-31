@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fs;
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,6 +12,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use parking_lot::Mutex;
 use serde_json::json;
 use starlark::environment::FrozenModule;
 use starlark::syntax::AstModule;
@@ -36,10 +39,12 @@ use crate::model::Value;
 use crate::model::label::parent_rel_dir;
 use crate::starlark::EvalHost;
 use crate::starlark::PRELUDE_BZL_PATH;
+use crate::starlark::ParsedLoad;
 use crate::starlark::RuleValue;
 use crate::starlark::eval_build_file;
 use crate::starlark::eval_bzl_module_with_names;
 use crate::starlark::eval_json_module;
+use crate::starlark::extract_bzl_exports;
 use crate::starlark::lookup_bzl_rule;
 use crate::starlark::lookup_prelude_rule;
 use crate::starlark::parse_module;
@@ -48,23 +53,46 @@ const MAX_BZL_DEPTH: usize = 64;
 
 struct PreparedBzlLoads {
     modules: HashMap<(RepoId, String), FrozenModule>,
-    digests: Vec<(String, String)>,
+    export_digests: BTreeMap<(RepoId, String, String), String>,
+    loaded_modules: Vec<(RepoId, String)>,
+    dep_digests: Vec<(String, String)>,
 }
 
 struct ParsedBzlModule {
     package: String,
     ast: AstModule,
-    loads: Vec<(RepoId, String)>,
+    loads: Vec<ParsedLoad>,
+    alias_reads: BTreeSet<(RepoId, String)>,
 }
 
-/// Adapter bridging `CommandSession` into Starlark's `EvalHost` trait.
+/// Adapter bridging `CommandSession` into Starlark's `EvalHost` trait while recording alias reads.
 pub struct SessionEvalHost<'a, 'rt> {
     pub session: &'a CommandSession<'rt>,
+    alias_reads: Mutex<BTreeSet<(RepoId, String)>>,
+}
+
+impl<'a, 'rt> SessionEvalHost<'a, 'rt> {
+    /// Creates an eval host bound to `session` with an empty alias-read set.
+    pub fn new(session: &'a CommandSession<'rt>) -> Self {
+        Self {
+            session,
+            alias_reads: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Drains all `(from_repo, alias)` lookups performed through this host.
+    pub fn take_alias_reads(&self) -> BTreeSet<(RepoId, String)> {
+        mem::take(&mut *self.alias_reads.lock())
+    }
 }
 
 impl EvalHost for SessionEvalHost<'_, '_> {
     fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId> {
-        self.session.repo_graph.resolve_alias(from_repo, alias)
+        let resolved = self.session.repo_graph.resolve_alias(from_repo, alias)?;
+        self.alias_reads
+            .lock()
+            .insert((from_repo.clone(), alias.to_string()));
+        Ok(resolved)
     }
 
     fn read_config(&self, section: &str, key: &str) -> Option<String> {
@@ -190,14 +218,15 @@ impl CommandSession<'_> {
                 .ok_or_else(|| anyhow!("unknown prelude rule '{}'", rule_id.name))?;
             return Ok((rule, None, None));
         }
-        let bzl_rec = self.demand_node(
-            &Key::BzlModule {
+        let export_rec = self.demand_node(
+            &Key::BzlExport {
                 repo: rule_id.repo.clone(),
                 path: rule_id.bzl_path.clone(),
+                symbol: rule_id.name.clone(),
             },
             stack,
         )?;
-        let frozen = self.load_bzl_for_record(&rule_id.repo, &rule_id.bzl_path, &bzl_rec)?;
+        let frozen = self.load_bzl_for_module(&rule_id.repo, &rule_id.bzl_path)?;
         let rule = lookup_bzl_rule(&frozen, &rule_id.name).ok_or_else(|| {
             anyhow!(
                 "rule '{}' not exported from '{}'",
@@ -205,25 +234,15 @@ impl CommandSession<'_> {
                 rule_id.bzl_path
             )
         })?;
-        Ok((rule, Some(frozen), Some(bzl_rec)))
+        Ok((rule, Some(frozen), Some(export_rec)))
     }
 
-    /// Loads a frozen `.bzl` or `.json` module matching `bzl_rec`'s content-addressed digest.
-    pub(super) fn load_bzl_for_record(
-        &self,
-        repo: &RepoId,
-        path: &str,
-        bzl_rec: &NodeRecord,
-    ) -> Result<FrozenModule> {
-        let Some(Value::BzlModule {
-            transitive_sha256, ..
-        }) = bzl_rec.value.as_deref()
-        else {
-            bail!("invalid BzlModule value for '{repo}//{path}'");
-        };
+    /// Loads a frozen `.bzl` or `.json` module matching the store's latest `BzlModule` digest.
+    pub(super) fn load_bzl_for_module(&self, repo: &RepoId, path: &str) -> Result<FrozenModule> {
         let key = (repo.clone(), path.to_string());
-        if let Some(entry) = self.runtime.bzl_cache.get(&key)
-            && entry.0 == *transitive_sha256
+        if let Some(sha) = self.bzl_transitive_sha256(repo, path)
+            && let Some(entry) = self.runtime.bzl_cache.get(&key)
+            && entry.0 == sha
         {
             return Ok(entry.1.module.clone());
         }
@@ -351,14 +370,18 @@ impl CommandSession<'_> {
                     content_sha256: sha256.clone(),
                     loaded_bzl: Vec::new(),
                     transitive_sha256: sha256.clone(),
+                    export_digests: BTreeMap::from([("value".to_string(), sha256.clone())]),
                 },
                 edges: vec![make_edge(0, &src_rec)],
             });
         }
         let parsed = self.read_parse_bzl(repo, path)?;
         let mut edges = vec![make_edge(0, &src_rec)];
+        let mut alias_reads = parsed.alias_reads;
         let prepared = self.prepare_bzl_loads(&parsed.loads, stack, &mut edges)?;
-        let host = SessionEvalHost { session: self };
+        let export_index =
+            extract_bzl_exports(&parsed.ast, &parsed.loads, &prepared.export_digests);
+        let host = SessionEvalHost::new(self);
         self.counters
             .starlark_bzl_evals
             .fetch_add(1, Ordering::Relaxed);
@@ -370,6 +393,8 @@ impl CommandSession<'_> {
             &prepared.modules,
             &host,
         )?;
+        alias_reads.extend(host.take_alias_reads());
+        self.record_alias_edges(&alias_reads, stack, &mut edges)?;
         self.record_config_edges(&config_reads, stack, &mut edges)?;
         let config_digest_entries: Vec<(Option<&str>, &str, &str, Option<String>)> = config_reads
             .iter()
@@ -382,9 +407,10 @@ impl CommandSession<'_> {
                 )
             })
             .collect();
+        let export_digests = export_index.finalize_digests(&config_digest_entries)?;
         let transitive_sha256 = sha256_bytes(&serde_json::to_vec(&json!({
             "content": sha256,
-            "deps": prepared.digests,
+            "deps": prepared.dep_digests,
             "config": config_digest_entries,
         }))?);
         self.runtime.bzl_cache.insert(
@@ -400,10 +426,43 @@ impl CommandSession<'_> {
         Ok(ComputedNode {
             value: Value::BzlModule {
                 content_sha256: sha256.clone(),
-                loaded_bzl: parsed.loads,
+                loaded_bzl: prepared.loaded_modules,
                 transitive_sha256,
+                export_digests,
             },
             edges,
+        })
+    }
+
+    pub(super) fn compute_bzl_export(
+        &self,
+        repo: &RepoId,
+        path: &str,
+        symbol: &str,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let bzl_rec = self.demand_node(
+            &Key::BzlModule {
+                repo: repo.clone(),
+                path: path.to_string(),
+            },
+            stack,
+        )?;
+        let Some(Value::BzlModule {
+            transitive_sha256,
+            export_digests,
+            ..
+        }) = bzl_rec.value.as_deref()
+        else {
+            bail!("invalid BzlModule value for '{repo}//{path}'");
+        };
+        let digest = export_digests
+            .get(symbol)
+            .cloned()
+            .unwrap_or_else(|| transitive_sha256.clone());
+        Ok(ComputedNode {
+            value: Value::BzlExport(digest),
+            edges: vec![make_edge(0, &bzl_rec)],
         })
     }
 
@@ -431,14 +490,17 @@ impl CommandSession<'_> {
         let repo_root = self.repo_root_of(repo)?;
         let source = fs::read_to_string(repo_root.join(&build_path))
             .with_context(|| format!("read BUILD '{repo}//{build_path}'"))?;
-        let host = SessionEvalHost { session: self };
+        let host = SessionEvalHost::new(self);
         let (ast, loads) = parse_module(&build_path, &source, repo, pkg, false, &host)?;
+        let mut alias_reads = host.take_alias_reads();
         let mut edges = vec![make_edge(0, &src_rec)];
         let prepared = self.prepare_bzl_loads(&loads, stack, &mut edges)?;
         self.counters
             .starlark_build_evals
             .fetch_add(1, Ordering::Relaxed);
         let eval_out = eval_build_file(repo, pkg, &repo_root, ast, &prepared.modules, &host)?;
+        alias_reads.extend(host.take_alias_reads());
+        self.record_alias_edges(&alias_reads, stack, &mut edges)?;
         for dir in eval_out.observed_dirs {
             let dir_rec = self.demand_node(
                 &Key::PackageDir {
@@ -455,7 +517,7 @@ impl CommandSession<'_> {
                 repo: repo.clone(),
                 pkg: pkg.to_string(),
                 targets: eval_out.targets,
-                loaded_bzl: loads,
+                loaded_bzl: prepared.loaded_modules,
             },
             edges,
         })
@@ -538,11 +600,15 @@ impl CommandSession<'_> {
     ) -> Result<FrozenModule> {
         let parsed = self.read_parse_bzl(repo, path)?;
         let mut modules = HashMap::new();
-        for (dep_repo, dep_path) in parsed.loads {
+        let mut unique_loads = BTreeSet::new();
+        for load in parsed.loads {
+            unique_loads.insert((load.repo, load.path));
+        }
+        for (dep_repo, dep_path) in unique_loads {
             let frozen = self.load_bzl_into_memory(&dep_repo, &dep_path, visiting)?;
             modules.insert((dep_repo, dep_path), frozen);
         }
-        let host = SessionEvalHost { session: self };
+        let host = SessionEvalHost::new(self);
         self.counters
             .starlark_bzl_evals
             .fetch_add(1, Ordering::Relaxed);
@@ -581,32 +647,77 @@ impl CommandSession<'_> {
 
     fn prepare_bzl_loads(
         &self,
-        loads: &[(RepoId, String)],
+        loads: &[ParsedLoad],
         stack: &CallStack,
         edges: &mut Vec<Edge>,
     ) -> Result<PreparedBzlLoads> {
         let mut modules = HashMap::new();
-        let mut digests = Vec::with_capacity(loads.len());
-        for (dep_repo, dep_path) in loads {
-            let dep_rec = self.demand_node(
-                &Key::BzlModule {
-                    repo: dep_repo.clone(),
-                    path: dep_path.clone(),
-                },
-                stack,
-            )?;
-            edges.push(make_edge(edges.len(), &dep_rec));
-            let Some(Value::BzlModule {
-                transitive_sha256, ..
-            }) = dep_rec.value.as_deref()
-            else {
-                bail!("invalid BzlModule value for '{dep_repo}//{dep_path}'");
-            };
-            digests.push((format!("{dep_repo}//{dep_path}"), transitive_sha256.clone()));
-            let frozen = self.load_bzl_for_record(dep_repo, dep_path, &dep_rec)?;
-            modules.insert((dep_repo.clone(), dep_path.clone()), frozen);
+        let mut export_digests = BTreeMap::new();
+        let mut loaded_set = BTreeSet::new();
+        let mut seen_exports = BTreeSet::new();
+        let mut dep_digests = Vec::new();
+        for load in loads {
+            loaded_set.insert((load.repo.clone(), load.path.clone()));
+            if load.symbols.is_empty() {
+                let dep_rec = self.demand_node(
+                    &Key::BzlModule {
+                        repo: load.repo.clone(),
+                        path: load.path.clone(),
+                    },
+                    stack,
+                )?;
+                edges.push(make_edge(edges.len(), &dep_rec));
+                let Some(Value::BzlModule {
+                    transitive_sha256, ..
+                }) = dep_rec.value.as_deref()
+                else {
+                    bail!("invalid BzlModule value for '{}//{}'", load.repo, load.path);
+                };
+                dep_digests.push((
+                    format!("{}//{}", load.repo, load.path),
+                    transitive_sha256.clone(),
+                ));
+            } else {
+                for (_, remote) in &load.symbols {
+                    let export_key = (load.repo.clone(), load.path.clone(), remote.clone());
+                    if !seen_exports.insert(export_key.clone()) {
+                        continue;
+                    }
+                    let export_rec = self.demand_node(
+                        &Key::BzlExport {
+                            repo: load.repo.clone(),
+                            path: load.path.clone(),
+                            symbol: remote.clone(),
+                        },
+                        stack,
+                    )?;
+                    edges.push(make_edge(edges.len(), &export_rec));
+                    let Some(Value::BzlExport(digest)) = export_rec.value.as_deref() else {
+                        bail!(
+                            "invalid BzlExport value for '{}//{}:{remote}'",
+                            load.repo,
+                            load.path
+                        );
+                    };
+                    dep_digests.push((
+                        format!("{}//{}:{remote}", load.repo, load.path),
+                        digest.clone(),
+                    ));
+                    export_digests.insert(export_key, digest.clone());
+                }
+            }
+            let module_key = (load.repo.clone(), load.path.clone());
+            if !modules.contains_key(&module_key) {
+                let frozen = self.load_bzl_for_module(&load.repo, &load.path)?;
+                modules.insert(module_key, frozen);
+            }
         }
-        Ok(PreparedBzlLoads { modules, digests })
+        Ok(PreparedBzlLoads {
+            modules,
+            export_digests,
+            loaded_modules: loaded_set.into_iter().collect(),
+            dep_digests,
+        })
     }
 
     fn read_parse_bzl(&self, repo: &RepoId, path: &str) -> Result<ParsedBzlModule> {
@@ -614,13 +725,33 @@ impl CommandSession<'_> {
         let source = fs::read_to_string(root.join(path))
             .with_context(|| format!("read .bzl '{repo}//{path}'"))?;
         let package = parent_rel_dir(path);
-        let host = SessionEvalHost { session: self };
+        let host = SessionEvalHost::new(self);
         let (ast, loads) = parse_module(path, &source, repo, &package, true, &host)?;
         Ok(ParsedBzlModule {
             package,
             ast,
             loads,
+            alias_reads: host.take_alias_reads(),
         })
+    }
+
+    pub(super) fn record_alias_edges(
+        &self,
+        reads: &BTreeSet<(RepoId, String)>,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<()> {
+        for (repo, alias) in reads {
+            let rec = self.demand_node(
+                &Key::RepoAlias {
+                    repo: repo.clone(),
+                    alias: alias.clone(),
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        Ok(())
     }
 
     fn record_config_edges(

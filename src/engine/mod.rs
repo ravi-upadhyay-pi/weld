@@ -657,6 +657,14 @@ impl WorkspaceRuntime {
             }
             *self.last_config_snapshot.lock() = Some(config_snapshot);
         }
+        let changed_toolchains = session.reconcile_repo_toolchains()?;
+        if !changed_toolchains.is_empty() {
+            session.store.mark_downstream_suspect(&changed_toolchains)?;
+        }
+        let changed_aliases = session.reconcile_repo_aliases()?;
+        if !changed_aliases.is_empty() {
+            session.store.mark_downstream_suspect(&changed_aliases)?;
+        }
         let changed_host_files = session.reconcile_host_files()?;
         if !changed_host_files.is_empty() {
             session.store.mark_downstream_suspect(&changed_host_files)?;
@@ -828,6 +836,11 @@ impl CommandSession<'_> {
             })
     }
 
+    /// Resolves a repository alias relative to `repo`, returning `None` when undefined.
+    pub(super) fn resolve_repo_alias_value(&self, repo: &RepoId, alias: &str) -> Option<RepoId> {
+        self.repo_graph.resolve_alias(repo, alias).ok()
+    }
+
     fn compute_node(&self, key: &Key, stack: &CallStack) -> Result<ComputedNode> {
         match key {
             Key::SourceFile { repo, path } => {
@@ -861,6 +874,14 @@ impl CommandSession<'_> {
                 },
                 edges: Vec::new(),
             }),
+            Key::RepoToolchains => Ok(ComputedNode {
+                value: Value::RepoToolchains(self.toolchain_candidates.clone()),
+                edges: Vec::new(),
+            }),
+            Key::RepoAlias { repo, alias } => Ok(ComputedNode {
+                value: Value::RepoAlias(self.resolve_repo_alias_value(repo, alias)),
+                edges: Vec::new(),
+            }),
             Key::HostFile { path } => {
                 let mut stats = Stats::default();
                 let obs = self.cache.local().observe_host_file(path, &mut stats)?;
@@ -873,6 +894,9 @@ impl CommandSession<'_> {
                 })
             }
             Key::BzlModule { repo, path } => self.compute_bzl_module(repo, path, stack),
+            Key::BzlExport { repo, path, symbol } => {
+                self.compute_bzl_export(repo, path, symbol, stack)
+            }
             Key::BuildPackage { repo, pkg } => self.compute_build_package(repo, pkg, stack),
             Key::TargetDecl { label } => self.compute_target_decl(label, stack),
             Key::TargetAnalysis { .. } => {

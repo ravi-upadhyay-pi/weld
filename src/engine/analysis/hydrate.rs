@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -17,6 +18,7 @@ use crate::model::LabelRef;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
+use crate::model::RepoId;
 use crate::model::TargetDecl;
 use crate::model::label::join_repo_rel;
 use crate::model::label::scan_embedded_locations;
@@ -37,6 +39,7 @@ pub fn collect_dep_refs_for_attr(
     attr_name: &str,
     raw: &RawAttrValue,
     kind: Option<&AttrKind>,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
     out: &mut BTreeMap<String, (LabelRef, bool)>,
 ) -> Result<()> {
     if matches!(attr_name, "tool" | "discover_tool" | "run_tool")
@@ -45,7 +48,10 @@ pub fn collect_dep_refs_for_attr(
     {
         out.insert(
             text.clone(),
-            (session.resolve_dep_label(owner, text)?, true),
+            (
+                session.resolve_dep_label_tracked(owner, text, alias_reads)?,
+                true,
+            ),
         );
         return Ok(());
     }
@@ -55,10 +61,13 @@ pub fn collect_dep_refs_for_attr(
     {
         out.insert(
             first.to_string(),
-            (session.resolve_dep_label(owner, first)?, true),
+            (
+                session.resolve_dep_label_tracked(owner, first, alias_reads)?,
+                true,
+            ),
         );
     }
-    collect_dep_refs(session, owner, raw, kind, out)
+    collect_dep_refs(session, owner, raw, kind, alias_reads, out)
 }
 
 /// Builds the hydrated `ctx.attrs` struct for rule implementation execution.
@@ -111,13 +120,17 @@ fn collect_dep_refs(
     owner: &CanonicalLabel,
     raw: &RawAttrValue,
     kind: Option<&AttrKind>,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
     out: &mut BTreeMap<String, (LabelRef, bool)>,
 ) -> Result<()> {
     match (raw, kind) {
         (RawAttrValue::Str(text), Some(AttrKind::Dep { .. })) => {
             out.insert(
                 text.clone(),
-                (session.resolve_dep_label(owner, text)?, false),
+                (
+                    session.resolve_dep_label_tracked(owner, text, alias_reads)?,
+                    false,
+                ),
             );
         }
         (
@@ -126,17 +139,23 @@ fn collect_dep_refs(
         ) => {
             out.insert(
                 text.clone(),
-                (session.resolve_dep_label(owner, text)?, true),
+                (
+                    session.resolve_dep_label_tracked(owner, text, alias_reads)?,
+                    true,
+                ),
             );
         }
         (RawAttrValue::Str(text), Some(AttrKind::Source { .. })) if is_label_like(text) => {
             out.insert(
                 text.clone(),
-                (session.resolve_dep_label(owner, text)?, false),
+                (
+                    session.resolve_dep_label_tracked(owner, text, alias_reads)?,
+                    false,
+                ),
             );
         }
         (RawAttrValue::Str(_), Some(AttrKind::Option(inner))) => {
-            collect_dep_refs(session, owner, raw, Some(inner), out)?;
+            collect_dep_refs(session, owner, raw, Some(inner), alias_reads, out)?;
         }
         (RawAttrValue::Str(text), Some(AttrKind::OneOf(inners)))
             if is_label_like(text) && has_label_attr_kind(inners) =>
@@ -146,19 +165,22 @@ fn collect_dep_refs(
                 .any(|k| matches!(k, AttrKind::ExecDep { .. } | AttrKind::ToolchainDep { .. }));
             out.insert(
                 text.clone(),
-                (session.resolve_dep_label(owner, text)?, is_exec),
+                (
+                    session.resolve_dep_label_tracked(owner, text, alias_reads)?,
+                    is_exec,
+                ),
             );
         }
         (RawAttrValue::Str(text), _) => {
-            collect_embedded_locations(session, owner, text, out)?;
+            collect_embedded_locations(session, owner, text, alias_reads, out)?;
         }
         (RawAttrValue::List(items), Some(AttrKind::List(inner) | AttrKind::NamedSet(inner))) => {
             for item in items {
-                collect_dep_refs(session, owner, item, Some(inner), out)?;
+                collect_dep_refs(session, owner, item, Some(inner), alias_reads, out)?;
             }
         }
         (RawAttrValue::List(_), Some(AttrKind::Option(inner))) => {
-            collect_dep_refs(session, owner, raw, Some(inner), out)?;
+            collect_dep_refs(session, owner, raw, Some(inner), alias_reads, out)?;
         }
         (RawAttrValue::List(items), Some(AttrKind::OneOf(inners))) => {
             let elem_kind = inners.iter().find_map(|k| match k {
@@ -166,12 +188,12 @@ fn collect_dep_refs(
                 _ => None,
             });
             for item in items {
-                collect_dep_refs(session, owner, item, elem_kind, out)?;
+                collect_dep_refs(session, owner, item, elem_kind, alias_reads, out)?;
             }
         }
         (RawAttrValue::List(items), _) => {
             for item in items {
-                collect_dep_refs(session, owner, item, None, out)?;
+                collect_dep_refs(session, owner, item, None, alias_reads, out)?;
             }
         }
         (RawAttrValue::Dict(entries), Some(AttrKind::Dict(key_kind, val_kind))) => {
@@ -181,18 +203,19 @@ fn collect_dep_refs(
                     owner,
                     &RawAttrValue::Str(k.clone()),
                     Some(key_kind),
+                    alias_reads,
                     out,
                 )?;
-                collect_dep_refs(session, owner, v, Some(val_kind), out)?;
+                collect_dep_refs(session, owner, v, Some(val_kind), alias_reads, out)?;
             }
         }
         (RawAttrValue::Dict(entries), Some(AttrKind::NamedSet(val_kind))) => {
             for v in entries.values() {
-                collect_dep_refs(session, owner, v, Some(val_kind), out)?;
+                collect_dep_refs(session, owner, v, Some(val_kind), alias_reads, out)?;
             }
         }
         (RawAttrValue::Dict(_), Some(AttrKind::Option(inner))) => {
-            collect_dep_refs(session, owner, raw, Some(inner), out)?;
+            collect_dep_refs(session, owner, raw, Some(inner), alias_reads, out)?;
         }
         (RawAttrValue::Dict(entries), Some(AttrKind::OneOf(inners))) => {
             let pair = inners.iter().find_map(|k| match k {
@@ -201,16 +224,23 @@ fn collect_dep_refs(
             });
             for (k, v) in entries {
                 if let Some((kk, vk)) = pair {
-                    collect_dep_refs(session, owner, &RawAttrValue::Str(k.clone()), Some(kk), out)?;
-                    collect_dep_refs(session, owner, v, Some(vk), out)?;
+                    collect_dep_refs(
+                        session,
+                        owner,
+                        &RawAttrValue::Str(k.clone()),
+                        Some(kk),
+                        alias_reads,
+                        out,
+                    )?;
+                    collect_dep_refs(session, owner, v, Some(vk), alias_reads, out)?;
                 } else {
-                    collect_dep_refs(session, owner, v, None, out)?;
+                    collect_dep_refs(session, owner, v, None, alias_reads, out)?;
                 }
             }
         }
         (RawAttrValue::Dict(entries), _) => {
             for val in entries.values() {
-                collect_dep_refs(session, owner, val, None, out)?;
+                collect_dep_refs(session, owner, val, None, alias_reads, out)?;
             }
         }
         _ => {}
@@ -222,13 +252,17 @@ fn collect_embedded_locations(
     session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     text: &str,
+    alias_reads: &mut BTreeSet<(RepoId, String)>,
     out: &mut BTreeMap<String, (LabelRef, bool)>,
 ) -> Result<()> {
     for (inner, is_exec) in scan_embedded_locations(text) {
         if is_label_like(inner) {
             out.insert(
                 inner.to_string(),
-                (session.resolve_dep_label(owner, inner)?, is_exec),
+                (
+                    session.resolve_dep_label_tracked(owner, inner, alias_reads)?,
+                    is_exec,
+                ),
             );
         }
     }

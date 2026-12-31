@@ -145,7 +145,11 @@ pub enum Value {
         content_sha256: String,
         loaded_bzl: Vec<(RepoId, String)>,
         transitive_sha256: String,
+        export_digests: BTreeMap<String, String>,
     },
+    BzlExport(String),
+    RepoToolchains(Vec<CanonicalLabel>),
+    RepoAlias(Option<RepoId>),
     BuildPackage {
         repo: RepoId,
         pkg: String,

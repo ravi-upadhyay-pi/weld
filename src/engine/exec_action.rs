@@ -209,15 +209,16 @@ impl CommandSession<'_> {
             })?
             .clone();
         let mut edges = vec![make_edge(0, &analysis_rec)];
-        let bzl_rec = self.demand_node(
-            &Key::BzlModule {
+        let export_rec = self.demand_node(
+            &Key::BzlExport {
                 repo: spec.repo.clone(),
                 path: spec.bzl_path.clone(),
+                symbol: spec.callback_id.clone(),
             },
             stack,
         )?;
-        edges.push(make_edge(edges.len(), &bzl_rec));
-        let frozen = self.load_bzl_for_record(&spec.repo, &spec.bzl_path, &bzl_rec)?;
+        edges.push(make_edge(edges.len(), &export_rec));
+        let frozen = self.load_bzl_for_module(&spec.repo, &spec.bzl_path)?;
         let callback = lookup_bzl_callable(&frozen, &spec.callback_id).ok_or_else(|| {
             anyhow!(
                 "dynamic_output callback '{}' not found in '{}'",
@@ -275,7 +276,7 @@ impl CommandSession<'_> {
             bzl_path: spec.bzl_path.clone(),
             name: spec.callback_id.clone(),
         };
-        let host = SessionEvalHost { session: self };
+        let host = SessionEvalHost::new(self);
         let eval_out = eval_dynamic_callback(
             owner,
             rule_id,

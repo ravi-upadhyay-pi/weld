@@ -49,6 +49,7 @@ use crate::starlark::artifact::DynamicInputArtifact;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkLabel;
 use crate::starlark::attr_schema::AttrKind;
+use crate::starlark::bzl_exports::ParsedLoad;
 use crate::starlark::conv_attr::provider_value_to_starlark;
 use crate::starlark::conv_attr::starlark_to_raw_attr;
 use crate::starlark::conv_cmd_json::json_to_starlark;
@@ -268,7 +269,7 @@ impl<'a> EvalExtra<'a> {
     }
 }
 
-/// Parses a `.bzl` or `BUILD` file and resolves every `load(...)` target to `(RepoId, path)`.
+/// Parses a `.bzl` or `BUILD` file and resolves every `load(...)` target and imported symbol pair.
 pub fn parse_module(
     display_name: &str,
     source: &str,
@@ -276,7 +277,7 @@ pub fn parse_module(
     package: &str,
     is_bzl: bool,
     host: &dyn EvalHost,
-) -> Result<(AstModule, Vec<(RepoId, String)>)> {
+) -> Result<(AstModule, Vec<ParsedLoad>)> {
     let dialect = if is_bzl {
         bzl_dialect()
     } else {
@@ -284,16 +285,21 @@ pub fn parse_module(
     };
     let ast = AstModule::parse(display_name, source.to_string(), &dialect)
         .map_err(|err| anyhow!("{err}"))?;
-    let mut loads = BTreeSet::new();
+    let mut loads = Vec::new();
     for load in ast.loads() {
-        loads.insert(resolve_load_target(
-            load.module_id,
-            current_repo,
-            package,
-            host,
-        )?);
+        let (repo, path) = resolve_load_target(load.module_id, current_repo, package, host)?;
+        let symbols = load
+            .symbols
+            .into_iter()
+            .map(|(local, remote)| (local.to_string(), remote.to_string()))
+            .collect();
+        loads.push(ParsedLoad {
+            repo,
+            path,
+            symbols,
+        });
     }
-    Ok((ast, loads.into_iter().collect()))
+    Ok((ast, loads))
 }
 
 /// Evaluates and freezes a `.bzl` module, stamping canonical IDs onto all top-level rules and providers.

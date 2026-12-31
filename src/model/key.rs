@@ -26,6 +26,9 @@ pub enum KeyKind {
     MapDiscover = 11,
     MapItem = 12,
     DynamicPlan = 13,
+    RepoToolchains = 14,
+    RepoAlias = 15,
+    BzlExport = 16,
 }
 
 impl KeyKind {
@@ -46,6 +49,9 @@ impl KeyKind {
             Self::MapDiscover => "map_discover",
             Self::MapItem => "map_item",
             Self::DynamicPlan => "dynamic_plan",
+            Self::RepoToolchains => "repo_toolchains",
+            Self::RepoAlias => "repo_alias",
+            Self::BzlExport => "bzl_export",
         }
     }
 
@@ -71,6 +77,9 @@ impl KeyKind {
             11 => Some(Self::MapDiscover),
             12 => Some(Self::MapItem),
             13 => Some(Self::DynamicPlan),
+            14 => Some(Self::RepoToolchains),
+            15 => Some(Self::RepoAlias),
+            16 => Some(Self::BzlExport),
             _ => None,
         }
     }
@@ -135,6 +144,16 @@ pub enum Key {
         owner: ConfiguredLabel,
         dynamic_idx: u32,
     },
+    RepoToolchains,
+    RepoAlias {
+        repo: RepoId,
+        alias: String,
+    },
+    BzlExport {
+        repo: RepoId,
+        path: String,
+        symbol: String,
+    },
 }
 
 impl Key {
@@ -155,6 +174,9 @@ impl Key {
             Self::MapDiscover { .. } => KeyKind::MapDiscover,
             Self::MapItem { .. } => KeyKind::MapItem,
             Self::DynamicPlan { .. } => KeyKind::DynamicPlan,
+            Self::RepoToolchains => KeyKind::RepoToolchains,
+            Self::RepoAlias { .. } => KeyKind::RepoAlias,
+            Self::BzlExport { .. } => KeyKind::BzlExport,
         }
     }
 
@@ -214,6 +236,11 @@ impl Key {
                 item_id,
             } => format!("map_item:{owner}:{map_name}:{item_id}"),
             Self::DynamicPlan { owner, dynamic_idx } => format!("dynamic:{owner}#{dynamic_idx}"),
+            Self::RepoToolchains => "repo_toolchains".to_string(),
+            Self::RepoAlias { repo, alias } => format!("repo_alias:{repo}@{alias}"),
+            Self::BzlExport { repo, path, symbol } => {
+                format!("bzl_export:{repo}//{path}:{symbol}")
+            }
         }
     }
 
