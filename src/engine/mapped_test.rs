@@ -45,6 +45,7 @@ use crate::model::TestOutcome;
 use crate::model::Value;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::is_host_env_tracked;
 
 impl CommandSession<'_> {
     /// Computes `Key::MapDiscover` by executing the discovery command over staged inputs.
@@ -330,9 +331,11 @@ impl CommandSession<'_> {
         collect_cmd_inputs(cmd, &mut needed);
         let mut host_paths = Vec::new();
         collect_cmd_host_paths(cmd, &mut host_paths);
-        for env_spec in spec.env.values() {
+        for (env_key, env_spec) in &spec.env {
             collect_cmd_inputs(env_spec, &mut needed);
-            collect_cmd_host_paths(env_spec, &mut host_paths);
+            if is_host_env_tracked(env_key) {
+                collect_cmd_host_paths(env_spec, &mut host_paths);
+            }
         }
         let mut resolved = BTreeMap::new();
         let mut visited_written = BTreeSet::new();

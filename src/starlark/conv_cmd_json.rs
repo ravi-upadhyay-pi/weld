@@ -350,6 +350,11 @@ pub fn collect_cmd_outputs(spec: &CmdArgsSpec, out: &mut Vec<ArtifactId>) {
     }
 }
 
+/// Returns whether `env_key` should be tracked as a `HostFile` dependency.
+pub fn is_host_env_tracked(env_key: &str) -> bool {
+    env_key != "PATH"
+}
+
 /// Collects deduplicated absolute host paths referenced inside `spec`.
 pub fn collect_cmd_host_paths(spec: &CmdArgsSpec, out: &mut Vec<String>) {
     for part in &spec.parts {

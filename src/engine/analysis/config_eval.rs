@@ -21,6 +21,7 @@ use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
 use crate::model::Edge;
 use crate::model::Key;
+use crate::model::NodeRecord;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
@@ -32,6 +33,12 @@ use crate::starlark::RuleValue;
 
 /// Built-in constraint label repository handled without requiring a `BUILD` file on disk.
 pub const WELD_VIRTUAL_REPO: &str = "weld";
+
+/// Resolved toolchain registry paired with the DICE prerequisite records read for each candidate.
+pub struct ResolvedToolchainRegistry {
+    pub registry: ToolchainRegistry,
+    pub prereqs: BTreeMap<CanonicalLabel, Vec<NodeRecord>>,
+}
 
 /// Returns a synthetic `AnalysisResult` for built-in `@weld//os:*`, `@weld//cpu:*`, and `@weld//platforms:*` targets.
 pub fn virtual_weld_target(label: &CanonicalLabel) -> Option<AnalysisResult> {
@@ -332,15 +339,21 @@ fn normalize_constraint_label(label: CanonicalLabel) -> CanonicalLabel {
 fn ensure_toolchain_registry<'a, 'rt>(
     session: &'a CommandSession<'rt>,
     stack: &CallStack,
-) -> Result<&'a ToolchainRegistry> {
+) -> Result<&'a ResolvedToolchainRegistry> {
     if let Some(existing) = session.toolchain_registry.get() {
         return Ok(existing);
     }
     let exec_config = session.config.for_exec();
     let mut registry = ToolchainRegistry::new();
+    let mut prereqs_by_label = BTreeMap::new();
     for label in &session.toolchain_candidates {
+        let mut prereqs = Vec::new();
+        let mut seen_prereqs = BTreeSet::new();
         let (decl, _) = session.demand_target_decl(label, stack)?;
-        let (rule, _, _) = session.lookup_rule(&decl.rule, stack)?;
+        let (rule, _, rule_bzl_rec) = session.lookup_rule(&decl.rule, stack)?;
+        if let Some(bzl_rec) = rule_bzl_rec {
+            push_unique_prereq(&mut prereqs, &mut seen_prereqs, bzl_rec);
+        }
         let toolchain_type = match decl.attrs.get("toolchain_type") {
             Some(RawAttrValue::Str(raw)) => session.resolve_dep_label(label, raw)?.target,
             _ => label.clone(),
@@ -351,6 +364,8 @@ fn ensure_toolchain_registry<'a, 'rt>(
             decl.exec_compatible_with.as_ref(),
             &exec_config,
             stack,
+            &mut prereqs,
+            &mut seen_prereqs,
         )?;
         for raw_rule_exec in &rule.exec_compatible_with {
             exec_compatible_with.push(normalize_constraint_label(
@@ -363,7 +378,10 @@ fn ensure_toolchain_registry<'a, 'rt>(
             decl.target_compatible_with.as_ref(),
             &session.config,
             stack,
+            &mut prereqs,
+            &mut seen_prereqs,
         )?;
+        prereqs_by_label.insert(label.clone(), prereqs);
         registry.register(ToolchainSpec {
             label: label.clone(),
             toolchain_type,
@@ -371,11 +389,36 @@ fn ensure_toolchain_registry<'a, 'rt>(
             target_compatible_with,
         });
     }
-    let _ = session.toolchain_registry.set(registry);
+    let _ = session.toolchain_registry.set(ResolvedToolchainRegistry {
+        registry,
+        prereqs: prereqs_by_label,
+    });
     Ok(session
         .toolchain_registry
         .get()
         .expect("toolchain registry initialized"))
+}
+
+fn push_unique_prereq(
+    prereqs: &mut Vec<NodeRecord>,
+    seen: &mut BTreeSet<Vec<u8>>,
+    rec: NodeRecord,
+) {
+    if seen.insert(rec.key.clone()) {
+        prereqs.push(rec);
+    }
+}
+
+fn append_toolchain_prereqs(
+    edges: &mut Vec<Edge>,
+    resolved: &ResolvedToolchainRegistry,
+    label: &CanonicalLabel,
+) {
+    if let Some(prereqs) = resolved.prereqs.get(label) {
+        for rec in prereqs {
+            edges.push(make_edge(edges.len(), rec));
+        }
+    }
 }
 
 fn resolve_compat_labels_with_select(
@@ -384,6 +427,8 @@ fn resolve_compat_labels_with_select(
     raw: Option<&RawAttrValue>,
     config: &ConfigContext,
     stack: &CallStack,
+    prereqs: &mut Vec<NodeRecord>,
+    seen_prereqs: &mut BTreeSet<Vec<u8>>,
 ) -> Result<Vec<CanonicalLabel>> {
     let Some(expr) = raw else {
         return Ok(Vec::new());
@@ -397,17 +442,29 @@ fn resolve_compat_labels_with_select(
             continue;
         }
         let cond_label = session.resolve_dep_label(owner, &cond)?.target;
-        let (analysis, _) = session.demand_target_analysis(
+        let (analysis, cond_rec) = session.demand_target_analysis(
             &ConfiguredLabel {
                 target: cond_label.clone(),
                 config: cfg_id.clone(),
             },
             stack,
         )?;
-        settings.insert(
-            cond.clone(),
-            config_setting_from_analysis(&cond, &cond_label, &analysis)?,
-        );
+        push_unique_prereq(prereqs, seen_prereqs, cond_rec);
+        let spec = config_setting_from_analysis(&cond, &cond_label, &analysis)?;
+        for (section, entries) in &spec.config_values {
+            for key in entries.keys() {
+                let cfg_rec = session.demand_node(
+                    &Key::ConfigValue {
+                        repo: None,
+                        section: section.clone(),
+                        key: key.clone(),
+                    },
+                    stack,
+                )?;
+                push_unique_prereq(prereqs, seen_prereqs, cfg_rec);
+            }
+        }
+        settings.insert(cond.clone(), spec);
     }
     let resolved = resolve_attr_value(expr, &settings, config)?;
     collect_compat_labels(session, owner, Some(&resolved))
@@ -415,14 +472,15 @@ fn resolve_compat_labels_with_select(
 
 fn find_matching_toolchain_by_type(
     session: &CommandSession<'_>,
-    registry: &ToolchainRegistry,
+    resolved: &ResolvedToolchainRegistry,
     toolchain_type: &CanonicalLabel,
     edges: &mut Vec<Edge>,
     stack: &CallStack,
 ) -> Result<Option<CanonicalLabel>> {
-    for spec in registry.entries() {
+    for spec in resolved.registry.entries() {
         let (_, decl_rec) = session.demand_target_decl(&spec.label, stack)?;
         edges.push(make_edge(edges.len(), &decl_rec));
+        append_toolchain_prereqs(edges, resolved, &spec.label);
         if spec.toolchain_type == *toolchain_type && is_compatible(spec, &session.config) {
             return Ok(Some(spec.label.clone()));
         }
@@ -432,7 +490,7 @@ fn find_matching_toolchain_by_type(
 
 fn find_matching_toolchain_by_providers(
     session: &CommandSession<'_>,
-    registry: &ToolchainRegistry,
+    resolved: &ResolvedToolchainRegistry,
     required_providers: &[ProviderRef],
     exec_cfg: &ConfigId,
     edges: &mut Vec<Edge>,
@@ -442,9 +500,10 @@ fn find_matching_toolchain_by_providers(
         .iter()
         .map(ProviderRef::resolve)
         .collect::<Result<_>>()?;
-    for spec in registry.entries() {
+    for spec in resolved.registry.entries() {
         let (_, decl_rec) = session.demand_target_decl(&spec.label, stack)?;
         edges.push(make_edge(edges.len(), &decl_rec));
+        append_toolchain_prereqs(edges, resolved, &spec.label);
         if !is_compatible(spec, &session.config) {
             continue;
         }

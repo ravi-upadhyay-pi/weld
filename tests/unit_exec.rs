@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use flate2::Compression;
+use flate2::Crc;
 use flate2::write::DeflateEncoder;
 use flate2::write::GzEncoder;
 use tar::Builder as TarBuilder;
@@ -132,6 +133,9 @@ fn make_zip(entries: &[(&str, &[u8], u16, u32, u16)]) -> Vec<u8> {
     let mut cd = Vec::new();
     for (name, data, method, unix_mode, version_made_by) in entries {
         let local_offset = out.len() as u32;
+        let mut crc = Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
         let payload = if *method == 8 {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
             enc.write_all(data).unwrap();
@@ -144,7 +148,7 @@ fn make_zip(entries: &[(&str, &[u8], u16, u32, u16)]) -> Vec<u8> {
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc32.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -157,7 +161,7 @@ fn make_zip(entries: &[(&str, &[u8], u16, u32, u16)]) -> Vec<u8> {
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&method.to_le_bytes());
         cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc32.to_le_bytes());
         cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -227,6 +231,7 @@ fn execute_extract(
         tmp_dir: &dir.join("tmp"),
         cache,
         platform: &platform,
+        offline: false,
     })?;
     Ok(result.outputs)
 }
@@ -519,6 +524,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
             tmp_dir: &dir.path().join("tmp1"),
             cache: &cache,
             platform: &platform,
+            offline: false,
         })
         .unwrap();
     inputs.insert(
@@ -548,6 +554,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
             tmp_dir: &dir.path().join("tmp2"),
             cache: &cache,
             platform: &platform,
+            offline: false,
         })
         .unwrap();
     let escape_err = LocalExecutor.execute(&ActionContext {
@@ -558,6 +565,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
         tmp_dir: &dir.path().join("tmp3"),
         cache: &cache,
         platform: &platform,
+        offline: false,
     });
 
     // Assert: override order works and symlink escaping after subdir strip is rejected.
@@ -610,6 +618,7 @@ fn copy_file_mismatched_dir_type_returns_error() {
         tmp_dir: &dir.path().join("tmp"),
         cache: &cache,
         platform: &platform,
+        offline: false,
     });
 
     // Assert: type mismatch fails explicitly.
@@ -775,6 +784,7 @@ fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
             tmp_dir: &tmp_dir,
             cache: &cache,
             platform: &platform,
+            offline: false,
         })
         .unwrap();
 
@@ -1429,4 +1439,146 @@ fn is_abs_host_path_rejects_colon_delimited_search_paths() {
     assert!(bin_ok);
     assert!(!label_ok);
     assert!(!search_ok);
+}
+
+fn make_zip_custom(name: &str, data: &[u8], flags: u16, crc32: u32, uncomp_size: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    let local_offset = out.len() as u32;
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&crc32.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&uncomp_size.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    cd.extend_from_slice(&0x031eu16.to_le_bytes());
+    cd.extend_from_slice(&20u16.to_le_bytes());
+    cd.extend_from_slice(&flags.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&crc32.to_le_bytes());
+    cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&uncomp_size.to_le_bytes());
+    cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&(0o100644u32 << 16).to_le_bytes());
+    cd.extend_from_slice(&local_offset.to_le_bytes());
+    cd.extend_from_slice(name.as_bytes());
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn extract_archive_zip_encrypted_entry_returns_error() {
+    // Arrange: craft a ZIP entry with the general-purpose encryption bit set.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let data = b"secret";
+    let mut crc = Crc::new();
+    crc.update(data);
+    let zip_bytes = make_zip_custom("secret.txt", data, 1, crc.sum(), data.len() as u32);
+
+    // Act: attempt to extract the encrypted archive.
+    let err = execute_extract(dir.path(), &cache, &zip_bytes, "", "enc").unwrap_err();
+
+    // Assert: encrypted entries are rejected explicitly.
+    assert!(err.to_string().contains("encrypted"), "{err}");
+}
+
+#[test]
+fn extract_archive_zip_size_or_crc_mismatch_returns_error() {
+    // Arrange: craft ZIPs with a mismatched uncompressed size and a corrupted CRC-32.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let data = b"payload";
+    let mut crc = Crc::new();
+    crc.update(data);
+    let bad_size_zip = make_zip_custom("a.txt", data, 0, crc.sum(), (data.len() + 4) as u32);
+    let bad_crc_zip = make_zip_custom("b.txt", data, 0, crc.sum() ^ 0xdead_beef, data.len() as u32);
+
+    // Act: attempt to extract both tampered ZIP archives.
+    let size_err = execute_extract(dir.path(), &cache, &bad_size_zip, "", "badsize").unwrap_err();
+    let crc_err = execute_extract(dir.path(), &cache, &bad_crc_zip, "", "badcrc").unwrap_err();
+
+    // Assert: both size mismatch and CRC-32 mismatch fail loudly.
+    assert!(size_err.to_string().contains("size mismatch"), "{size_err}");
+    assert!(crc_err.to_string().contains("CRC-32 mismatch"), "{crc_err}");
+}
+
+#[test]
+fn extract_archive_zip_file_then_empty_dir_ancestor_collision_returns_error() {
+    // Arrange: craft a ZIP containing regular file "a" followed by empty directory "a/b/".
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let zip_bytes = make_zip(&[
+        ("a", b"file-body", 0, 0o100644, 0x031e),
+        ("a/b/", b"", 0, 0o040755, 0x031e),
+    ]);
+
+    // Act: attempt to extract the colliding archive.
+    let err = execute_extract(dir.path(), &cache, &zip_bytes, "", "collide").unwrap_err();
+
+    // Assert: ancestor file collision is rejected even for empty directories.
+    assert!(err.to_string().contains("traverses existing file"), "{err}");
+}
+
+#[test]
+fn download_file_offline_cache_miss_returns_error() {
+    // Arrange: create a DownloadFile action whose digest is absent from local cache.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let action = ActionSpec {
+        idx: 0,
+        category: "download".to_string(),
+        identifier: "offline".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "file.bin".to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::DownloadFile {
+            urls: vec!["http://127.0.0.1:9/never-fetched".to_string()],
+            sha256: "a".repeat(64),
+            size_bytes: Some(4),
+            executable: false,
+            output_idx: 0,
+        },
+    };
+    let owner = test_owner("offline-dl");
+    let platform = test_platform();
+
+    // Act: execute the action with offline = true.
+    let err = LocalExecutor
+        .execute(&ActionContext {
+            owner: &owner,
+            action: &action,
+            inputs: &BTreeMap::new(),
+            exec_root: &dir.path().join("exec"),
+            tmp_dir: &dir.path().join("tmp"),
+            cache: &cache,
+            platform: &platform,
+            offline: true,
+        })
+        .unwrap_err();
+
+    // Assert: execution fails fast without spawning curl.
+    assert!(err.to_string().contains("--offline"), "{err}");
 }

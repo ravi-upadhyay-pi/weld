@@ -28,6 +28,7 @@ use crate::model::BuiltOutput;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
+use crate::model::Digest;
 use crate::model::Key;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
@@ -395,12 +396,16 @@ impl CommandSession<'_> {
         match value {
             ArtifactValue::File { digest, .. } => self.cache.contains(digest),
             ArtifactValue::Directory { manifest } => {
-                for entry in manifest.entries.iter() {
-                    if entry.symlink_target.is_none() && !self.cache.contains(&entry.digest)? {
-                        return Ok(false);
-                    }
+                let digests: Vec<Digest> = manifest
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.symlink_target.is_none())
+                    .map(|entry| entry.digest.clone())
+                    .collect();
+                if digests.is_empty() {
+                    return Ok(true);
                 }
-                Ok(true)
+                Ok(self.cache.find_missing(&digests)?.is_empty())
             }
         }
     }

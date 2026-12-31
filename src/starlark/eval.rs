@@ -74,7 +74,7 @@ const RESERVED_RULE_ATTRS: &[&str] = &[
 pub struct BuildEvalOutput {
     pub targets: BTreeMap<String, TargetDecl>,
     pub observed_dirs: Vec<String>,
-    pub config_reads: Vec<(String, String)>,
+    pub config_reads: Vec<(Option<RepoId>, String, String)>,
 }
 
 /// Result of evaluating a rule implementation function.
@@ -82,14 +82,14 @@ pub struct RuleEvalOutput {
     pub analysis: AnalysisResult,
     pub tset_nodes: Vec<(String, Arc<TSetNode>)>,
     pub host_files: Vec<String>,
-    pub config_reads: Vec<(String, String)>,
+    pub config_reads: Vec<(Option<RepoId>, String, String)>,
 }
 
 /// Result of evaluating a `dynamic_output` callback.
 pub struct DynamicEvalOutput {
     pub actions: Vec<ActionSpec>,
     pub host_files: Vec<String>,
-    pub config_reads: Vec<(String, String)>,
+    pub config_reads: Vec<(Option<RepoId>, String, String)>,
 }
 
 /// Callback trait resolving repo aliases, root repo display name, config values, ignores, and callbacks.
@@ -135,7 +135,7 @@ pub struct EvalExtra<'a> {
     pub host: &'a dyn EvalHost,
     pub targets: RefCell<BTreeMap<String, TargetDecl>>,
     pub observed_dirs: RefCell<BTreeSet<String>>,
-    pub config_reads: RefCell<BTreeSet<(String, String)>>,
+    pub config_reads: RefCell<BTreeSet<(Option<RepoId>, String, String)>>,
     pub pending_callables: RefCell<Vec<(String, Arc<FrozenFuncHolder>)>>,
     pub pending_tset_nodes: RefCell<BTreeMap<String, Arc<TSetNode>>>,
     pub pending_tset_order: RefCell<Vec<String>>,
@@ -241,17 +241,19 @@ impl<'a> EvalExtra<'a> {
 
     /// Reads a repo-scoped configuration value (root/CLI overrides take precedence) and records the edge.
     pub fn read_config(&self, section: &str, key: &str) -> Option<String> {
-        self.config_reads
-            .borrow_mut()
-            .insert((section.to_string(), key.to_string()));
+        self.config_reads.borrow_mut().insert((
+            Some(self.repo.clone()),
+            section.to_string(),
+            key.to_string(),
+        ));
         self.host.read_repo_config(&self.repo, section, key)
     }
 
-    /// Reads a root+CLI configuration value and records the `(section, key)` observation.
+    /// Reads a root+CLI configuration value and records the `(None, section, key)` observation.
     pub fn read_root_config(&self, section: &str, key: &str) -> Option<String> {
         self.config_reads
             .borrow_mut()
-            .insert((section.to_string(), key.to_string()));
+            .insert((None, section.to_string(), key.to_string()));
         self.host.read_config(section, key)
     }
 
@@ -306,7 +308,7 @@ pub fn eval_bzl_module(
     ast: AstModule,
     loaded_modules: &HashMap<(RepoId, String), FrozenModule>,
     host: &dyn EvalHost,
-) -> Result<(FrozenModule, Vec<(String, String)>)> {
+) -> Result<(FrozenModule, Vec<(Option<RepoId>, String, String)>)> {
     let (frozen, _, config_reads) =
         eval_bzl_module_with_names(repo, bzl_path, package, ast, loaded_modules, host)?;
     Ok((frozen, config_reads))
@@ -320,7 +322,11 @@ pub fn eval_bzl_module_with_names(
     ast: AstModule,
     loaded_modules: &HashMap<(RepoId, String), FrozenModule>,
     host: &dyn EvalHost,
-) -> Result<(FrozenModule, Vec<String>, Vec<(String, String)>)> {
+) -> Result<(
+    FrozenModule,
+    Vec<String>,
+    Vec<(Option<RepoId>, String, String)>,
+)> {
     let loader = ResolvedFileLoader {
         current_repo: repo,
         current_package: package,

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -14,6 +15,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use flate2::Crc;
 use flate2::read::DeflateDecoder;
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
@@ -39,6 +41,7 @@ const TAR_USTAR_MAGIC: [u8; 5] = *b"ustar";
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_CD_SIG: u32 = 0x0201_4b50;
 const ZIP_LFH_SIG: u32 = 0x0403_4b50;
+const ZIP_FLAG_ENCRYPTED: u16 = 1;
 const ZIP_METHOD_STORE: u16 = 0;
 const ZIP_METHOD_DEFLATE: u16 = 8;
 const ZIP_UNIX_OS: u16 = 3;
@@ -66,6 +69,7 @@ impl ExtractTracker {
         if self.entries.contains(rel) {
             bail!("archive directory '{rel}' conflicts with existing file or symlink");
         }
+        self.record_ancestors(rel, "archive directory")?;
         self.dirs.insert(rel.to_string());
         Ok(())
     }
@@ -74,10 +78,14 @@ impl ExtractTracker {
         if self.dirs.contains(rel) || !self.entries.insert(rel.to_string()) {
             bail!("duplicate or conflicting archive entry '{rel}'");
         }
+        self.record_ancestors(rel, "archive entry")
+    }
+
+    fn record_ancestors(&mut self, rel: &str, kind: &str) -> Result<()> {
         let mut cursor = rel;
         while let Some((parent, _)) = cursor.rsplit_once('/') {
             if self.entries.contains(parent) {
-                bail!("archive entry '{rel}' traverses existing file or symlink '{parent}'");
+                bail!("{kind} '{rel}' traverses existing file or symlink '{parent}'");
             }
             self.dirs.insert(parent.to_string());
             cursor = parent;
@@ -319,8 +327,11 @@ fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result
             bail!("invalid zip central directory signature");
         }
         let version_made_by = read_u16(&cd, cursor + 4)?;
+        let flags = read_u16(&cd, cursor + 8)?;
         let method = read_u16(&cd, cursor + 10)?;
+        let expected_crc = read_u32(&cd, cursor + 16)?;
         let comp_size = read_u32(&cd, cursor + 20)? as u64;
+        let uncomp_size = read_u32(&cd, cursor + 24)? as u64;
         let name_len = read_u16(&cd, cursor + 28)? as usize;
         let extra_len = read_u16(&cd, cursor + 30)? as usize;
         let comment_len = read_u16(&cd, cursor + 32)? as usize;
@@ -354,6 +365,9 @@ fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result
             tracker.record_dir(&rel)?;
             continue;
         }
+        if flags & ZIP_FLAG_ENCRYPTED != 0 {
+            bail!("encrypted zip entry '{rel}' is not supported");
+        }
         let data_offset = seek_zip_entry_data(&mut file, len, local_offset, comp_size)?;
         file.seek(SeekFrom::Start(data_offset))?;
         if is_unix && (unix_mode & 0o170000) == 0o120000 {
@@ -361,6 +375,8 @@ fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result
             read_zip_stream(
                 &mut file,
                 comp_size,
+                uncomp_size,
+                expected_crc,
                 method,
                 MAX_SYMLINK_BYTES,
                 &mut payload,
@@ -369,7 +385,14 @@ fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result
             tracker.record_symlink(&rel, &link_target)?;
             continue;
         }
-        let digest = store_zip_entry(&mut file, comp_size, method, cache)?;
+        let digest = store_zip_entry(
+            &mut file,
+            comp_size,
+            uncomp_size,
+            expected_crc,
+            method,
+            cache,
+        )?;
         tracker.record_file(&rel, digest, is_unix && (unix_mode & 0o111) != 0)?;
     }
     tracker.finish()
@@ -393,6 +416,9 @@ fn seek_zip_entry_data(
     if read_u32(&header, 0)? != ZIP_LFH_SIG {
         bail!("invalid zip local file header signature");
     }
+    if read_u16(&header, 6)? & ZIP_FLAG_ENCRYPTED != 0 {
+        bail!("encrypted zip local entry is not supported");
+    }
     let name_len = read_u16(&header, 26)? as u64;
     let extra_len = read_u16(&header, 28)? as u64;
     let data_offset = local_offset
@@ -409,26 +435,79 @@ fn seek_zip_entry_data(
     Ok(data_offset)
 }
 
+struct CrcReader<R> {
+    inner: R,
+    crc: Crc,
+}
+
+impl<R> CrcReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            crc: Crc::new(),
+        }
+    }
+
+    fn sum(&self) -> u32 {
+        self.crc.sum()
+    }
+}
+
+impl<R: Read> Read for CrcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.crc.update(&buf[..count]);
+        Ok(count)
+    }
+}
+
+fn verify_zip_entry_integrity(
+    actual_size: u64,
+    expected_size: u64,
+    actual_crc: u32,
+    expected_crc: u32,
+) -> Result<()> {
+    if actual_size != expected_size {
+        bail!("zip entry size mismatch: expected {expected_size} bytes, got {actual_size}");
+    }
+    if actual_crc != expected_crc {
+        bail!("zip entry CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}");
+    }
+    Ok(())
+}
+
 fn store_zip_entry(
     file: &mut File,
     comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
     method: u16,
     cache: &LayeredCache,
 ) -> Result<Digest> {
-    let mut limited = Read::by_ref(file).take(comp_size);
-    match method {
-        ZIP_METHOD_STORE => cache.local().put_reader(&mut limited),
+    let limit = uncomp_size.saturating_add(1);
+    let limited = Read::by_ref(file).take(comp_size);
+    let (digest, actual_crc) = match method {
+        ZIP_METHOD_STORE => {
+            let mut reader = CrcReader::new(limited.take(limit));
+            let digest = cache.local().put_reader(&mut reader)?;
+            (digest, reader.sum())
+        }
         ZIP_METHOD_DEFLATE => {
-            let mut decoder = DeflateDecoder::new(limited);
-            cache.local().put_reader(&mut decoder)
+            let mut reader = CrcReader::new(DeflateDecoder::new(limited).take(limit));
+            let digest = cache.local().put_reader(&mut reader)?;
+            (digest, reader.sum())
         }
         other => bail!("unsupported zip compression method {other}"),
-    }
+    };
+    verify_zip_entry_integrity(digest.size_bytes, uncomp_size, actual_crc, expected_crc)?;
+    Ok(digest)
 }
 
 fn read_zip_stream(
     file: &mut File,
     comp_size: u64,
+    uncomp_size: u64,
+    expected_crc: u32,
     method: u16,
     max_bytes: u64,
     out: &mut Vec<u8>,
@@ -448,7 +527,9 @@ fn read_zip_stream(
     if out.len() as u64 > max_bytes {
         bail!("zip symlink target exceeds {max_bytes} bytes");
     }
-    Ok(())
+    let mut crc = Crc::new();
+    crc.update(out);
+    verify_zip_entry_integrity(out.len() as u64, uncomp_size, crc.sum(), expected_crc)
 }
 
 fn strip_archive_path(raw: &str, strip: &str) -> Result<Option<String>> {

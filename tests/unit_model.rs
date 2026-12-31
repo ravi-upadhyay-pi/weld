@@ -58,6 +58,7 @@ fn key_encode_decode_round_trip_preserves_all_variants() {
             repo: RepoId::root(),
         },
         Key::ConfigValue {
+            repo: None,
             section: "rust".to_string(),
             key: "opt_level".to_string(),
         },

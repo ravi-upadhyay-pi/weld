@@ -40,6 +40,7 @@ use crate::model::TestVerdict;
 use crate::model::Value;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::is_host_env_tracked;
 
 /// Options controlling `weld test` execution.
 #[derive(Debug, Clone, Default)]
@@ -159,9 +160,11 @@ impl CommandSession<'_> {
         let mut host_paths = Vec::new();
         collect_cmd_inputs(cmd_spec, &mut needed_artifacts);
         collect_cmd_host_paths(cmd_spec, &mut host_paths);
-        for spec in env_specs.values() {
+        for (env_key, spec) in &env_specs {
             collect_cmd_inputs(spec, &mut needed_artifacts);
-            collect_cmd_host_paths(spec, &mut host_paths);
+            if is_host_env_tracked(env_key) {
+                collect_cmd_host_paths(spec, &mut host_paths);
+            }
         }
         let (_, analysis_rec) = self.demand_target_analysis(configured, stack)?;
         edges.push(make_edge(0, &analysis_rec));

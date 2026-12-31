@@ -61,6 +61,7 @@ impl WatchChangeSource {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl ChangeSource for WatchChangeSource {
     fn reconcile_repo(
         &self,
@@ -71,7 +72,40 @@ impl ChangeSource for WatchChangeSource {
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome> {
-        if checkout_rev.is_some() || !cfg!(target_os = "linux") {
+        DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, ignore, store, stats)
+    }
+
+    fn observe_file(
+        &self,
+        repo_root: &Path,
+        rel_path: &str,
+        stats: &mut Stats,
+    ) -> Result<FileObservation> {
+        DefaultChangeSource.observe_file(repo_root, rel_path, stats)
+    }
+
+    fn observe_dir(
+        &self,
+        repo_root: &Path,
+        pkg: &str,
+        ignore: &[String],
+    ) -> Result<DirObservation> {
+        DefaultChangeSource.observe_dir(repo_root, pkg, ignore)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ChangeSource for WatchChangeSource {
+    fn reconcile_repo(
+        &self,
+        repo_id: &RepoId,
+        repo_root: &Path,
+        checkout_rev: Option<&str>,
+        ignore: &[String],
+        store: &dyn GraphStore,
+        stats: &mut Stats,
+    ) -> Result<ReconcileOutcome> {
+        if checkout_rev.is_some() {
             return DefaultChangeSource.reconcile_repo(
                 repo_id,
                 repo_root,
@@ -88,7 +122,6 @@ impl ChangeSource for WatchChangeSource {
         let root_changed = state.repo_root != repo_root
             || saved.as_ref().is_some_and(|b| b.repo_root != repo_root_str)
             || !repo_root.is_dir();
-        #[cfg(target_os = "linux")]
         if let Some(watcher) = &state.watcher {
             watcher.drain_pending();
         }
@@ -102,28 +135,25 @@ impl ChangeSource for WatchChangeSource {
         };
         if needs_full {
             state.repo_root = repo_root.to_path_buf();
-            #[cfg(target_os = "linux")]
-            {
-                state.watcher = None;
-                let mut dirty = state.dirty.lock();
-                dirty.initialized = false;
-                dirty.overflowed = false;
-                dirty.ignore = ignore.to_vec();
-                dirty.paths.clear();
-                drop(dirty);
-                // Start watches before scanning disk to close the TOCTOU window.
-                match linux::InotifyWatcher::start(
-                    repo_root.to_path_buf(),
-                    ignore.to_vec(),
-                    Arc::clone(&state.dirty),
-                ) {
-                    Ok(watcher) => {
-                        state.watcher = Some(watcher);
-                        state.dirty.lock().initialized = true;
-                    }
-                    Err(_) => {
-                        state.dirty.lock().overflowed = true;
-                    }
+            state.watcher = None;
+            let mut dirty = state.dirty.lock();
+            dirty.initialized = false;
+            dirty.overflowed = false;
+            dirty.ignore = ignore.to_vec();
+            dirty.paths.clear();
+            drop(dirty);
+            // Start watches before scanning disk to close the TOCTOU window.
+            match linux::InotifyWatcher::start(
+                repo_root.to_path_buf(),
+                ignore.to_vec(),
+                Arc::clone(&state.dirty),
+            ) {
+                Ok(watcher) => {
+                    state.watcher = Some(watcher);
+                    state.dirty.lock().initialized = true;
+                }
+                Err(_) => {
+                    state.dirty.lock().overflowed = true;
                 }
             }
             return DefaultChangeSource.reconcile_repo(

@@ -1740,8 +1740,10 @@ fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
     );
 }
 
+#[cfg(unix)]
 struct DaemonGuard(PathBuf);
 
+#[cfg(unix)]
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         let _ = Command::new(weld_bin())
@@ -1754,6 +1756,7 @@ impl Drop for DaemonGuard {
     }
 }
 
+#[cfg(unix)]
 fn run_weld_daemon(repo: &Path, args: &[&str]) -> (Output, Value) {
     let output = Command::new(weld_bin())
         .arg("--repo")

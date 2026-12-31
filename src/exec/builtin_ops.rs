@@ -38,6 +38,7 @@ pub fn execute_builtin_action(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     exec_root: &Path,
     cache: &LayeredCache,
+    offline: bool,
 ) -> Result<BTreeMap<String, ArtifactValue>> {
     match &action.kind {
         ActionKind::Write {
@@ -128,7 +129,7 @@ pub fn execute_builtin_action(
             output_idx,
         } => {
             let output = require_output(&action.outputs, *output_idx)?;
-            let digest = download_verified(urls, sha256, *size_bytes, exec_root, cache)?;
+            let digest = download_verified(urls, sha256, *size_bytes, exec_root, cache, offline)?;
             Ok(single_output(
                 output,
                 ArtifactValue::File {
@@ -291,9 +292,13 @@ fn download_verified(
     size_bytes: Option<u64>,
     exec_root: &Path,
     cache: &LayeredCache,
+    offline: bool,
 ) -> Result<Digest> {
     if let Some(hit) = cache.resolve_download(sha256, size_bytes)? {
         return Ok(hit);
+    }
+    if offline {
+        bail!("DownloadFile for '{sha256}' missed cache while --offline is set");
     }
     if urls.is_empty() {
         bail!("DownloadFile for '{sha256}' missed cache and has no URLs");

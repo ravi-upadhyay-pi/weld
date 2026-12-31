@@ -46,6 +46,7 @@ pub struct ActionContext<'a> {
     pub tmp_dir: &'a Path,
     pub cache: &'a LayeredCache,
     pub platform: &'a PlatformSpec,
+    pub offline: bool,
 }
 
 /// Boundary trait executing a declared action and returning its content-addressed result.
@@ -118,9 +119,14 @@ impl LocalExecutor {
                     ctx.cache,
                 )?
             }
-            _ => {
-                execute_builtin_action(ctx.owner, ctx.action, ctx.inputs, ctx.exec_root, ctx.cache)?
-            }
+            _ => execute_builtin_action(
+                ctx.owner,
+                ctx.action,
+                ctx.inputs,
+                ctx.exec_root,
+                ctx.cache,
+                ctx.offline,
+            )?,
         };
         Ok(ActionResultValue {
             action_digest,

@@ -9,6 +9,7 @@ use std::process::Command;
 
 use tempfile::tempdir;
 
+#[cfg(target_os = "linux")]
 use super::ChangeSource;
 use super::discover_repo_packages;
 use super::find_repo_root;

@@ -38,6 +38,7 @@ use crate::model::WriteContent;
 use crate::model::canonical_output_prefix;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs;
+use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::eval_dynamic_callback;
 use crate::starlark::lookup_bzl_callable;
 
@@ -145,6 +146,7 @@ impl CommandSession<'_> {
                     tmp_dir,
                     cache: &self.cache,
                     platform: &self.config.exec_platform,
+                    offline: self.offline,
                 },
                 digest,
             )?;
@@ -267,8 +269,8 @@ impl CommandSession<'_> {
             let rec = self.demand_node(&Key::HostFile { path: host_path }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
-        for (section, key) in eval_out.config_reads {
-            let rec = self.demand_node(&Key::ConfigValue { section, key }, stack)?;
+        for (repo, section, key) in eval_out.config_reads {
+            let rec = self.demand_node(&Key::ConfigValue { repo, section, key }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
         Ok(ComputedNode {
@@ -491,7 +493,7 @@ impl CommandSession<'_> {
                 collect_cmd_host_paths(cmd, &mut host_paths);
                 for (env_key, spec) in env {
                     collect_cmd_inputs(spec, &mut needed);
-                    if env_key != "PATH" {
+                    if is_host_env_tracked(env_key) {
                         collect_cmd_host_paths(spec, &mut host_paths);
                     }
                 }

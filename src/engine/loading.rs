@@ -374,13 +374,14 @@ impl CommandSession<'_> {
             &host,
         )?;
         self.record_config_edges(&config_reads, stack, &mut edges)?;
-        let config_digest_entries: Vec<(&str, &str, Option<String>)> = config_reads
+        let config_digest_entries: Vec<(Option<&str>, &str, &str, Option<String>)> = config_reads
             .iter()
-            .map(|(section, key)| {
+            .map(|(obs_repo, section, key)| {
                 (
+                    obs_repo.as_ref().map(RepoId::as_str),
                     section.as_str(),
                     key.as_str(),
-                    self.read_repo_config(repo, section, key),
+                    self.read_config_key(obs_repo.as_ref(), section, key),
                 )
             })
             .collect();
@@ -618,13 +619,14 @@ impl CommandSession<'_> {
 
     fn record_config_edges(
         &self,
-        reads: &[(String, String)],
+        reads: &[(Option<RepoId>, String, String)],
         stack: &CallStack,
         edges: &mut Vec<Edge>,
     ) -> Result<()> {
-        for (section, key) in reads {
+        for (repo, section, key) in reads {
             let rec = self.demand_node(
                 &Key::ConfigValue {
+                    repo: repo.clone(),
                     section: section.clone(),
                     key: key.clone(),
                 },

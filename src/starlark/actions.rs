@@ -46,6 +46,7 @@ use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
 use crate::starlark::conv_cmd_json::collect_cmd_outputs;
+use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::conv_cmd_json::starlark_to_json;
 use crate::starlark::conv_cmd_json::value_to_cmd_args_spec;
 use crate::starlark::eval::require_eval_extra;
@@ -316,8 +317,10 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             .transpose()
             .map_err(starlark::Error::new_other)?;
         record_cmd_host_tools(&actions.collector, &cmd_spec);
-        for spec in env_map.values() {
-            record_cmd_host_tools(&actions.collector, spec);
+        for (env_key, spec) in &env_map {
+            if is_host_env_tracked(env_key) {
+                record_cmd_host_tools(&actions.collector, spec);
+            }
         }
         actions
             .collector
@@ -509,8 +512,10 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             unpack_env_specs(env, "actions.map env").map_err(starlark::Error::new_other)?;
         record_cmd_host_tools(&actions.collector, &discover_cmd);
         record_cmd_host_tools(&actions.collector, &run_cmd);
-        for spec in env_map.values() {
-            record_cmd_host_tools(&actions.collector, spec);
+        for (env_key, spec) in &env_map {
+            if is_host_env_tracked(env_key) {
+                record_cmd_host_tools(&actions.collector, spec);
+            }
         }
         actions.collector.maps.lock().push(MapSpec {
             map_name: name.to_string(),

@@ -91,6 +91,7 @@ pub enum Key {
         repo: RepoId,
     },
     ConfigValue {
+        repo: Option<RepoId>,
         section: String,
         key: String,
     },
@@ -178,7 +179,16 @@ impl Key {
             Self::SourceFile { repo, path } => format!("source:{repo}//{path}"),
             Self::PackageDir { repo, pkg } => format!("dir:{repo}//{pkg}"),
             Self::RepoPackages { repo } => format!("packages:{repo}//"),
-            Self::ConfigValue { section, key } => format!("config:{section}.{key}"),
+            Self::ConfigValue {
+                repo: Some(repo),
+                section,
+                key,
+            } => format!("config:{repo}:{section}.{key}"),
+            Self::ConfigValue {
+                repo: None,
+                section,
+                key,
+            } => format!("config:{section}.{key}"),
             Self::HostFile { path } => format!("host:{path}"),
             Self::BzlModule { repo, path } => format!("bzl:{repo}//{path}"),
             Self::BuildPackage { repo, pkg } => format!("build:{repo}//{pkg}"),

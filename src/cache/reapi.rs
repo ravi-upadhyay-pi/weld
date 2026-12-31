@@ -16,6 +16,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use anyhow::Error;
@@ -70,6 +72,7 @@ const PATH_BYTESTREAM_READ: &str = "/google.bytestream.ByteStream/Read";
 const PATH_BYTESTREAM_WRITE: &str = "/google.bytestream.ByteStream/Write";
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+static UPLOAD_NONCE: OnceLock<String> = OnceLock::new();
 
 /// Pure-Rust cleartext HTTP/2 (`h2c`) gRPC client for REAPI v2 (`package-cache`).
 pub struct ReapiClient {
@@ -587,7 +590,7 @@ impl ReapiClient {
 
     fn upload_resource_name(&self, digest: &Digest) -> String {
         let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let uuid = format!("weld-{}-{seq}", process::id());
+        let uuid = format!("weld-{}-{}-{seq}", process::id(), process_upload_nonce());
         if self.instance_name.is_empty() {
             return format!(
                 "uploads/{uuid}/blobs/{}/{}",
@@ -599,6 +602,22 @@ impl ReapiClient {
             self.instance_name, digest.sha256, digest.size_bytes
         )
     }
+}
+
+fn process_upload_nonce() -> &'static str {
+    UPLOAD_NONCE.get_or_init(|| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let seq_addr = &UPLOAD_SEQ as *const AtomicU64 as usize;
+        let seed = format!(
+            "{}:{}:{}:{seq_addr}",
+            process::id(),
+            now.as_secs(),
+            now.subsec_nanos()
+        );
+        sha256_bytes(seed.as_bytes())[..32].to_string()
+    })
 }
 
 struct UploadCandidates {

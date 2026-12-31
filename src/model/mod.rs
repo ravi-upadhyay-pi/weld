@@ -66,7 +66,7 @@ pub use report::TestVerdict;
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// Evaluation and action semantics version; bump when invalidating cached graphs.
-pub const SEMANTICS_VERSION: u32 = 2;
+pub const SEMANTICS_VERSION: u32 = 3;
 
 /// Formats a dependency cycle from the repeated entry back to itself.
 pub fn format_cycle<T: Display>(stack: &[T], repeated: &T) -> String {

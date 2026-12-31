@@ -21,7 +21,9 @@ use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
 use crate::model::Digest;
+#[cfg(unix)]
 use crate::model::FileObservation;
+#[cfg(unix)]
 use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;

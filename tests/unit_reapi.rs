@@ -1027,6 +1027,7 @@ fn reapi_extract_archive_fetches_missing_archive_from_remote_cas() {
             tmp_dir: &dir.path().join("tmp"),
             cache: &cache,
             platform: &platform,
+            offline: false,
         })
         .unwrap();
 

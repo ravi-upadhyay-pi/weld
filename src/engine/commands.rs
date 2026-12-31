@@ -320,11 +320,11 @@ impl CommandSession<'_> {
     pub(super) fn reconcile_config_values(&self) -> Result<Vec<Vec<u8>>> {
         let mut changed = Vec::new();
         for encoded in self.store.list_keys_by_kind(KeyKind::ConfigValue)? {
-            let Ok(Key::ConfigValue { section, key }) = Key::decode(&encoded) else {
+            let Ok(Key::ConfigValue { repo, section, key }) = Key::decode(&encoded) else {
                 continue;
             };
-            let current = self.config.get(&section, &key).map(str::to_string);
-            let k = Key::ConfigValue { section, key };
+            let current = self.read_config_key(repo.as_ref(), &section, &key);
+            let k = Key::ConfigValue { repo, section, key };
             if self
                 .store
                 .update_observation_if_changed(&k, Value::ConfigValue { value: current })?

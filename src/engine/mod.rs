@@ -43,7 +43,7 @@ use crate::cli::Command;
 use crate::cli::progress::ProgressReporter;
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
-use crate::config::toolchain::ToolchainRegistry;
+use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
 use crate::engine::commands::failed_output;
 use crate::engine::commands::parse_repo_overrides;
 use crate::engine::commands::run_clean;
@@ -148,12 +148,13 @@ pub struct CommandSession<'rt> {
     pub target_config_id: ConfigId,
     pub exec_config_id: ConfigId,
     pub toolchain_candidates: Vec<CanonicalLabel>,
-    pub toolchain_registry: OnceLock<ToolchainRegistry>,
+    pub toolchain_registry: OnceLock<ResolvedToolchainRegistry>,
     pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
     pub dirty_or_new_source_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<Vec<u8>>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
+    pub offline: bool,
     pub progress: ProgressReporter,
 }
 
@@ -330,6 +331,7 @@ impl WorkspaceRuntime {
             counted_clean_targets: DashSet::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
+            offline: args.offline,
             progress,
         };
         let repo_entries: Vec<(RepoId, PathBuf, Option<String>, Vec<String>)> = session
@@ -464,6 +466,19 @@ impl CommandSession<'_> {
             .unwrap_or(&[])
     }
 
+    /// Reads a config value scoped to `Some(repo)` or root-only when `repo` is `None`.
+    pub fn read_config_key(
+        &self,
+        repo: Option<&RepoId>,
+        section: &str,
+        key: &str,
+    ) -> Option<String> {
+        match repo {
+            Some(repo_id) => self.read_repo_config(repo_id, section, key),
+            None => self.config.get(section, key).map(str::to_string),
+        }
+    }
+
     /// Reads a repo-scoped config key where root and CLI overrides take precedence over repo defaults.
     pub fn read_repo_config(&self, repo_id: &RepoId, section: &str, key: &str) -> Option<String> {
         self.config
@@ -541,9 +556,9 @@ impl CommandSession<'_> {
                 })
             }
             Key::RepoPackages { repo } => self.compute_repo_packages(repo),
-            Key::ConfigValue { section, key } => Ok(ComputedNode {
+            Key::ConfigValue { repo, section, key } => Ok(ComputedNode {
                 value: Value::ConfigValue {
-                    value: self.config.get(section, key).map(str::to_string),
+                    value: self.read_config_key(repo.as_ref(), section, key),
                 },
                 edges: Vec::new(),
             }),

@@ -369,6 +369,7 @@ impl CommandSession<'_> {
                     if seen_config_keys.insert((section.clone(), key.clone())) {
                         let rec = self.demand_node(
                             &Key::ConfigValue {
+                                repo: None,
                                 section: section.clone(),
                                 key: key.clone(),
                             },
@@ -631,8 +632,8 @@ impl CommandSession<'_> {
             let rec = self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
-        for (section, key) in eval_out.config_reads {
-            let rec = self.demand_node(&Key::ConfigValue { section, key }, &step_stack)?;
+        for (repo, section, key) in eval_out.config_reads {
+            let rec = self.demand_node(&Key::ConfigValue { repo, section, key }, &step_stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
         let rec = self.store_analysis_node(&encoded, analysis, edges)?;

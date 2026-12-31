@@ -49,6 +49,7 @@ fn scheduler_concurrent_demand_deduplicates_single_flight() {
     let scheduler = Arc::new(Scheduler::new(4).unwrap());
     let runs = Arc::new(AtomicUsize::new(0));
     let key = Key::ConfigValue {
+        repo: None,
         section: "s".to_string(),
         key: "k".to_string(),
     };
@@ -90,6 +91,7 @@ fn scheduler_cycle_detection_reports_cycle_path() {
     let store = GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap();
     let scheduler = Scheduler::new(2).unwrap();
     let key = Key::ConfigValue {
+        repo: None,
         section: "a".to_string(),
         key: "b".to_string(),
     };
@@ -318,10 +320,12 @@ fn scheduler_two_hop_cross_thread_cycle_returns_error_without_deadlock() {
     let scheduler = Arc::new(Scheduler::new(4).unwrap());
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let key_a = Key::ConfigValue {
+        repo: None,
         section: "c".to_string(),
         key: "a".to_string(),
     };
     let key_b = Key::ConfigValue {
+        repo: None,
         section: "c".to_string(),
         key: "b".to_string(),
     };
@@ -387,6 +391,7 @@ fn scheduler_panic_in_owner_wakes_waiter_with_error() {
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
     let scheduler = Arc::new(Scheduler::new(2).unwrap());
     let key = Key::ConfigValue {
+        repo: None,
         section: "p".to_string(),
         key: "k".to_string(),
     };
@@ -923,6 +928,7 @@ fn scheduler_nested_map_parallel_with_inflight_guard_completes_without_deadlock(
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
     let scheduler = Arc::new(Scheduler::new(2).unwrap());
     let shared_key = Key::ConfigValue {
+        repo: None,
         section: "s".to_string(),
         key: "k".to_string(),
     };
@@ -2336,4 +2342,256 @@ genrule(
     assert!(err.contains("err-msg"), "{err}");
     assert!(o2.ok, "{:?}", o2.error);
     assert_eq!(o2.stats.actions_executed, 1);
+}
+
+#[test]
+fn build_external_repo_config_edit_invalidates_bzl_build_analysis_and_dynamic() {
+    // Arrange: root repo depending on @ext whose REPO.weld supplies config("ext", "tag").
+    let dir = tempdir().unwrap();
+    let root_repo = dir.path().join("root");
+    let ext_repo = dir.path().join("ext");
+    write_text(
+        &ext_repo.join("REPO.weld"),
+        "repo(name = \"ext\", config = {\"ext\": {\"tag\": \"v1\"}})\n",
+    );
+    write_text(&ext_repo.join("in.txt"), "ok");
+    write_text(
+        &ext_repo.join("defs.bzl"),
+        r#"
+_BZL_TAG = read_config("ext", "tag", "fallback")
+
+def _dyn_cb(ctx, artifacts, outputs):
+    dst = outputs.keys()[0]
+    ctx.actions.write(dst, read_config("ext", "tag", "fallback"))
+
+def _app_impl(ctx):
+    dyn_out = ctx.actions.declare_output("dyn.txt")
+    ctx.actions.dynamic_output(dynamic = [ctx.attrs.src], outputs = [dyn_out], f = _dyn_cb)
+    out = ctx.actions.declare_output("out.txt")
+    impl_tag = read_config("ext", "tag", "fallback")
+    ctx.actions.write(out, "bzl=" + _BZL_TAG + ";build=" + ctx.attrs.build_tag + ";impl=" + impl_tag)
+    return [DefaultInfo(default_outputs = [out, dyn_out])]
+
+app = rule(impl = _app_impl, attrs = {"src": attrs.source(), "build_tag": attrs.string()})
+"#,
+    );
+    write_text(
+        &ext_repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "app")
+app(
+    name = "app",
+    src = "in.txt",
+    build_tag = read_config("ext", "tag", "fallback"),
+    visibility = ["PUBLIC"],
+)
+"#,
+    );
+    write_text(
+        &root_repo.join("REPO.weld"),
+        "repo(name = \"root\")\nlocal_dep(name = \"ext\", path = \"../ext\")\n",
+    );
+    write_text(&root_repo.join("BUILD"), "");
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        root_repo.to_str().unwrap(),
+        "build",
+        "@ext//:app",
+    ])
+    .unwrap();
+
+    // Act: build v1, read v1 outputs, edit @ext/REPO.weld config to v2, and rebuild.
+    let o1 = execute(&args, &root_repo).unwrap();
+    assert!(o1.ok, "{:?}", o1.error);
+    let main1 = fs::read_to_string(
+        &o1.materialized
+            .iter()
+            .find(|m| m.path.ends_with("out.txt"))
+            .unwrap()
+            .path,
+    )
+    .unwrap();
+    let dyn1 = fs::read_to_string(
+        &o1.materialized
+            .iter()
+            .find(|m| m.path.ends_with("dyn.txt"))
+            .unwrap()
+            .path,
+    )
+    .unwrap();
+    write_text(
+        &ext_repo.join("REPO.weld"),
+        "repo(name = \"ext\", config = {\"ext\": {\"tag\": \"v2\"}})\n",
+    );
+    let o2 = execute(&args, &root_repo).unwrap();
+    assert!(o2.ok, "{:?}", o2.error);
+    let main2 = fs::read_to_string(
+        &o2.materialized
+            .iter()
+            .find(|m| m.path.ends_with("out.txt"))
+            .unwrap()
+            .path,
+    )
+    .unwrap();
+    let dyn2 = fs::read_to_string(
+        &o2.materialized
+            .iter()
+            .find(|m| m.path.ends_with("dyn.txt"))
+            .unwrap()
+            .path,
+    )
+    .unwrap();
+
+    // Assert: .bzl, BUILD, TargetAnalysis, and DynamicPlan all invalidated on @ext/REPO.weld edit.
+    assert_eq!(main1, "bzl=v1;build=v1;impl=v1");
+    assert_eq!(dyn1, "v1");
+    assert_eq!(main2, "bzl=v2;build=v2;impl=v2");
+    assert_eq!(dyn2, "v2");
+}
+
+#[test]
+fn build_read_root_config_stays_isolated_from_external_repo_default() {
+    // Arrange: @ext defines shared.k default while root repo leaves shared.k unset.
+    let dir = tempdir().unwrap();
+    let root_repo = dir.path().join("root");
+    let ext_repo = dir.path().join("ext");
+    write_text(
+        &ext_repo.join("REPO.weld"),
+        "repo(name = \"ext\", config = {\"shared\": {\"k\": \"ext-val\"}})\n",
+    );
+    write_text(
+        &ext_repo.join("defs.bzl"),
+        r#"
+_SCOPED = read_config("shared", "k", "none")
+_ROOT = read_root_config("shared", "k", "none")
+
+def _check_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, _SCOPED + "|" + _ROOT)
+    return [DefaultInfo(default_output = out)]
+
+check = rule(impl = _check_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &ext_repo.join("BUILD"),
+        "load(\":defs.bzl\", \"check\")\ncheck(name = \"check\", visibility = [\"PUBLIC\"])\n",
+    );
+    write_text(
+        &root_repo.join("REPO.weld"),
+        "repo(name = \"root\")\nlocal_dep(name = \"ext\", path = \"../ext\")\n",
+    );
+    write_text(&root_repo.join("BUILD"), "");
+    let base_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        root_repo.to_str().unwrap(),
+        "build",
+        "@ext//:check",
+    ])
+    .unwrap();
+    let override_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        root_repo.to_str().unwrap(),
+        "-c",
+        "shared.k=cli-val",
+        "build",
+        "@ext//:check",
+    ])
+    .unwrap();
+
+    // Act: build without override, with CLI override, and again without override.
+    let o1 = execute(&base_args, &root_repo).unwrap();
+    let c1 = fs::read_to_string(&o1.materialized[0].path).unwrap();
+    let o2 = execute(&override_args, &root_repo).unwrap();
+    let c2 = fs::read_to_string(&o2.materialized[0].path).unwrap();
+    let o3 = execute(&base_args, &root_repo).unwrap();
+    let c3 = fs::read_to_string(&o3.materialized[0].path).unwrap();
+
+    // Assert: repo-scoped reads see @ext default while read_root_config sees only root/CLI.
+    assert!(o1.ok && o2.ok && o3.ok);
+    assert_eq!(c1, "ext-val|none");
+    assert_eq!(c2, "cli-val|cli-val");
+    assert_eq!(c3, "ext-val|none");
+}
+
+#[test]
+fn build_toolchain_config_setting_flag_edit_invalidates_dependent_target() {
+    // Arrange: two toolchains where the higher-priority toolchain gates exec_compatible_with on a config_setting.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(
+        &repo.join("REPO.weld"),
+        "repo(name = \"tccfg\", toolchains = [\"//tc:fast\", \"//tc:slow\"])\n",
+    );
+    write_text(
+        &repo.join("tc/defs.bzl"),
+        r#"
+ModeTcInfo = provider(fields = ["tag"])
+
+def _tc_impl(ctx):
+    return [DefaultInfo(), ModeTcInfo(tag = ctx.attrs.tag)]
+
+mode_tc = rule(impl = _tc_impl, attrs = {"tag": attrs.string()}, is_toolchain = True)
+
+def _use_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs._tc[ModeTcInfo].tag)
+    return [DefaultInfo(default_output = out)]
+
+use_tc = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers = [ModeTcInfo])})
+"#,
+    );
+    write_text(
+        &repo.join("tc/BUILD"),
+        r#"
+load(":defs.bzl", "mode_tc")
+constraint_setting(name = "gate", visibility = ["PUBLIC"])
+constraint_value(name = "impossible", constraint_setting = ":gate", visibility = ["PUBLIC"])
+config_setting(name = "want_fast", values = {"tc.mode": "fast"}, visibility = ["PUBLIC"])
+mode_tc(
+    name = "fast",
+    tag = "fast",
+    exec_compatible_with = select({
+        ":want_fast": [],
+        "DEFAULT": [":impossible"],
+    }),
+    visibility = ["PUBLIC"],
+)
+mode_tc(name = "slow", tag = "slow", visibility = ["PUBLIC"])
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\"//tc:defs.bzl\", \"use_tc\")\nuse_tc(name = \"app\")\n",
+    );
+    let default_args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+    let fast_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-c",
+        "tc.mode=fast",
+        "build",
+        "//:app",
+    ])
+    .unwrap();
+
+    // Act: build default, flip tc.mode=fast under identical ConfigId, then revert.
+    let o1 = execute(&default_args, repo).unwrap();
+    let c1 = fs::read_to_string(&o1.materialized[0].path).unwrap();
+    let o2 = execute(&fast_args, repo).unwrap();
+    let c2 = fs::read_to_string(&o2.materialized[0].path).unwrap();
+    let o3 = execute(&default_args, repo).unwrap();
+    let c3 = fs::read_to_string(&o3.materialized[0].path).unwrap();
+
+    // Assert: dependent target invalidates cleanly whenever toolchain config_setting flag flips.
+    assert!(o1.ok && o2.ok && o3.ok);
+    assert_eq!(c1, "slow");
+    assert_eq!(c2, "fast");
+    assert_eq!(c3, "slow");
 }
