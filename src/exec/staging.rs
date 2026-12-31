@@ -193,8 +193,15 @@ pub fn materialize_outputs(
 }
 
 /// Removes files and empty subdirectories under `target_dir` not listed in `expected`.
+/// Refuses to enter a symlinked `target_dir`.
 pub fn prune_stale_outputs(target_dir: &Path, expected: &BTreeSet<String>) -> Result<()> {
-    if !target_dir.is_dir() {
+    let Ok(meta) = fs::symlink_metadata(target_dir) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        bail!("output directory is a symlink: {}", target_dir.display());
+    }
+    if !meta.is_dir() {
         return Ok(());
     }
     let mut stack = vec![target_dir.to_path_buf()];
@@ -353,7 +360,7 @@ fn materialize_dir_output(
     Ok(())
 }
 
-fn check_no_redirected_ancestors(target: &Path, stop_at: &Path) -> Result<()> {
+pub fn check_no_redirected_ancestors(target: &Path, stop_at: &Path) -> Result<()> {
     for ancestor in target.ancestors().skip(1).take_while(|p| *p != stop_at) {
         if let Ok(meta) = fs::symlink_metadata(ancestor)
             && meta.file_type().is_symlink()

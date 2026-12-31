@@ -1,0 +1,479 @@
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::atomic::Ordering;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+use starlark::environment::FrozenModule;
+use starlark::syntax::AstModule;
+
+use crate::engine::Session;
+use crate::engine::scheduler::CallStack;
+use crate::engine::scheduler::ComputedNode;
+use crate::engine::scheduler::make_edge;
+use crate::fs_util::sha256_bytes;
+use crate::model::CanonicalLabel;
+use crate::model::Edge;
+use crate::model::FileObservation;
+use crate::model::Key;
+use crate::model::RepoId;
+use crate::model::RuleId;
+use crate::model::TargetDecl;
+use crate::model::TargetPattern;
+use crate::model::Value;
+use crate::model::label::parent_rel_dir;
+use crate::starlark::EvalHost;
+use crate::starlark::PRELUDE_BZL_PATH;
+use crate::starlark::RuleValue;
+use crate::starlark::eval_build_file;
+use crate::starlark::eval_bzl_module;
+use crate::starlark::lookup_bzl_rule;
+use crate::starlark::lookup_prelude_rule;
+use crate::starlark::parse_module;
+
+const MAX_BZL_DEPTH: usize = 64;
+
+struct PreparedBzlLoads {
+    modules: HashMap<(RepoId, String), FrozenModule>,
+    digests: Vec<(String, String)>,
+}
+
+struct ParsedBzlModule {
+    package: String,
+    ast: AstModule,
+    loads: Vec<(RepoId, String)>,
+}
+
+/// Adapter bridging `Session` into Starlark's `EvalHost` trait.
+pub struct SessionEvalHost<'a> {
+    pub session: &'a Session,
+}
+
+impl EvalHost for SessionEvalHost<'_> {
+    fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId> {
+        self.session.repo_graph.resolve_alias(from_repo, alias)
+    }
+
+    fn read_config(&self, section: &str, key: &str) -> Option<String> {
+        self.session.config.get(section, key).map(str::to_string)
+    }
+}
+
+impl Session {
+    /// Expands CLI target patterns strictly within each pattern's bound repository.
+    pub fn expand_patterns(
+        &self,
+        patterns: &[String],
+        current_repo: &RepoId,
+        current_pkg: &str,
+        stack: &CallStack,
+    ) -> Result<Vec<(CanonicalLabel, Option<String>)>> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw in patterns {
+            let parsed = TargetPattern::parse(raw, current_repo, current_pkg)?;
+            let resolved_repo = match &parsed {
+                TargetPattern::Single(label) => {
+                    self.resolve_pattern_repo(current_repo, &label.target.repo)?
+                }
+                TargetPattern::Package(repo, _) | TargetPattern::Recursive(repo, _) => {
+                    self.resolve_pattern_repo(current_repo, repo)?
+                }
+            };
+            match parsed {
+                TargetPattern::Single(label_ref) => {
+                    let label = CanonicalLabel {
+                        repo: resolved_repo,
+                        ..label_ref.target
+                    };
+                    let key = (label.canonical(), label_ref.subtarget.clone());
+                    if seen.insert(key) {
+                        out.push((label, label_ref.subtarget));
+                    }
+                }
+                TargetPattern::Package(_, pkg) => {
+                    let pkg_rec = self.demand_node(
+                        &Key::BuildPackage {
+                            repo: resolved_repo,
+                            pkg,
+                        },
+                        stack,
+                    )?;
+                    collect_package_targets(&pkg_rec.value, &mut seen, &mut out)?;
+                }
+                TargetPattern::Recursive(_, prefix) => {
+                    let repos_rec = self.demand_node(
+                        &Key::RepoPackages {
+                            repo: resolved_repo.clone(),
+                        },
+                        stack,
+                    )?;
+                    let Some(Value::RepoPackages { packages }) = repos_rec.value else {
+                        bail!("missing repo packages for '{resolved_repo}'");
+                    };
+                    for pkg in packages {
+                        if !prefix_matches(&pkg, &prefix) {
+                            continue;
+                        }
+                        let pkg_rec = self.demand_node(
+                            &Key::BuildPackage {
+                                repo: resolved_repo.clone(),
+                                pkg,
+                            },
+                            stack,
+                        )?;
+                        collect_package_targets(&pkg_rec.value, &mut seen, &mut out)?;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Ensures the rule referenced by `rule_id` is loaded into memory and returns its `RuleValue`.
+    pub fn lookup_rule(&self, rule_id: &RuleId, stack: &CallStack) -> Result<RuleValue> {
+        if rule_id.bzl_path == PRELUDE_BZL_PATH {
+            return lookup_prelude_rule(&rule_id.name)
+                .ok_or_else(|| anyhow!("unknown prelude rule '{}'", rule_id.name));
+        }
+        let key = (rule_id.repo.clone(), rule_id.bzl_path.clone());
+        if let Some(frozen) = self.bzl_cache.get(&key) {
+            return lookup_bzl_rule(&frozen, &rule_id.name).ok_or_else(|| {
+                anyhow!(
+                    "rule '{}' not exported from '{}'",
+                    rule_id.name,
+                    rule_id.bzl_path
+                )
+            });
+        }
+        self.load_bzl_into_memory(&rule_id.repo, &rule_id.bzl_path, &mut Vec::new())?;
+        let _ = stack;
+        let frozen = self
+            .bzl_cache
+            .get(&key)
+            .ok_or_else(|| anyhow!("failed to load .bzl module '{}'", rule_id.bzl_path))?;
+        lookup_bzl_rule(&frozen, &rule_id.name).ok_or_else(|| {
+            anyhow!(
+                "rule '{}' not exported from '{}'",
+                rule_id.name,
+                rule_id.bzl_path
+            )
+        })
+    }
+
+    /// Loads a frozen `.bzl` module (and its transitive loads) into `self.bzl_cache`.
+    pub fn load_bzl_into_memory(
+        &self,
+        repo: &RepoId,
+        path: &str,
+        visiting: &mut Vec<(RepoId, String)>,
+    ) -> Result<FrozenModule> {
+        let key = (repo.clone(), path.to_string());
+        if let Some(cached) = self.bzl_cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        if let Some(pos) = visiting.iter().position(|item| item == &key) {
+            let mut cycle: Vec<String> = visiting[pos..]
+                .iter()
+                .map(|(r, p)| format!("{r}//{p}"))
+                .collect();
+            cycle.push(format!("{repo}//{path}"));
+            bail!("dependency cycle detected: {}", cycle.join(" -> "));
+        }
+        if visiting.len() >= MAX_BZL_DEPTH {
+            bail!("bzl load depth limit ({MAX_BZL_DEPTH}) exceeded while loading '{path}'");
+        }
+        visiting.push(key.clone());
+        let outcome = self.load_bzl_uncached(repo, path, visiting);
+        visiting.pop();
+        outcome
+    }
+
+    pub(super) fn compute_repo_packages(&self, repo: &RepoId) -> Result<ComputedNode> {
+        let root = self.repo_root_of(repo)?;
+        let packages = self.change_source.discover_packages(&root)?;
+        Ok(ComputedNode {
+            value: Value::RepoPackages { packages },
+            edges: Vec::new(),
+        })
+    }
+
+    pub(super) fn compute_bzl_module(
+        &self,
+        repo: &RepoId,
+        path: &str,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let src_rec = self.demand_node(
+            &Key::SourceFile {
+                repo: repo.clone(),
+                path: path.to_string(),
+            },
+            stack,
+        )?;
+        let Some(Value::SourceFile(FileObservation::File { sha256, .. })) = src_rec.value.as_ref()
+        else {
+            bail!("missing .bzl file '{repo}//{path}'");
+        };
+        let parsed = self.read_parse_bzl(repo, path)?;
+        let mut edges = vec![make_edge(0, &src_rec)];
+        let prepared = self.prepare_bzl_loads(&parsed.loads, stack, &mut edges)?;
+        let host = SessionEvalHost { session: self };
+        self.counters
+            .starlark_bzl_evals
+            .fetch_add(1, Ordering::Relaxed);
+        let (frozen, config_reads) = eval_bzl_module(
+            repo,
+            path,
+            &parsed.package,
+            parsed.ast,
+            &prepared.modules,
+            &host,
+        )?;
+        self.record_config_edges(&config_reads, stack, &mut edges)?;
+        self.bzl_cache
+            .insert((repo.clone(), path.to_string()), frozen);
+        let transitive_sha256 = sha256_bytes(&serde_json::to_vec(&serde_json::json!({
+            "content": sha256,
+            "deps": prepared.digests,
+        }))?);
+        Ok(ComputedNode {
+            value: Value::BzlModule {
+                content_sha256: sha256.clone(),
+                loaded_bzl: parsed.loads,
+                transitive_sha256,
+            },
+            edges,
+        })
+    }
+
+    pub(super) fn compute_build_package(
+        &self,
+        repo: &RepoId,
+        pkg: &str,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let build_path = if pkg.is_empty() {
+            "BUILD".to_string()
+        } else {
+            format!("{pkg}/BUILD")
+        };
+        let src_rec = self.demand_node(
+            &Key::SourceFile {
+                repo: repo.clone(),
+                path: build_path.clone(),
+            },
+            stack,
+        )?;
+        let Some(Value::SourceFile(FileObservation::File { .. })) = src_rec.value else {
+            bail!("missing BUILD file '{repo}//{build_path}'");
+        };
+        let repo_root = self.repo_root_of(repo)?;
+        let source = fs::read_to_string(repo_root.join(&build_path))
+            .with_context(|| format!("read BUILD '{repo}//{build_path}'"))?;
+        let host = SessionEvalHost { session: self };
+        let (ast, loads) = parse_module(&build_path, &source, repo, pkg, false, &host)?;
+        let mut edges = vec![make_edge(0, &src_rec)];
+        let prepared = self.prepare_bzl_loads(&loads, stack, &mut edges)?;
+        self.counters
+            .starlark_build_evals
+            .fetch_add(1, Ordering::Relaxed);
+        let eval_out = eval_build_file(repo, pkg, &repo_root, ast, &prepared.modules, &host)?;
+        for dir in eval_out.observed_dirs {
+            let dir_rec = self.demand_node(
+                &Key::PackageDir {
+                    repo: repo.clone(),
+                    pkg: dir,
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &dir_rec));
+        }
+        self.record_config_edges(&eval_out.config_reads, stack, &mut edges)?;
+        Ok(ComputedNode {
+            value: Value::BuildPackage {
+                repo: repo.clone(),
+                pkg: pkg.to_string(),
+                targets: eval_out.targets,
+                loaded_bzl: loads,
+            },
+            edges,
+        })
+    }
+
+    pub(super) fn compute_target_decl(
+        &self,
+        label: &CanonicalLabel,
+        stack: &CallStack,
+    ) -> Result<ComputedNode> {
+        let pkg_rec = self.demand_node(
+            &Key::BuildPackage {
+                repo: label.repo.clone(),
+                pkg: label.package.clone(),
+            },
+            stack,
+        )?;
+        let Some(Value::BuildPackage { targets, .. }) = pkg_rec.value.as_ref() else {
+            bail!("invalid package value for '{label}'");
+        };
+        let decl = targets.get(&label.canonical()).cloned().ok_or_else(|| {
+            anyhow!(
+                "target '{}' not found in package '{}//{}'",
+                label.canonical(),
+                label.repo,
+                label.package
+            )
+        })?;
+        Ok(ComputedNode {
+            value: Value::TargetDecl(decl),
+            edges: vec![make_edge(0, &pkg_rec)],
+        })
+    }
+
+    /// Loads `decl` for `label` through the scheduler.
+    pub fn demand_target_decl(
+        &self,
+        label: &CanonicalLabel,
+        stack: &CallStack,
+    ) -> Result<(TargetDecl, crate::model::NodeRecord)> {
+        let rec = self.demand_node(
+            &Key::TargetDecl {
+                label: label.clone(),
+            },
+            stack,
+        )?;
+        let Some(Value::TargetDecl(decl)) = rec.value.clone() else {
+            bail!("missing TargetDecl value for '{label}'");
+        };
+        Ok((decl, rec))
+    }
+
+    fn load_bzl_uncached(
+        &self,
+        repo: &RepoId,
+        path: &str,
+        visiting: &mut Vec<(RepoId, String)>,
+    ) -> Result<FrozenModule> {
+        let parsed = self.read_parse_bzl(repo, path)?;
+        let mut modules = HashMap::new();
+        for (dep_repo, dep_path) in parsed.loads {
+            let frozen = self.load_bzl_into_memory(&dep_repo, &dep_path, visiting)?;
+            modules.insert((dep_repo, dep_path), frozen);
+        }
+        let host = SessionEvalHost { session: self };
+        self.counters
+            .starlark_bzl_evals
+            .fetch_add(1, Ordering::Relaxed);
+        let (frozen, _) =
+            eval_bzl_module(repo, path, &parsed.package, parsed.ast, &modules, &host)?;
+        self.bzl_cache
+            .insert((repo.clone(), path.to_string()), frozen.clone());
+        Ok(frozen)
+    }
+
+    fn prepare_bzl_loads(
+        &self,
+        loads: &[(RepoId, String)],
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<PreparedBzlLoads> {
+        let mut modules = HashMap::new();
+        let mut digests = Vec::with_capacity(loads.len());
+        for (dep_repo, dep_path) in loads {
+            let dep_rec = self.demand_node(
+                &Key::BzlModule {
+                    repo: dep_repo.clone(),
+                    path: dep_path.clone(),
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &dep_rec));
+            let Some(Value::BzlModule {
+                transitive_sha256, ..
+            }) = dep_rec.value.as_ref()
+            else {
+                bail!("invalid BzlModule value for '{dep_repo}//{dep_path}'");
+            };
+            digests.push((format!("{dep_repo}//{dep_path}"), transitive_sha256.clone()));
+            let key = (dep_repo.clone(), dep_path.clone());
+            let frozen = match self.bzl_cache.get(&key) {
+                Some(entry) => entry.clone(),
+                None => self.load_bzl_into_memory(dep_repo, dep_path, &mut Vec::new())?,
+            };
+            modules.insert(key, frozen);
+        }
+        Ok(PreparedBzlLoads { modules, digests })
+    }
+
+    fn read_parse_bzl(&self, repo: &RepoId, path: &str) -> Result<ParsedBzlModule> {
+        let root = self.repo_root_of(repo)?;
+        let source = fs::read_to_string(root.join(path))
+            .with_context(|| format!("read .bzl '{repo}//{path}'"))?;
+        let package = parent_rel_dir(path);
+        let host = SessionEvalHost { session: self };
+        let (ast, loads) = parse_module(path, &source, repo, &package, true, &host)?;
+        Ok(ParsedBzlModule {
+            package,
+            ast,
+            loads,
+        })
+    }
+
+    fn record_config_edges(
+        &self,
+        reads: &[(String, String)],
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<()> {
+        for (section, key) in reads {
+            let rec = self.demand_node(
+                &Key::ConfigValue {
+                    section: section.clone(),
+                    key: key.clone(),
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        Ok(())
+    }
+
+    fn resolve_pattern_repo(&self, from_repo: &RepoId, parsed_repo: &RepoId) -> Result<RepoId> {
+        if parsed_repo == from_repo {
+            return Ok(from_repo.clone());
+        }
+        if self.repo_graph.get(parsed_repo).is_some() {
+            return Ok(parsed_repo.clone());
+        }
+        self.repo_graph
+            .resolve_alias(from_repo, parsed_repo.as_str())
+    }
+}
+
+fn collect_package_targets(
+    pkg_val: &Option<Value>,
+    seen: &mut BTreeSet<(String, Option<String>)>,
+    out: &mut Vec<(CanonicalLabel, Option<String>)>,
+) -> Result<()> {
+    let Some(Value::BuildPackage { targets, .. }) = pkg_val else {
+        bail!("invalid BuildPackage value");
+    };
+    for decl in targets.values() {
+        let key = (decl.label.canonical(), None);
+        if seen.insert(key) {
+            out.push((decl.label.clone(), None));
+        }
+    }
+    Ok(())
+}
+
+fn prefix_matches(pkg: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || pkg == prefix {
+        return true;
+    }
+    pkg.strip_prefix(prefix)
+        .is_some_and(|tail| tail.starts_with('/'))
+}

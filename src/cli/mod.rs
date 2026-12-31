@@ -1,0 +1,106 @@
+pub mod render;
+
+use std::path::PathBuf;
+
+use clap::Parser;
+use clap::Subcommand;
+
+/// Build, test, run, and query Starlark targets using a persistent local graph.
+#[derive(Debug, Parser)]
+#[command(
+    name = "weld",
+    version = "0.2.0",
+    after_help = "Targets: //:app, //pkg:name, :local, //pkg/..., //..., @repo//..."
+)]
+pub struct CliArgs {
+    #[command(subcommand)]
+    pub command: Command,
+    /// Use this repository instead of searching from the working directory.
+    #[arg(long = "repo", global = true, value_name = "DIR")]
+    pub repo_override: Option<PathBuf>,
+    /// Maximum number of parallel worker threads.
+    #[arg(short = 'j', long = "jobs", global = true, value_name = "N")]
+    pub jobs: Option<usize>,
+    /// Override a configuration value (`section.key=value`).
+    #[arg(
+        short = 'c',
+        long = "config",
+        global = true,
+        value_name = "SECTION.KEY=VALUE"
+    )]
+    pub config_overrides: Vec<String>,
+    /// Override an external repository with a local checkout (`REPO=PATH`).
+    #[arg(long = "override", global = true, value_name = "REPO=PATH")]
+    pub repo_overrides: Vec<String>,
+    /// Connect to a remote REAPI v2 cache endpoint (`host:port`).
+    #[arg(long = "remote-cache", global = true, value_name = "ADDR")]
+    pub remote_cache: Option<String>,
+    /// Upload locally executed action results to the remote REAPI v2 cache.
+    #[arg(long = "remote-cache-upload", global = true)]
+    pub remote_cache_upload: bool,
+    /// Require `REPO.lock` to cover all external Git dependencies without updates.
+    #[arg(long, global = true)]
+    pub locked: bool,
+    /// Disable network access for Git fetches and remote cache requests.
+    #[arg(long, global = true)]
+    pub offline: bool,
+    /// Print a machine-readable result on stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Write incremental build counters to a separate file.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub stats_json: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Materialize the requested outputs without running tests.
+    Build {
+        #[arg(required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Print `<label> <path>` lines for materialized outputs.
+        #[arg(long = "show-outputs")]
+        show_outputs: bool,
+    },
+    /// Run the selected tests and report cached and fresh results.
+    Test {
+        #[arg(required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Select an exact case ID in a mapped test target.
+        #[arg(long = "case", value_name = "ID")]
+        case_filter: Option<String>,
+        /// Filter mapped test cases by substring.
+        #[arg(long = "filter", value_name = "SUBSTR")]
+        filter: Option<String>,
+        /// Ignore previously passing test results.
+        #[arg(long)]
+        rerun: bool,
+    },
+    /// Build and run an executable. Pass arguments after `--`.
+    Run {
+        target: String,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Query declared targets and dependencies (`deps`, `rdeps`, `kind`, `set`).
+    Uquery { expr: String },
+    /// Remove local build outputs and cached graph state under `weld-out/`.
+    Clean,
+    /// Resolve external repositories and write deterministic `REPO.lock`.
+    Lock,
+    /// Transfer a graph checkpoint separately from artifact storage.
+    #[command(subcommand)]
+    State(StateCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StateCommand {
+    /// Export a consistent checkpoint to a new file.
+    Save { file: PathBuf },
+    /// Seed an empty checkout from a trusted checkpoint.
+    Restore { file: PathBuf },
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit_cli.rs"]
+mod tests;

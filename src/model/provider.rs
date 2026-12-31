@@ -6,7 +6,9 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 use serde_json::Value as JsonValue;
 
 use crate::model::artifact::ArtifactId;
@@ -61,8 +63,26 @@ pub enum ProviderValue {
 }
 
 /// Map from canonical provider identity to its field values.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Serializes as a deterministic list of `(id, fields)` pairs because `serde_json` requires string object keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderMap(pub BTreeMap<CanonicalProviderId, BTreeMap<String, ProviderValue>>);
+
+impl Serialize for ProviderMap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let entries: Vec<(&CanonicalProviderId, &BTreeMap<String, ProviderValue>)> =
+            self.0.iter().collect();
+        entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<(CanonicalProviderId, BTreeMap<String, ProviderValue>)>::deserialize(
+            deserializer,
+        )?;
+        Ok(Self(entries.into_iter().collect()))
+    }
+}
 
 /// Deduplicated transitive set DAG keyed by node ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

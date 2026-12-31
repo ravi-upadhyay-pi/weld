@@ -1,4 +1,5 @@
 _DEPS = [
+    "third_party//rust/allocative/0.3.7:allocative",
     "third_party//rust/anyhow/1.0.105:anyhow",
     "third_party//rust/base64/0.23.1:base64",
     "third_party//rust/blake3/1.8.9:blake3",
@@ -21,7 +22,7 @@ _DEPS = [
 
 rust_binary(
     name = "weld",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs", "src/starlark/prelude.bzl"]),
     crate_root = "src/main.rs",
     edition = "2024",
     visibility = ["PUBLIC"],
@@ -32,6 +33,7 @@ rust_test(
     name = "weld_test",
     srcs = glob([
         "src/**/*.rs",
+        "src/starlark/prelude.bzl",
         "tests/unit_*.rs",
     ]),
     crate_root = "src/main.rs",
@@ -48,18 +50,17 @@ rust_binary(
     deps = ["third_party//rust/serde_json/1.0.157:serde_json"],
 )
 
-# Re-enabled in Phase C once main.rs wires the CLI commands back up.
-# rust_test(
-#     name = "cli_integration_test",
-#     srcs = ["tests/cli_integration.rs"],
-#     crate_root = "tests/cli_integration.rs",
-#     edition = "2024",
-#     env = {
-#         "WELD_BIN": "$(location :weld)",
-#         "WELD_FIXTURE": "$(location :fixture_tool)",
-#     },
-#     deps = [
-#         "third_party//rust/serde_json/1.0.157:serde_json",
-#         "third_party//rust/tempfile/3.27.0:tempfile",
-#     ],
-# )
+rust_test(
+    name = "cli_integration_test",
+    srcs = ["tests/cli_integration.rs"],
+    crate_root = "tests/cli_integration.rs",
+    edition = "2024",
+    env = {
+        "WELD_BIN": "$(location :weld)",
+        "WELD_FIXTURE": "$(location :fixture_tool)",
+    },
+    deps = [
+        "third_party//rust/serde_json/1.0.157:serde_json",
+        "third_party//rust/tempfile/3.27.0:tempfile",
+    ],
+)

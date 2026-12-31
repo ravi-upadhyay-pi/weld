@@ -26,17 +26,34 @@ pub struct SubprocessOutput {
 
 /// Evaluates a `CmdArgsSpec` into an argument list using canonical paths relative to `exec_root`.
 pub fn render_cmd_args(spec: &CmdArgsSpec, exec_root: &Path) -> Result<Vec<String>> {
+    render_cmd_args_with_base(spec, exec_root, false, None)
+}
+
+fn render_cmd_args_with_base(
+    spec: &CmdArgsSpec,
+    exec_root: &Path,
+    inherited_absolute: bool,
+    inherited_relative_to: Option<&str>,
+) -> Result<Vec<String>> {
+    let absolute = spec.absolute || inherited_absolute;
+    let relative_to = spec.relative_to.as_deref().or(inherited_relative_to);
     let mut rendered = Vec::new();
     for part in &spec.parts {
         match part {
-            CmdArgPart::Literal(text) => rendered.push(apply_transforms(text, spec, exec_root)?),
+            CmdArgPart::Literal(text) => rendered.push(apply_transforms(text, spec)?),
             CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
                 let rel = normalize_rel_path(&id.canonical_rel_path())?;
-                rendered.push(apply_path_transforms(&rel, spec, exec_root)?);
+                rendered.push(apply_path_transforms(
+                    &rel,
+                    spec,
+                    exec_root,
+                    absolute,
+                    relative_to,
+                )?);
             }
             CmdArgPart::Nested(inner) => {
-                for item in render_cmd_args(inner, exec_root)? {
-                    rendered.push(apply_transforms(&item, spec, exec_root)?);
+                for item in render_cmd_args_with_base(inner, exec_root, absolute, relative_to)? {
+                    rendered.push(apply_transforms(&item, spec)?);
                 }
             }
         }
@@ -139,7 +156,7 @@ fn resolve_program(
     bail!("tool '{program_raw}' not found in staged inputs or explicit PATH")
 }
 
-fn apply_transforms(value: &str, spec: &CmdArgsSpec, _exec_root: &Path) -> Result<String> {
+fn apply_transforms(value: &str, spec: &CmdArgsSpec) -> Result<String> {
     let formatted = match &spec.format {
         Some(template) => template.replace("{}", value),
         None => value.to_string(),
@@ -147,15 +164,21 @@ fn apply_transforms(value: &str, spec: &CmdArgsSpec, _exec_root: &Path) -> Resul
     Ok(formatted)
 }
 
-fn apply_path_transforms(rel: &str, spec: &CmdArgsSpec, exec_root: &Path) -> Result<String> {
-    let adjusted = if spec.absolute {
+fn apply_path_transforms(
+    rel: &str,
+    spec: &CmdArgsSpec,
+    exec_root: &Path,
+    absolute: bool,
+    relative_to: Option<&str>,
+) -> Result<String> {
+    let adjusted = if absolute {
         exec_root.join(rel).to_string_lossy().to_string()
-    } else if let Some(base) = &spec.relative_to {
+    } else if let Some(base) = relative_to {
         relative_path_from(rel, base)
     } else {
         rel.to_string()
     };
-    apply_transforms(&adjusted, spec, exec_root)
+    apply_transforms(&adjusted, spec)
 }
 
 fn relative_path_from(target: &str, base: &str) -> String {
