@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 
 use super::Engine;
@@ -70,9 +71,71 @@ impl Engine {
         result
     }
 
+    pub(super) fn demand_target_subtarget_node(
+        &mut self,
+        label: &str,
+        subtarget: &str,
+        preloaded_build: Option<&NodeRecord>,
+    ) -> Result<NodeRecord> {
+        let key = Key::TargetSubtarget {
+            label: label.to_string(),
+            subtarget: subtarget.to_string(),
+        };
+        let encoded = key.encode();
+        if self.active_set.contains(&encoded) {
+            bail!("dependency cycle detected: {}", self.format_cycle(&encoded));
+        }
+        let existing = self.store.get_node(&encoded, &mut self.stats)?;
+        if let Some(rec) = &existing
+            && rec.state == NodeState::Valid
+            && rec.value.is_some()
+        {
+            return Ok(rec.clone());
+        }
+        self.active_stack.push(encoded.clone());
+        self.active_set.insert(encoded.clone());
+        let result =
+            self.refresh_target_subtarget(&key, label, subtarget, preloaded_build, existing);
+        self.active_stack.pop();
+        self.active_set.remove(&encoded);
+        result
+    }
+
+    fn refresh_target_subtarget(
+        &mut self,
+        key: &Key,
+        label: &str,
+        subtarget: &str,
+        preloaded_build: Option<&NodeRecord>,
+        existing: Option<NodeRecord>,
+    ) -> Result<NodeRecord> {
+        let build_rec = match preloaded_build {
+            Some(rec) => rec.clone(),
+            None => self.demand_target_build_node(label, false)?,
+        };
+        let Some(Value::TargetBuild(tb)) = build_rec.value.as_ref() else {
+            bail!("missing build value for dependency '{label}'");
+        };
+        let artifacts = tb
+            .subtargets
+            .get(subtarget)
+            .cloned()
+            .ok_or_else(|| anyhow!("target '{label}' has no subtarget '{subtarget}'"))?;
+        let new_edges = vec![edge(0, &build_rec)];
+        self.store_computed_node(
+            key,
+            existing.as_ref(),
+            Value::TargetSubtarget { artifacts },
+            new_edges,
+        )
+    }
+
     pub(super) fn demand_key(&mut self, key: &Key) -> Result<NodeRecord> {
         if let Key::TargetBuild { label } = key {
             return self.demand_target_build_node(label, false);
+        }
+        if let Key::TargetSubtarget { label, subtarget } = key {
+            return self.demand_target_subtarget_node(label, subtarget, None);
         }
         let encoded = key.encode();
         if self.active_set.contains(&encoded) {
@@ -263,6 +326,10 @@ impl Engine {
                     };
                     dep_rec.value_rev
                 }
+                Key::TargetSubtarget { label, subtarget } => {
+                    self.demand_target_subtarget_node(label, subtarget, dep_records.get(label))?
+                        .value_rev
+                }
                 _ => self.demand_key(&dep_key)?.value_rev,
             };
             if dep_rev != prev_edge.observed_rev {
@@ -347,6 +414,7 @@ impl Engine {
             Key::BuildPackage { package } => self.compute_build_package(package),
             Key::TargetDecl { label } => self.compute_target_decl(label),
             Key::TargetBuild { .. } => unreachable!("TargetBuild is evaluated iteratively"),
+            Key::TargetSubtarget { .. } => unreachable!("TargetSubtarget is evaluated directly"),
             Key::MapDiscover { label, map_name } => self.compute_map_discover(label, map_name),
             Key::MapItem {
                 label,

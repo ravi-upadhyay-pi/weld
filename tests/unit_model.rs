@@ -1,3 +1,4 @@
+use super::Artifact;
 use super::Key;
 use super::TargetBuildValue;
 use super::TestOutcome;
@@ -26,6 +27,10 @@ fn key_encode_decode_round_trip_preserves_all_variants() {
         },
         Key::TargetBuild {
             label: "//pkg:app".to_string(),
+        },
+        Key::TargetSubtarget {
+            label: "//pkg:app".to_string(),
+            subtarget: "a.txt".to_string(),
         },
         Key::MapDiscover {
             label: "//:fl3".to_string(),
@@ -107,4 +112,41 @@ fn semantic_eq_different_isolation_only_returns_true() {
 
     // Assert: observable build outputs match.
     assert!(equal);
+}
+
+#[test]
+fn semantic_eq_target_subtarget_ignores_producer_key_and_detects_content_change() {
+    // Arrange: two subtarget values matching in bytes/mode, and a third with a different digest.
+    let base = Artifact {
+        rel_path: "a.txt".to_string(),
+        sha256: "aaa".to_string(),
+        size: 3,
+        executable: false,
+        producer_key: "p1".to_string(),
+    };
+    let same_other_producer = Value::TargetSubtarget {
+        artifacts: vec![Artifact {
+            producer_key: "p2".to_string(),
+            ..base.clone()
+        }],
+    };
+    let changed_digest = Value::TargetSubtarget {
+        artifacts: vec![Artifact {
+            sha256: "bbb".to_string(),
+            ..base.clone()
+        }],
+    };
+    let first = Value::TargetSubtarget {
+        artifacts: vec![base],
+    };
+
+    // Act: round-trip through JSON and compare observable semantics across both pairs.
+    let decoded: Value = serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+    let equal_other_producer = decoded.semantic_eq(&same_other_producer);
+    let equal_changed_digest = decoded.semantic_eq(&changed_digest);
+
+    // Assert: tagged JSON serialization round-trips, producer key ignores drift, digest change differs.
+    assert_eq!(decoded, first);
+    assert!(equal_other_producer);
+    assert!(!equal_changed_digest);
 }

@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use anyhow::Result;
-use anyhow::anyhow;
 use anyhow::bail;
 
 use super::Engine;
@@ -444,22 +443,23 @@ impl Engine {
         preloaded_deps: Option<&HashMap<String, NodeRecord>>,
     ) -> Result<(NodeRecord, Vec<Artifact>)> {
         let label = parsed.label.canonical();
-        let rec = match preloaded_deps.and_then(|deps| deps.get(&label)) {
+        let preloaded = preloaded_deps.and_then(|deps| deps.get(&label));
+        if let Some(sub) = &parsed.subtarget {
+            let rec = self.demand_target_subtarget_node(&label, sub, preloaded)?;
+            let Some(Value::TargetSubtarget { artifacts }) = rec.value.clone() else {
+                bail!("missing subtarget value for '{label}[{sub}]'");
+            };
+            return Ok((rec, artifacts));
+        }
+        let rec = match preloaded {
             Some(cached) => cached.clone(),
             None => self.demand_target_build_node(&label, false)?,
         };
         let Some(Value::TargetBuild(tb)) = rec.value.as_ref() else {
             bail!("missing build value for dependency '{label}'");
         };
-        let artifacts = match &parsed.subtarget {
-            Some(sub) => tb
-                .subtargets
-                .get(sub)
-                .cloned()
-                .ok_or_else(|| anyhow!("target '{label}' has no subtarget '{sub}'"))?,
-            None => tb.outputs.clone(),
-        };
-        Ok((rec, artifacts))
+        let outputs = tb.outputs.clone();
+        Ok((rec, outputs))
     }
 }
 

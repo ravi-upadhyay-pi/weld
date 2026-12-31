@@ -10,9 +10,9 @@ use std::process;
 use serde_json::Value;
 use serde_json::json;
 
-/// Dispatches test fixture subcommands: `upper`, `copy`, `discover-json`,
-/// `discover-static`, `run-cases`, `run-pass`, `run-malformed`, `exit-with`,
-/// and `make-runner`.
+/// Dispatches test fixture subcommands: `upper`, `copy`, `copy-pairs`,
+/// `discover-json`, `discover-static`, `run-cases`, `run-pass`, `run-malformed`,
+/// `exit-with`, and `make-runner`.
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some((mode, rest)) = args.split_first() else {
@@ -21,6 +21,7 @@ fn main() {
     match mode.as_str() {
         "upper" => transform_upper(rest),
         "copy" => copy_file(rest),
+        "copy-pairs" => copy_pairs(rest),
         "discover-json" => discover_json(),
         "discover-static" => discover_static(rest),
         "run-cases" => run_cases(),
@@ -49,6 +50,23 @@ fn copy_file(args: &[String]) {
     let mut output = prefix.as_bytes().to_vec();
     output.extend_from_slice(&fs::read(src).expect("read copy source"));
     fs::write(dst, output).expect("write copy destination");
+}
+
+fn copy_pairs(args: &[String]) {
+    assert!(
+        !args.is_empty() && args.len().is_multiple_of(2),
+        "usage: fixture_tool copy-pairs <src> <dst>..."
+    );
+    for pair in args.chunks_exact(2) {
+        let dst = Path::new(&pair[1]);
+        if let Some(parent) = dst.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).expect("create copy-pairs destination dir");
+        }
+        let bytes = fs::read(&pair[0]).expect("read copy-pairs source");
+        fs::write(dst, bytes).expect("write copy-pairs destination");
+    }
 }
 
 fn discover_json() {

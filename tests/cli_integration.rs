@@ -1203,3 +1203,323 @@ fn build_declared_host_helper_edit_invalidates_historical_action() {
         "SECOND"
     );
 }
+
+#[test]
+fn build_multi_output_subtarget_change_cuts_off_sibling_consumer_without_ac_probe() {
+    // Arrange: one multi-output genrule feeding two independent subtarget consumers.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("a.in"), "alpha-v1\n");
+    write_file(&repo.join("b.in"), "beta-v1\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "multi",
+    srcs = ["a.in", "b.in"],
+    outs = ["a.txt", "b.txt"],
+    cmd = [{fixture}, "copy-pairs", "$(location a.in)", "$(OUT a.txt)", "$(location b.in)", "$(OUT b.txt)"],
+)
+genrule(
+    name = "use_a",
+    deps = [":multi[a.txt]"],
+    outs = ["out_a.txt"],
+    cmd = [{fixture}, "copy", "--prefix", "A:", "$(location :multi[a.txt])", "$(OUT out_a.txt)"],
+)
+genrule(
+    name = "use_b",
+    deps = [":multi[b.txt]"],
+    outs = ["out_b.txt"],
+    cmd = [{fixture}, "copy", "--prefix", "B:", "$(location :multi[b.txt])", "$(OUT out_b.txt)"],
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    let (warm_status, warm) = run_weld(repo, &["build", "//:use_a", "//:use_b"]);
+    assert!(warm_status.status.success(), "{warm}");
+    assert_eq!(warm["stats"]["actions_executed"], 3);
+    assert_eq!(warm["stats"]["action_cache_lookups"], 3);
+
+    // Act: verify clean no-op, edit only a.in, rebuild use_b, verify no-op, then rebuild use_a and clean cache.
+    let (noop1_status, noop1) = run_weld(repo, &["build", "//:use_b"]);
+    write_file(&repo.join("a.in"), "alpha-v2\n");
+    let (cutoff_status, cutoff) = run_weld(repo, &["build", "//:use_b"]);
+    let (noop2_status, noop2) = run_weld(repo, &["build", "//:use_b"]);
+    let (partial_a_status, partial_a) = run_weld(repo, &["build", "//:use_a"]);
+    write_file(&repo.join("a.in"), "alpha-v3\n");
+    let (both_status, both) = run_weld(repo, &["build", "//:use_a", "//:use_b"]);
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+    let (cold_status, cold) = run_weld(repo, &["build", "//:use_a", "//:use_b"]);
+
+    // Assert: use_b cuts off without execution or AC probe, clean no-ops stay zero-write, and cold matches.
+    assert!(noop1_status.status.success(), "{noop1}");
+    assert_eq!(noop1["stats"]["actions_executed"], 0);
+    assert_eq!(noop1["stats"]["action_cache_lookups"], 0);
+    assert_eq!(noop1["stats"]["nodes_written"], 0);
+    assert_eq!(noop1["stats"]["checkpoint_written"], false);
+    assert!(cutoff_status.status.success(), "{cutoff}");
+    assert_eq!(cutoff["stats"]["actions_executed"], 1);
+    assert_eq!(cutoff["stats"]["action_cache_lookups"], 1);
+    assert_eq!(cutoff["stats"]["action_cache_hits"], 0);
+    assert_eq!(cutoff["stats"]["targets_analyzed"], 1);
+    assert_eq!(cutoff["stats"]["targets_early_cutoff"], 1);
+    assert_eq!(cutoff["stats"]["artifacts_materialized"], 0);
+    assert!(noop2_status.status.success(), "{noop2}");
+    assert_eq!(noop2["stats"]["actions_executed"], 0);
+    assert_eq!(noop2["stats"]["action_cache_lookups"], 0);
+    assert_eq!(noop2["stats"]["nodes_written"], 0);
+    assert_eq!(noop2["stats"]["checkpoint_written"], false);
+    assert!(partial_a_status.status.success(), "{partial_a}");
+    assert_eq!(partial_a["stats"]["actions_executed"], 1);
+    assert_eq!(partial_a["stats"]["action_cache_lookups"], 1);
+    assert_eq!(partial_a["stats"]["targets_skipped_clean"], 1);
+    assert!(both_status.status.success(), "{both}");
+    assert_eq!(both["stats"]["actions_executed"], 2);
+    assert_eq!(both["stats"]["action_cache_lookups"], 2);
+    assert_eq!(both["stats"]["targets_early_cutoff"], 1);
+    assert!(cold_status.status.success(), "{cold}");
+    assert_eq!(cold["stats"]["actions_executed"], 3);
+    assert_eq!(
+        fs::read_to_string(repo.join("weld-out/out/root/use_a/out_a.txt")).unwrap(),
+        "A:alpha-v3\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("weld-out/out/root/use_b/out_b.txt")).unwrap(),
+        "B:beta-v1\n"
+    );
+}
+
+#[test]
+fn build_cli_subtarget_selection_materializes_only_requested_preserves_siblings_and_recovers_cas() {
+    // Arrange: a multi-output genrule in a clean repository.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("a.in"), "one\n");
+    write_file(&repo.join("b.in"), "two\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "multi",
+    srcs = ["a.in", "b.in"],
+    outs = ["a.txt", "b.txt"],
+    cmd = [{fixture}, "copy-pairs", "$(location a.in)", "$(OUT a.txt)", "$(location b.in)", "$(OUT b.txt)"],
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    let out_a = repo.join("weld-out/out/root/multi/a.txt");
+    let out_b = repo.join("weld-out/out/root/multi/b.txt");
+
+    // Act: build only [a.txt], verify clean no-op, build [b.txt], rebuild both cold in one command, then recover evicted CAS.
+    let (only_a_status, only_a) = run_weld(repo, &["build", "//:multi[a.txt]"]);
+    let b_missing_after_a = !out_b.exists();
+    let (noop_a_status, noop_a) = run_weld(repo, &["build", "//:multi[a.txt]"]);
+    let (only_b_status, only_b) = run_weld(repo, &["build", "//:multi[b.txt]"]);
+    let both_exist_after_b = out_a.exists() && out_b.exists();
+    write_file(&repo.join("a.in"), "one-updated\n");
+    let (update_a_status, update_a) = run_weld(repo, &["build", "//:multi[a.txt]"]);
+    let b_preserved_after_a_update = out_b.exists();
+    fs::remove_file(&out_a).unwrap();
+    fs::remove_dir_all(repo.join("weld-out/state/cas/sha256")).unwrap();
+    let (recover_status, recover) = run_weld(repo, &["build", "//:multi[a.txt]"]);
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+    let (pair_status, pair) = run_weld(repo, &["build", "//:multi[a.txt]", "//:multi[b.txt]"]);
+
+    // Assert: single invocation, selective materialization without pruning valid siblings, clean no-op, and CAS recovery.
+    assert!(only_a_status.status.success(), "{only_a}");
+    assert_eq!(only_a["targets"], serde_json::json!(["//:multi[a.txt]"]));
+    assert_eq!(only_a["materialized"].as_array().unwrap().len(), 1);
+    assert_eq!(only_a["stats"]["actions_executed"], 1);
+    assert!(b_missing_after_a);
+    assert!(noop_a_status.status.success(), "{noop_a}");
+    assert_eq!(noop_a["stats"]["actions_executed"], 0);
+    assert_eq!(noop_a["stats"]["nodes_written"], 0);
+    assert_eq!(noop_a["stats"]["checkpoint_written"], false);
+    assert_eq!(noop_a["stats"]["artifacts_materialized"], 0);
+    assert!(only_b_status.status.success(), "{only_b}");
+    assert_eq!(only_b["stats"]["actions_executed"], 0);
+    assert_eq!(only_b["materialized"].as_array().unwrap().len(), 1);
+    assert!(both_exist_after_b);
+    assert!(update_a_status.status.success(), "{update_a}");
+    assert!(b_preserved_after_a_update);
+    assert!(recover_status.status.success(), "{recover}");
+    assert_eq!(recover["stats"]["cas_evictions_recovered"], 1);
+    assert_eq!(fs::read_to_string(&out_a).unwrap(), "one-updated\n");
+    assert!(out_b.exists());
+    assert!(pair_status.status.success(), "{pair}");
+    assert_eq!(pair["stats"]["actions_executed"], 1);
+    assert_eq!(pair["materialized"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read_to_string(&out_a).unwrap(), "one-updated\n");
+    assert_eq!(fs::read_to_string(&out_b).unwrap(), "two\n");
+}
+
+#[test]
+fn build_removed_subtarget_prunes_stale_output_and_errors_for_cli_and_consumers() {
+    // Arrange: build a two-output genrule and a consumer of b.txt, then remove b.txt from outs.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("a.in"), "alpha\n");
+    write_file(&repo.join("b.in"), "beta\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "multi",
+    srcs = ["a.in", "b.in"],
+    outs = ["a.txt", "b.txt"],
+    cmd = [{fixture}, "copy-pairs", "$(location a.in)", "$(OUT a.txt)", "$(location b.in)", "$(OUT b.txt)"],
+)
+genrule(
+    name = "use_b",
+    deps = [":multi[b.txt]"],
+    outs = ["out_b.txt"],
+    cmd = [{fixture}, "copy", "$(location :multi[b.txt])", "$(OUT out_b.txt)"],
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "initial");
+    assert!(
+        run_weld(repo, &["build", "//:multi", "//:use_b"])
+            .0
+            .status
+            .success()
+    );
+    let out_a = repo.join("weld-out/out/root/multi/a.txt");
+    let out_b = repo.join("weld-out/out/root/multi/b.txt");
+    assert!(out_a.exists() && out_b.exists());
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "multi",
+    srcs = ["a.in"],
+    outs = ["a.txt"],
+    cmd = [{fixture}, "copy-pairs", "$(location a.in)", "$(OUT a.txt)"],
+)
+genrule(
+    name = "use_b",
+    deps = [":multi[b.txt]"],
+    outs = ["out_b.txt"],
+    cmd = [{fixture}, "copy", "$(location :multi[b.txt])", "$(OUT out_b.txt)"],
+)
+"#
+        ),
+    );
+
+    // Act: request removed subtarget via CLI and consumer on warm cache, build valid [a.txt], then retry cold.
+    let (warm_cli_status, warm_cli) = run_weld(repo, &["build", "//:multi[b.txt]"]);
+    let (warm_consumer_status, warm_consumer) = run_weld(repo, &["build", "//:use_b"]);
+    let (valid_a_status, valid_a) = run_weld(repo, &["build", "//:multi[a.txt]"]);
+    let a_present_after_prune = out_a.exists();
+    let b_pruned = !out_b.exists();
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+    let (cold_cli_status, cold_cli) = run_weld(repo, &["build", "//:multi[b.txt]"]);
+    let (cold_consumer_status, cold_consumer) = run_weld(repo, &["build", "//:use_b"]);
+
+    // Assert: removed subtarget errors in both warm and clean caches while valid subtarget build prunes stale output.
+    for (status, json) in [
+        (&warm_cli_status, &warm_cli),
+        (&warm_consumer_status, &warm_consumer),
+        (&cold_cli_status, &cold_cli),
+        (&cold_consumer_status, &cold_consumer),
+    ] {
+        assert!(!status.status.success(), "{json}");
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("has no subtarget 'b.txt'"),
+            "{json}"
+        );
+    }
+    assert!(valid_a_status.status.success(), "{valid_a}");
+    assert!(a_present_after_prune);
+    assert!(b_pruned);
+}
+
+#[test]
+fn build_subtarget_edge_replacement_cuts_off_follows_new_producer_and_recovers_cas() {
+    // Arrange: two multi-output producers with equal a.txt bytes, aliased through :mid into :top.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("m1_a.in"), "same\n");
+    write_file(&repo.join("m1_b.in"), "b1\n");
+    write_file(&repo.join("m2_a.in"), "same\n");
+    write_file(&repo.join("m2_b.in"), "b2\n");
+    let build_for = |actual: &str| {
+        format!(
+            r#"
+genrule(
+    name = "m1",
+    srcs = ["m1_a.in", "m1_b.in"],
+    outs = ["a.txt", "b.txt"],
+    cmd = [{fixture}, "copy-pairs", "$(location m1_a.in)", "$(OUT a.txt)", "$(location m1_b.in)", "$(OUT b.txt)"],
+)
+genrule(
+    name = "m2",
+    srcs = ["m2_a.in", "m2_b.in"],
+    outs = ["a.txt", "b.txt"],
+    cmd = [{fixture}, "copy-pairs", "$(location m2_a.in)", "$(OUT a.txt)", "$(location m2_b.in)", "$(OUT b.txt)"],
+)
+alias(name = "mid", actual = "{actual}")
+genrule(
+    name = "top",
+    deps = [":mid"],
+    outs = ["top.txt"],
+    cmd = [{fixture}, "copy", "--prefix", "TOP:", "$(location :mid)", "$(OUT top.txt)"],
+)
+"#
+        )
+    };
+    write_file(&repo.join("BUILD"), &build_for(":m1[a.txt]"));
+    git_commit_all(repo, "initial");
+    assert!(run_weld(repo, &["build", "//:top"]).0.status.success());
+
+    // Act: rewire to :m2[a.txt], edit old m1_a.in, edit sibling m2_b.in, edit new m2_a.in, then evict CAS.
+    write_file(&repo.join("BUILD"), &build_for(":m2[a.txt]"));
+    let (rewire_status, rewire) = run_weld(repo, &["build", "//:top"]);
+    write_file(&repo.join("m1_a.in"), "old-edited\n");
+    let (old_edit_status, old_edit) = run_weld(repo, &["build", "//:top"]);
+    write_file(&repo.join("m2_b.in"), "b2-changed\n");
+    let (sibling_status, sibling) = run_weld(repo, &["build", "//:top"]);
+    write_file(&repo.join("m2_a.in"), "new-value\n");
+    let (new_edit_status, new_edit) = run_weld(repo, &["build", "//:top"]);
+    let top_out = repo.join("weld-out/out/root/top/top.txt");
+    fs::remove_file(&top_out).unwrap();
+    fs::remove_dir_all(repo.join("weld-out/state/cas/sha256")).unwrap();
+    let (recover_status, recover) = run_weld(repo, &["build", "//:top"]);
+
+    // Assert: rewire cuts off :top, old edge detaches, new sibling cuts off, new observed output propagates, CAS recovers.
+    assert!(rewire_status.status.success(), "{rewire}");
+    assert_eq!(rewire["stats"]["actions_executed"], 1);
+    assert_eq!(rewire["stats"]["action_cache_lookups"], 1);
+    assert!(old_edit_status.status.success(), "{old_edit}");
+    assert_eq!(old_edit["stats"]["actions_executed"], 0);
+    assert_eq!(old_edit["stats"]["targets_skipped_clean"], 1);
+    assert!(sibling_status.status.success(), "{sibling}");
+    assert_eq!(sibling["stats"]["actions_executed"], 1);
+    assert_eq!(sibling["stats"]["action_cache_lookups"], 1);
+    assert!(new_edit_status.status.success(), "{new_edit}");
+    assert_eq!(new_edit["stats"]["actions_executed"], 2);
+    assert_eq!(fs::read_to_string(&top_out).unwrap(), "TOP:new-value\n");
+    assert!(recover_status.status.success(), "{recover}");
+    assert!(
+        recover["stats"]["cas_evictions_recovered"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(fs::read_to_string(&top_out).unwrap(), "TOP:new-value\n");
+}

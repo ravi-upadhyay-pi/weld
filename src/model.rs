@@ -8,7 +8,7 @@ use serde::Serialize;
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// Evaluation and action semantics version; bump when invalidating old snapshots.
-pub const SEMANTICS_VERSION: u32 = 3;
+pub const SEMANTICS_VERSION: u32 = 4;
 
 /// A stable computation key persisted in the dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -36,6 +36,10 @@ pub enum Key {
     TargetBuild {
         label: String,
     },
+    TargetSubtarget {
+        label: String,
+        subtarget: String,
+    },
     MapDiscover {
         label: String,
         map_name: String,
@@ -59,6 +63,7 @@ impl Key {
             Self::BuildPackage { .. } => "build_package",
             Self::TargetDecl { .. } => "target_decl",
             Self::TargetBuild { .. } => "target_build",
+            Self::TargetSubtarget { .. } => "target_subtarget",
             Self::MapDiscover { .. } => "map_discover",
             Self::MapItem { .. } => "map_item",
         }
@@ -282,6 +287,9 @@ pub enum Value {
     },
     TargetDecl(TargetDecl),
     TargetBuild(TargetBuildValue),
+    TargetSubtarget {
+        artifacts: Vec<Artifact>,
+    },
     MapDiscover(MapDiscoverValue),
     MapItem(TestVerdict),
 }
@@ -300,6 +308,9 @@ impl Value {
                         b.run_executable.as_ref(),
                     )
                     && a.map_name == b.map_name
+            }
+            (Self::TargetSubtarget { artifacts: a }, Self::TargetSubtarget { artifacts: b }) => {
+                artifacts_semantic_eq(a, b)
             }
             (Self::MapItem(a), Self::MapItem(b)) => {
                 a.id == b.id

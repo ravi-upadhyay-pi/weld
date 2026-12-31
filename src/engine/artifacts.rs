@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::slice;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -11,6 +12,7 @@ use super::Engine;
 use super::EvictionDigestChanged;
 use crate::cas::Cas;
 use crate::label::TargetLabel;
+use crate::label::normalize_rel_path;
 use crate::model::Artifact;
 use crate::model::Key;
 use crate::model::TargetBuildValue;
@@ -32,10 +34,11 @@ impl Engine {
         self.stats.cas_evictions_recovered += 1;
         let producer = Key::decode(&art.producer_key)
             .ok_or_else(|| anyhow!("invalid producer key '{}'", art.producer_key))?;
+        let prev = self.store.get_node(&art.producer_key, &mut self.stats)?;
+        let prev_rev = prev.as_ref().map(|rec| rec.value_rev);
         let rebuilt = match producer {
             Key::TargetBuild { label } => self.demand_target_build_node(&label, true)?,
             other => {
-                let prev = self.store.get_node(&art.producer_key, &mut self.stats)?;
                 if self.active_set.contains(&art.producer_key) {
                     bail!(
                         "dependency cycle detected while recovering '{}'",
@@ -51,6 +54,11 @@ impl Engine {
             }
         };
         if let Some(bytes) = self.cas.get_verified_bytes(&art.sha256)? {
+            // Sibling outputs may have drifted during recovery even when this artifact matched.
+            if prev_rev != Some(rebuilt.value_rev) {
+                self.store
+                    .mark_downstream_suspect(slice::from_ref(&art.producer_key), &mut self.stats)?;
+            }
             return Ok(bytes);
         }
         if let Some(Value::TargetBuild(tb)) = rebuilt.value
@@ -72,6 +80,7 @@ impl Engine {
         &mut self,
         build: &TargetBuildValue,
         label: &str,
+        subtarget: Option<&str>,
     ) -> Result<Vec<String>> {
         let parsed = TargetLabel::parse(label, "")?;
         let target_dir = self.out_dir.join(parsed.out_rel_dir());
@@ -81,16 +90,31 @@ impl Engine {
                 bail!("output directory is a symlink: {}", path.display());
             }
         }
+        let selected = match subtarget {
+            Some(sub) => build
+                .subtargets
+                .get(sub)
+                .ok_or_else(|| anyhow!("target '{label}' has no subtarget '{sub}'"))?
+                .as_slice(),
+            None => build.outputs.as_slice(),
+        };
         let mut expected = BTreeSet::new();
         for artifact in &build.outputs {
             let path = &artifact.rel_path;
-            if crate::label::normalize_rel_path(path)? != *path || !expected.insert(path.clone()) {
+            if normalize_rel_path(path)? != *path || !expected.insert(path.clone()) {
                 bail!("invalid or duplicate output '{path}' for {label}");
             }
         }
+        for artifact in build.subtargets.values().flatten() {
+            let path = &artifact.rel_path;
+            if normalize_rel_path(path)? != *path {
+                bail!("invalid output '{path}' for {label}");
+            }
+            expected.insert(path.clone());
+        }
         prune_stale_outputs(&target_dir, &expected)?;
-        let mut materialized = Vec::with_capacity(build.outputs.len());
-        for art in &build.outputs {
+        let mut materialized = Vec::with_capacity(selected.len());
+        for art in selected {
             let dest = target_dir.join(&art.rel_path);
             if !Cas::file_matches(&dest, &art.sha256, art.executable)
                 && !self

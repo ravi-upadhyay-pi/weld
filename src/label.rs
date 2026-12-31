@@ -14,12 +14,12 @@ pub struct TargetLabel {
 /// A parsed CLI target specification or pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetPattern {
-    Single(TargetLabel),
+    Single(LabelRef),
     Subtree(String),
 }
 
-/// A parsed label reference inside a `BUILD` file, optionally selecting a subtarget.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A parsed target label reference, optionally selecting a subtarget.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LabelRef {
     pub label: TargetLabel,
     pub subtarget: Option<String>,
@@ -102,19 +102,20 @@ impl TargetPattern {
         {
             return Ok(Self::Subtree(normalize_package(pkg)?));
         }
-        Ok(Self::Single(TargetLabel::parse(trimmed, current_package)?))
+        Ok(Self::Single(LabelRef::parse(trimmed, current_package)?))
     }
 }
 
 impl LabelRef {
     /// Parses a label with an optional `[subtarget]` suffix.
     pub fn parse(raw: &str, current_package: &str) -> Result<Self> {
-        if let Some((label_part, rest)) = raw.split_once('[') {
+        let trimmed = raw.trim();
+        if let Some((label_part, rest)) = trimmed.split_once('[') {
             let Some(sub) = rest.strip_suffix(']') else {
-                bail!("invalid subtarget syntax in '{raw}'");
+                bail!("invalid subtarget syntax in '{trimmed}'");
             };
             if sub.contains('[') || sub.contains(']') {
-                bail!("invalid subtarget name '{sub}' in '{raw}'");
+                bail!("invalid subtarget name '{sub}' in '{trimmed}'");
             }
             let norm_sub = normalize_rel_path(sub)?;
             let label = TargetLabel::parse(label_part, current_package)?;
@@ -124,9 +125,17 @@ impl LabelRef {
             });
         }
         Ok(Self {
-            label: TargetLabel::parse(raw, current_package)?,
+            label: TargetLabel::parse(trimmed, current_package)?,
             subtarget: None,
         })
+    }
+
+    /// Returns the canonical `//pkg:name` or `//pkg:name[subtarget]` string form.
+    pub fn canonical(&self) -> String {
+        match &self.subtarget {
+            Some(sub) => format!("{}[{sub}]", self.label.canonical()),
+            None => self.label.canonical(),
+        }
     }
 }
 

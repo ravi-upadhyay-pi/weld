@@ -30,6 +30,20 @@ fn false_bin() -> &'static str {
         .expect("missing standard false binary")
 }
 
+fn touch_bin() -> &'static str {
+    ["/usr/bin/touch", "/bin/touch"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .expect("missing standard touch binary")
+}
+
+fn cp_bin() -> &'static str {
+    ["/usr/bin/cp", "/bin/cp"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .expect("missing standard cp binary")
+}
+
 fn write_repo_file(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -578,4 +592,120 @@ fn bzl_load_cycle_and_depth_limit_guarded_separately() {
     );
     assert!(format!("{cycle_err:#}").contains("dependency cycle detected"));
     assert!(format!("{mem_depth_err:#}").contains("bzl load depth limit"));
+}
+
+#[test]
+fn cmd_test_subtarget_selection_returns_error() {
+    // Arrange: a repository with a normal test_rule.
+    let tool = true_bin();
+    let dir = create_repo(&format!(r#"test_rule(name = "t", tool = "{tool}")"#));
+    let args = cli_args(
+        dir.path(),
+        CliCommand::Test {
+            targets: vec!["//:t[out.txt]".to_string()],
+            case_filter: None,
+            rerun: false,
+        },
+    );
+
+    // Act: run `weld test` against a subtarget reference.
+    let result = execute(&args, dir.path()).unwrap();
+
+    // Assert: test command rejects subtarget selection cleanly.
+    assert!(!result.ok);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("is not a test target"),
+        "{:?}",
+        result.error
+    );
+}
+
+#[test]
+fn build_deep_subtarget_chain_512_nodes_cuts_off_iteratively() {
+    // Arrange: a 512-hop alias chain over a two-output genrule consumed through a subtarget ref.
+    let touch = touch_bin();
+    let depth = 512;
+    let mut build = format!(
+        r#"genrule(name = "a0", srcs = ["in.txt"], outs = ["a.txt", "b.txt"], cmd = ["{touch}", "$(OUT a.txt)", "$(OUT b.txt)"])
+"#
+    );
+    for i in 1..=depth {
+        build.push_str(&format!(
+            "alias(name = \"a{i}\", actual = \":a{}\")\n",
+            i - 1
+        ));
+    }
+    build.push_str(&format!(
+        "filegroup(name = \"top\", deps = [\":a{depth}[b.txt]\"])\n"
+    ));
+    let dir = create_repo(&build);
+    write_repo_file(&dir.path().join("in.txt"), "v1\n");
+    let args = cli_args(
+        dir.path(),
+        CliCommand::Build {
+            targets: vec!["//:top".to_string()],
+        },
+    );
+
+    // Act: build cold, build warm, then edit the source without changing output bytes.
+    let cold = execute(&args, dir.path()).unwrap();
+    let warm = execute(&args, dir.path()).unwrap();
+    write_repo_file(&dir.path().join("in.txt"), "v2\n");
+    let cutoff = execute(&args, dir.path()).unwrap();
+
+    // Assert: deep iterative build succeeds, warm skips clean, and unchanged subtarget cuts off top.
+    assert!(cold.ok, "{:?}", cold.error);
+    assert_eq!(cold.materialized.len(), 1);
+    assert_eq!(cold.stats.actions_executed, 1);
+    assert!(warm.ok, "{:?}", warm.error);
+    assert_eq!(warm.stats.targets_skipped_clean, 1);
+    assert_eq!(warm.stats.nodes_written, 0);
+    assert!(cutoff.ok, "{:?}", cutoff.error);
+    assert_eq!(cutoff.stats.actions_executed, 1);
+    assert_eq!(cutoff.stats.targets_analyzed, 1);
+    assert_eq!(cutoff.stats.targets_early_cutoff, (depth + 2) as u64);
+}
+
+#[test]
+fn build_subtarget_changed_digest_cas_eviction_recovers_and_avoids_wedge() {
+    // Arrange: a subtarget consumer built on v1, then CAS evicted while source drifted to v2.
+    let cp = cp_bin();
+    let dir = create_repo(&format!(
+        r#"
+genrule(name = "multi", srcs = ["in.txt"], outs = ["a.txt"], cmd = ["{cp}", "$(location in.txt)", "$(OUT a.txt)"])
+filegroup(name = "use_a", deps = [":multi[a.txt]"])
+"#
+    ));
+    write_repo_file(&dir.path().join("in.txt"), "v1\n");
+    let args = cli_args(
+        dir.path(),
+        CliCommand::Build {
+            targets: vec!["//:use_a".to_string()],
+        },
+    );
+    let initial = execute(&args, dir.path()).unwrap();
+    assert!(initial.ok, "{:?}", initial.error);
+    fs::remove_dir_all(dir.path().join("weld-out/out")).unwrap();
+    fs::remove_dir_all(dir.path().join("weld-out/state/cas/sha256")).unwrap();
+    overwrite_source_without_invalidation(dir.path(), "in.txt", b"v2\n", false);
+
+    // Act: rebuild after changed-digest CAS eviction, then rebuild again to verify steady state.
+    let recovered = execute(&args, dir.path()).unwrap();
+    let steady = execute(&args, dir.path()).unwrap();
+
+    // Assert: recovery propagates through TargetSubtarget to materialize v2 and commits cleanly.
+    assert!(recovered.ok, "{:?}", recovered.error);
+    assert_eq!(recovered.stats.cas_evictions_recovered, 1);
+    assert_eq!(
+        fs::read_to_string(&recovered.materialized[0]).unwrap(),
+        "v2\n"
+    );
+    assert!(steady.ok, "{:?}", steady.error);
+    assert_eq!(steady.stats.cas_evictions_recovered, 0);
+    assert_eq!(steady.stats.nodes_written, 0);
+    assert!(!steady.stats.checkpoint_written);
 }

@@ -102,3 +102,24 @@ fn parse_brackets_in_target_name_and_nested_subtarget_handled_cleanly() {
     assert_eq!(nested_res.subtarget.as_deref(), Some("dir/a.txt"));
     assert_ne!(root_app.out_rel_dir(), pkg_root_app.out_rel_dir());
 }
+
+#[test]
+fn parse_target_pattern_with_subtarget_preserves_canonical_ref() {
+    // Arrange: canonical and package-relative subtarget CLI specs.
+    let root_raw = "//:multi[a.txt]";
+    let rel_raw = " :multi[./dir/b.txt] ";
+
+    // Act: parse both through TargetPattern.
+    let root_pat = TargetPattern::parse(root_raw, "").unwrap();
+    let rel_pat = TargetPattern::parse(rel_raw, "pkg/sub").unwrap();
+
+    // Assert: both parse as Single(LabelRef) with normalized canonical strings.
+    let TargetPattern::Single(root_ref) = root_pat else {
+        panic!("expected single root pattern");
+    };
+    let TargetPattern::Single(rel_ref) = rel_pat else {
+        panic!("expected single relative pattern");
+    };
+    assert_eq!(root_ref.canonical(), "//:multi[a.txt]");
+    assert_eq!(rel_ref.canonical(), "//pkg/sub:multi[dir/b.txt]");
+}

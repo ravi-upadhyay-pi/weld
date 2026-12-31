@@ -4,6 +4,7 @@ mod graph;
 mod loading;
 mod testing;
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::error::Error;
@@ -277,18 +278,27 @@ impl Engine {
     }
 
     fn cmd_build(&mut self, patterns: &[String], current_package: &str) -> Result<CommandOutput> {
-        let labels = self.expand_patterns(patterns, current_package, false)?;
+        let target_refs = self.expand_patterns(patterns, current_package, false)?;
         let mut materialized = Vec::new();
-        for label in &labels {
-            let build = self.demand_target_build(label)?;
-            let paths = self.materialize_target_outputs(&build, label)?;
-            materialized.extend(paths);
+        let mut seen_materialized = BTreeSet::new();
+        let mut targets = Vec::with_capacity(target_refs.len());
+        for target_ref in &target_refs {
+            let label = target_ref.label.canonical();
+            let build = self.demand_target_build(&label)?;
+            let paths =
+                self.materialize_target_outputs(&build, &label, target_ref.subtarget.as_deref())?;
+            for path in paths {
+                if seen_materialized.insert(path.clone()) {
+                    materialized.push(path);
+                }
+            }
+            targets.push(target_ref.canonical());
         }
         Ok(CommandOutput {
             command: "build".to_string(),
             ok: true,
             error: None,
-            targets: labels,
+            targets,
             materialized,
             test_reports: Vec::new(),
             run_exit_code: None,
@@ -304,7 +314,11 @@ impl Engine {
         rerun: bool,
     ) -> Result<CommandOutput> {
         self.run_test_rerun = rerun;
-        let labels = self.expand_patterns(patterns, current_package, true)?;
+        let labels: Vec<String> = self
+            .expand_patterns(patterns, current_package, true)?
+            .into_iter()
+            .map(|target_ref| target_ref.label.canonical())
+            .collect();
         let mut reports = Vec::new();
         let mut all_passed = true;
         for label in &labels {
@@ -384,7 +398,7 @@ impl Engine {
     ) -> Result<(String, Vec<String>, PathBuf)> {
         let label = TargetLabel::parse(target, current_package)?.canonical();
         let build = self.demand_target_build(&label)?;
-        let materialized = self.materialize_target_outputs(&build, &label)?;
+        let materialized = self.materialize_target_outputs(&build, &label, None)?;
         let exe_art = build
             .run_executable
             .as_ref()
@@ -398,11 +412,16 @@ impl Engine {
         patterns: &[String],
         current_package: &str,
         tests_only: bool,
-    ) -> Result<Vec<String>> {
-        let mut labels = Vec::new();
+    ) -> Result<Vec<LabelRef>> {
+        let mut target_refs = Vec::new();
         for raw in patterns {
             match TargetPattern::parse(raw, current_package)? {
-                TargetPattern::Single(label) => labels.push(label.canonical()),
+                TargetPattern::Single(target_ref) => {
+                    if tests_only && target_ref.subtarget.is_some() {
+                        bail!("target '{}' is not a test target", target_ref.canonical());
+                    }
+                    target_refs.push(target_ref);
+                }
                 TargetPattern::Subtree(prefix) => {
                     let pkg_rec = self.demand_key(&Key::RepoPackages)?;
                     let Some(Value::RepoPackages { packages }) = pkg_rec.value else {
@@ -423,19 +442,22 @@ impl Engine {
                         };
                         for (label, decl) in targets {
                             if !tests_only || decl.is_test() {
-                                labels.push(label);
+                                target_refs.push(LabelRef {
+                                    label: TargetLabel::parse(&label, "")?,
+                                    subtarget: None,
+                                });
                             }
                         }
                     }
                 }
             }
         }
-        labels.sort();
-        labels.dedup();
-        if labels.is_empty() {
+        target_refs.sort();
+        target_refs.dedup();
+        if target_refs.is_empty() {
             bail!("target pattern matched zero targets");
         }
-        Ok(labels)
+        Ok(target_refs)
     }
 }
 
