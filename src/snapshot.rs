@@ -13,14 +13,16 @@ use crate::store::{has_compatible_schema, lock_state};
 pub fn transfer(repo: &Path, command: &StateCommand) -> Result<PathBuf> {
     let state = repo.join("weld-out/state");
     let graph = state.join("graph.db");
-    let (source, destination) = match command {
-        StateCommand::Save { file } => (&graph, file),
-        StateCommand::Restore { file } => (file, &graph),
+    // The local writer may have left a rollback journal. SQLite needs write access to recover it.
+    let (source, destination, flags) = match command {
+        StateCommand::Save { file } => (&graph, file, OpenFlags::SQLITE_OPEN_READ_WRITE),
+        StateCommand::Restore { file } => (file, &graph, OpenFlags::SQLITE_OPEN_READ_ONLY),
     };
+    ensure!(source.is_file(), "no checkpoint at {}", source.display());
     fs::create_dir_all(&state)?;
     let _lock = lock_state(&state)?;
     ensure!(
-        !destination.try_exists()?,
+        !destination.is_symlink() && !destination.try_exists()?,
         "refusing to replace {}",
         destination.display()
     );
@@ -28,9 +30,7 @@ pub fn transfer(repo: &Path, command: &StateCommand) -> Result<PathBuf> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let staged = NamedTempFile::new_in(dir)?;
-    let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let db = Connection::open_with_flags(source, flags)
         .with_context(|| format!("open checkpoint {}", source.display()))?;
     ensure!(
         has_compatible_schema(&db)?,
@@ -38,6 +38,8 @@ pub fn transfer(repo: &Path, command: &StateCommand) -> Result<PathBuf> {
     );
     let integrity: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     ensure!(integrity == "ok", "invalid checkpoint: {integrity}");
+    fs::create_dir_all(dir)?;
+    let staged = NamedTempFile::new_in(dir)?;
     // Export through SQLite, not by copying a database with a possible live journal.
     db.execute(
         "VACUUM INTO ?1",

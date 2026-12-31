@@ -25,6 +25,8 @@ weld test //examples/catalog:check --json
 weld test //examples/catalog:check --rerun
 ```
 
+A clean graph hit skips the action cache entirely. After an edit and revert, Weld also checks for an older matching `genrule` result. It reuses that result only when all recorded output bytes are still available. `action_cache_lookups` and `action_cache_hits` distinguish the two cases.
+
 The [catalog](examples/catalog/BUILD) uses a [Starlark macro](examples/catalog/catalog.bzl) to sort two word lists. The test compares the result with a checked-in index.
 
 1. Run the sequence above. The second test command should report a cached pass. The last one should run the test again.

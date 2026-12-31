@@ -45,7 +45,10 @@ fn run(parsed: &cli::CliArgs) -> anyhow::Result<ExitCode> {
         let repo = changes::find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
         let path = snapshot::transfer(&repo, command)?;
         if parsed.json {
-            println!("{}", serde_json::json!({"ok": true, "path": path}));
+            println!(
+                "{}",
+                serde_json::json!({"command": "state", "ok": true, "path": path})
+            );
         } else {
             println!("{}", path.display());
         }

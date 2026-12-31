@@ -67,3 +67,36 @@ fn restore_checkpoint_without_edges_rejects_partial_graph() -> Result<()> {
     assert!(!repo.path().join("weld-out/state/graph.db").exists());
     Ok(())
 }
+
+#[test]
+fn save_unbuilt_repository_leaves_destination_untouched() -> Result<()> {
+    // Arrange: no build has created a graph in this checkout.
+    let repo = tempdir()?;
+    let destination = repo.path().join("export/checkpoint.sqlite");
+
+    // Act: export before building anything.
+    let result = transfer(repo.path(), &StateCommand::Save { file: destination });
+
+    // Assert: neither the state directory nor the export directory was created.
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(repo.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn restore_incompatible_columns_rejects_before_installation() -> Result<()> {
+    // Arrange: the version metadata matches but a required column is absent.
+    let repo = tempdir()?;
+    let file = repo.path().join("bad-column.db");
+    GraphStore::open(&file, "origin")?.commit(&mut Stats::default())?;
+    Connection::open(&file)?
+        .execute_batch("ALTER TABLE nodes RENAME COLUMN value_rev TO bad_rev")?;
+
+    // Act: import the damaged schema.
+    let result = transfer(repo.path(), &StateCommand::Restore { file });
+
+    // Assert: leave the checkout free to start cold.
+    assert!(result.is_err());
+    assert!(!repo.path().join("weld-out/state/graph.db").exists());
+    Ok(())
+}
