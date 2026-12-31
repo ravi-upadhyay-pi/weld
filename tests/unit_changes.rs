@@ -206,7 +206,7 @@ fn reconcile_repo_subdir_repo_weld_detects_dirty_and_committed_edits() {
     let key = {
         let store = GraphSession::open(&db_path, &proj_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &proj, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &proj, None, &store, &mut stats).unwrap();
         let k = record_source_file(&proj, &store, "a.txt");
         store.commit().unwrap();
         k
@@ -217,7 +217,7 @@ fn reconcile_repo_subdir_repo_weld_detects_dirty_and_committed_edits() {
     let dirty_out = {
         let store = GraphSession::open(&db_path, &proj_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &proj, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &proj, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -226,7 +226,7 @@ fn reconcile_repo_subdir_repo_weld_detects_dirty_and_committed_edits() {
     let commit_out = {
         let store = GraphSession::open(&db_path, &proj_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &proj, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &proj, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -253,7 +253,7 @@ fn reconcile_repo_core_filemode_false_detects_executable_bit_change() {
     let key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "tool.sh");
         store.commit().unwrap();
         k
@@ -264,7 +264,7 @@ fn reconcile_repo_core_filemode_false_detects_executable_bit_change() {
     let outcome = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -288,7 +288,7 @@ fn reconcile_repo_already_gitignored_input_detects_later_edit() {
     let key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "local.cfg");
         refresh_ignored_inputs(&RepoId::root(), &repo, &store).unwrap();
         store.commit().unwrap();
@@ -300,7 +300,7 @@ fn reconcile_repo_already_gitignored_input_detects_later_edit() {
     let outcome = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -323,7 +323,7 @@ fn reconcile_repo_newly_gitignored_input_detects_later_edit() {
     let key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "secret.txt");
         store.commit().unwrap();
         k
@@ -334,7 +334,7 @@ fn reconcile_repo_newly_gitignored_input_detects_later_edit() {
     {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
     }
 
@@ -343,7 +343,7 @@ fn reconcile_repo_newly_gitignored_input_detects_later_edit() {
     let outcome = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -369,7 +369,7 @@ fn reconcile_repo_git_info_exclude_edit_invalidates_package_dir_and_repo_package
     let (dir_key, pkg_key) = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let dk = record_package_dir(&repo, &store, "");
         let pk = record_repo_packages(&repo, &store);
         store.commit().unwrap();
@@ -381,7 +381,7 @@ fn reconcile_repo_git_info_exclude_edit_invalidates_package_dir_and_repo_package
     let outcome = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -410,7 +410,7 @@ fn reconcile_repo_git_rm_cached_in_ignored_dir_invalidates_package_dir() {
     let dir_key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         record_source_file(&repo, &store, "gen/forced.txt");
         let dk = record_package_dir(&repo, &store, "");
         store.commit().unwrap();
@@ -423,7 +423,7 @@ fn reconcile_repo_git_rm_cached_in_ignored_dir_invalidates_package_dir() {
     let outcome = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -463,7 +463,7 @@ fn reconcile_repo_dirty_and_deleted_ignored_submodule_falls_back_to_rehash() {
     let key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "vendor/data.txt");
         store.commit().unwrap();
         k
@@ -474,7 +474,7 @@ fn reconcile_repo_dirty_and_deleted_ignored_submodule_falls_back_to_rehash() {
     let dirty_out = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -482,7 +482,7 @@ fn reconcile_repo_dirty_and_deleted_ignored_submodule_falls_back_to_rehash() {
     let revert_out = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -490,7 +490,7 @@ fn reconcile_repo_dirty_and_deleted_ignored_submodule_falls_back_to_rehash() {
     let deleted_out = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         store.commit().unwrap();
         out
     };
@@ -518,7 +518,7 @@ fn reconcile_repo_relocated_checkout_uses_git_delta_with_logical_ignore_slots() 
         let db_a = dir_a.join("weld-out/state/graph.db");
         let store = GraphSession::open(&db_a, &dir_a.to_string_lossy()).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &dir_a, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &dir_a, None, &store, &mut stats).unwrap();
         let k = record_source_file(&dir_a, &store, "a.txt");
         store.commit().unwrap();
         k
@@ -531,7 +531,7 @@ fn reconcile_repo_relocated_checkout_uses_git_delta_with_logical_ignore_slots() 
     let db_b = dir_b.join("weld-out/state/graph.db");
     let store = GraphSession::open(&db_b, &dir_b.to_string_lossy()).unwrap();
     let mut stats = Stats::default();
-    let outcome = reconcile_repo(&RepoId::root(), &dir_b, &store, &mut stats).unwrap();
+    let outcome = reconcile_repo(&RepoId::root(), &dir_b, None, &store, &mut stats).unwrap();
 
     // Assert: ignore rules digest matches across relocation so Git delta runs directly.
     assert_eq!(outcome.mode, "git_delta");
@@ -551,7 +551,7 @@ fn reconcile_repo_unreachable_saved_head_falls_back_to_rehash() {
     let key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "a.txt");
         let mut baseline = store.get_baseline(&RepoId::root()).unwrap();
         baseline.git_head = Some("0".repeat(40));
@@ -564,7 +564,7 @@ fn reconcile_repo_unreachable_saved_head_falls_back_to_rehash() {
     // Act: reconcile when saved_head is missing from Git object storage.
     let store = GraphSession::open(&db_path, &repo_str).unwrap();
     let mut stats = Stats::default();
-    let outcome = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
 
     // Assert: missing commit triggers rehash_fallback and detects edited file.
     assert_eq!(outcome.mode, "rehash_fallback");
@@ -610,7 +610,7 @@ fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
     let pkg_key = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let key = record_repo_packages(&repo, &store);
         store.commit().unwrap();
         key
@@ -620,7 +620,7 @@ fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
     // Act: reconcile after adding the nested REPO.weld marker.
     let store = GraphSession::open(&db_path, &repo_str).unwrap();
     let mut stats = Stats::default();
-    let outcome = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
 
     // Assert: RepoPackages is invalidated and drops `pkg`.
     assert!(outcome.changed_keys.contains(&pkg_key));
@@ -649,4 +649,55 @@ fn observe_host_file_follows_symlink_to_target_bytes() {
     // Assert: observation follows the symlink and hashes the underlying file.
     assert!(matches!(obs, FileObservation::File { .. }));
     assert_eq!(stats.files_hashed, 1);
+}
+
+#[test]
+fn reconcile_repo_immutable_checkout_rev_skips_hashing_and_invalidates_on_rev_change() {
+    // Arrange: non-git external checkout pinned at rev1 with a recorded source file.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    let ext_id = RepoId("ext_lib".to_string());
+    let key = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile_repo(&ext_id, &repo, Some("rev1"), &store, &mut stats).unwrap();
+        let obs = observe_file(&repo, "lib.rs", &mut stats).unwrap();
+        let key = Key::SourceFile {
+            repo: ext_id.clone(),
+            path: "lib.rs".to_string(),
+        };
+        store
+            .update_observation_if_changed(&key, Value::SourceFile(obs))
+            .unwrap();
+        store.commit().unwrap();
+        key.encode()
+    };
+
+    // Act: reconcile with the same rev, then edit the file and reconcile with a new rev.
+    let (same_out, same_stats) = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile_repo(&ext_id, &repo, Some("rev1"), &store, &mut stats).unwrap();
+        store.commit().unwrap();
+        (out, stats)
+    };
+    fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    let (bumped_out, bumped_stats) = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile_repo(&ext_id, &repo, Some("rev2"), &store, &mut stats).unwrap();
+        store.commit().unwrap();
+        (out, stats)
+    };
+
+    // Assert: matching rev short-circuits with zero hashing; rev change invalidates the edited file.
+    assert_eq!(same_out.mode, "immutable_rev");
+    assert!(same_out.changed_keys.is_empty());
+    assert_eq!(same_stats.files_hashed, 0);
+    assert_eq!(bumped_out.mode, "rehash_fallback");
+    assert_eq!(bumped_out.changed_keys, vec![key]);
+    assert_eq!(bumped_stats.files_hashed, 1);
 }

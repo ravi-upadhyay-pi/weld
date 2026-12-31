@@ -35,7 +35,6 @@ use crate::cache::local::LocalCache;
 use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::find_repo_root;
-use crate::changes::observe_host_file;
 use crate::changes::refresh_ignored_inputs;
 use crate::cli::CliArgs;
 use crate::cli::Command;
@@ -128,6 +127,7 @@ pub struct Session {
     pub bzl_cache: DashMap<(RepoId, String), FrozenModule>,
     pub recovery_slots: DashMap<String, RecoverySlot>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
+    pub dirty_or_new_source_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<String>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
@@ -178,7 +178,9 @@ pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
     };
     if should_commit(&args.command, &output) {
         for (repo_id, entry) in &session.repo_graph.repos {
-            refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
+            if session.dirty_or_new_source_repos.contains(repo_id) {
+                refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
+            }
         }
         session.cache.local().flush_stamps()?;
         session.store.commit()?;
@@ -247,37 +249,57 @@ impl Session {
             bzl_cache: DashMap::new(),
             recovery_slots: DashMap::new(),
             materialize_locks: DashMap::new(),
+            dirty_or_new_source_repos: DashSet::new(),
             counted_clean_targets: DashSet::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
         };
+        let repo_entries: Vec<(RepoId, PathBuf, Option<String>)> = session
+            .repo_graph
+            .repos
+            .iter()
+            .map(|(repo_id, entry)| (repo_id.clone(), entry.root_dir.clone(), entry.rev.clone()))
+            .collect();
+        let reconcile_results =
+            session
+                .scheduler
+                .map_parallel(repo_entries, |(repo_id, root_dir, checkout_rev)| {
+                    let mut local_stats = Stats::default();
+                    let outcome = session.change_source.reconcile_repo(
+                        &repo_id,
+                        &root_dir,
+                        checkout_rev.as_deref(),
+                        session.store.as_ref(),
+                        &mut local_stats,
+                    )?;
+                    Ok((repo_id, outcome, local_stats))
+                });
         let mut mode = String::from("cold");
         let mut changed_keys = Vec::new();
-        let mut reconcile_stats = Stats::default();
-        for (repo_id, entry) in &session.repo_graph.repos {
-            let outcome = session.change_source.reconcile_repo(
-                repo_id,
-                &entry.root_dir,
-                session.store.as_ref(),
-                &mut reconcile_stats,
-            )?;
-            if repo_id == &session.repo_graph.root {
+        for item in reconcile_results {
+            let (repo_id, outcome, local_stats) = item?;
+            if repo_id == session.repo_graph.root {
                 mode = outcome.mode.to_string();
             }
+            if !outcome.changed_keys.is_empty()
+                || matches!(outcome.mode, "cold" | "rehash_fallback")
+            {
+                session.dirty_or_new_source_repos.insert(repo_id);
+            }
             changed_keys.extend(outcome.changed_keys);
+            session
+                .counters
+                .files_hashed
+                .fetch_add(local_stats.files_hashed, Ordering::Relaxed);
+            session
+                .counters
+                .git_delta_paths
+                .fetch_add(local_stats.git_delta_paths, Ordering::Relaxed);
+            session
+                .counters
+                .dirty_rechecked_paths
+                .fetch_add(local_stats.dirty_rechecked_paths, Ordering::Relaxed);
         }
-        session
-            .counters
-            .files_hashed
-            .fetch_add(reconcile_stats.files_hashed, Ordering::Relaxed);
-        session
-            .counters
-            .git_delta_paths
-            .fetch_add(reconcile_stats.git_delta_paths, Ordering::Relaxed);
-        session
-            .counters
-            .dirty_rechecked_paths
-            .fetch_add(reconcile_stats.dirty_rechecked_paths, Ordering::Relaxed);
         changed_keys.extend(session.reconcile_config_values()?);
         changed_keys.extend(session.reconcile_host_files()?);
         if !changed_keys.is_empty() {
@@ -346,6 +368,7 @@ impl Session {
     fn compute_node(&self, key: &Key, stack: &CallStack) -> Result<ComputedNode> {
         match key {
             Key::SourceFile { repo, path } => {
+                self.dirty_or_new_source_repos.insert(repo.clone());
                 let root = self.repo_root_of(repo)?;
                 let mut stats = Stats::default();
                 let obs = self.change_source.observe_file(&root, path, &mut stats)?;
@@ -374,7 +397,7 @@ impl Session {
             }),
             Key::HostFile { path } => {
                 let mut stats = Stats::default();
-                let obs = observe_host_file(path, &mut stats)?;
+                let obs = self.cache.local().observe_host_file(path, &mut stats)?;
                 self.counters
                     .files_hashed
                     .fetch_add(stats.files_hashed, Ordering::Relaxed);

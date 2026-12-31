@@ -23,6 +23,7 @@ use super::LocalExecutor;
 use super::archive::extract_archive_to_manifest;
 use super::compute_action_digest;
 use super::glob::glob_matches;
+use super::local::is_abs_host_path;
 use super::local::render_cmd_args;
 use super::local::run_subprocess;
 use super::map_protocol::BatchReport;
@@ -1317,4 +1318,22 @@ fn exec_sandbox_drop_removes_readonly_subdirectory() {
 
     // Assert: the sandbox directory and its read-only contents were fully removed.
     assert!(!sandbox_dir.exists());
+}
+
+#[test]
+fn is_abs_host_path_rejects_colon_delimited_search_paths() {
+    // Arrange: compare a single binary path, a target label, and a PATH search list.
+    let bin = "/usr/bin/env";
+    let label = "//pkg:target";
+    let search_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+
+    // Act: classify each string.
+    let bin_ok = is_abs_host_path(bin);
+    let label_ok = is_abs_host_path(label);
+    let search_ok = is_abs_host_path(search_path);
+
+    // Assert: only the single absolute host path is accepted.
+    assert!(bin_ok);
+    assert!(!label_ok);
+    assert!(!search_ok);
 }

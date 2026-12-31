@@ -81,9 +81,9 @@ pub fn render_cmd_string(spec: &CmdArgsSpec, exec_root: &Path) -> Result<String>
     Ok(args.join("\n"))
 }
 
-/// Returns true when `raw` names an absolute host path rather than a `//` target label.
+/// Returns true when `raw` names a single absolute host path rather than a `//` label or `:` search path list.
 pub fn is_abs_host_path(raw: &str) -> bool {
-    raw.starts_with('/') && !raw.starts_with("//")
+    raw.starts_with('/') && !raw.starts_with("//") && !raw.contains(':')
 }
 
 /// Executes `argv` inside `cwd` with a cleared environment, private `TMPDIR` /

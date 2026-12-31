@@ -474,9 +474,11 @@ impl Session {
             ActionKind::Run { cmd, env, cwd, .. } => {
                 collect_cmd_inputs(cmd, &mut needed);
                 collect_cmd_host_paths(cmd, &mut host_paths);
-                for spec in env.values() {
+                for (env_key, spec) in env {
                     collect_cmd_inputs(spec, &mut needed);
-                    collect_cmd_host_paths(spec, &mut host_paths);
+                    if env_key != "PATH" {
+                        collect_cmd_host_paths(spec, &mut host_paths);
+                    }
                 }
                 if let Some(dir) = cwd {
                     needed.push(dir.clone());

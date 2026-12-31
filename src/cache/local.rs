@@ -47,13 +47,15 @@ use crate::fs_util::sha256_bytes;
 use crate::fs_util::sha256_file;
 use crate::model::ActionResultValue;
 use crate::model::Digest;
+use crate::model::FileObservation;
+use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
-const STAMP_CACHE_VERSION: u32 = 1;
+const STAMP_CACHE_VERSION: u32 = 2;
 const STAMP_CACHE_FILE: &str = "verified_stamps.bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,10 +68,18 @@ struct BlobStamp {
     executable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostFileStamp {
+    stamp: BlobStamp,
+    sha256: String,
+    executable: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedStamps {
     version: u32,
     entries: Vec<(String, BlobStamp)>,
+    host_entries: Vec<(String, HostFileStamp)>,
 }
 
 impl BlobStamp {
@@ -103,6 +113,7 @@ pub struct LocalCache {
     stamps_path: PathBuf,
     download_cache_dir: Option<PathBuf>,
     verified_blobs: DashMap<PathBuf, BlobStamp>,
+    host_stamps: DashMap<String, HostFileStamp>,
     stamps_dirty: AtomicBool,
     force_verify: bool,
 }
@@ -130,8 +141,8 @@ impl LocalCache {
         }
         let stamps_path = cas_dir.join(STAMP_CACHE_FILE);
         let force_verify = env::var_os("WELD_VERIFY_CAS").is_some_and(|val| val == "1");
-        let verified_blobs = if force_verify {
-            DashMap::new()
+        let (verified_blobs, host_stamps) = if force_verify {
+            (DashMap::new(), DashMap::new())
         } else {
             load_verified_stamps(&cas_dir, &stamps_path)
         };
@@ -146,21 +157,23 @@ impl LocalCache {
             stamps_path,
             download_cache_dir: default_download_cache_dir(),
             verified_blobs,
+            host_stamps,
             stamps_dirty: AtomicBool::new(false),
             force_verify,
         })
     }
 
-    /// Overrides whether CAS reads bypass the stat-backed verification cache (primarily for tests).
+    /// Overrides whether CAS and host reads bypass the stat-backed verification cache (primarily for tests).
     pub fn with_force_verify(mut self, force_verify: bool) -> Self {
         self.force_verify = force_verify;
         if force_verify {
             self.verified_blobs.clear();
+            self.host_stamps.clear();
         }
         self
     }
 
-    /// Atomically persists newly verified CAS blob stamps when modified.
+    /// Atomically persists newly verified CAS and host file stamps when modified.
     pub fn flush_stamps(&self) -> Result<()> {
         if !self.stamps_dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
@@ -172,9 +185,16 @@ impl LocalCache {
             }
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut host_entries: Vec<(String, HostFileStamp)> = self
+            .host_stamps
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        host_entries.sort_by(|left, right| left.0.cmp(&right.0));
         let payload = postcard::to_allocvec(&PersistedStamps {
             version: STAMP_CACHE_VERSION,
             entries,
+            host_entries,
         })
         .context("serialize CAS stamp cache")?;
         if let Err(err) = atomic_write_bytes(&self.stamps_path, &payload, false) {
@@ -182,6 +202,52 @@ impl LocalCache {
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Observes a host file by following symlinks, reusing persisted stat stamps when unchanged.
+    pub fn observe_host_file(&self, path: &str, stats: &mut Stats) -> Result<FileObservation> {
+        let Ok(meta) = fs::metadata(path) else {
+            self.remove_host_stamp(path);
+            return Ok(FileObservation::Missing);
+        };
+        if meta.is_dir() {
+            self.remove_host_stamp(path);
+            return Ok(FileObservation::Directory);
+        }
+        if !meta.is_file() {
+            self.remove_host_stamp(path);
+            return Ok(FileObservation::Missing);
+        }
+        let stamp = BlobStamp::from_meta(&meta);
+        if !self.force_verify
+            && stamp.mtime.is_some()
+            && let Some(cached) = self.host_stamps.get(path)
+            && cached.stamp == stamp
+        {
+            return Ok(FileObservation::File {
+                sha256: cached.sha256.clone(),
+                executable: cached.executable,
+            });
+        }
+        let (sha256, _size) = sha256_file(Path::new(path))?;
+        stats.files_hashed += 1;
+        let executable = is_executable(&meta);
+        self.host_stamps.insert(
+            path.to_string(),
+            HostFileStamp {
+                stamp,
+                sha256: sha256.clone(),
+                executable,
+            },
+        );
+        self.stamps_dirty.store(true, Ordering::Release);
+        Ok(FileObservation::File { sha256, executable })
+    }
+
+    fn remove_host_stamp(&self, path: &str) {
+        if self.host_stamps.remove(path).is_some() {
+            self.stamps_dirty.store(true, Ordering::Release);
+        }
     }
 
     #[cfg(test)]
@@ -895,23 +961,30 @@ fn persist_cas_blob(tmp: NamedTempFile, dest: &Path, executable: bool) -> Result
     }
 }
 
-fn load_verified_stamps(cas_dir: &Path, stamps_path: &Path) -> DashMap<PathBuf, BlobStamp> {
-    let map = DashMap::new();
+fn load_verified_stamps(
+    cas_dir: &Path,
+    stamps_path: &Path,
+) -> (DashMap<PathBuf, BlobStamp>, DashMap<String, HostFileStamp>) {
+    let blobs = DashMap::new();
+    let hosts = DashMap::new();
     let Ok(bytes) = fs::read(stamps_path) else {
-        return map;
+        return (blobs, hosts);
     };
     let Ok(persisted) = postcard::from_bytes::<PersistedStamps>(&bytes) else {
-        return map;
+        return (blobs, hosts);
     };
     if persisted.version != STAMP_CACHE_VERSION {
-        return map;
+        return (blobs, hosts);
     }
     for (rel, stamp) in persisted.entries {
         if normalize_rel_path(&rel).is_ok() {
-            map.insert(cas_dir.join(rel), stamp);
+            blobs.insert(cas_dir.join(rel), stamp);
         }
     }
-    map
+    for (path, entry) in persisted.host_entries {
+        hosts.insert(path, entry);
+    }
+    (blobs, hosts)
 }
 
 fn default_download_cache_dir() -> Option<PathBuf> {

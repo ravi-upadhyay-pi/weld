@@ -21,6 +21,8 @@ use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
 use crate::model::Digest;
+use crate::model::FileObservation;
+use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 
@@ -410,4 +412,38 @@ fn local_cache_put_file_with_known_digest_skips_temp_copy_when_cached_and_detect
     assert_eq!(tmp_entries_after_reuse, 0);
     assert_ne!(changed.sha256, expected.sha256);
     assert_eq!(changed.size_bytes, b"modified-content".len() as u64);
+}
+
+#[test]
+#[cfg(unix)]
+fn local_cache_observe_host_file_reuses_persisted_stamp_and_detects_edit() {
+    // Arrange: observe a host binary file and flush the stamp cache to disk.
+    let dir = tempdir().unwrap();
+    let tool = dir.path().join("tool");
+    fs::write(&tool, b"tool-v1").unwrap();
+    let tool_str = tool.to_str().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let mut cold_stats = Stats::default();
+    let obs1 = local.observe_host_file(tool_str, &mut cold_stats).unwrap();
+    local.flush_stamps().unwrap();
+
+    // Act: reopen and observe unchanged, then overwrite the host file and observe again.
+    let reopened = LocalCache::open(dir.path()).unwrap();
+    let mut warm_stats = Stats::default();
+    let obs2 = reopened
+        .observe_host_file(tool_str, &mut warm_stats)
+        .unwrap();
+    fs::write(&tool, b"tool-v2").unwrap();
+    let mut dirty_stats = Stats::default();
+    let obs3 = reopened
+        .observe_host_file(tool_str, &mut dirty_stats)
+        .unwrap();
+
+    // Assert: warm observation skips hashing while edited file hashes and changes digest.
+    assert_eq!(cold_stats.files_hashed, 1);
+    assert_eq!(warm_stats.files_hashed, 0);
+    assert_eq!(obs2, obs1);
+    assert_eq!(dirty_stats.files_hashed, 1);
+    assert_ne!(obs3, obs1);
+    assert!(matches!(obs3, FileObservation::File { .. }));
 }

@@ -15,7 +15,6 @@ use crate::changes::git::filter_git_ignored;
 use crate::changes::git::inspect_git;
 #[cfg(test)]
 use crate::changes::git::parse_porcelain_z;
-use crate::changes::observe::observe_dirs_batch;
 use crate::model::Baseline;
 use crate::model::DirObservation;
 use crate::model::FileObservation;
@@ -29,6 +28,7 @@ use crate::store::GraphStore;
 
 pub use crate::changes::observe::discover_repo_packages;
 pub use crate::changes::observe::observe_dir;
+pub use crate::changes::observe::observe_dirs_batch;
 pub use crate::changes::observe::observe_file;
 pub use crate::changes::observe::observe_host_file;
 
@@ -44,6 +44,7 @@ pub trait ChangeSource: Send + Sync {
         &self,
         repo_id: &RepoId,
         repo_root: &Path,
+        checkout_rev: Option<&str>,
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome>;
@@ -88,10 +89,11 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
 pub fn reconcile_repo(
     repo_id: &RepoId,
     repo_root: &Path,
+    checkout_rev: Option<&str>,
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<ReconcileOutcome> {
-    DefaultChangeSource.reconcile_repo(repo_id, repo_root, store, stats)
+    DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
 }
 
 /// Refreshes `baseline.ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
@@ -116,12 +118,24 @@ impl ChangeSource for DefaultChangeSource {
         &self,
         repo_id: &RepoId,
         repo_root: &Path,
+        checkout_rev: Option<&str>,
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome> {
         let repo_root_str = repo_root.to_string_lossy().to_string();
-        let git = inspect_git(repo_root);
         let saved = store.get_baseline(repo_id);
+        if let Some(rev) = checkout_rev
+            && let Some(saved_baseline) = saved.as_ref()
+            && saved_baseline.checkout_rev.as_deref() == Some(rev)
+            && saved_baseline.repo_root == repo_root_str
+            && repo_root.is_dir()
+        {
+            return Ok(ReconcileOutcome {
+                mode: "immutable_rev",
+                changed_keys: Vec::new(),
+            });
+        }
+        let git = inspect_git(repo_root);
         let (outcome, ignored) = match saved {
             None => (
                 ReconcileOutcome {
@@ -157,7 +171,7 @@ impl ChangeSource for DefaultChangeSource {
         };
         store.set_baseline(
             repo_id.clone(),
-            build_baseline(&repo_root_str, git.as_ref(), ignored),
+            build_baseline(&repo_root_str, git.as_ref(), ignored, checkout_rev),
         );
         Ok(outcome)
     }

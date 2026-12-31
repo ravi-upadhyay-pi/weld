@@ -198,6 +198,8 @@ pub struct Baseline {
     pub ignored_inputs: BTreeSet<String>,
     #[serde(default)]
     pub ignore_rules_digest: Option<String>,
+    #[serde(default)]
+    pub checkout_rev: Option<String>,
 }
 
 impl Visibility {

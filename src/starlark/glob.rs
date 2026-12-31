@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::changes::observe_dir;
+use crate::changes::observe_dirs_batch;
 use crate::exec::builtin_ops::glob_matches;
 use crate::model::label::join_repo_rel;
 
@@ -23,42 +23,53 @@ pub fn run_glob(
 ) -> Result<GlobResult> {
     let mut files = BTreeSet::new();
     let mut observed_dirs = BTreeSet::new();
-    let mut pending = vec![String::new()];
+    let mut level = vec![String::new()];
     let mut seen_dirs = BTreeSet::new();
-    while let Some(rel_dir) = pending.pop() {
-        if !seen_dirs.insert(rel_dir.clone()) {
-            continue;
-        }
-        let repo_dir = if rel_dir.is_empty() {
-            package.to_string()
-        } else {
-            join_repo_rel(package, &rel_dir)?
-        };
-        let observation = observe_dir(repo_root, &repo_dir)?;
-        observed_dirs.insert(repo_dir);
-        if !observation.exists {
-            continue;
-        }
-        if !rel_dir.is_empty() && observation.has_build_file {
-            continue;
-        }
-        for entry in observation.entries {
-            let entry_rel = if rel_dir.is_empty() {
-                entry.name
-            } else {
-                format!("{rel_dir}/{}", entry.name)
-            };
-            if entry.is_dir {
-                if !include_allows_dir(include, &entry_rel) {
-                    continue;
-                }
-                pending.push(entry_rel);
+    while !level.is_empty() {
+        let mut batch_rel = Vec::new();
+        let mut batch_repo = Vec::new();
+        for rel_dir in level {
+            if !seen_dirs.insert(rel_dir.clone()) {
                 continue;
             }
-            if matches_any(include, &entry_rel) && !matches_any(exclude, &entry_rel) {
-                files.insert(entry_rel);
+            let repo_dir = if rel_dir.is_empty() {
+                package.to_string()
+            } else {
+                join_repo_rel(package, &rel_dir)?
+            };
+            batch_rel.push(rel_dir);
+            batch_repo.push(repo_dir);
+        }
+        if batch_repo.is_empty() {
+            break;
+        }
+        let observations = observe_dirs_batch(repo_root, &batch_repo)?;
+        let mut next_level = Vec::new();
+        for ((rel_dir, repo_dir), observation) in
+            batch_rel.into_iter().zip(batch_repo).zip(observations)
+        {
+            observed_dirs.insert(repo_dir);
+            if !observation.exists || (!rel_dir.is_empty() && observation.has_build_file) {
+                continue;
+            }
+            for entry in observation.entries {
+                let entry_rel = if rel_dir.is_empty() {
+                    entry.name
+                } else {
+                    format!("{rel_dir}/{}", entry.name)
+                };
+                if entry.is_dir {
+                    if include_allows_dir(include, &entry_rel) {
+                        next_level.push(entry_rel);
+                    }
+                    continue;
+                }
+                if matches_any(include, &entry_rel) && !matches_any(exclude, &entry_rel) {
+                    files.insert(entry_rel);
+                }
             }
         }
+        level = next_level;
     }
     Ok(GlobResult {
         files: files.into_iter().collect(),

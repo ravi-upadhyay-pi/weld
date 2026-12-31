@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -312,17 +313,17 @@ impl RepoResolver for DefaultRepoResolver {
         let local_cfg = load_optional_file(&canonical_root, LOCAL_CONFIG_FILE, parse_local_config)?;
         merge_local_config(&mut root_manifest, &local_cfg);
         let lock_file = load_optional_file(&canonical_root, LOCK_FILE_NAME, parse_lock_file)?;
-        let branch = options
-            .current_branch
-            .clone()
-            .or_else(|| current_branch(&canonical_root));
+        let branch_cell = OnceLock::new();
+        if let Some(explicit) = &options.current_branch {
+            let _ = branch_cell.set(Some(explicit.clone()));
+        }
         let root_override_origins =
             collect_root_override_origins(&root_manifest, options, &local_cfg, &workspace)?;
         let mut ctx = ResolverState {
             git_cache: &self.git_cache,
             root_dir: canonical_root.clone(),
             options,
-            current_branch: branch,
+            current_branch: branch_cell,
             workspace,
             local_cfg,
             lock_file,
@@ -357,7 +358,7 @@ struct ResolverState<'a> {
     git_cache: &'a GitCache,
     root_dir: PathBuf,
     options: &'a ResolveOptions,
-    current_branch: Option<String>,
+    current_branch: OnceLock<Option<String>>,
     workspace: WorkspaceManifest,
     local_cfg: LocalConfig,
     lock_file: LockFile,
@@ -621,7 +622,11 @@ impl<'a> ResolverState<'a> {
         branches: Option<&BranchPolicy>,
     ) -> Result<Vec<String>> {
         if let Some(policy) = branches {
-            return policy.resolve_candidates(self.current_branch.as_deref());
+            let current = self
+                .current_branch
+                .get_or_init(|| current_branch(&self.root_dir))
+                .as_deref();
+            return policy.resolve_candidates(current);
         }
         Ok(branch
             .map(|name| vec![name.to_string()])

@@ -188,7 +188,9 @@ pub(super) fn build_baseline(
     repo_root: &str,
     git: Option<&GitSnapshot>,
     ignored_inputs: BTreeSet<String>,
+    checkout_rev: Option<&str>,
 ) -> Baseline {
+    let checkout_rev = checkout_rev.map(str::to_string);
     match git {
         Some(snap) => Baseline {
             repo_root: repo_root.to_string(),
@@ -198,10 +200,12 @@ pub(super) fn build_baseline(
             untracked_paths: snap.untracked_paths.clone(),
             ignored_inputs,
             ignore_rules_digest: snap.ignore_rules_digest.clone(),
+            checkout_rev,
         },
         None => Baseline {
             repo_root: repo_root.to_string(),
             ignored_inputs,
+            checkout_rev,
             ..Baseline::default()
         },
     }

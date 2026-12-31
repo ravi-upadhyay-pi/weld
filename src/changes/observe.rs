@@ -119,10 +119,7 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
 }
 
 /// Observes multiple package directories using one batched `git check-ignore` invocation.
-pub(super) fn observe_dirs_batch(
-    repo_root: &Path,
-    packages: &[String],
-) -> Result<Vec<DirObservation>> {
+pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<DirObservation>> {
     let mut raw_dirs = Vec::with_capacity(packages.len());
     let mut check_paths = Vec::new();
     for package in packages {

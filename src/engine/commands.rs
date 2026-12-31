@@ -15,7 +15,6 @@ use anyhow::bail;
 use crate::cache::LayeredCache;
 use crate::cache::local::LocalCache;
 use crate::cache::reapi::ReapiClient;
-use crate::changes::observe_host_file;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::engine::EvictionDigestChanged;
@@ -330,7 +329,7 @@ impl Session {
             let Ok(Key::HostFile { path }) = Key::decode(&encoded) else {
                 continue;
             };
-            let obs = observe_host_file(&path, &mut stats)?;
+            let obs = self.cache.local().observe_host_file(&path, &mut stats)?;
             let k = Key::HostFile { path };
             if self
                 .store
