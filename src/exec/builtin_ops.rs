@@ -17,6 +17,7 @@ use crate::cache::local::validate_tree_symlink;
 use crate::exec::archive::extract_archive_to_manifest;
 pub(crate) use crate::exec::glob::glob_matches;
 use crate::exec::local::render_cmd_string;
+use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::sha256_file;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
@@ -314,29 +315,38 @@ fn download_verified(
     let mut last_err = None;
     for url in urls {
         let tmp = NamedTempFile::new_in(exec_root)?;
-        let output = match Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--location",
-                "--connect-timeout",
-                "30",
-                "--max-time",
-                "600",
-                "--retry",
-                "3",
-                "--retry-delay",
-                "2",
-                "--output",
-            ])
-            .arg(tmp.path())
-            .arg("--")
-            .arg(url)
-            .stdin(Stdio::null())
-            .output()
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "600",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--output",
+        ])
+        .arg(tmp.path())
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let child = {
+            let _spawn_guard = lock_exec_spawn();
+            cmd.spawn()
+        };
+        let output = match child
             .with_context(|| format!("spawn curl for {url}"))
-        {
+            .and_then(|proc| {
+                proc.wait_with_output()
+                    .with_context(|| format!("wait curl for {url}"))
+            }) {
             Ok(out) => out,
             Err(err) => {
                 last_err = Some(err);

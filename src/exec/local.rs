@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::io::ErrorKind;
@@ -363,6 +362,6 @@ fn is_text_file_busy(err: &io::Error) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_text_file_busy(_err: &std::io::Error) -> bool {
+fn is_text_file_busy(_err: &io::Error) -> bool {
     false
 }

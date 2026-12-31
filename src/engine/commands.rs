@@ -20,6 +20,7 @@ use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::Session;
+use crate::engine::materialize::collect_default_artifacts;
 use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
@@ -245,9 +246,11 @@ impl Session {
         };
         let mut run_inputs = Vec::new();
         collect_cmd_inputs(cmd_spec, &mut run_inputs);
+        let mut prefetch_roots = run_inputs.clone();
+        self.collect_transitive_validation_artifacts(&configured, &mut prefetch_roots)?;
+        collect_default_artifacts(&providers, &mut prefetch_roots);
         self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_targets(&[(configured.clone(), subtarget.clone())], &stack)?;
-            self.prefetch_actions_for_artifacts(&run_inputs, &stack)?;
+            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)?;
             Ok(((), false))
         })?;
         let (materialized, _) = self.run_with_eviction_retry(|| {

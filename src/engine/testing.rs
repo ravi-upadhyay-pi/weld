@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use anyhow::bail;
+use serde_json::Value as JsonValue;
 use serde_json::json;
 
 use crate::config::ConfigId;
@@ -150,10 +151,6 @@ impl Session {
                 configured.target.canonical()
             );
         };
-        let run_from_root = matches!(
-            test_info.get("run_from_project_root"),
-            Some(ProviderValue::Bool(true))
-        );
         let env_specs = extract_env_specs(test_info);
         let mut edges = Vec::new();
         let mut needed_artifacts = Vec::new();
@@ -195,7 +192,6 @@ impl Session {
             &inputs,
             &host_obs,
             &self.config.exec_platform,
-            run_from_root,
         )?;
         if !rerun
             && let Some(prev) = self.store.get_node(&encoded)?
@@ -406,9 +402,8 @@ fn compute_single_test_digest(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     host_obs: &BTreeMap<String, FileObservation>,
     platform: &PlatformSpec,
-    run_from_root: bool,
 ) -> Result<String> {
-    let input_summaries: BTreeMap<String, serde_json::Value> = inputs
+    let input_summaries: BTreeMap<String, JsonValue> = inputs
         .iter()
         .map(|(id, val)| (id.canonical_rel_path(), val.digest_summary()))
         .collect();
@@ -418,7 +413,6 @@ fn compute_single_test_digest(
         "inputs": input_summaries,
         "host": host_obs,
         "platform": platform,
-        "run_from_root": run_from_root,
     });
     Ok(sha256_bytes(&serde_json::to_vec(&payload)?))
 }

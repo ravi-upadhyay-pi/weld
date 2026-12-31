@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use tempfile::tempdir;
@@ -287,4 +290,34 @@ fn remap_remote_outputs_strips_structured_prefix_and_prefers_longest_suffix() {
     // Assert: structured prefix strips cleanly and fallback picks longest matching short path.
     assert!(remapped.outputs.contains_key("nested/out.bin"));
     assert!(remapped.outputs.contains_key("sub/item.txt"));
+}
+
+#[test]
+#[cfg(unix)]
+fn existing_tree_dir_rejects_symlink_and_writable_directory() {
+    // Arrange: seed a symlink and a writable directory under trees/ plus an external target directory.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let trees_dir = dir.path().join("trees");
+    let external = dir.path().join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.txt"), b"keep").unwrap();
+    let symlink_sha = "a".repeat(64);
+    let writable_sha = "b".repeat(64);
+    symlink(&external, trees_dir.join(&symlink_sha)).unwrap();
+    let writable_dir = trees_dir.join(&writable_sha);
+    fs::create_dir_all(&writable_dir).unwrap();
+    fs::set_permissions(&writable_dir, Permissions::from_mode(0o755)).unwrap();
+    fs::write(writable_dir.join("partial.txt"), b"partial").unwrap();
+
+    // Act: query both entries through existing_tree_dir.
+    let symlink_hit = local.existing_tree_dir(&symlink_sha).unwrap();
+    let writable_hit = local.existing_tree_dir(&writable_sha).unwrap();
+
+    // Assert: both are rejected and removed while leaving the symlink target intact.
+    assert!(symlink_hit.is_none());
+    assert!(writable_hit.is_none());
+    assert!(fs::symlink_metadata(trees_dir.join(&symlink_sha)).is_err());
+    assert!(fs::symlink_metadata(&writable_dir).is_err());
+    assert!(external.join("keep.txt").is_file());
 }

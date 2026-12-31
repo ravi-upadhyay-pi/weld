@@ -31,6 +31,7 @@ use crate::exec::staging::capture_directory;
 use crate::fs_util::GZIP_MAGIC;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
+use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::set_file_mode;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
@@ -159,14 +160,17 @@ fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveForma
 }
 
 fn unpack_piped_tar(tool: &str, archive_path: &Path, dest: &Path, strip: &str) -> Result<()> {
-    let mut child = Command::new(tool)
-        .args(["-dc"])
+    let mut cmd = Command::new(tool);
+    cmd.args(["-dc"])
         .arg(archive_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawn {tool} for {}", archive_path.display()))?;
+        .stderr(Stdio::piped());
+    let mut child = {
+        let _spawn_guard = lock_exec_spawn();
+        cmd.spawn()
+    }
+    .with_context(|| format!("spawn {tool} for {}", archive_path.display()))?;
     let stdout = child
         .stdout
         .take()

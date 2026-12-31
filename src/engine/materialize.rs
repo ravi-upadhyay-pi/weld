@@ -142,6 +142,21 @@ impl Session {
         root: &ConfiguredLabel,
         stack: &CallStack,
     ) -> Result<()> {
+        let mut artifacts = Vec::new();
+        self.collect_transitive_validation_artifacts(root, &mut artifacts)?;
+        for id in artifacts {
+            let mut sink = Vec::new();
+            let _ = self.resolve_artifact_value(&id, stack, &mut sink)?;
+        }
+        Ok(())
+    }
+
+    /// Collects all `ValidationInfo` result artifacts reachable from `root`'s analyzed dependencies.
+    pub(super) fn collect_transitive_validation_artifacts(
+        &self,
+        root: &ConfiguredLabel,
+        out: &mut Vec<ArtifactId>,
+    ) -> Result<()> {
         let root_encoded = Key::TargetAnalysis {
             label: root.clone(),
         }
@@ -170,7 +185,7 @@ impl Session {
             if !analysis.has_transitive_validations {
                 continue;
             }
-            self.enforce_single_validations(analysis, stack)?;
+            collect_single_validation_artifacts(analysis, out);
             for edge in self.store.get_forward_edges(&encoded)? {
                 if matches!(Key::decode(&edge.dep_key), Ok(Key::TargetAnalysis { .. })) {
                     queue.push_back(edge.dep_key);
@@ -276,31 +291,6 @@ impl Session {
                 Err(err)
             }
         }
-    }
-
-    fn enforce_single_validations(
-        &self,
-        analysis: &AnalysisResult,
-        stack: &CallStack,
-    ) -> Result<()> {
-        let Some(validation_info) = analysis
-            .providers
-            .get(&CanonicalProviderId::validation_info())
-        else {
-            return Ok(());
-        };
-        let Some(ProviderValue::List(specs)) = validation_info.get("validations") else {
-            return Ok(());
-        };
-        for spec in specs {
-            if let ProviderValue::Struct(fields) = spec
-                && let Some(ProviderValue::Artifact(id)) = fields.get("validation_result")
-            {
-                let mut sink = Vec::new();
-                let _ = self.resolve_artifact_value(id, stack, &mut sink)?;
-            }
-        }
-        Ok(())
     }
 
     fn resolve_and_group_artifacts(
@@ -521,5 +511,24 @@ fn collect_default_outputs_from_fields(
     }
     if let Some(ProviderValue::Artifact(id)) = fields.get("default_output") {
         out.push(id.clone());
+    }
+}
+
+fn collect_single_validation_artifacts(analysis: &AnalysisResult, out: &mut Vec<ArtifactId>) {
+    let Some(validation_info) = analysis
+        .providers
+        .get(&CanonicalProviderId::validation_info())
+    else {
+        return;
+    };
+    let Some(ProviderValue::List(specs)) = validation_info.get("validations") else {
+        return;
+    };
+    for spec in specs {
+        if let ProviderValue::Struct(fields) = spec
+            && let Some(ProviderValue::Artifact(id)) = fields.get("validation_result")
+        {
+            out.push(id.clone());
+        }
     }
 }

@@ -1,15 +1,16 @@
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::thread;
 
 use anyhow::Error;
 use anyhow::Result;
+use anyhow::anyhow;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::engine::Session;
+use crate::engine::exec_action::dynamic_action_matches;
+use crate::engine::exec_action::dynamic_next_action_idx;
 use crate::engine::materialize::collect_default_artifacts;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::extract_env_specs;
@@ -22,6 +23,7 @@ use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
 use crate::model::DynamicSpec;
 use crate::model::Key;
+use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderValue;
 use crate::model::Value;
@@ -43,6 +45,63 @@ struct DagRuntime {
     in_degree: HashMap<ActionNode, usize>,
     active: usize,
     first_error: Option<Error>,
+}
+
+struct ActiveNodeGuard<'a> {
+    state: &'a Mutex<DagRuntime>,
+    condvar: &'a Condvar,
+    node: &'a ActionNode,
+    disarmed: bool,
+}
+
+impl ActiveNodeGuard<'_> {
+    fn finish(
+        mut self,
+        outcome: Result<NodeRecord>,
+        dependents: &HashMap<ActionNode, Vec<ActionNode>>,
+    ) {
+        self.disarmed = true;
+        let mut guard = self.state.lock();
+        guard.active = guard.active.saturating_sub(1);
+        match outcome {
+            Ok(_) => {
+                if let Some(downstream) = dependents.get(self.node) {
+                    for dep in downstream {
+                        if let Some(rem) = guard.in_degree.get_mut(dep) {
+                            *rem = rem.saturating_sub(1);
+                            if *rem == 0 {
+                                guard.ready.push_back(dep.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if guard.first_error.is_none() {
+                    guard.first_error = Some(err);
+                }
+            }
+        }
+        self.condvar.notify_all();
+    }
+}
+
+impl Drop for ActiveNodeGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut guard = self.state.lock();
+        guard.active = guard.active.saturating_sub(1);
+        if guard.first_error.is_none() {
+            guard.first_error = Some(anyhow!(
+                "action worker panicked for '{}' action #{}",
+                self.node.0.target.canonical(),
+                self.node.1
+            ));
+        }
+        self.condvar.notify_all();
+    }
 }
 
 impl Session {
@@ -87,6 +146,9 @@ impl Session {
                 continue;
             }
             self.collect_transitive_validation_artifacts(&configured, &mut roots)?;
+            let Some(test_info) = analysis.providers.get(&CanonicalProviderId::test_info()) else {
+                continue;
+            };
             if let Some(map_spec) = analysis.maps.iter().find(|spec| spec.is_test) {
                 collect_cmd_inputs(&map_spec.discover_cmd, &mut roots);
                 collect_cmd_inputs(&map_spec.run_cmd, &mut roots);
@@ -96,13 +158,11 @@ impl Session {
                 }
                 continue;
             }
-            if let Some(test_info) = analysis.providers.get(&CanonicalProviderId::test_info()) {
-                if let Some(ProviderValue::CmdArgs(cmd_spec)) = test_info.get("command") {
-                    collect_cmd_inputs(cmd_spec, &mut roots);
-                }
-                for spec in extract_env_specs(test_info).values() {
-                    collect_cmd_inputs(spec, &mut roots);
-                }
+            if let Some(ProviderValue::CmdArgs(cmd_spec)) = test_info.get("command") {
+                collect_cmd_inputs(cmd_spec, &mut roots);
+            }
+            for spec in extract_env_specs(test_info).values() {
+                collect_cmd_inputs(spec, &mut roots);
             }
         }
         self.prefetch_actions_for_artifacts(&roots, stack)
@@ -124,8 +184,8 @@ impl Session {
                 break;
             }
             let has_dynamic_wave = plan.has_dynamic_wave;
-            self.execute_action_dag(plan, jobs, stack)?;
-            if !has_dynamic_wave {
+            let progressed = self.execute_action_dag(plan, jobs, stack)?;
+            if !progressed || !has_dynamic_wave {
                 break;
             }
         }
@@ -204,14 +264,14 @@ impl Session {
         plan: ActionDagPlan,
         jobs: usize,
         stack: &CallStack,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let ready: VecDeque<ActionNode> = plan
             .in_degree
             .iter()
             .filter_map(|(node, degree)| (*degree == 0).then(|| node.clone()))
             .collect();
         if ready.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let worker_count = jobs.min(plan.in_degree.len()).max(1);
         let state = Mutex::new(DagRuntime {
@@ -222,63 +282,44 @@ impl Session {
         });
         let condvar = Condvar::new();
         let dependents = &plan.dependents;
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
+        self.scheduler.scope_workers(worker_count, || {
+            loop {
+                let next_node = {
+                    let mut guard = state.lock();
                     loop {
-                        let next_node = {
-                            let mut guard = state.lock();
-                            loop {
-                                if guard.first_error.is_some() {
-                                    return;
-                                }
-                                if let Some(node) = guard.ready.pop_front() {
-                                    guard.active += 1;
-                                    break node;
-                                }
-                                if guard.active == 0 {
-                                    return;
-                                }
-                                condvar.wait(&mut guard);
-                            }
-                        };
-                        let outcome = self.demand_node(
-                            &Key::ActionExec {
-                                owner: next_node.0.clone(),
-                                action_idx: next_node.1,
-                            },
-                            stack,
-                        );
-                        let mut guard = state.lock();
-                        guard.active -= 1;
-                        match outcome {
-                            Ok(_) => {
-                                if let Some(downstream) = dependents.get(&next_node) {
-                                    for dep in downstream {
-                                        if let Some(rem) = guard.in_degree.get_mut(dep) {
-                                            *rem = rem.saturating_sub(1);
-                                            if *rem == 0 {
-                                                guard.ready.push_back(dep.clone());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                if guard.first_error.is_none() {
-                                    guard.first_error = Some(err);
-                                }
-                            }
+                        if guard.first_error.is_some() {
+                            return;
                         }
-                        condvar.notify_all();
+                        if let Some(node) = guard.ready.pop_front() {
+                            guard.active += 1;
+                            break node;
+                        }
+                        if guard.active == 0 {
+                            return;
+                        }
+                        condvar.wait(&mut guard);
                     }
-                });
+                };
+                let active_guard = ActiveNodeGuard {
+                    state: &state,
+                    condvar: &condvar,
+                    node: &next_node,
+                    disarmed: false,
+                };
+                let outcome = self.demand_node(
+                    &Key::ActionExec {
+                        owner: next_node.0.clone(),
+                        action_idx: next_node.1,
+                    },
+                    stack,
+                );
+                active_guard.finish(outcome, dependents);
             }
         });
         if let Some(err) = state.into_inner().first_error {
             return Err(err);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn collect_action_dep_nodes(
@@ -331,36 +372,59 @@ impl Session {
         if let Some(found) = analysis.actions.iter().find(|item| item.idx == action_idx) {
             return Ok(Some(found.clone()));
         }
-        let Some(dyn_spec) = find_dynamic_spec(analysis, action_idx) else {
-            return Ok(None);
-        };
-        let all_inputs_ready = dyn_spec.inputs.iter().all(|input_id| {
-            artifact_action_node(input_id)
-                .map(|dep| !self.is_action_dirty(&dep).unwrap_or(true))
-                .unwrap_or(true)
-        });
-        if !all_inputs_ready {
+        if let Some(dyn_spec) = find_dynamic_spec(analysis, action_idx) {
+            if !self.dyn_inputs_ready(dyn_spec)? {
+                return Ok(None);
+            }
+            let plan_rec = self.demand_node(
+                &Key::DynamicPlan {
+                    owner: owner.clone(),
+                    dynamic_idx: dyn_spec.dynamic_idx,
+                },
+                stack,
+            )?;
+            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
+                return Ok(None);
+            };
+            return Ok(actions
+                .iter()
+                .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
+                .cloned());
+        }
+        if action_idx < dynamic_next_action_idx(analysis) {
             return Ok(None);
         }
-        let plan_rec = self.demand_node(
-            &Key::DynamicPlan {
-                owner: owner.clone(),
-                dynamic_idx: dyn_spec.dynamic_idx,
-            },
-            stack,
-        )?;
-        let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
-            return Ok(None);
-        };
-        Ok(actions
-            .iter()
-            .find(|item| {
-                item.idx == action_idx
-                    || item.outputs.iter().any(|out| {
-                        dyn_spec.output_action_indices.get(&out.short_path) == Some(&action_idx)
-                    })
-            })
-            .cloned())
+        for dyn_spec in &analysis.dynamics {
+            if !self.dyn_inputs_ready(dyn_spec)? {
+                continue;
+            }
+            let plan_rec = self.demand_node(
+                &Key::DynamicPlan {
+                    owner: owner.clone(),
+                    dynamic_idx: dyn_spec.dynamic_idx,
+                },
+                stack,
+            )?;
+            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref()
+                && let Some(found) = actions
+                    .iter()
+                    .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
+            {
+                return Ok(Some(found.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn dyn_inputs_ready(&self, dyn_spec: &DynamicSpec) -> Result<bool> {
+        for input_id in &dyn_spec.inputs {
+            if let Some(dep) = artifact_action_node(input_id)
+                && self.is_action_dirty(&dep)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn cached_analysis(
@@ -387,61 +451,6 @@ impl Session {
             self.store.get_node(&key)?,
             Some(rec) if rec.state == NodeState::Valid && rec.value.is_some()
         ))
-    }
-
-    fn collect_transitive_validation_artifacts(
-        &self,
-        root: &ConfiguredLabel,
-        out: &mut Vec<ArtifactId>,
-    ) -> Result<()> {
-        let root_key = Key::TargetAnalysis {
-            label: root.clone(),
-        }
-        .encode();
-        let Some(root_rec) = self.store.get_node(&root_key)? else {
-            return Ok(());
-        };
-        let Some(Value::TargetAnalysis(root_analysis)) = root_rec.value.as_ref() else {
-            return Ok(());
-        };
-        if !root_analysis.has_transitive_validations {
-            return Ok(());
-        }
-        let mut queue = VecDeque::from([root_key]);
-        let mut visited = BTreeSet::new();
-        while let Some(encoded) = queue.pop_front() {
-            if !visited.insert(encoded.clone()) {
-                continue;
-            }
-            let Some(rec) = self.store.get_node(&encoded)? else {
-                continue;
-            };
-            let Some(Value::TargetAnalysis(analysis)) = rec.value.as_ref() else {
-                continue;
-            };
-            if !analysis.has_transitive_validations {
-                continue;
-            }
-            if let Some(val_info) = analysis
-                .providers
-                .get(&CanonicalProviderId::validation_info())
-                && let Some(ProviderValue::List(specs)) = val_info.get("validations")
-            {
-                for spec in specs {
-                    if let ProviderValue::Dict(fields) = spec
-                        && let Some(ProviderValue::Artifact(art)) = fields.get("artifact")
-                    {
-                        out.push(art.clone());
-                    }
-                }
-            }
-            for edge in self.store.get_forward_edges(&encoded)? {
-                if matches!(Key::decode(&edge.dep_key), Ok(Key::TargetAnalysis { .. })) {
-                    queue.push_back(edge.dep_key);
-                }
-            }
-        }
-        Ok(())
     }
 }
 

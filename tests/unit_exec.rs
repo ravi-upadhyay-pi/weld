@@ -1297,3 +1297,24 @@ fn stage_inputs_with_writable_cwd_skips_projected_child_and_makes_base_dir_writa
         "hello"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn exec_sandbox_drop_removes_readonly_subdirectory() {
+    // Arrange: create an ExecSandbox containing a 0o555 subdirectory and a 0o444 file.
+    let base = tempdir().unwrap();
+    let sandbox = ExecSandbox::new_in(base.path()).unwrap();
+    let sandbox_dir = sandbox.root().parent().unwrap().to_path_buf();
+    let ro_subdir = sandbox.root().join("readonly");
+    let ro_file = ro_subdir.join("locked.txt");
+    fs::create_dir_all(&ro_subdir).unwrap();
+    fs::write(&ro_file, b"immutable").unwrap();
+    fs::set_permissions(&ro_file, Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&ro_subdir, Permissions::from_mode(0o555)).unwrap();
+
+    // Act: drop the sandbox.
+    drop(sandbox);
+
+    // Assert: the sandbox directory and its read-only contents were fully removed.
+    assert!(!sandbox_dir.exists());
+}

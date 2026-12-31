@@ -1473,8 +1473,8 @@ wrap(name = "b", dep = ":boom")
 }
 
 #[test]
-fn test_run_from_project_root_absolutizes_env_artifacts() {
-    // Arrange: a test rule with run_from_project_root=True referencing an artifact in env.
+fn test_single_test_stages_env_artifacts_in_exec_root() {
+    // Arrange: a test rule referencing an artifact in env (with run_from_project_root accepted for compatibility).
     let dir = tempdir().unwrap();
     let repo = dir.path();
     write_text(&repo.join("REPO.weld"), "repo(name = \"rootenv\")\n");
@@ -1487,7 +1487,7 @@ def _impl(ctx):
         DefaultInfo(),
         TestInfo(
             name = ctx.label.name,
-            command = ["/bin/sh", "-c", "test \"$(cat \"$DATA_FILE\")\" = \"hello-root\""],
+            command = ["/bin/sh", "-c", "case \"$DATA_FILE\" in /*) exit 1;; esac && test -f \"$DATA_FILE\" && test \"$(cat \"$DATA_FILE\")\" = \"hello-root\""],
             env = {"DATA_FILE": ctx.attrs.src},
             run_from_project_root = True,
         ),
@@ -1503,14 +1503,15 @@ root_env_test = rule(impl = _impl, attrs = {"src": attrs.source()}, is_test = Tr
     let args = CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "test", "//:t"])
         .unwrap();
 
-    // Act: run the test from the project root.
+    // Act: run the test in the staged exec root.
     let out = execute(&args, repo).unwrap();
 
-    // Assert: test passes because DATA_FILE was absolutized into the exec root.
+    // Assert: test passes because DATA_FILE is staged inside pwd and contains 'hello-root'.
     assert!(out.ok, "{:?}", out.test_reports);
 }
 
 #[test]
+#[cfg(unix)]
 fn build_with_inputs_leaf_actions_execute_concurrently_in_action_dag() {
     // Arrange: two independent leaf actions referenced via a write(with_inputs=True) spec that rendezvous via marker files.
     let dir = tempdir().unwrap();
@@ -1591,4 +1592,153 @@ join = rule(
     assert!(out.ok);
     assert!(sync_dir.join("a").is_file());
     assert!(sync_dir.join("b").is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn prefetch_actions_for_targets_executes_transitive_validation_actions() {
+    // Arrange: alias target whose transitive dep attaches a ValidationInfo action writing a marker file.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let marker = dir.path().join("validated.marker");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"valdag\")\n");
+    write_text(&repo.join("a.txt"), "ok");
+    write_text(
+        &repo.join("defs.bzl"),
+        &format!(
+            r#"
+def _val_impl(ctx):
+    check = ctx.actions.declare_output("check.ok")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "echo done > '{}' && echo ok > \"$1\"", "_", check.as_output()],
+        local_only = True,
+        allow_cache_upload = False,
+    )
+    return [
+        DefaultInfo(default_output = ctx.attrs.src),
+        ValidationInfo(validations = [ValidationSpec(name = "lint", validation_result = check)]),
+    ]
+
+val_leaf = rule(impl = _val_impl, attrs = {{"src": attrs.source()}})
+"#,
+            marker.display()
+        ),
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "val_leaf")
+val_leaf(name = "leaf", src = "a.txt")
+alias(name = "top", actual = ":leaf")
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-j",
+        "2",
+        "build",
+        "//:top",
+    ])
+    .unwrap();
+    let session = Session::open(repo, &args).unwrap();
+    let configured = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "", "top").unwrap(),
+        config: session.target_config_id(),
+    };
+
+    // Act: run only prefetch_actions_for_targets without build_and_materialize_target.
+    session
+        .prefetch_actions_for_targets(&[(configured, None)], &CallStack::default())
+        .unwrap();
+
+    // Assert: ValidationSpec.validation_result executed during action DAG prefetch.
+    assert!(marker.is_file());
+    assert_eq!(session.counters.actions_executed.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn prefetch_actions_for_targets_executes_intermediate_dynamic_output_actions() {
+    // Arrange: a dynamic_output callback emitting two independent intermediate actions that rendezvous.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let sync_dir = dir.path().join("sync");
+    fs::create_dir_all(&sync_dir).unwrap();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"dynint\")\n");
+    write_text(&repo.join("trigger.txt"), "go");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _spawn_wait(ctx, name, self_name, peer_name, sync_dir):
+    out = ctx.actions.declare_output(name)
+    script = "touch \"$SYNC_DIR/$SELF\"; i=0; while [ ! -f \"$SYNC_DIR/$PEER\" ] && [ $i -lt 200 ]; do sleep 0.01; i=$((i+1)); done; test -f \"$SYNC_DIR/$PEER\" && echo \"$SELF\" > \"$1\""
+    ctx.actions.run(
+        ["/bin/sh", "-c", script, "sh", out.as_output()],
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "SYNC_DIR": sync_dir,
+            "SELF": self_name,
+            "PEER": peer_name,
+        },
+        local_only = True,
+        allow_cache_upload = False,
+    )
+    return out
+
+def _cb(ctx, artifacts, outputs, sync_dir):
+    mid_a = _spawn_wait(ctx, "mid_a.txt", "a", "b", sync_dir)
+    mid_b = _spawn_wait(ctx, "mid_b.txt", "b", "a", sync_dir)
+    dst = list(outputs.values())[0]
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cat \"$1\" \"$2\" > \"$3\"", "sh", mid_a, mid_b, dst.as_output()],
+        env = {"PATH": "/usr/bin:/bin"},
+    )
+
+def _impl(ctx):
+    out = ctx.actions.declare_output("final.txt")
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.trigger],
+        outputs = [out],
+        f = _cb,
+        args = {"sync_dir": ctx.attrs.sync_dir},
+    )
+    return [DefaultInfo(default_output = out)]
+
+dyn_par = rule(impl = _impl, attrs = {"trigger": attrs.source(), "sync_dir": attrs.string()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        &format!(
+            "load(\":defs.bzl\", \"dyn_par\")\ndyn_par(name = \"d\", trigger = \"trigger.txt\", sync_dir = \"{}\")\n",
+            sync_dir.display()
+        ),
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-j",
+        "2",
+        "build",
+        "//:d",
+    ])
+    .unwrap();
+    let session = Session::open(repo, &args).unwrap();
+    let configured = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "", "d").unwrap(),
+        config: session.target_config_id(),
+    };
+
+    // Act: prefetch the dynamic target with -j 2.
+    session
+        .prefetch_actions_for_targets(&[(configured, None)], &CallStack::default())
+        .unwrap();
+
+    // Assert: both intermediate dynamic actions ran concurrently and final action executed in prefetch.
+    assert!(sync_dir.join("a").is_file());
+    assert!(sync_dir.join("b").is_file());
+    assert_eq!(session.counters.actions_executed.load(Ordering::Relaxed), 3);
 }

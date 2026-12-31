@@ -190,6 +190,11 @@ impl ArtifactValue {
             }),
         }
     }
+
+    /// Compares observable artifact content and mode, ignoring non-semantic metadata.
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 mod arc_entries {
@@ -272,12 +277,5 @@ impl TreeManifest {
             entries: Arc::new(entries),
             tree_digest,
         })
-    }
-}
-
-impl ArtifactValue {
-    /// Compares observable artifact content and mode, ignoring non-semantic metadata.
-    pub fn semantic_eq(&self, other: &Self) -> bool {
-        self == other
     }
 }

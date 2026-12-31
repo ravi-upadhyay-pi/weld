@@ -21,6 +21,7 @@ use crate::cache::local::validate_tree_symlink;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
 use crate::fs_util::is_executable;
+use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_file_mode;
 use crate::fs_util::sha256_bytes;
@@ -37,7 +38,7 @@ use crate::model::label::normalize_rel_path;
 
 /// Isolated execution directory with separate non-hidden `root` and `tmp` subdirectories.
 pub struct ExecSandbox {
-    _dir: TempDir,
+    dir: Option<TempDir>,
     root: PathBuf,
     tmp: PathBuf,
 }
@@ -51,7 +52,7 @@ impl ExecSandbox {
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&tmp)?;
         Ok(Self {
-            _dir: dir,
+            dir: Some(dir),
             root,
             tmp,
         })
@@ -65,6 +66,15 @@ impl ExecSandbox {
     /// Returns the private scratch directory bound to `TMPDIR` and `WELD_SCRATCH_PATH`.
     pub fn tmp_dir(&self) -> &Path {
         &self.tmp
+    }
+}
+
+impl Drop for ExecSandbox {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let path = dir.keep();
+            let _ = remove_if_exists(&path);
+        }
     }
 }
 
@@ -514,10 +524,13 @@ fn copy_tree_writable(root: &Path, src: &Path, dest: &Path) -> Result<()> {
             continue;
         }
         if meta.is_file() {
+            let executable = is_executable(&meta);
+            let _exec_guard = executable.then(lock_exec_write);
             let mut reader = File::open(&entry_path)?;
             let mut writer = File::create(&target_path)?;
             io::copy(&mut reader, &mut writer)?;
-            set_file_mode(&target_path, is_executable(&meta))?;
+            drop(writer);
+            set_file_mode(&target_path, executable)?;
             continue;
         }
         bail!("unsupported entry in tree copy: {}", entry_path.display());

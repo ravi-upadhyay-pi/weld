@@ -169,6 +169,15 @@ impl Scheduler {
         self.pool.current_num_threads()
     }
 
+    /// Runs `worker_count` concurrent worker invocations inside the bounded worker pool.
+    pub fn scope_workers(&self, worker_count: usize, worker: impl Fn() + Sync) {
+        self.pool.scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|_| worker());
+            }
+        });
+    }
+
     /// Evaluates independent `items` in parallel inside the bounded worker pool.
     /// Waiters only ever block on actively running slot owners, never on queued tasks.
     pub fn map_parallel<T, R, F>(&self, items: Vec<T>, func: F) -> Vec<Result<R>>

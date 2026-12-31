@@ -588,7 +588,7 @@ impl Session {
     }
 }
 
-fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
+pub(super) fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
     analysis
         .actions
         .iter()
@@ -603,7 +603,11 @@ fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
         .map_or(0, |max_idx| max_idx + 1)
 }
 
-fn dynamic_action_matches(item: &ActionSpec, dyn_spec: &DynamicSpec, action_idx: u32) -> bool {
+pub(super) fn dynamic_action_matches(
+    item: &ActionSpec,
+    dyn_spec: &DynamicSpec,
+    action_idx: u32,
+) -> bool {
     item.idx == action_idx
         || item
             .outputs

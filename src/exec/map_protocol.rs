@@ -8,6 +8,7 @@ use anyhow::Result;
 use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 use serde_json::json;
 
 use crate::config::PlatformSpec;
@@ -249,7 +250,7 @@ pub fn compute_map_item_digest(
         };
         case_inputs.push((rel.as_str(), val.digest_summary()));
     }
-    let mut uncovered: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut uncovered: BTreeMap<String, JsonValue> = BTreeMap::new();
     for id in &spec.inputs {
         if covered.contains(id) {
             continue;

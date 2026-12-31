@@ -32,6 +32,7 @@ use parking_lot::RwLockWriteGuard;
 use sha2::Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
+#[cfg(not(windows))]
 use tempfile::PathPersistError;
 
 static EXEC_FILE_LOCK: RwLock<()> = RwLock::new(());
