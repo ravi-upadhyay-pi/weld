@@ -5,6 +5,7 @@ mod proto;
 pub mod reapi;
 mod reapi_codec;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -178,28 +179,51 @@ impl LayeredCache {
         self.local.save_to_download_cache(sha256, path)
     }
 
+    /// Returns true when `digest` is already verified in local CAS.
+    pub(crate) fn contains_local(&self, digest: &Digest) -> Result<bool> {
+        self.local.contains_blob(digest)
+    }
+
+    /// Fetches any deduplicated digests missing from local CAS via one batched remote request.
+    pub(crate) fn prefetch_missing_local(&self, digests: &[Digest]) -> Result<()> {
+        if self.remote.is_none() || digests.is_empty() {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        for digest in digests {
+            if seen.insert(digest.sha256.as_str()) && !self.local.contains_blob(digest)? {
+                missing.push(digest.clone());
+            }
+        }
+        if !missing.is_empty() {
+            self.fetch_missing_from_remote(&missing)?;
+        }
+        Ok(())
+    }
+
     /// Fetches an `ActionResult`, remapping canonical remote output paths back to `expected_short_paths`.
+    /// Remote hits store metadata only (Build-without-the-Bytes) until blobs are staged or materialized.
     pub fn get_action_result_canonical(
         &self,
         action_digest: &Digest,
         owner_prefix: &str,
         expected_short_paths: &[String],
     ) -> Result<Option<(ActionResultValue, CacheHitSource)>> {
-        if let Some(local_result) = self.local.get_action_result(action_digest)?
-            && self.ensure_outputs_local(&local_result)?
-        {
-            return Ok(Some((local_result, CacheHitSource::Local)));
+        if let Some(local_result) = self.local.get_action_result(action_digest)? {
+            if self.remote.is_some() || self.ensure_outputs_local(&local_result)? {
+                return Ok(Some((local_result, CacheHitSource::Local)));
+            }
         }
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
-        let Some(remote_result) = remote.get_action_result(action_digest)? else {
+        let Some(remote_result) =
+            remote.get_action_result_with_local(action_digest, Some(&self.local))?
+        else {
             return Ok(None);
         };
         let remapped = remap_remote_outputs(remote_result, owner_prefix, expected_short_paths);
-        if !self.ensure_outputs_local(&remapped)? {
-            return Ok(None);
-        }
         self.local.put_action_result(action_digest, &remapped)?;
         Ok(Some((remapped, CacheHitSource::Remote)))
     }
@@ -222,7 +246,7 @@ impl LayeredCache {
         remote.upload_action_result(action_digest, &canonical_result, &self.local)
     }
 
-    fn fetch_missing_from_remote(&self, digests: &[Digest]) -> Result<bool> {
+    pub(crate) fn fetch_missing_from_remote(&self, digests: &[Digest]) -> Result<bool> {
         let Some(remote) = &self.remote else {
             return Ok(false);
         };

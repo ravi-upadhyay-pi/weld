@@ -6,6 +6,7 @@ use std::io::Read;
 use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -19,9 +20,12 @@ use tar::Builder as TarBuilder;
 use tar::Header as TarHeader;
 use tempfile::tempdir;
 
+use super::PATH_GET_CAPABILITIES;
 use super::ReapiClient;
 use crate::cache::ActionCache;
+use crate::cache::CacheHitSource;
 use crate::cache::LayeredCache;
+use crate::cache::h2c::H2cPool;
 use crate::cache::hpack::HpackDecoder;
 use crate::cache::hpack::decode_hpack_int;
 use crate::cache::hpack::decode_huffman;
@@ -46,6 +50,7 @@ use crate::config::PlatformSpec;
 use crate::exec::ActionContext;
 use crate::exec::ActionExecutor;
 use crate::exec::LocalExecutor;
+use crate::exec::staging::materialize_outputs;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionKind;
 use crate::model::ActionResultValue;
@@ -57,6 +62,7 @@ use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::RepoId;
+use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 
@@ -82,6 +88,11 @@ struct MockReapiState {
     batch_read_calls: usize,
     batch_update_calls: usize,
     find_missing_calls: usize,
+    get_capabilities_calls: usize,
+    unavailable_remaining: usize,
+    capabilities_delay_ms: u64,
+    active_connections: usize,
+    max_active_connections: usize,
     saw_dangling_action_upload: bool,
     saw_rst_stream: bool,
     saw_output_dir_field_3: bool,
@@ -119,7 +130,14 @@ impl MockServer {
                     Ok((stream, _)) => {
                         let conn_state = Arc::clone(&server_state);
                         thread::spawn(move || {
-                            let _ = handle_h2c_connection(stream, conn_state);
+                            {
+                                let mut guard = conn_state.lock();
+                                guard.active_connections += 1;
+                                guard.max_active_connections =
+                                    guard.max_active_connections.max(guard.active_connections);
+                            }
+                            let _ = handle_h2c_connection(stream, Arc::clone(&conn_state));
+                            conn_state.lock().active_connections -= 1;
                         });
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -442,13 +460,30 @@ fn dispatch_rpc(
     let mut resp_msgs: Vec<Vec<u8>> = Vec::new();
     match path {
         "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities" => {
-            let max_batch = state.lock().max_batch_cap;
-            let mut caps = Vec::new();
-            encode_varint_field(&mut caps, 1, 1);
-            encode_varint_field(&mut caps, 4, max_batch);
-            let mut resp = Vec::new();
-            encode_message_field(&mut resp, 1, &caps);
-            resp_msgs.push(resp);
+            let (max_batch, delay_ms, return_unavailable) = {
+                let mut guard = state.lock();
+                guard.get_capabilities_calls += 1;
+                if guard.unavailable_remaining > 0 {
+                    guard.unavailable_remaining -= 1;
+                    (guard.max_batch_cap, guard.capabilities_delay_ms, true)
+                } else {
+                    (guard.max_batch_cap, guard.capabilities_delay_ms, false)
+                }
+            };
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if return_unavailable {
+                status = "14";
+                message = "temporarily unavailable";
+            } else {
+                let mut caps = Vec::new();
+                encode_varint_field(&mut caps, 1, 1);
+                encode_varint_field(&mut caps, 4, max_batch);
+                let mut resp = Vec::new();
+                encode_message_field(&mut resp, 1, &caps);
+                resp_msgs.push(resp);
+            }
         }
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs" => {
             let mut guard = state.lock();
@@ -1234,4 +1269,235 @@ fn reapi_get_blob_to_local_streams_large_blob_directly_to_cas() {
     assert!(found);
     assert!(server.state.lock().bytestream_read_chunks > 1);
     assert_eq!(local.get_bytes(&digest).unwrap(), Some(payload));
+}
+
+#[test]
+fn layered_cache_bwtb_skips_downloading_blobs_on_remote_action_cache_hit() {
+    // Arrange: seed remote cache with a file action result and open an empty reader cache.
+    let server = MockServer::start();
+    let writer_dir = tempdir().unwrap();
+    let writer_cache = LayeredCache::with_remote(
+        LocalCache::open(writer_dir.path()).unwrap(),
+        ReapiClient::connect(&server.addr, "", false).unwrap(),
+        true,
+    );
+    let blob = writer_cache
+        .local()
+        .put_bytes(b"intermediate-bytes-stay-remote")
+        .unwrap();
+    let action_digest = Digest {
+        sha256: sha256_bytes(b"bwtb-action"),
+        size_bytes: 0,
+    };
+    let result = ActionResultValue {
+        action_digest: action_digest.sha256.clone(),
+        outputs: BTreeMap::from([(
+            "mid.bin".to_string(),
+            ArtifactValue::File {
+                digest: blob.clone(),
+                executable: false,
+            },
+        )]),
+        duration_ms: 0,
+    };
+    writer_cache
+        .put_action_result_canonical(&action_digest, "weld-out/gen/cfg/root/0/pkg", &result)
+        .unwrap();
+    let reader_dir = tempdir().unwrap();
+    let reader_cache = LayeredCache::with_remote(
+        LocalCache::open(reader_dir.path())
+            .unwrap()
+            .with_download_cache_dir(None),
+        ReapiClient::connect(&server.addr, "", false).unwrap(),
+        false,
+    );
+
+    // Act: fetch canonical action result twice (first remote, second local metadata hit).
+    let first = reader_cache
+        .get_action_result_canonical(
+            &action_digest,
+            "weld-out/gen/cfg/root/0/pkg",
+            &["mid.bin".to_string()],
+        )
+        .unwrap();
+    let second = reader_cache
+        .get_action_result_canonical(
+            &action_digest,
+            "weld-out/gen/cfg/root/0/pkg",
+            &["mid.bin".to_string()],
+        )
+        .unwrap();
+
+    // Assert: remote metadata hit succeeds without downloading file blobs until needed.
+    assert_eq!(
+        first.as_ref().map(|(_, src)| *src),
+        Some(CacheHitSource::Remote)
+    );
+    assert_eq!(
+        second.as_ref().map(|(_, src)| *src),
+        Some(CacheHitSource::Local)
+    );
+    assert!(!reader_cache.local().contains_blob(&blob).unwrap());
+    let state = server.state.lock();
+    assert_eq!(state.batch_read_calls, 0);
+    assert_eq!(state.bytestream_read_chunks, 0);
+}
+
+#[test]
+fn materialize_outputs_fetches_twenty_file_directory_in_one_batch_read() {
+    // Arrange: seed remote server with 20 small blobs and build a directory manifest.
+    let server = MockServer::start();
+    let mut entries = Vec::new();
+    for idx in 0..20 {
+        let data = format!("file-contents-{idx}").into_bytes();
+        let digest = Digest {
+            sha256: sha256_bytes(&data),
+            size_bytes: data.len() as u64,
+        };
+        server
+            .state
+            .lock()
+            .blobs
+            .insert(digest.sha256.clone(), data);
+        entries.push(TreeEntry {
+            rel_path: format!("f{idx:02}.txt"),
+            digest,
+            executable: false,
+            symlink_target: None,
+        });
+    }
+    let manifest = TreeManifest::from_entries(entries).unwrap();
+    let repo_dir = tempdir().unwrap();
+    let cache = LayeredCache::with_remote(
+        LocalCache::open(&repo_dir.path().join("weld-out"))
+            .unwrap()
+            .with_download_cache_dir(None),
+        ReapiClient::connect(&server.addr, "", false).unwrap(),
+        false,
+    );
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "", "bundle").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let outputs = BTreeMap::from([("bundle".to_string(), ArtifactValue::Directory { manifest })]);
+    let mut stats = Stats::default();
+
+    // Act: materialize the 20-file directory output from remote CAS.
+    let built =
+        materialize_outputs(repo_dir.path(), &owner, 0, &outputs, &cache, &mut stats).unwrap();
+
+    // Assert: all 20 files are fetched in a single BatchReadBlobs RPC and exist on disk.
+    assert_eq!(built.len(), 1);
+    assert_eq!(server.state.lock().batch_read_calls, 1);
+    let out_dir = Path::new(&built[0].path);
+    for idx in 0..20 {
+        assert_eq!(
+            fs::read_to_string(out_dir.join(format!("f{idx:02}.txt"))).unwrap(),
+            format!("file-contents-{idx}")
+        );
+    }
+}
+
+#[test]
+fn h2c_pool_enforces_max_connections_under_concurrent_load() {
+    // Arrange: pool capped at 2 connections against a mock server with 25ms RPC delay.
+    let server = MockServer::start();
+    server.state.lock().capabilities_delay_ms = 25;
+    let pool = Arc::new(H2cPool::with_max_connections(
+        server.addr.clone(),
+        server.addr.clone(),
+        2,
+    ));
+
+    // Act: issue 6 concurrent unary RPCs through the capped pool.
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let shared_pool = Arc::clone(&pool);
+            thread::spawn(move || shared_pool.unary(PATH_GET_CAPABILITIES, &[]).unwrap())
+        })
+        .collect();
+    for handle in handles {
+        assert_eq!(handle.join().unwrap().status, 0);
+    }
+
+    // Assert: server never observes more than 2 concurrent active connections.
+    let state = server.state.lock();
+    assert_eq!(state.get_capabilities_calls, 6);
+    assert!(
+        state.max_active_connections <= 2,
+        "expected <= 2 concurrent connections, saw {}",
+        state.max_active_connections
+    );
+}
+
+#[test]
+fn reapi_unavailable_retries_and_capabilities_fetch_once_under_contention() {
+    // Arrange: server returns UNAVAILABLE twice before serving GetCapabilities.
+    let server = MockServer::start();
+    server.state.lock().unavailable_remaining = 2;
+    let client = Arc::new(ReapiClient::connect(&server.addr, "", false).unwrap());
+
+    // Act: invoke ensure_capabilities concurrently from 4 threads.
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let shared = Arc::clone(&client);
+            thread::spawn(move || shared.ensure_capabilities().unwrap())
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    // Assert: retries recovered cleanly and only one logical capability fetch ran.
+    let state = server.state.lock();
+    assert_eq!(state.unavailable_remaining, 0);
+    assert_eq!(state.get_capabilities_calls, 3);
+}
+
+#[test]
+fn reapi_upload_skips_find_missing_for_known_remote_blobs() {
+    // Arrange: upload an action result once, then upload a second action referencing the same blob.
+    let server = MockServer::start();
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let blob = local.put_bytes(b"reused-blob").unwrap();
+    let client = ReapiClient::connect(&server.addr, "", false).unwrap();
+    let mk_result = |tag: &[u8]| ActionResultValue {
+        action_digest: sha256_bytes(tag),
+        outputs: BTreeMap::from([(
+            "out.txt".to_string(),
+            ArtifactValue::File {
+                digest: blob.clone(),
+                executable: false,
+            },
+        )]),
+        duration_ms: 0,
+    };
+
+    // Act: upload two distinct action results sharing the same output blob.
+    client
+        .upload_action_result(
+            &Digest {
+                sha256: sha256_bytes(b"act1"),
+                size_bytes: 0,
+            },
+            &mk_result(b"act1"),
+            &local,
+        )
+        .unwrap();
+    let calls_after_first = server.state.lock().find_missing_calls;
+    client
+        .upload_action_result(
+            &Digest {
+                sha256: sha256_bytes(b"act2"),
+                size_bytes: 0,
+            },
+            &mk_result(b"act2"),
+            &local,
+        )
+        .unwrap();
+
+    // Assert: second upload skipped FindMissingBlobs completely.
+    assert_eq!(calls_after_first, 1);
+    assert_eq!(server.state.lock().find_missing_calls, 1);
 }

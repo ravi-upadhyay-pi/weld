@@ -22,6 +22,7 @@ use crate::model::label::normalize_rel_path;
 
 pub(crate) const GRPC_OK: i32 = 0;
 pub(crate) const GRPC_NOT_FOUND: i32 = 5;
+pub(crate) const GRPC_UNAVAILABLE: i32 = 14;
 pub(crate) const DEFAULT_MAX_BATCH_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const DIGEST_FUNCTION_SHA256: u64 = 1;
 const MAX_TREE_DEPTH: usize = 128;

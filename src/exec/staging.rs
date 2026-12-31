@@ -100,11 +100,21 @@ pub fn stage_inputs_with_writable_cwd(
         .map(|id| normalize_rel_path(&id.canonical_rel_path()))
         .transpose()?;
     let mut staged_dirs: Vec<String> = Vec::new();
+    let mut to_stage = Vec::new();
+    let mut missing_candidates = Vec::new();
     for (id, value) in inputs {
         let rel = normalize_rel_path(&id.canonical_rel_path())?;
         if staged_dirs.iter().any(|dir| is_same_or_within(&rel, dir)) {
             continue;
         }
+        collect_artifact_file_digests(value, &mut missing_candidates);
+        if matches!(value, ArtifactValue::Directory { .. }) {
+            staged_dirs.push(rel.clone());
+        }
+        to_stage.push((rel, value));
+    }
+    cache.prefetch_missing_local(&missing_candidates)?;
+    for (rel, value) in to_stage {
         let dest = exec_root.join(&rel);
         match value {
             ArtifactValue::File { digest, executable } => {
@@ -127,7 +137,6 @@ pub fn stage_inputs_with_writable_cwd(
                     remove_if_exists(&dest)?;
                     create_symlink(&tree_dir, &dest)?;
                 }
-                staged_dirs.push(rel);
             }
         }
     }
@@ -212,6 +221,11 @@ pub fn materialize_outputs(
     cache: &LayeredCache,
     stats: &mut Stats,
 ) -> Result<Vec<BuiltOutput>> {
+    let mut missing_candidates = Vec::new();
+    for value in outputs.values() {
+        collect_artifact_file_digests(value, &mut missing_candidates);
+    }
+    cache.prefetch_missing_local(&missing_candidates)?;
     let mut built = Vec::with_capacity(outputs.len());
     for (short_path, value) in outputs {
         let norm_short = normalize_rel_path(short_path)?;
@@ -468,6 +482,19 @@ fn materialize_dir_output(
         .map(|entry| entry.rel_path.clone())
         .collect();
     prune_stale_outputs(dest, &expected, &BTreeSet::new())?;
+    let mut missing = Vec::new();
+    let mut seen_missing = BTreeSet::new();
+    for entry in manifest.entries.iter() {
+        if entry.symlink_target.is_none()
+            && seen_missing.insert(entry.digest.sha256.as_str())
+            && !cache.contains_local(&entry.digest)?
+        {
+            missing.push(entry.digest.clone());
+        }
+    }
+    if !missing.is_empty() {
+        cache.fetch_missing_from_remote(&missing)?;
+    }
     let mut seen = BTreeSet::new();
     for entry in manifest.entries.iter() {
         let rel = normalize_rel_path(&entry.rel_path)?;
@@ -500,6 +527,19 @@ fn materialize_dir_output(
         }
     }
     Ok(())
+}
+
+fn collect_artifact_file_digests(value: &ArtifactValue, out: &mut Vec<Digest>) {
+    match value {
+        ArtifactValue::File { digest, .. } => out.push(digest.clone()),
+        ArtifactValue::Directory { manifest } => {
+            for entry in manifest.entries.iter() {
+                if entry.symlink_target.is_none() {
+                    out.push(entry.digest.clone());
+                }
+            }
+        }
+    }
 }
 
 fn output_matches_digest(

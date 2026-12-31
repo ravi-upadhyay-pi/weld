@@ -366,11 +366,16 @@ impl CommandSession<'_> {
         requested: &[ArtifactId],
         stack: &CallStack,
     ) -> Result<(Vec<BuiltOutput>, GroupedActionOutputs)> {
-        let mut materialized = Vec::new();
-        let mut action_groups: GroupedActionOutputs = BTreeMap::new();
+        let mut resolved = Vec::with_capacity(requested.len());
         for artifact_id in requested {
             let mut sink = Vec::new();
-            let val = self.resolve_artifact_value(artifact_id, stack, &mut sink)?;
+            let val = self.resolve_artifact_value_deferred(artifact_id, stack, &mut sink)?;
+            resolved.push((artifact_id, val));
+        }
+        self.ensure_batch_present_or_recover(&resolved, stack)?;
+        let mut materialized = Vec::new();
+        let mut action_groups: GroupedActionOutputs = BTreeMap::new();
+        for (artifact_id, val) in resolved {
             match artifact_id {
                 ArtifactId::Declared {
                     owner,
@@ -415,6 +420,82 @@ impl CommandSession<'_> {
             }
         }
         Ok((materialized, action_groups))
+    }
+
+    fn ensure_batch_present_or_recover(
+        &self,
+        resolved: &[(&ArtifactId, ArtifactValue)],
+        stack: &CallStack,
+    ) -> Result<()> {
+        let mut missing_local = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (artifact_id, value) in resolved {
+            if matches!(artifact_id, ArtifactId::Source { .. }) {
+                continue;
+            }
+            for digest in value_file_digests(value) {
+                if seen.insert(digest.sha256.clone()) && !self.cache.contains_local(&digest)? {
+                    missing_local.push(digest);
+                }
+            }
+        }
+        if missing_local.is_empty() {
+            return Ok(());
+        }
+        let missing_remote: BTreeSet<String> = self
+            .cache
+            .find_missing(&missing_local)?
+            .into_iter()
+            .map(|digest| digest.sha256)
+            .collect();
+        if missing_remote.is_empty() {
+            return Ok(());
+        }
+        for (artifact_id, value) in resolved {
+            let has_missing = value_file_digests(value)
+                .iter()
+                .any(|digest| missing_remote.contains(&digest.sha256));
+            if !has_missing {
+                continue;
+            }
+            match artifact_id {
+                ArtifactId::Declared {
+                    owner,
+                    action_idx,
+                    short_path,
+                    ..
+                } => {
+                    self.ensure_artifact_present_or_recover(
+                        owner,
+                        *action_idx,
+                        short_path,
+                        "",
+                        value,
+                        stack,
+                    )?;
+                }
+                ArtifactId::Projected { base, sub_path } => {
+                    if let ArtifactId::Declared {
+                        owner,
+                        action_idx,
+                        short_path,
+                        ..
+                    } = base.as_ref()
+                    {
+                        self.ensure_artifact_present_or_recover(
+                            owner,
+                            *action_idx,
+                            short_path,
+                            sub_path,
+                            value,
+                            stack,
+                        )?;
+                    }
+                }
+                ArtifactId::Source { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     fn artifact_blobs_exist(&self, value: &ArtifactValue) -> Result<bool> {
@@ -466,6 +547,18 @@ pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Res
     Ok(ArtifactValue::Directory {
         manifest: TreeManifest::from_entries(entries)?,
     })
+}
+
+fn value_file_digests(value: &ArtifactValue) -> Vec<Digest> {
+    match value {
+        ArtifactValue::File { digest, .. } => vec![digest.clone()],
+        ArtifactValue::Directory { manifest } => manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.symlink_target.is_none())
+            .map(|entry| entry.digest.clone())
+            .collect(),
+    }
 }
 
 fn hash_expected_outputs(files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> u64 {

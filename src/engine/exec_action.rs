@@ -342,6 +342,26 @@ impl CommandSession<'_> {
         stack: &CallStack,
         edges: &mut Vec<Edge>,
     ) -> Result<ArtifactValue> {
+        self.resolve_artifact_value_inner(id, stack, edges, true)
+    }
+
+    /// Resolves an `ArtifactId` without per-artifact remote blob existence probes (for batched checks).
+    pub(super) fn resolve_artifact_value_deferred(
+        &self,
+        id: &ArtifactId,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<ArtifactValue> {
+        self.resolve_artifact_value_inner(id, stack, edges, false)
+    }
+
+    fn resolve_artifact_value_inner(
+        &self,
+        id: &ArtifactId,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+        check_presence: bool,
+    ) -> Result<ArtifactValue> {
         match id {
             ArtifactId::Source { repo, path, .. } => {
                 let rec = self.demand_node(
@@ -389,14 +409,16 @@ impl CommandSession<'_> {
                 let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
                     bail!("missing ArtifactProjection for '{short_path}'");
                 };
-                self.ensure_artifact_present_or_recover(
-                    owner,
-                    *action_idx,
-                    short_path,
-                    "",
-                    value,
-                    stack,
-                )?;
+                if check_presence {
+                    self.ensure_artifact_present_or_recover(
+                        owner,
+                        *action_idx,
+                        short_path,
+                        "",
+                        value,
+                        stack,
+                    )?;
+                }
                 Ok(value.clone())
             }
             ArtifactId::Projected { base, sub_path } => match base.as_ref() {
@@ -419,18 +441,21 @@ impl CommandSession<'_> {
                     let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
                         bail!("missing projected artifact '{short_path}/{sub_path}'");
                     };
-                    self.ensure_artifact_present_or_recover(
-                        owner,
-                        *action_idx,
-                        short_path,
-                        sub_path,
-                        value,
-                        stack,
-                    )?;
+                    if check_presence {
+                        self.ensure_artifact_present_or_recover(
+                            owner,
+                            *action_idx,
+                            short_path,
+                            sub_path,
+                            value,
+                            stack,
+                        )?;
+                    }
                     Ok(value.clone())
                 }
                 _ => {
-                    let base_val = self.resolve_artifact_value(base, stack, edges)?;
+                    let base_val =
+                        self.resolve_artifact_value_inner(base, stack, edges, check_presence)?;
                     project_tree_subpath(&base_val, sub_path)
                 }
             },

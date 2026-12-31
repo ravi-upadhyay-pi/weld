@@ -1,4 +1,5 @@
 use std::io::BufReader;
+use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
 use std::net::TcpStream;
@@ -9,6 +10,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::cache::hpack::HpackDecoder;
@@ -39,7 +41,8 @@ const LOCAL_INITIAL_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 const CONN_WINDOW_BOOST: u32 = LOCAL_INITIAL_WINDOW_SIZE - INITIAL_WINDOW_SIZE as u32;
 const RECV_WINDOW_REPLENISH_THRESHOLD: u32 = LOCAL_INITIAL_WINDOW_SIZE / 2;
 const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_CONNECTIONS: usize = 48;
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// gRPC status trailer extracted from a response.
 pub(crate) struct GrpcStatus {
@@ -54,20 +57,55 @@ pub(crate) struct GrpcResponse {
     pub(crate) body: Vec<u8>,
 }
 
-/// Connection pool enforcing `max_concurrency_per_connection = 1` over cleartext `h2c`.
+/// Connection pool enforcing `max_concurrency_per_connection = 1` and a global cap over cleartext `h2c`.
 pub(crate) struct H2cPool {
     authority: String,
     addr: String,
+    max_connections: usize,
+    in_use: Mutex<usize>,
+    permit_available: Condvar,
     idle: Mutex<Vec<H2cConnection>>,
+}
+
+struct ConnectionPermit<'a> {
+    pool: &'a H2cPool,
+}
+
+impl Drop for ConnectionPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.pool.in_use.lock();
+        *active = active.saturating_sub(1);
+        self.pool.permit_available.notify_one();
+    }
 }
 
 impl H2cPool {
     pub(crate) fn new(authority: String, addr: String) -> Self {
+        Self::with_max_connections(authority, addr, DEFAULT_MAX_CONNECTIONS)
+    }
+
+    pub(crate) fn with_max_connections(
+        authority: String,
+        addr: String,
+        max_connections: usize,
+    ) -> Self {
         Self {
             authority,
             addr,
+            max_connections: max_connections.max(1),
+            in_use: Mutex::new(0),
+            permit_available: Condvar::new(),
             idle: Mutex::new(Vec::new()),
         }
+    }
+
+    fn acquire_permit(&self) -> ConnectionPermit<'_> {
+        let mut active = self.in_use.lock();
+        while *active >= self.max_connections {
+            self.permit_available.wait(&mut active);
+        }
+        *active += 1;
+        ConnectionPermit { pool: self }
     }
 
     pub(crate) fn unary(&self, path: &str, request: &[u8]) -> Result<GrpcResponse> {
@@ -127,6 +165,7 @@ impl H2cPool {
         mut reset: impl FnMut() -> Result<()>,
         mut op: impl FnMut(&mut H2cConnection) -> Result<T>,
     ) -> Result<T> {
+        let _permit = self.acquire_permit();
         let mut conn = match self.idle.lock().pop() {
             Some(existing) => existing,
             None => H2cConnection::connect(&self.addr, &self.authority)?,
@@ -188,7 +227,7 @@ impl StreamState {
 
 struct H2cConnection {
     reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    writer: BufWriter<TcpStream>,
     authority: String,
     next_stream_id: u32,
     conn_send_window: i64,
@@ -208,7 +247,7 @@ impl H2cConnection {
         let writer = stream.try_clone()?;
         let mut conn = Self {
             reader: BufReader::new(stream),
-            writer,
+            writer: BufWriter::new(writer),
             authority: authority.to_string(),
             next_stream_id: 1,
             conn_send_window: INITIAL_WINDOW_SIZE,
