@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -34,14 +36,37 @@ type ActionNode = (ConfiguredLabel, u32);
 
 const MAX_DYNAMIC_WAVES: usize = 16;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PrioritizedAction {
+    pub(super) priority_ms: u64,
+    pub(super) fanout: usize,
+    pub(super) node: ActionNode,
+}
+
+impl Ord for PrioritizedAction {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority_ms
+            .cmp(&other.priority_ms)
+            .then_with(|| self.fanout.cmp(&other.fanout))
+            .then_with(|| other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for PrioritizedAction {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 struct ActionDagPlan {
     dependents: HashMap<ActionNode, Vec<ActionNode>>,
     in_degree: HashMap<ActionNode, usize>,
+    priorities: HashMap<ActionNode, (u64, usize)>,
     has_dynamic_wave: bool,
 }
 
 struct DagRuntime {
-    ready: VecDeque<ActionNode>,
+    ready: BinaryHeap<PrioritizedAction>,
     in_degree: HashMap<ActionNode, usize>,
     active: usize,
     first_error: Option<Error>,
@@ -59,6 +84,7 @@ impl ActiveNodeGuard<'_> {
         mut self,
         outcome: Result<NodeRecord>,
         dependents: &HashMap<ActionNode, Vec<ActionNode>>,
+        priorities: &HashMap<ActionNode, (u64, usize)>,
     ) {
         self.disarmed = true;
         let mut guard = self.state.lock();
@@ -70,7 +96,13 @@ impl ActiveNodeGuard<'_> {
                         if let Some(rem) = guard.in_degree.get_mut(dep) {
                             *rem = rem.saturating_sub(1);
                             if *rem == 0 {
-                                guard.ready.push_back(dep.clone());
+                                let (priority_ms, fanout) =
+                                    priorities.get(dep).copied().unwrap_or((1, 0));
+                                guard.ready.push(PrioritizedAction {
+                                    priority_ms,
+                                    fanout,
+                                    node: dep.clone(),
+                                });
                             }
                         }
                     }
@@ -199,6 +231,7 @@ impl Session {
     ) -> Result<ActionDagPlan> {
         let mut dependents: HashMap<ActionNode, Vec<ActionNode>> = HashMap::new();
         let mut in_degree: HashMap<ActionNode, usize> = HashMap::new();
+        let mut weights: HashMap<ActionNode, u64> = HashMap::new();
         let mut visited: HashSet<ActionNode> = HashSet::new();
         let mut queue: VecDeque<ActionNode> = VecDeque::new();
         let mut has_dynamic_wave = false;
@@ -231,6 +264,7 @@ impl Session {
                 }
                 continue;
             };
+            weights.insert(node.clone(), self.estimate_action_weight(&node, &action)?);
             let mut dep_nodes = HashSet::new();
             let mut visited_written = HashSet::new();
             self.collect_action_dep_nodes(
@@ -252,9 +286,11 @@ impl Session {
                 *in_degree.entry(node.clone()).or_insert(0) += 1;
             }
         }
+        let priorities = compute_critical_path_priorities(&in_degree, &dependents, &weights);
         Ok(ActionDagPlan {
             dependents,
             in_degree,
+            priorities,
             has_dynamic_wave,
         })
     }
@@ -265,10 +301,20 @@ impl Session {
         jobs: usize,
         stack: &CallStack,
     ) -> Result<bool> {
-        let ready: VecDeque<ActionNode> = plan
+        let ready: BinaryHeap<PrioritizedAction> = plan
             .in_degree
             .iter()
-            .filter_map(|(node, degree)| (*degree == 0).then(|| node.clone()))
+            .filter_map(|(node, degree)| {
+                if *degree != 0 {
+                    return None;
+                }
+                let (priority_ms, fanout) = plan.priorities.get(node).copied().unwrap_or((1, 0));
+                Some(PrioritizedAction {
+                    priority_ms,
+                    fanout,
+                    node: node.clone(),
+                })
+            })
             .collect();
         if ready.is_empty() {
             return Ok(false);
@@ -282,6 +328,7 @@ impl Session {
         });
         let condvar = Condvar::new();
         let dependents = &plan.dependents;
+        let priorities = &plan.priorities;
         self.scheduler.scope_workers(worker_count, || {
             loop {
                 let next_node = {
@@ -290,9 +337,9 @@ impl Session {
                         if guard.first_error.is_some() {
                             return;
                         }
-                        if let Some(node) = guard.ready.pop_front() {
+                        if let Some(item) = guard.ready.pop() {
                             guard.active += 1;
-                            break node;
+                            break item.node;
                         }
                         if guard.active == 0 {
                             return;
@@ -313,13 +360,30 @@ impl Session {
                     },
                     stack,
                 );
-                active_guard.finish(outcome, dependents);
+                active_guard.finish(outcome, dependents, priorities);
             }
         });
         if let Some(err) = state.into_inner().first_error {
             return Err(err);
         }
         Ok(true)
+    }
+
+    fn estimate_action_weight(&self, node: &ActionNode, action: &ActionSpec) -> Result<u64> {
+        let encoded = Key::ActionExec {
+            owner: node.0.clone(),
+            action_idx: node.1,
+        }
+        .encode();
+        if let Some(NodeRecord {
+            value: Some(Value::ActionExec(prev)),
+            ..
+        }) = self.store.get_node(&encoded)?
+            && prev.duration_ms > 0
+        {
+            return Ok(prev.duration_ms);
+        }
+        Ok(action_kind_weight(&action.kind))
     }
 
     fn collect_action_dep_nodes(
@@ -483,12 +547,6 @@ fn collect_kind_inputs(kind: &ActionKind, out: &mut Vec<ArtifactId>) {
                 out.push(dir.clone());
             }
         }
-        ActionKind::Write {
-            content: WriteContent::CmdArgs(spec),
-            with_inputs: true,
-            ..
-        } => collect_cmd_inputs(spec, out),
-        ActionKind::WriteJson { inputs, .. } => out.extend(inputs.iter().cloned()),
         ActionKind::CopyFile { src, .. } => out.push(src.clone()),
         ActionKind::SymlinkedDir { entries, .. } | ActionKind::CopiedDir { entries, .. } => {
             out.extend(entries.values().cloned());
@@ -496,6 +554,71 @@ fn collect_kind_inputs(kind: &ActionKind, out: &mut Vec<ArtifactId>) {
         ActionKind::FilteredDir { src_dir, .. } => out.push(src_dir.clone()),
         ActionKind::MergedDir { dirs, .. } => out.extend(dirs.iter().cloned()),
         ActionKind::ExtractArchive { archive, .. } => out.push(archive.clone()),
-        ActionKind::Write { .. } | ActionKind::DownloadFile { .. } => {}
+        ActionKind::Write { .. }
+        | ActionKind::WriteJson { .. }
+        | ActionKind::DownloadFile { .. } => {}
     }
+}
+
+fn action_kind_weight(kind: &ActionKind) -> u64 {
+    match kind {
+        ActionKind::Run { .. } => 100,
+        ActionKind::ExtractArchive { .. } => 50,
+        ActionKind::DownloadFile { .. } => 20,
+        _ => 1,
+    }
+}
+
+pub(super) fn compute_critical_path_priorities(
+    in_degree: &HashMap<ActionNode, usize>,
+    dependents: &HashMap<ActionNode, Vec<ActionNode>>,
+    weights: &HashMap<ActionNode, u64>,
+) -> HashMap<ActionNode, (u64, usize)> {
+    let mut out_degree: HashMap<ActionNode, usize> = in_degree
+        .keys()
+        .map(|node| {
+            let count = dependents.get(node).map_or(0, Vec::len);
+            (node.clone(), count)
+        })
+        .collect();
+    let mut reverse_deps: HashMap<ActionNode, Vec<ActionNode>> = HashMap::new();
+    for (upstream, downstreams) in dependents {
+        for downstream in downstreams {
+            reverse_deps
+                .entry(downstream.clone())
+                .or_default()
+                .push(upstream.clone());
+        }
+    }
+    let mut queue: VecDeque<ActionNode> = out_degree
+        .iter()
+        .filter_map(|(node, degree)| (*degree == 0).then(|| node.clone()))
+        .collect();
+    let mut priorities: HashMap<ActionNode, (u64, usize)> = HashMap::new();
+    while let Some(node) = queue.pop_front() {
+        let self_weight = weights.get(&node).copied().unwrap_or(1).max(1);
+        let downstreams = dependents.get(&node);
+        let fanout = downstreams.map_or(0, Vec::len);
+        let max_downstream = downstreams
+            .into_iter()
+            .flatten()
+            .filter_map(|downstream| priorities.get(downstream).map(|(ms, _)| *ms))
+            .max()
+            .unwrap_or(0);
+        priorities.insert(
+            node.clone(),
+            (self_weight.saturating_add(max_downstream), fanout),
+        );
+        if let Some(upstreams) = reverse_deps.get(&node) {
+            for upstream in upstreams {
+                if let Some(rem) = out_degree.get_mut(upstream) {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        queue.push_back(upstream.clone());
+                    }
+                }
+            }
+        }
+    }
+    priorities
 }

@@ -215,6 +215,7 @@ fn layered_cache_action_cache_and_download_cache_hit_without_network() {
     let result = ActionResultValue {
         action_digest: action_digest.sha256.clone(),
         outputs,
+        duration_ms: 0,
     };
     layered.put_action_result(&action_digest, &result).unwrap();
     let cached = layered.get_action_result(&action_digest).unwrap();
@@ -241,6 +242,7 @@ fn layered_cache_prefix_and_remap_canonical_outputs_round_trip() {
                 executable: true,
             },
         )]),
+        duration_ms: 0,
     };
 
     // Act: prefix outputs for REAPI upload and remap back for another target owner.
@@ -280,6 +282,7 @@ fn remap_remote_outputs_strips_structured_prefix_and_prefers_longest_suffix() {
             ),
             ("other/sub/item.txt".to_string(), val),
         ]),
+        duration_ms: 0,
     };
 
     // Act: remap with a different owner prefix and overlapping expected short paths.

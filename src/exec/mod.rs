@@ -7,6 +7,7 @@ pub mod staging;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::Result;
 use anyhow::bail;
@@ -63,6 +64,7 @@ impl LocalExecutor {
         ctx: &ActionContext<'_>,
         action_digest: String,
     ) -> Result<ActionResultValue> {
+        let start = Instant::now();
         let outputs = match &ctx.action.kind {
             ActionKind::Run { cmd, env, cwd, .. } => {
                 stage_inputs_with_writable_cwd(ctx.exec_root, ctx.inputs, ctx.cache, cwd.as_ref())?;
@@ -113,6 +115,7 @@ impl LocalExecutor {
         Ok(ActionResultValue {
             action_digest,
             outputs,
+            duration_ms: start.elapsed().as_millis() as u64,
         })
     }
 }
@@ -128,7 +131,8 @@ impl ActionExecutor for LocalExecutor {
             } => (*local_only, *allow_cache_upload),
             _ => (false, true),
         };
-        if !local_only
+        let uses_cache = ctx.action.kind.uses_action_cache() && !local_only;
+        if uses_cache
             && let Some(cached) = ctx.cache.get_action_result(&Digest {
                 sha256: action_digest.clone(),
                 size_bytes: 0,
@@ -137,7 +141,7 @@ impl ActionExecutor for LocalExecutor {
             return Ok(cached);
         }
         let result = self.execute_uncached(ctx, action_digest.clone())?;
-        if !local_only && allow_cache_upload {
+        if uses_cache && allow_cache_upload {
             ctx.cache.put_action_result(
                 &Digest {
                     sha256: action_digest,

@@ -804,6 +804,7 @@ fn reapi_upload_and_fetch_action_result_uses_field_three_for_output_directories(
     let value = ActionResultValue {
         action_digest: action_digest.sha256.clone(),
         outputs,
+        duration_ms: 0,
     };
 
     // Act: upload and fetch the action result, and encode/decode directly.
@@ -1133,6 +1134,7 @@ fn layered_cache_action_cache_fetches_remote_and_writes_through() {
     let result = ActionResultValue {
         action_digest: action_digest.sha256.clone(),
         outputs,
+        duration_ms: 0,
     };
     writer_cache
         .put_action_result(&action_digest, &result)

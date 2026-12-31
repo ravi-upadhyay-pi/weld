@@ -352,6 +352,7 @@ fn prefix_action_outputs(result: &ActionResultValue, owner_prefix: &str) -> Acti
     ActionResultValue {
         action_digest: result.action_digest.clone(),
         outputs,
+        duration_ms: result.duration_ms,
     }
 }
 
@@ -390,6 +391,7 @@ fn remap_remote_outputs(
     ActionResultValue {
         action_digest: result.action_digest,
         outputs,
+        duration_ms: result.duration_ms,
     }
 }
 

@@ -98,6 +98,24 @@ pub enum ActionKind {
     },
 }
 
+impl ActionKind {
+    /// Returns true when action results should be looked up and stored in action caches.
+    pub fn uses_action_cache(&self) -> bool {
+        matches!(
+            self,
+            Self::Run { .. } | Self::DownloadFile { .. } | Self::ExtractArchive { .. }
+        )
+    }
+
+    /// Returns true when executing this action requires an isolated temporary sandbox directory.
+    pub fn needs_sandbox(&self) -> bool {
+        matches!(
+            self,
+            Self::Run { .. } | Self::DownloadFile { .. } | Self::ExtractArchive { .. }
+        )
+    }
+}
+
 /// Keyed incremental map specification emitted by `ctx.actions.map`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapSpec {
@@ -131,6 +149,8 @@ pub struct DynamicSpec {
 pub struct ActionResultValue {
     pub action_digest: String,
     pub outputs: BTreeMap<String, ArtifactValue>,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 impl ActionResultValue {

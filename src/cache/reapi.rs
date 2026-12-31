@@ -124,6 +124,7 @@ impl ReapiClient {
         Ok(Some(ActionResultValue {
             action_digest: action_digest.sha256.clone(),
             outputs,
+            duration_ms: 0,
         }))
     }
 

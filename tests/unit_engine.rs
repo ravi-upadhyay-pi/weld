@@ -1,4 +1,7 @@
+use std::collections::BinaryHeap;
+use std::collections::HashMap;
 use std::fs;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Barrier;
@@ -16,8 +19,11 @@ use super::*;
 use crate::cli::CliArgs;
 use crate::config::Arch;
 use crate::config::ConfigContext;
+use crate::config::ConfigId;
 use crate::config::HostInfo;
 use crate::config::Os;
+use crate::engine::action_dag::PrioritizedAction;
+use crate::engine::action_dag::compute_critical_path_priorities;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::Scheduler;
@@ -1799,4 +1805,145 @@ alias(name = "c4", actual = ":pkg_dir")
     assert!(dir_path.join("f1.txt").is_file());
     assert!(dir_path.join("f40.txt").is_file());
     assert_eq!(fs::read_to_string(dir_path.join("f40.txt")).unwrap(), "v40");
+}
+
+#[test]
+#[cfg(unix)]
+fn build_write_with_inputs_source_edit_skips_write_and_rebuilds_downstream_run() {
+    // Arrange: a rule writing a cmd_args manifest with_inputs=True consumed by a Run action.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"writecut\")\n");
+    write_text(&repo.join("data.txt"), "v1");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    spec = ctx.actions.write("spec.txt", cmd_args(ctx.attrs.src), with_inputs = True)
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cat \"$(cat \"$1\")\" > \"$2\"", "_", spec, out.as_output()],
+    )
+    return [DefaultInfo(default_output = out)]
+
+writer_consumer = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"writer_consumer\")\nwriter_consumer(name = \"app\", src = \"data.txt\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+
+    // Act: edit only the referenced source file bytes and rebuild.
+    write_text(&repo.join("data.txt"), "v2");
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: only the downstream Run action re-executed (Write skipped), output reflects v2, and AC only holds Run.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.actions_executed, 1);
+    assert_eq!(second.stats.action_cache_lookups, 1);
+    assert_eq!(
+        fs::read_to_string(&first.materialized[0].path).unwrap(),
+        "v2"
+    );
+}
+
+#[test]
+fn build_pure_builtin_write_skips_action_cache_and_sandbox() {
+    // Arrange: a rule emitting only a pure in-memory write action.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"purewrite\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.write("hello.txt", "hello world\n")
+    return [DefaultInfo(default_output = out)]
+
+pure_write = rule(impl = _impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"pure_write\")\npure_write(name = \"w\")\n",
+    );
+    let args = CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:w"])
+        .unwrap();
+
+    // Act: build the pure write target.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: write succeeds without action cache lookups or persisted AC entries.
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.stats.actions_executed, 1);
+    assert_eq!(out.stats.action_cache_lookups, 0);
+    let ac_dir = repo.join("weld-out/ac/sha256");
+    assert_eq!(fs::read_dir(ac_dir).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_to_string(&out.materialized[0].path).unwrap(),
+        "hello world\n"
+    );
+}
+
+#[test]
+fn compute_critical_path_priorities_ranks_deep_heavy_chain_before_shallow_leaf() {
+    // Arrange: chain A(20) -> B(200) -> C(50) competing against shallow leaf D(120) and tie leaf E(120) -> F(1).
+    let mk = |name: &str| {
+        (
+            ConfiguredLabel {
+                target: CanonicalLabel::new(RepoId::root(), "", name).unwrap(),
+                config: ConfigId("cfg".to_string()),
+            },
+            0u32,
+        )
+    };
+    let (a, b, c, d, e, f) = (mk("a"), mk("b"), mk("c"), mk("d"), mk("e"), mk("f"));
+    let in_degree = HashMap::from([
+        (a.clone(), 0),
+        (b.clone(), 1),
+        (c.clone(), 1),
+        (d.clone(), 0),
+        (e.clone(), 0),
+        (f.clone(), 1),
+    ]);
+    let dependents = HashMap::from([
+        (a.clone(), vec![b.clone()]),
+        (b.clone(), vec![c.clone()]),
+        (e.clone(), vec![f.clone()]),
+    ]);
+    let weights = HashMap::from([
+        (a.clone(), 20),
+        (b.clone(), 200),
+        (c.clone(), 50),
+        (d.clone(), 120),
+        (e.clone(), 119),
+        (f.clone(), 1),
+    ]);
+
+    // Act: compute bottom-level critical-path priorities and drain ready roots from a max-heap.
+    let priorities = compute_critical_path_priorities(&in_degree, &dependents, &weights);
+    let mut heap: BinaryHeap<PrioritizedAction> = [a.clone(), d.clone(), e.clone()]
+        .into_iter()
+        .map(|node| {
+            let (priority_ms, fanout) = priorities[&node];
+            PrioritizedAction {
+                priority_ms,
+                fanout,
+                node,
+            }
+        })
+        .collect();
+    let order: Vec<_> = iter::from_fn(|| heap.pop().map(|item| item.node)).collect();
+
+    // Assert: A (270ms) runs first, then E (120ms, fanout 1) beats D (120ms, fanout 0).
+    assert_eq!(priorities[&a], (270, 1));
+    assert_eq!(priorities[&e], (120, 1));
+    assert_eq!(priorities[&d], (120, 0));
+    assert_eq!(order, vec![a, e, d]);
 }

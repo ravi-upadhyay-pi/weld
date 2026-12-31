@@ -77,10 +77,6 @@ impl Session {
             }
             edges.push(make_edge(edges.len(), &rec));
         }
-        let sandbox = ExecSandbox::new_in(&self.exec_tmp_root)?;
-        self.counters
-            .action_cache_lookups
-            .fetch_add(1, Ordering::Relaxed);
         let base_digest = compute_action_digest(&action, &inputs, &self.config.exec_platform)?;
         let digest = if host_obs.is_empty() {
             base_digest
@@ -98,6 +94,7 @@ impl Session {
             } => (*local_only, *allow_cache_upload),
             _ => (false, true),
         };
+        let uses_cache = action.kind.uses_action_cache() && !local_only;
         let owner_prefix = canonical_output_prefix(owner);
         let expected_short_paths: Vec<String> = action
             .outputs
@@ -108,14 +105,17 @@ impl Session {
             sha256: digest.clone(),
             size_bytes: 0,
         };
-        let cached = if local_only {
-            None
-        } else {
+        let cached = if uses_cache {
+            self.counters
+                .action_cache_lookups
+                .fetch_add(1, Ordering::Relaxed);
             self.cache.get_action_result_canonical(
                 &digest_obj,
                 &owner_prefix,
                 &expected_short_paths,
             )?
+        } else {
+            None
         };
         let action_result = if let Some(hit) = cached {
             self.counters
@@ -123,19 +123,30 @@ impl Session {
                 .fetch_add(1, Ordering::Relaxed);
             hit
         } else {
+            let sandbox = if action.kind.needs_sandbox() {
+                Some(ExecSandbox::new_in(&self.exec_tmp_root)?)
+            } else {
+                None
+            };
+            let exec_root = sandbox
+                .as_ref()
+                .map_or(self.exec_tmp_root.as_path(), ExecSandbox::root);
+            let tmp_dir = sandbox
+                .as_ref()
+                .map_or(self.exec_tmp_root.as_path(), ExecSandbox::tmp_dir);
             let executed = LocalExecutor.execute_uncached(
                 &ActionContext {
                     owner,
                     action: &action,
                     inputs: &inputs,
-                    exec_root: sandbox.root(),
-                    tmp_dir: sandbox.tmp_dir(),
+                    exec_root,
+                    tmp_dir,
                     cache: &self.cache,
                     platform: &self.config.exec_platform,
                 },
                 digest,
             )?;
-            if !local_only && allow_cache_upload {
+            if uses_cache && allow_cache_upload {
                 self.cache
                     .put_action_result_canonical(&digest_obj, &owner_prefix, &executed)?;
             }
@@ -484,12 +495,6 @@ impl Session {
                     needed.push(dir.clone());
                 }
             }
-            ActionKind::Write {
-                content: WriteContent::CmdArgs(spec),
-                with_inputs: true,
-                ..
-            } => collect_cmd_inputs(spec, &mut needed),
-            ActionKind::WriteJson { inputs, .. } => needed.extend(inputs.iter().cloned()),
             ActionKind::CopyFile { src, .. } => needed.push(src.clone()),
             ActionKind::SymlinkedDir { entries, .. } | ActionKind::CopiedDir { entries, .. } => {
                 needed.extend(entries.values().cloned());
@@ -497,7 +502,9 @@ impl Session {
             ActionKind::FilteredDir { src_dir, .. } => needed.push(src_dir.clone()),
             ActionKind::MergedDir { dirs, .. } => needed.extend(dirs.iter().cloned()),
             ActionKind::ExtractArchive { archive, .. } => needed.push(archive.clone()),
-            ActionKind::Write { .. } | ActionKind::DownloadFile { .. } => {}
+            ActionKind::Write { .. }
+            | ActionKind::WriteJson { .. }
+            | ActionKind::DownloadFile { .. } => {}
         }
         let mut unique_needed = Vec::new();
         let mut seen = BTreeSet::new();

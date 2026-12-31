@@ -396,10 +396,12 @@ fn semantic_eq_ignores_action_digest_and_test_run_metadata() {
     let action_a = Value::ActionExec(ActionResultValue {
         action_digest: "d1".to_string(),
         outputs: outputs.clone(),
+        duration_ms: 5,
     });
     let action_b = Value::ActionExec(ActionResultValue {
         action_digest: "d2".to_string(),
         outputs,
+        duration_ms: 900,
     });
     let verdict_a = Value::MapItem(TestVerdict {
         id: "t1".to_string(),
