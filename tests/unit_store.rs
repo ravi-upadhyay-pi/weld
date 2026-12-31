@@ -144,3 +144,24 @@ fn open_truncated_database_recovers_cold() {
     assert!(reopened.cold_start);
     assert!(reopened.get_node("src:a", &mut stats).unwrap().is_none());
 }
+
+#[test]
+fn open_mismatched_columns_discards_incompatible_graph() {
+    // Arrange: a schema mismatch with an otherwise valid header.
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("graph.db");
+    GraphStore::open(&db, "/repo")
+        .unwrap()
+        .commit(&mut Stats::default())
+        .unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE edges RENAME COLUMN ordinal TO position")
+        .unwrap();
+
+    // Act: open as a local cache rather than importing a snapshot.
+    let fresh = GraphStore::open(&db, "/repo").unwrap();
+
+    // Assert: an incompatible local cache cannot permanently block new builds.
+    assert!(fresh.cold_start);
+}

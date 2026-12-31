@@ -1171,3 +1171,35 @@ fn build_redirected_output_directory_preserves_unrelated_files() {
     assert_eq!(fs::read_to_string(marker).unwrap(), "unrelated");
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn build_declared_host_helper_edit_invalidates_historical_action() {
+    // Arrange: the command and the extra input are both absolute host paths.
+    let repo = create_git_weld_repo();
+    let host = tempdir().unwrap();
+    let helper = host.path().join("helper");
+    let path = serde_json::to_string(&helper).unwrap();
+    let fixture = fixture_arg();
+    write_file(&helper, "first");
+    write_file(
+        &repo.path().join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", tools = [{path}], outs = ["out"], cmd = [{fixture}, "upper", {path}, "$(OUTS)"])"#
+        ),
+    );
+    git_commit_all(repo.path(), "original");
+    let args = ["build", "//:app"];
+    assert!(run_weld(repo.path(), &args).0.status.success());
+
+    // Act: retain the same command line, but change the helper's contents.
+    write_file(&helper, "second");
+    let (status, report) = run_weld(repo.path(), &args);
+
+    // Assert: neither the graph nor the action cache supplied the previous result.
+    assert!(status.status.success(), "{report}");
+    assert_eq!(report["stats"]["action_cache_hits"], 0);
+    assert_eq!(
+        fs::read_to_string(report["materialized"][0].as_str().unwrap()).unwrap(),
+        "SECOND"
+    );
+}

@@ -470,10 +470,25 @@ pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
     if tables != 4 {
         return Ok(false);
     }
-    // Preparing the projections checks column names without scanning any graph rows.
-    conn.prepare("SELECT node_key, kind, state, value_rev, value_json, error_text, updated_run_id FROM nodes")?;
-    conn.prepare("SELECT node_key, ordinal, dep_key, observed_rev FROM edges")?;
-    conn.prepare("SELECT digest, outputs FROM action_results")?;
+    // Check column names without scanning graph rows. I/O errors still propagate.
+    for (table, expected) in [
+        ("meta", "key,value"),
+        (
+            "nodes",
+            "node_key,kind,state,value_rev,value_json,error_text,updated_run_id",
+        ),
+        ("edges", "node_key,ordinal,dep_key,observed_rev"),
+        ("action_results", "digest,outputs"),
+    ] {
+        let actual: String = conn.query_row(
+            "SELECT group_concat(name, ',' ORDER BY cid) FROM pragma_table_info(?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if actual != expected {
+            return Ok(false);
+        }
+    }
     let schema_ok = read_meta_u64(conn, "schema_version")? == Some(SCHEMA_VERSION as u64);
     let semantics_ok = read_meta_u64(conn, "semantics_version")? == Some(SEMANTICS_VERSION as u64);
     let complete_ok = read_meta(conn, "checkpoint_complete")?.as_deref() == Some("1");

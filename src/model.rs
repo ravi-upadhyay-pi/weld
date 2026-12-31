@@ -8,7 +8,7 @@ use serde::Serialize;
 pub const SCHEMA_VERSION: u32 = 3;
 
 /// Evaluation and action semantics version; bump when invalidating old snapshots.
-pub const SEMANTICS_VERSION: u32 = 2;
+pub const SEMANTICS_VERSION: u32 = 3;
 
 /// A stable computation key persisted in the dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -140,8 +140,8 @@ fn compute_action_digest_reordered_srcs_changes_digest() {
     };
 
     // Act: compute action digests for [a, b] vs [b, a].
-    let d1 = super::compute_action_digest("//:app", &cmd_ab, &outs, false, None).unwrap();
-    let d2 = super::compute_action_digest("//:app", &cmd_ba, &outs, false, None).unwrap();
+    let d1 = super::compute_action_digest("//:app", &cmd_ab, &outs, false, &[]).unwrap();
+    let d2 = super::compute_action_digest("//:app", &cmd_ba, &outs, false, &[]).unwrap();
 
     // Assert: declaration order affects the digest.
     assert_ne!(d1, d2);

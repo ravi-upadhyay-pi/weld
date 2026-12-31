@@ -200,10 +200,12 @@ impl Engine {
         }
         let (staged_srcs, staged_deps) =
             self.collect_rule_inputs(&srcs, &deps, &tool_refs, package, edges)?;
-        let host_obs = match cmd.first() {
-            Some(first) => self.host_tool_obs(first)?,
-            None => None,
-        };
+        let mut host_tools = Vec::new();
+        for tool in tool_refs {
+            if let Some(observation) = self.host_tool_obs(tool)? {
+                host_tools.push((tool, observation));
+            }
+        }
         let staged = StagedCommand {
             scratch_root: &self.scratch_root,
             package,
@@ -212,8 +214,7 @@ impl Engine {
             deps: &staged_deps,
             env: &env,
         };
-        let action_digest =
-            compute_action_digest(label, &staged, &outs, executable, host_obs.as_ref())?;
+        let action_digest = compute_action_digest(label, &staged, &outs, executable, &host_tools)?;
         self.stats.action_cache_lookups += 1;
         let cached = self.store.action_outputs(&action_digest)?;
         let exec = if let Some(outputs) = cached

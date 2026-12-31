@@ -270,9 +270,10 @@ pub fn compute_action_digest(
     cmd: &StagedCommand<'_>,
     outs: &[String],
     executable: bool,
-    host_tool_obs: Option<&FileObservation>,
+    host_tools: &[(&str, FileObservation)],
 ) -> Result<String> {
-    let mut payload = serde_json::json!({
+    let payload = serde_json::json!({
+        "host_tools": host_tools,
         "label": label,
         "argv": cmd.argv,
         "env": cmd.env,
@@ -281,13 +282,6 @@ pub fn compute_action_digest(
         "srcs": summarize_inputs(cmd.srcs),
         "deps": summarize_inputs(cmd.deps),
     });
-    if let Some(first) = cmd.argv.first()
-        && is_abs_host_path(unwrap_location_ref(first))
-    {
-        let obs = host_tool_obs
-            .ok_or_else(|| anyhow::anyhow!("missing observation for host tool '{first}'"))?;
-        payload["host_tool"] = serde_json::to_value(obs)?;
-    }
     Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
 
@@ -313,7 +307,10 @@ pub fn compute_map_item_digest(
         )?;
         case_input_hashes.push((inp.as_str(), single.sha256.as_str(), single.executable));
     }
-    let covered_set: BTreeSet<&str> = fingerprint_covered_srcs.iter().map(String::as_str).collect();
+    let covered_set: BTreeSet<&str> = fingerprint_covered_srcs
+        .iter()
+        .map(String::as_str)
+        .collect();
     let uncovered_srcs: Vec<(&[String], &str, &str, bool)> = cmd
         .srcs
         .iter()
@@ -689,7 +686,11 @@ fn resolve_location(
     };
     let single = unique_input(
         all_inputs,
-        |i| i.ref_keys.iter().any(|k| k == raw_ref || k == &normalized_label),
+        |i| {
+            i.ref_keys
+                .iter()
+                .any(|k| k == raw_ref || k == &normalized_label)
+        },
         &format!("$(location {raw_ref})"),
     )?;
     Ok(single.staged_rel.clone())

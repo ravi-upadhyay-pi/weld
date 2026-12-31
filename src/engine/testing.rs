@@ -107,7 +107,7 @@ impl Engine {
         let mut edges = vec![edge(0, &decl_rec)];
         let (staged_srcs, staged_deps) =
             self.collect_rule_inputs(&srcs, &deps, &[tool.as_str()], &parsed.package, &mut edges)?;
-        let host_obs = self.host_tool_obs(&tool)?;
+        let host = self.host_tool_obs(&tool)?.map(|obs| (tool.as_str(), obs));
         let argv = build_argv(&tool, &args);
         let staged = StagedCommand {
             scratch_root: &self.scratch_root,
@@ -117,7 +117,7 @@ impl Engine {
             deps: &staged_deps,
             env: &env,
         };
-        let input_digest = compute_action_digest(label, &staged, &[], false, host_obs.as_ref())?;
+        let input_digest = compute_action_digest(label, &staged, &[], false, host.as_slice())?;
         let item_key = map_item_key(label, map_name, item_id).encode();
         if !self.run_test_rerun
             && let Some(prev) = self.store.get_node(&item_key, &mut self.stats)?
