@@ -28,7 +28,11 @@ use starlark::values::list::ListRef;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 
+use crate::changes::WatcherMode;
+use crate::changes::parse_watcher_mode;
 use crate::starlark::impl_simple_alloc;
+use crate::store::PersistencePolicy;
+use crate::store::parse_persistence_policy;
 
 pub const LOCK_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "WELD";
@@ -51,6 +55,8 @@ pub struct RepoManifest {
     pub toolchains: Vec<String>,
     pub config: BTreeMap<String, BTreeMap<String, String>>,
     pub remote_cache: Option<RemoteCacheConfig>,
+    pub persistence: Option<PersistencePolicy>,
+    pub watcher: Option<WatcherMode>,
 }
 
 /// Dependency declaration added via `git_dep(...)` or `local_dep(...)`.
@@ -131,6 +137,8 @@ pub struct LocalConfig {
     pub repos: BTreeMap<String, PathOverride>,
     pub remote_cache: Option<RemoteCacheConfig>,
     pub config: BTreeMap<String, BTreeMap<String, String>>,
+    pub persistence: Option<PersistencePolicy>,
+    pub watcher: Option<WatcherMode>,
 }
 
 impl BranchPolicy {
@@ -492,6 +500,28 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
         .map_err(starlark::Error::new_other)?;
         Ok(NoneOr::None)
     }
+
+    fn persistence<'v>(
+        mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<ManifestEvalState>(eval)?;
+        let parsed = parse_persistence_policy(mode).map_err(starlark::Error::new_other)?;
+        *state.has_repo_decls.borrow_mut() = true;
+        state.manifest.borrow_mut().persistence = Some(parsed);
+        Ok(NoneOr::None)
+    }
+
+    fn watcher<'v>(
+        mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<ManifestEvalState>(eval)?;
+        let parsed = parse_watcher_mode(mode).map_err(starlark::Error::new_other)?;
+        *state.has_repo_decls.borrow_mut() = true;
+        state.manifest.borrow_mut().watcher = Some(parsed);
+        Ok(NoneOr::None)
+    }
 }
 
 #[starlark_module]
@@ -549,6 +579,26 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
                 target.insert(key, value);
             }
         }
+        Ok(NoneOr::None)
+    }
+
+    fn persistence<'v>(
+        mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let parsed = parse_persistence_policy(mode).map_err(starlark::Error::new_other)?;
+        state.config.borrow_mut().persistence = Some(parsed);
+        Ok(NoneOr::None)
+    }
+
+    fn watcher<'v>(
+        mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let parsed = parse_watcher_mode(mode).map_err(starlark::Error::new_other)?;
+        state.config.borrow_mut().watcher = Some(parsed);
         Ok(NoneOr::None)
     }
 }

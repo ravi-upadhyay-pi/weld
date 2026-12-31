@@ -8,8 +8,47 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 
+use crate::changes::WatcherMode;
+use crate::store::PersistencePolicy;
+
 /// Semantic version string shared by CLI `--version` and daemon binary checks.
 pub const WELD_VERSION: &str = "0.2.0";
+
+/// Controls when dirty graph state and CAS stamps are persisted to SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PersistenceArg {
+    Always,
+    OnDemand,
+    OnSuccess,
+}
+
+impl From<PersistenceArg> for PersistencePolicy {
+    fn from(arg: PersistenceArg) -> Self {
+        match arg {
+            PersistenceArg::Always => Self::Always,
+            PersistenceArg::OnDemand => Self::OnDemand,
+            PersistenceArg::OnSuccess => Self::OnSuccess,
+        }
+    }
+}
+
+/// Selects OS filesystem watching vs Git delta reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WatcherArg {
+    Auto,
+    Os,
+    Vcs,
+}
+
+impl From<WatcherArg> for WatcherMode {
+    fn from(arg: WatcherArg) -> Self {
+        match arg {
+            WatcherArg::Auto => Self::Auto,
+            WatcherArg::Os => Self::Os,
+            WatcherArg::Vcs => Self::Vcs,
+        }
+    }
+}
 
 /// Controls CLI presentation style across terminals, AI agents, and CI environments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -70,6 +109,12 @@ pub struct CliArgs {
     /// Control CLI progress, colors, and summary formatting on stderr.
     #[arg(long, global = true, value_enum, default_value_t = UiMode::Auto)]
     pub ui: UiMode,
+    /// Control when graph state and CAS stamps are flushed to SQLite.
+    #[arg(long, global = true, value_enum)]
+    pub persistence: Option<PersistenceArg>,
+    /// Select workspace change detection backend (`auto`, `os`, or `vcs`).
+    #[arg(long, global = true, value_enum)]
+    pub watcher: Option<WatcherArg>,
     /// Write incremental build counters to a separate file.
     #[arg(long, global = true, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,
@@ -171,6 +216,8 @@ pub enum StateCommand {
     Save { file: PathBuf },
     /// Seed an empty checkout from a trusted checkpoint.
     Restore { file: PathBuf },
+    /// Flush any pending daemon graph overlay and CAS stamps to SQLite.
+    Flush,
 }
 
 #[cfg(test)]

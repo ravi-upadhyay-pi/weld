@@ -35,6 +35,7 @@ pub enum ClientRequest {
     },
     Status,
     Stop,
+    Flush,
 }
 
 /// Streamed response frame emitted by the resident workspace daemon.
@@ -140,6 +141,19 @@ pub fn stop_if_running(repo_root: &Path) -> Result<()> {
     {
         let _ = repo_root;
         Ok(())
+    }
+}
+
+/// Flushes a live daemon's warm graph overlay and CAS stamps to SQLite, returning true if flushed.
+pub fn flush_if_running(repo_root: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        unix::flush_if_running(repo_root)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = repo_root;
+        Ok(false)
     }
 }
 
@@ -344,6 +358,38 @@ mod unix {
         Ok(())
     }
 
+    pub(super) fn flush_if_running(repo_root: &Path) -> Result<bool> {
+        let canonical = match fs::canonicalize(repo_root) {
+            Ok(path) => path,
+            Err(_) => return Ok(false),
+        };
+        if !daemon_lock_held(&canonical) {
+            return Ok(false);
+        }
+        let sock_path = read_meta(&meta_path(&canonical))
+            .map(|meta| PathBuf::from(meta.socket_path))
+            .or_else(|| compute_socket_path(&canonical).ok());
+        let Some(path) = sock_path else {
+            return Ok(false);
+        };
+        let Ok(mut stream) = UnixStream::connect(&path) else {
+            return Ok(false);
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        write_frame(&mut stream, &ClientRequest::Flush)?;
+        match read_frame::<ServerFrame>(&mut stream)? {
+            ServerFrame::Finished(resp) if resp.ok => Ok(true),
+            ServerFrame::Finished(resp) => {
+                bail!(
+                    "{}",
+                    resp.error
+                        .unwrap_or_else(|| "daemon flush failed".to_string())
+                )
+            }
+            ServerFrame::Event(_) => Ok(true),
+        }
+    }
+
     fn try_run_once(
         sock_path: &Path,
         req: &ClientRequest,
@@ -507,8 +553,7 @@ mod unix {
         let _drain_guard = state.command_lock.lock();
         let socket_to_remove = state.socket_path.clone();
         let meta_to_remove = state.meta_path.clone();
-        let _ = state.runtime.local_cache.flush_stamps();
-        let _ = state.runtime.store.commit_with_hook(|| Ok(()));
+        let _ = state.runtime.flush_state();
         drop(_drain_guard);
         drop(state);
         let _ = fs::remove_file(&socket_to_remove);
@@ -612,6 +657,28 @@ mod unix {
                         error: None,
                     }),
                 );
+            }
+            ClientRequest::Flush => {
+                let _cmd_guard = state.command_lock.lock();
+                let resp = match state.runtime.flush_state() {
+                    Ok(_) => CommandResponse {
+                        ok: true,
+                        exit_code: 0,
+                        output_json: None,
+                        run_exec: None,
+                        daemon_pid: state.meta.pid,
+                        error: None,
+                    },
+                    Err(err) => CommandResponse {
+                        ok: false,
+                        exit_code: 1,
+                        output_json: None,
+                        run_exec: None,
+                        daemon_pid: state.meta.pid,
+                        error: Some(format!("{err:#}")),
+                    },
+                };
+                let _ = write_frame(&mut stream, &ServerFrame::Finished(resp));
             }
             ClientRequest::Run {
                 cli_args,

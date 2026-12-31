@@ -19,6 +19,7 @@ use std::thread;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+use anyhow::bail;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -60,6 +61,29 @@ use crate::store::sqlite::upsert_baseline;
 use crate::store::sqlite::upsert_node;
 use crate::store::sqlite::upsert_tree_manifest;
 use crate::store::sqlite::upsert_tset_node;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+/// Controls when dirty graph mutations and CAS stamps are flushed to SQLite.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistencePolicy {
+    #[default]
+    Always,
+    OnDemand,
+    OnSuccess,
+}
+
+/// Parses a persistence policy string (`always`, `on_demand`/`on-demand`, `on_success`/`on-success`).
+pub fn parse_persistence_policy(raw: &str) -> Result<PersistencePolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "always" => Ok(PersistencePolicy::Always),
+        "on_demand" | "on-demand" => Ok(PersistencePolicy::OnDemand),
+        "on_success" | "on-success" => Ok(PersistencePolicy::OnSuccess),
+        _ => bail!("invalid persistence mode '{raw}': expected always, on_demand, or on_success"),
+    }
+}
 
 const MAX_READER_POOL: usize = 8;
 

@@ -56,3 +56,13 @@ A valid mixed test report can preserve passing verdicts locally. Retry failures 
 - Delete an output, then remove its stored bytes. Verify recovery or an explicit error, never a stale success.
 - Add and remove a case. Mix passing and failing results. Verify that a forced rerun cannot reuse a previous pass.
 - Increase the size of an unrelated graph. Measure reads separately from the cost of change detection and state transfer.
+
+## Module map
+
+- `src/cli/`: argument parsing (`mod.rs`), UI mode detection (`ui.rs`), client-side `UiEvent` renderer (`progress.rs`), and stdout/stderr formatters (`render.rs`).
+- `src/cache/`: layered CAS/AC (`mod.rs`), core local store (`local.rs`), persisted stat stamps (`stamps.rs`), immutable `TreeCache` (`tree.rs`), and cleartext `h2c` REAPI v2 client (`h2c.rs`, `hpack.rs`, `proto.rs`, `reapi.rs`, `reapi_codec.rs`).
+- `src/changes/`: `ChangeSource` trait and `WatcherMode` (`mod.rs`), Git delta (`git.rs`), disk observers (`observe.rs`), and native OS watchers (`watch.rs`: Linux `inotify`, macOS `FSEvents`).
+- `src/engine/`: runtime/session wiring and pluggable `PersistencePolicy` (`mod.rs`), DAG action execution (`action_dag.rs`, `exec_action.rs`), queries (`query.rs`: `uquery`, `cquery`, `aquery`), batched materialization (`materialize.rs`), testing (`testing.rs`, `mapped_test.rs`), and scheduler (`scheduler.rs`).
+- `src/repo/`: manifest/lock resolution (`mod.rs`, `manifest.rs`, `git_fetch.rs`) and read-only inspection/conflict diagnostics (`inspect.rs`).
+- `src/store/`: `GraphStore` trait, `GraphSession` RAM overlay, and `PersistencePolicy` (`mod.rs`), schema/SQLite helpers (`schema.rs`, `sqlite.rs`), and snapshot transfer (`snapshot.rs`).
+- `src/daemon/`: resident Unix-socket server streaming typed `UiEvent` frames and flushing overlays on `state flush`, `state save`, or graceful shutdown.

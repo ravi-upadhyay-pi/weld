@@ -2117,3 +2117,105 @@ ok_rule = rule(impl = _ok_impl, attrs = {})
     assert_eq!(aquery_json["aquery_actions"][0]["owner"], "//:hello");
     assert_eq!(aquery_json["aquery_actions"][0]["category"], "write");
 }
+
+#[test]
+fn daemon_on_demand_persistence_keeps_ram_overlay_until_state_flush() {
+    // Arrange: repo configured with persistence(mode = "on_demand").
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("WELD"),
+        "repo(name = \"ondemand\")\npersistence(mode = \"on_demand\")\n",
+    );
+    write_file(
+        &dir.path().join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "ok\n")
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &dir.path().join("BUILD"),
+        "load(\":defs.bzl\", \"gen\")\ngen(name = \"a\")\n",
+    );
+
+    // Act: build via daemon (kept in RAM), verify SQLite not yet checkpointed, then flush and check fresh --no-daemon build.
+    let first = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["build", "//:a", "--json"])
+        .output()
+        .unwrap();
+    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let flush = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["state", "flush", "--json"])
+        .output()
+        .unwrap();
+    let flush_json: Value = serde_json::from_slice(&flush.stdout).unwrap();
+    let stop = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["daemon", "stop"])
+        .output()
+        .unwrap();
+    let (_, after_flush_json) = run_weld(dir.path(), &["build", "//:a"]);
+
+    // Assert: daemon build deferred SQLite commit; state flush persisted it so --no-daemon hits cleanly.
+    assert!(first.status.success(), "{first_json}");
+    assert_eq!(first_json["stats"]["checkpoint_written"], false);
+    assert!(flush.status.success(), "{flush_json}");
+    assert_eq!(flush_json["flushed"], true);
+    assert!(stop.status.success());
+    assert_eq!(after_flush_json["stats"]["cold_start"], false);
+    assert_eq!(after_flush_json["stats"]["starlark_build_evals"], 0);
+    assert_eq!(after_flush_json["stats"]["actions_executed"], 0);
+}
+
+#[test]
+fn daemon_on_demand_persistence_flushes_on_graceful_stop() {
+    // Arrange: repo configured with persistence(mode = "on_demand").
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("WELD"),
+        "repo(name = \"stopflush\")\npersistence(mode = \"on_demand\")\n",
+    );
+    write_file(
+        &dir.path().join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "ok\n")
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &dir.path().join("BUILD"),
+        "load(\":defs.bzl\", \"gen\")\ngen(name = \"b\")\n",
+    );
+
+    // Act: build via daemon without explicit flush, stop daemon cleanly, then run --no-daemon build.
+    let first = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["build", "//:b", "--json"])
+        .output()
+        .unwrap();
+    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let stop = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["daemon", "stop"])
+        .output()
+        .unwrap();
+    let (_, after_stop_json) = run_weld(dir.path(), &["build", "//:b"]);
+
+    // Assert: graceful stop flushed the RAM overlay so fresh process skips Starlark and actions.
+    assert!(first.status.success(), "{first_json}");
+    assert_eq!(first_json["stats"]["checkpoint_written"], false);
+    assert!(stop.status.success());
+    assert_eq!(after_stop_json["stats"]["cold_start"], false);
+    assert_eq!(after_stop_json["stats"]["starlark_build_evals"], 0);
+    assert_eq!(after_stop_json["stats"]["actions_executed"], 0);
+}

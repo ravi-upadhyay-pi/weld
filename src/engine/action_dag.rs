@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
 use crate::engine::CommandSession;
-use crate::engine::exec_action::dynamic_action_matches;
-use crate::engine::exec_action::dynamic_next_action_idx;
+use crate::engine::exec_action::collect_with_inputs_artifacts;
+use crate::engine::exec_action::find_dynamic_spec;
 use crate::engine::materialize::collect_default_artifacts;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::extract_env_specs;
@@ -27,14 +27,12 @@ use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
-use crate::model::DynamicSpec;
 use crate::model::Key;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderValue;
 use crate::model::TSetNode;
 use crate::model::Value;
-use crate::model::WriteContent;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 
 type ActionNode = (ConfiguredLabel, u32);
@@ -476,17 +474,7 @@ impl CommandSession<'_> {
             else {
                 continue;
             };
-            match &action.kind {
-                ActionKind::Write {
-                    with_inputs: true,
-                    content: WriteContent::CmdArgs(spec),
-                    ..
-                } => collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut stack_ids),
-                ActionKind::WriteJson { inputs, .. } if !inputs.is_empty() => {
-                    stack_ids.extend(inputs.iter().cloned());
-                }
-                _ => {}
-            }
+            collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut stack_ids);
         }
         Ok(())
     }
@@ -504,60 +492,9 @@ impl CommandSession<'_> {
         {
             return Ok(Some(Cow::Borrowed(&analysis.actions[pos])));
         }
-        if let Some(dyn_spec) = find_dynamic_spec(analysis, action_idx) {
-            if !self.dyn_inputs_ready(dyn_spec)? {
-                return Ok(None);
-            }
-            let plan_rec = self.demand_node(
-                &Key::DynamicPlan {
-                    owner: owner.clone(),
-                    dynamic_idx: dyn_spec.dynamic_idx,
-                },
-                stack,
-            )?;
-            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref() else {
-                return Ok(None);
-            };
-            return Ok(actions
-                .iter()
-                .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
-                .cloned()
-                .map(Cow::Owned));
-        }
-        if action_idx < dynamic_next_action_idx(analysis) {
-            return Ok(None);
-        }
-        for dyn_spec in &analysis.dynamics {
-            if !self.dyn_inputs_ready(dyn_spec)? {
-                continue;
-            }
-            let plan_rec = self.demand_node(
-                &Key::DynamicPlan {
-                    owner: owner.clone(),
-                    dynamic_idx: dyn_spec.dynamic_idx,
-                },
-                stack,
-            )?;
-            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref()
-                && let Some(found) = actions
-                    .iter()
-                    .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
-            {
-                return Ok(Some(Cow::Owned(found.clone())));
-            }
-        }
-        Ok(None)
-    }
-
-    fn dyn_inputs_ready(&self, dyn_spec: &DynamicSpec) -> Result<bool> {
-        for input_id in &dyn_spec.inputs {
-            if let Some(dep) = artifact_action_node(input_id)
-                && self.is_action_dirty(&dep)?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(self
+            .find_dynamic_action(analysis, owner, action_idx, true, stack, None)?
+            .map(Cow::Owned))
     }
 
     fn cached_analysis(
@@ -577,7 +514,7 @@ impl CommandSession<'_> {
         Ok(value)
     }
 
-    fn is_action_dirty(&self, node: &ActionNode) -> Result<bool> {
+    pub(super) fn is_action_dirty(&self, node: &ActionNode) -> Result<bool> {
         let key = Key::ActionExec {
             owner: node.0.clone(),
             action_idx: node.1,
@@ -595,14 +532,6 @@ pub(super) fn artifact_action_node(id: &ArtifactId) -> Option<ActionNode> {
         ArtifactId::Projected { base, .. } => artifact_action_node(base),
         ArtifactId::Source { .. } => None,
     }
-}
-
-fn find_dynamic_spec(analysis: &AnalysisResult, action_idx: u32) -> Option<&DynamicSpec> {
-    analysis.dynamics.iter().find(|spec| {
-        spec.output_action_indices
-            .values()
-            .any(|idx| *idx == action_idx)
-    })
 }
 
 pub(super) fn collect_kind_inputs(

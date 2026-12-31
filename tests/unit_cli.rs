@@ -538,7 +538,32 @@ fn render_stream_discipline_keeps_summaries_on_stderr_and_data_on_stdout() {
         String::from_utf8(a_out).unwrap(),
         "//:app #0 Write out.txt\n"
     );
+    assert_eq!(aquery_out.targets.len(), 0);
     assert!(a_err.is_empty());
+}
+
+#[test]
+fn persistence_watcher_and_state_flush_parse_flags() {
+    // Arrange: command lines specifying --persistence, --watcher, and `state flush`.
+    let build_cli = CliArgs::try_parse_from([
+        "weld",
+        "--persistence",
+        "on-demand",
+        "--watcher",
+        "vcs",
+        "build",
+        "//:app",
+    ])
+    .unwrap();
+    let flush_cli = CliArgs::try_parse_from(["weld", "state", "flush"]).unwrap();
+
+    // Act: inspect parsed options and subcommand.
+    let flush_ok = matches!(flush_cli.command, Command::State(StateCommand::Flush));
+
+    // Assert: flags and subcommand map directly to expected enum variants.
+    assert_eq!(build_cli.persistence, Some(PersistenceArg::OnDemand));
+    assert_eq!(build_cli.watcher, Some(WatcherArg::Vcs));
+    assert!(flush_ok);
 }
 
 #[test]

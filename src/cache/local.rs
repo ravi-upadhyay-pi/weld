@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
@@ -9,16 +8,11 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -31,11 +25,11 @@ use sha2::Digest as Sha2Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
 use tempfile::PathPersistError;
-use tempfile::tempdir_in;
 
-use crate::fs_util::atomic_write_bytes;
-use crate::fs_util::check_no_symlinks;
-use crate::fs_util::create_symlink;
+use crate::cache::stamps::BlobStamp;
+use crate::cache::stamps::HostFileStamp;
+use crate::cache::stamps::STAMP_CACHE_FILE;
+use crate::cache::stamps::load_verified_stamps;
 use crate::fs_util::hex_encode;
 use crate::fs_util::is_executable;
 use crate::fs_util::is_same_inode_and_mode;
@@ -48,16 +42,12 @@ use crate::fs_util::sha256_file;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
 use crate::model::Digest;
-use crate::model::FileObservation;
-use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
-const STAMP_CACHE_VERSION: u32 = 1;
-const STAMP_CACHE_FILE: &str = "verified_stamps.bin";
 const AC_CACHE_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -75,64 +65,21 @@ struct ActionCacheEntry {
     tree_manifests: BTreeMap<String, TreeManifest>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct BlobStamp {
-    size: u64,
-    mtime: Option<SystemTime>,
-    #[cfg(unix)]
-    ctime: (i64, i64),
-    dev_ino: (u64, u64),
-    executable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct HostFileStamp {
-    stamp: BlobStamp,
-    sha256: String,
-    executable: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedStamps {
-    version: u32,
-    entries: Vec<(String, BlobStamp)>,
-    host_entries: Vec<(String, HostFileStamp)>,
-}
-
-impl BlobStamp {
-    fn from_meta(meta: &Metadata) -> Self {
-        #[cfg(unix)]
-        let dev_ino = (meta.dev(), meta.ino());
-        #[cfg(unix)]
-        let ctime = (meta.ctime(), meta.ctime_nsec());
-        #[cfg(not(unix))]
-        let dev_ino = (0, 0);
-        Self {
-            size: meta.len(),
-            mtime: meta.modified().ok(),
-            #[cfg(unix)]
-            ctime,
-            dev_ino,
-            executable: is_executable(meta),
-        }
-    }
-}
-
 /// Local content-addressed blob store, immutable `TreeCache`, action cache, and download cache.
 pub struct LocalCache {
-    cas_dir: PathBuf,
+    pub(super) cas_dir: PathBuf,
     cas_root: PathBuf,
     #[cfg(unix)]
     exec_cas_root: PathBuf,
     tmp_dir: PathBuf,
-    trees_root: PathBuf,
+    pub(super) trees_root: PathBuf,
     ac_root: PathBuf,
-    stamps_path: PathBuf,
+    pub(super) stamps_path: PathBuf,
     download_cache_dir: Option<PathBuf>,
-    verified_blobs: DashMap<PathBuf, BlobStamp>,
-    host_stamps: DashMap<String, HostFileStamp>,
-    stamps_dirty: AtomicBool,
-    force_verify: bool,
+    pub(super) verified_blobs: DashMap<PathBuf, BlobStamp>,
+    pub(super) host_stamps: DashMap<String, HostFileStamp>,
+    pub(super) stamps_dirty: AtomicBool,
+    pub(super) force_verify: bool,
 }
 
 impl LocalCache {
@@ -188,88 +135,6 @@ impl LocalCache {
             self.host_stamps.clear();
         }
         self
-    }
-
-    /// Atomically persists newly verified CAS and host file stamps when modified.
-    pub fn flush_stamps(&self) -> Result<()> {
-        if !self.stamps_dirty.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-        let mut entries = Vec::with_capacity(self.verified_blobs.len());
-        for entry in self.verified_blobs.iter() {
-            if let Ok(rel) = entry.key().strip_prefix(&self.cas_dir) {
-                entries.push((rel.to_string_lossy().replace('\\', "/"), *entry.value()));
-            }
-        }
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut host_entries: Vec<(String, HostFileStamp)> = self
-            .host_stamps
-            .iter()
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
-        host_entries.sort_by(|left, right| left.0.cmp(&right.0));
-        let payload = postcard::to_allocvec(&PersistedStamps {
-            version: STAMP_CACHE_VERSION,
-            entries,
-            host_entries,
-        })
-        .context("serialize CAS stamp cache")?;
-        if let Err(err) = atomic_write_bytes(&self.stamps_path, &payload, false) {
-            self.stamps_dirty.store(true, Ordering::Release);
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    /// Observes a host file by following symlinks, reusing persisted stat stamps when unchanged.
-    pub fn observe_host_file(&self, path: &str, stats: &mut Stats) -> Result<FileObservation> {
-        let Ok(meta) = fs::metadata(path) else {
-            self.remove_host_stamp(path);
-            return Ok(FileObservation::Missing);
-        };
-        if meta.is_dir() {
-            self.remove_host_stamp(path);
-            return Ok(FileObservation::Directory);
-        }
-        if !meta.is_file() {
-            self.remove_host_stamp(path);
-            return Ok(FileObservation::Missing);
-        }
-        let stamp = BlobStamp::from_meta(&meta);
-        if !self.force_verify
-            && stamp.mtime.is_some()
-            && let Some(cached) = self.host_stamps.get(path)
-            && cached.stamp == stamp
-        {
-            return Ok(FileObservation::File {
-                sha256: cached.sha256.clone(),
-                executable: cached.executable,
-            });
-        }
-        let (sha256, _size) = sha256_file(Path::new(path))?;
-        stats.files_hashed += 1;
-        let executable = is_executable(&meta);
-        self.host_stamps.insert(
-            path.to_string(),
-            HostFileStamp {
-                stamp,
-                sha256: sha256.clone(),
-                executable,
-            },
-        );
-        self.stamps_dirty.store(true, Ordering::Release);
-        Ok(FileObservation::File { sha256, executable })
-    }
-
-    fn remove_host_stamp(&self, path: &str) {
-        if self.host_stamps.remove(path).is_some() {
-            self.stamps_dirty.store(true, Ordering::Release);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn verified_stamp_count(&self) -> usize {
-        self.verified_blobs.len()
     }
 
     /// Overrides the cross-repo download cache directory (primarily for tests).
@@ -343,7 +208,7 @@ impl LocalCache {
         self.stamps_dirty.store(true, Ordering::Release);
     }
 
-    fn remove_verified_stamp(&self, path: &Path) {
+    pub(super) fn remove_verified_stamp(&self, path: &Path) {
         if self.verified_blobs.remove(path).is_some() {
             self.stamps_dirty.store(true, Ordering::Release);
         }
@@ -653,7 +518,7 @@ impl LocalCache {
         Ok(true)
     }
 
-    fn materialize_source_path(
+    pub(super) fn materialize_source_path(
         &self,
         sha256: &str,
         blob_path: &Path,
@@ -666,59 +531,6 @@ impl LocalCache {
         #[cfg(not(unix))]
         let _ = (sha256, executable);
         Ok(blob_path.to_path_buf())
-    }
-
-    /// Returns the already-materialized immutable tree directory when present on disk.
-    pub fn existing_tree_dir(&self, tree_sha256: &str) -> Result<Option<PathBuf>> {
-        validate_sha256(tree_sha256)?;
-        let target_dir = self.trees_root.join(tree_sha256);
-        let Ok(meta) = fs::symlink_metadata(&target_dir) else {
-            return Ok(None);
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            remove_if_exists(&target_dir)?;
-            return Ok(None);
-        }
-        #[cfg(unix)]
-        if (meta.permissions().mode() & 0o222) != 0 {
-            remove_if_exists(&target_dir)?;
-            return Ok(None);
-        }
-        Ok(Some(target_dir))
-    }
-
-    /// Materializes `manifest` once into an immutable directory under `state_dir/trees/<digest>`.
-    pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
-        if let Some(target_dir) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
-            return Ok(target_dir);
-        }
-        let target_dir = self.trees_root.join(&manifest.tree_digest.sha256);
-        validate_manifest_symlinks(&manifest.entries)?;
-        let staging = tempdir_in(&self.trees_root)?;
-        let mut seen = BTreeSet::new();
-        for entry in manifest.entries.iter() {
-            let rel = normalize_rel_path(&entry.rel_path)?;
-            if !seen.insert(rel.clone()) {
-                bail!("duplicate entry '{rel}' in tree manifest");
-            }
-            self.populate_tree_entry(staging.path(), &rel, entry)?;
-        }
-        let staging_path = staging.keep();
-        set_tree_dirs_readonly(&staging_path)?;
-        if let Some(existing) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
-            let _ = remove_if_exists(&staging_path);
-            return Ok(existing);
-        }
-        match fs::rename(&staging_path, &target_dir) {
-            Ok(()) => Ok(target_dir),
-            Err(err) => {
-                let _ = remove_if_exists(&staging_path);
-                if let Some(existing) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
-                    return Ok(existing);
-                }
-                Err(err).with_context(|| format!("install tree {}", target_dir.display()))
-            }
-        }
     }
 
     /// Loads a local action cache entry keyed strictly by `action_digest.sha256`.
@@ -843,63 +655,6 @@ impl LocalCache {
         set_readonly_mode(tmp.path(), false)?;
         let _ = tmp.persist(&dest);
         Ok(())
-    }
-
-    fn populate_tree_entry(&self, root: &Path, rel: &str, entry: &TreeEntry) -> Result<()> {
-        let dest = check_no_symlinks(root, rel)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(target) = &entry.symlink_target {
-            validate_tree_symlink(rel, target)?;
-            create_symlink(target, &dest)?;
-            return Ok(());
-        }
-        let blob_path = self.blob_path(&entry.digest.sha256)?;
-        let meta = fs::symlink_metadata(&blob_path).map_err(|_| {
-            anyhow!(
-                "missing CAS blob '{}' for tree entry '{rel}'",
-                entry.digest.sha256
-            )
-        })?;
-        if !meta.is_file() || meta.len() != entry.digest.size_bytes {
-            self.remove_verified_stamp(&blob_path);
-            remove_if_exists(&blob_path)?;
-            bail!(
-                "invalid CAS blob '{}' for tree entry '{rel}'",
-                entry.digest.sha256
-            );
-        }
-        let Some(verified) = self.verified_blob_path(&entry.digest.sha256)? else {
-            bail!(
-                "missing CAS blob '{}' for tree entry '{rel}'",
-                entry.digest.sha256
-            );
-        };
-        let link_source =
-            self.materialize_source_path(&entry.digest.sha256, &verified, entry.executable)?;
-        #[cfg(unix)]
-        let can_hardlink = true;
-        #[cfg(not(unix))]
-        let can_hardlink = !entry.executable;
-        if can_hardlink && fs::hard_link(&link_source, &dest).is_ok() {
-            return Ok(());
-        }
-        let _exec_guard = entry.executable.then(lock_exec_write);
-        let mut reader = File::open(&verified)?;
-        let mut writer = File::create(&dest)?;
-        let (actual_hash, actual_size) = copy_and_hash(&mut reader, &mut writer)?;
-        drop(writer);
-        if actual_hash != entry.digest.sha256 || actual_size != entry.digest.size_bytes {
-            let _ = remove_if_exists(&dest);
-            self.remove_verified_stamp(&verified);
-            let _ = remove_if_exists(&verified);
-            bail!(
-                "corrupt CAS blob '{}' for tree entry '{rel}'",
-                entry.digest.sha256
-            );
-        }
-        set_readonly_mode(&dest, entry.executable)
     }
 
     fn ac_path(&self, sha256: &str) -> Result<PathBuf> {
@@ -1062,7 +817,10 @@ pub(crate) fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Resul
     Ok(())
 }
 
-fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(String, u64)> {
+pub(super) fn copy_and_hash(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+) -> Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; COPY_CHUNK_BYTES];
     let mut total = 0u64;
@@ -1075,18 +833,6 @@ fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(Str
         writer.write_all(&buffer[..count])?;
         total += count as u64;
     }
-}
-
-fn set_tree_dirs_readonly(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("read tree dir {}", dir.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            set_tree_dirs_readonly(&path)?;
-        }
-    }
-    set_readonly_mode(dir, true)
 }
 
 fn persist_cas_blob(tmp: NamedTempFile, dest: &Path, executable: bool) -> Result<bool> {
@@ -1108,32 +854,6 @@ fn persist_cas_blob(tmp: NamedTempFile, dest: &Path, executable: bool) -> Result
             err.error
         )),
     }
-}
-
-fn load_verified_stamps(
-    cas_dir: &Path,
-    stamps_path: &Path,
-) -> (DashMap<PathBuf, BlobStamp>, DashMap<String, HostFileStamp>) {
-    let blobs = DashMap::new();
-    let hosts = DashMap::new();
-    let Ok(bytes) = fs::read(stamps_path) else {
-        return (blobs, hosts);
-    };
-    let Ok(persisted) = postcard::from_bytes::<PersistedStamps>(&bytes) else {
-        return (blobs, hosts);
-    };
-    if persisted.version != STAMP_CACHE_VERSION {
-        return (blobs, hosts);
-    }
-    for (rel, stamp) in persisted.entries {
-        if normalize_rel_path(&rel).is_ok() {
-            blobs.insert(cas_dir.join(rel), stamp);
-        }
-    }
-    for (path, entry) in persisted.host_entries {
-        hosts.insert(path, entry);
-    }
-    (blobs, hosts)
 }
 
 fn default_download_cache_dir() -> Option<PathBuf> {

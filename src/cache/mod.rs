@@ -4,6 +4,8 @@ pub mod local;
 mod proto;
 pub mod reapi;
 mod reapi_codec;
+mod stamps;
+mod tree;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -91,6 +93,11 @@ impl LayeredCache {
     /// Returns a handle to the underlying local cache (used by `TreeCache` materialization).
     pub fn local(&self) -> &LocalCache {
         &self.local
+    }
+
+    /// Splits a `LayeredCache` into its shared local cache, optional remote client, and upload flag.
+    pub fn into_parts(self) -> (Arc<LocalCache>, Option<Arc<ReapiClient>>, bool) {
+        (self.local, self.remote, self.allow_upload)
     }
 
     /// Returns true when `dest` is hardlinked to the verified local CAS blob for `digest` with matching mode.

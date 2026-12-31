@@ -106,17 +106,38 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         );
         let repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
         let state_dir = repo.join("weld-out");
-        let path = match command {
-            StateCommand::Save { file } => save_snapshot(&state_dir, file)?,
+        match command {
+            StateCommand::Save { file } => {
+                daemon::flush_if_running(&repo)?;
+                let path = save_snapshot(&state_dir, file)?;
+                if parsed.json {
+                    println!("{}", json!({"command": "state", "ok": true, "path": path}));
+                } else {
+                    println!("{}", path.display());
+                }
+            }
             StateCommand::Restore { file } => {
                 daemon::stop_if_running(&repo)?;
-                restore_snapshot(&state_dir, file)?
+                let path = restore_snapshot(&state_dir, file)?;
+                if parsed.json {
+                    println!("{}", json!({"command": "state", "ok": true, "path": path}));
+                } else {
+                    println!("{}", path.display());
+                }
             }
-        };
-        if parsed.json {
-            println!("{}", json!({"command": "state", "ok": true, "path": path}));
-        } else {
-            println!("{}", path.display());
+            StateCommand::Flush => {
+                let flushed = daemon::flush_if_running(&repo)?;
+                if parsed.json {
+                    println!(
+                        "{}",
+                        json!({"command": "state", "action": "flush", "ok": true, "flushed": flushed})
+                    );
+                } else if flushed {
+                    println!("flushed");
+                } else {
+                    println!("clean");
+                }
+            }
         }
         return Ok(ExitCode::SUCCESS);
     }

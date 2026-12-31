@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -11,6 +12,7 @@ use serde_json::json;
 use crate::cache::CacheHitSource;
 use crate::cache::CasStore;
 use crate::engine::CommandSession;
+use crate::engine::action_dag::artifact_action_node;
 use crate::engine::loading::SessionEvalHost;
 use crate::engine::materialize::project_tree_subpath;
 use crate::engine::scheduler::CallStack;
@@ -33,6 +35,7 @@ use crate::model::Edge;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::RuleId;
+use crate::model::TSetNode;
 use crate::model::Value;
 use crate::model::WriteContent;
 use crate::model::canonical_output_prefix;
@@ -58,7 +61,7 @@ impl CommandSession<'_> {
         {
             analysis.actions[pos].clone()
         } else {
-            self.find_dynamic_action(&analysis, owner, action_idx, stack, &mut edges)?
+            self.find_dynamic_action(&analysis, owner, action_idx, false, stack, Some(&mut edges))?
                 .ok_or_else(|| {
                     anyhow!(
                         "action #{action_idx} not found on '{}'",
@@ -492,8 +495,14 @@ impl CommandSession<'_> {
         {
             Ok(pos) => analysis.actions[pos].clone(),
             Err(_) => {
-                let Some(found) =
-                    self.find_dynamic_action(&analysis, owner, *action_idx, stack, edges)?
+                let Some(found) = self.find_dynamic_action(
+                    &analysis,
+                    owner,
+                    *action_idx,
+                    false,
+                    stack,
+                    Some(edges),
+                )?
                 else {
                     return Ok(());
                 };
@@ -502,16 +511,8 @@ impl CommandSession<'_> {
         };
         let mut extra_inputs = Vec::new();
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
-        match &action.kind {
-            ActionKind::Write {
-                with_inputs: true,
-                content: WriteContent::CmdArgs(spec),
-                ..
-            } => collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut extra_inputs),
-            ActionKind::WriteJson { inputs, .. } if !inputs.is_empty() => {
-                extra_inputs.extend(inputs.iter().cloned());
-            }
-            _ => return Ok(()),
+        if !collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut extra_inputs) {
+            return Ok(());
         }
         edges.push(make_edge(edges.len(), &analysis_rec));
         for dep_id in extra_inputs {
@@ -594,19 +595,20 @@ impl CommandSession<'_> {
         Ok((resolved, host_paths))
     }
 
-    fn find_dynamic_action(
+    /// Looks up a dynamic action by index or declared output; optionally skips specs with dirty inputs.
+    pub(super) fn find_dynamic_action(
         &self,
         analysis: &AnalysisResult,
         owner: &ConfiguredLabel,
         action_idx: u32,
+        require_ready_inputs: bool,
         stack: &CallStack,
-        edges: &mut Vec<Edge>,
+        mut edges: Option<&mut Vec<Edge>>,
     ) -> Result<Option<ActionSpec>> {
-        if let Some(dyn_spec) = analysis.dynamics.iter().find(|spec| {
-            spec.output_action_indices
-                .values()
-                .any(|idx| *idx == action_idx)
-        }) {
+        if let Some(dyn_spec) = find_dynamic_spec(analysis, action_idx) {
+            if require_ready_inputs && !self.dynamic_inputs_ready(dyn_spec)? {
+                return Ok(None);
+            }
             let plan_rec = self.demand_node(
                 &Key::DynamicPlan {
                     owner: owner.clone(),
@@ -614,8 +616,13 @@ impl CommandSession<'_> {
                 },
                 stack,
             )?;
-            edges.push(make_edge(edges.len(), &plan_rec));
+            if let Some(edge_list) = edges.as_deref_mut() {
+                edge_list.push(make_edge(edge_list.len(), &plan_rec));
+            }
             let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref() else {
+                if require_ready_inputs {
+                    return Ok(None);
+                }
                 bail!(
                     "missing DynamicPlan #{} on '{}'",
                     dyn_spec.dynamic_idx,
@@ -631,6 +638,9 @@ impl CommandSession<'_> {
             return Ok(None);
         }
         for dyn_spec in &analysis.dynamics {
+            if require_ready_inputs && !self.dynamic_inputs_ready(dyn_spec)? {
+                continue;
+            }
             let plan_rec = self.demand_node(
                 &Key::DynamicPlan {
                     owner: owner.clone(),
@@ -638,7 +648,9 @@ impl CommandSession<'_> {
                 },
                 stack,
             )?;
-            edges.push(make_edge(edges.len(), &plan_rec));
+            if let Some(edge_list) = edges.as_deref_mut() {
+                edge_list.push(make_edge(edge_list.len(), &plan_rec));
+            }
             if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref()
                 && let Some(found) = actions
                     .iter()
@@ -648,6 +660,17 @@ impl CommandSession<'_> {
             }
         }
         Ok(None)
+    }
+
+    fn dynamic_inputs_ready(&self, dyn_spec: &DynamicSpec) -> Result<bool> {
+        for input_id in &dyn_spec.inputs {
+            if let Some(dep) = artifact_action_node(input_id)
+                && self.is_action_dirty(&dep)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn ensure_source_blob(&self, full_path: &Path, expected_sha256: &str) -> Result<Digest> {
@@ -660,6 +683,40 @@ impl CommandSession<'_> {
         };
         self.cache
             .put_file_with_known_digest(full_path, expected_sha256, meta.len())
+    }
+}
+
+pub(super) fn find_dynamic_spec(
+    analysis: &AnalysisResult,
+    action_idx: u32,
+) -> Option<&DynamicSpec> {
+    analysis.dynamics.iter().find(|spec| {
+        spec.output_action_indices
+            .values()
+            .any(|idx| *idx == action_idx)
+    })
+}
+
+/// Appends transitive inputs referenced by `write(with_inputs=True)` or `write_json(inputs=...)`.
+pub(super) fn collect_with_inputs_artifacts(
+    kind: &ActionKind,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    out: &mut Vec<ArtifactId>,
+) -> bool {
+    match kind {
+        ActionKind::Write {
+            with_inputs: true,
+            content: WriteContent::CmdArgs(spec),
+            ..
+        } => {
+            collect_cmd_inputs_with_tsets(spec, resolve_tset, out);
+            true
+        }
+        ActionKind::WriteJson { inputs, .. } if !inputs.is_empty() => {
+            out.extend(inputs.iter().cloned());
+            true
+        }
+        _ => false,
     }
 }
 

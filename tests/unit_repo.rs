@@ -23,8 +23,10 @@ use super::manifest::parse_lock_file;
 use super::manifest::parse_manifest;
 use super::manifest::parse_repo_manifest;
 use super::manifest::parse_workspace_manifest;
+use crate::changes::WatcherMode;
 use crate::model::CanonicalLabel;
 use crate::model::RepoId;
+use crate::store::PersistencePolicy;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -833,4 +835,25 @@ fn parse_manifest_rejects_mixing_repo_and_workspace_declarations() {
     // Assert: mixing repository and workspace declarations fails explicitly.
     assert!(res_ws.is_err());
     assert!(res_override.is_err());
+}
+
+#[test]
+fn parse_manifest_supports_persistence_and_watcher_modes() {
+    // Arrange: valid WELD and .weld.local documents plus invalid mode strings.
+    let weld = "repo(name = \"app\")\npersistence(mode = \"on_demand\")\nwatcher(mode = \"vcs\")\n";
+    let local = "persistence(mode = \"on_success\")\nwatcher(mode = \"os\")\n";
+
+    // Act: parse valid and invalid manifests.
+    let repo = parse_repo_manifest(weld).unwrap();
+    let cfg = parse_local_config(local).unwrap();
+    let bad_p = parse_repo_manifest("persistence(mode = \"later\")\n");
+    let bad_w = parse_local_config("watcher(mode = \"poll\")\n");
+
+    // Assert: valid modes parse cleanly and unknown modes fail fast.
+    assert_eq!(repo.persistence, Some(PersistencePolicy::OnDemand));
+    assert_eq!(repo.watcher, Some(WatcherMode::Vcs));
+    assert_eq!(cfg.persistence, Some(PersistencePolicy::OnSuccess));
+    assert_eq!(cfg.watcher, Some(WatcherMode::Os));
+    assert!(bad_p.is_err());
+    assert!(bad_w.is_err());
 }

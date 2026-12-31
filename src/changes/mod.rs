@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::changes::git::build_baseline;
 use crate::changes::git::compute_git_candidates;
@@ -37,6 +39,43 @@ pub use crate::changes::observe::observe_dirs_batch;
 pub use crate::changes::observe::observe_file;
 pub use crate::changes::observe::observe_host_file;
 pub use crate::changes::watch::WatchChangeSource;
+
+/// Controls whether repository change detection prefers an OS watcher or pure Git delta checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatcherMode {
+    #[default]
+    Auto,
+    Os,
+    Vcs,
+}
+
+/// Parses a watcher mode string (`auto`, `os`, or `vcs`).
+pub fn parse_watcher_mode(raw: &str) -> Result<WatcherMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(WatcherMode::Auto),
+        "os" => Ok(WatcherMode::Os),
+        "vcs" => Ok(WatcherMode::Vcs),
+        _ => bail!("invalid watcher mode '{raw}': expected auto, os, or vcs"),
+    }
+}
+
+/// Resolves effective watcher mode using precedence: CLI flag > `WELD_WATCHER` > manifest > `Auto`.
+pub fn resolve_watcher_mode(
+    cli: Option<WatcherMode>,
+    env_val: Option<&str>,
+    manifest: Option<WatcherMode>,
+) -> Result<WatcherMode> {
+    if let Some(mode) = cli {
+        return Ok(mode);
+    }
+    if let Some(raw) = env_val
+        && !raw.trim().is_empty()
+    {
+        return parse_watcher_mode(raw);
+    }
+    Ok(manifest.unwrap_or(WatcherMode::Auto))
+}
 
 /// Result of reconciling one repository's persisted baseline against live disk state.
 pub struct ReconcileOutcome {

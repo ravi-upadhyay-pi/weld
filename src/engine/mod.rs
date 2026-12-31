@@ -11,6 +11,7 @@ pub mod testing;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -38,9 +39,11 @@ use crate::cache::reapi::ReapiClient;
 use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::WatchChangeSource;
+use crate::changes::WatcherMode;
 use crate::changes::find_repo_root;
 use crate::changes::list_git_ignored;
 use crate::changes::refresh_ignored_inputs;
+use crate::changes::resolve_watcher_mode;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::BuildPhase;
@@ -76,6 +79,7 @@ use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
+use crate::store::PersistencePolicy;
 
 /// Atomic counters incremented safely across parallel worker threads.
 #[derive(Default)]
@@ -153,12 +157,14 @@ pub struct WorkspaceRuntime {
     pub local_cache: Arc<LocalCache>,
     pub scheduler: Arc<Scheduler>,
     pub change_source: Arc<dyn ChangeSource>,
+    pub persistence_policy: PersistencePolicy,
     pub bzl_cache: DashMap<(RepoId, String), (String, CachedBzlModule)>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub pruned_dirs: DashMap<PathBuf, (u64, FileStamp)>,
     repo_graph_cache: Mutex<Option<CachedRepoGraph>>,
     last_config_snapshot: Mutex<Option<ConfigSnapshot>>,
     remote_cache_slot: Mutex<Option<((String, bool), Arc<ReapiClient>)>>,
+    default_remote: Option<(Arc<ReapiClient>, bool)>,
 }
 
 /// Per-command build/test/run/query session borrowing a `WorkspaceRuntime`.
@@ -167,6 +173,8 @@ pub struct CommandSession<'rt> {
     pub store: Arc<dyn GraphStore>,
     pub cache: LayeredCache,
     pub scheduler: Arc<Scheduler>,
+    pub change_source: Arc<dyn ChangeSource>,
+    pub persistence_policy: PersistencePolicy,
     pub repo_graph: RepoGraph,
     pub config: ConfigContext,
     pub target_config_id: ConfigId,
@@ -256,7 +264,7 @@ pub fn execute_on_runtime(
     Ok(output)
 }
 
-/// Flushes ignored inputs, CAS stamps, and graph mutations inside one commit boundary when appropriate.
+/// Flushes ignored inputs into the overlay and persists to SQLite per `session.persistence_policy`.
 pub fn commit_session_state(
     session: &CommandSession<'_>,
     command: &Command,
@@ -270,10 +278,17 @@ pub fn commit_session_state(
             refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
         }
     }
-    session
-        .runtime
-        .store
-        .commit_with_hook(|| session.cache.local().flush_stamps())?;
+    match session.persistence_policy {
+        PersistencePolicy::Always => {
+            session.runtime.flush_state()?;
+        }
+        PersistencePolicy::OnSuccess => {
+            if output.ok {
+                session.runtime.flush_state()?;
+            }
+        }
+        PersistencePolicy::OnDemand => {}
+    }
     Ok(())
 }
 
@@ -282,25 +297,46 @@ impl WorkspaceRuntime {
     pub fn open(repo_root: &Path, use_watcher: bool, jobs: Option<usize>) -> Result<Self> {
         let canonical_root = fs::canonicalize(repo_root)?;
         let out_dir = canonical_root.join("weld-out");
-        let exec_tmp_root = out_dir.join("exec");
-        fs::create_dir_all(&exec_tmp_root)?;
-        let graph_db_path = out_dir.join("graph.db");
         let store = Arc::new(GraphSession::open(
-            &graph_db_path,
+            &out_dir.join("graph.db"),
             &canonical_root.to_string_lossy(),
         )?);
-        let local_cache = Arc::new(LocalCache::open(&out_dir)?);
+        let local_cache = LocalCache::open(&out_dir)?;
+        let change_source: Arc<dyn ChangeSource> = if use_watcher {
+            Arc::new(WatchChangeSource::new())
+        } else {
+            Arc::new(DefaultChangeSource)
+        };
+        Self::with_components(
+            canonical_root,
+            store,
+            LayeredCache::local_only(local_cache),
+            change_source,
+            PersistencePolicy::Always,
+            jobs,
+        )
+    }
+
+    /// Constructs a runtime from pluggable graph, cache, change-source, and persistence components.
+    pub fn with_components(
+        root_repo_dir: PathBuf,
+        store: Arc<GraphSession>,
+        cache: LayeredCache,
+        change_source: Arc<dyn ChangeSource>,
+        persistence_policy: PersistencePolicy,
+        jobs: Option<usize>,
+    ) -> Result<Self> {
+        let canonical_root = fs::canonicalize(&root_repo_dir).unwrap_or(root_repo_dir);
+        let out_dir = canonical_root.join("weld-out");
+        let exec_tmp_root = out_dir.join("exec");
+        fs::create_dir_all(&exec_tmp_root)?;
+        let (local_cache, remote, allow_upload) = cache.into_parts();
         let thread_count = jobs.unwrap_or_else(|| {
             thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(4)
         });
         let scheduler = Arc::new(Scheduler::new(thread_count)?);
-        let change_source: Arc<dyn ChangeSource> = if use_watcher {
-            Arc::new(WatchChangeSource::new())
-        } else {
-            Arc::new(DefaultChangeSource)
-        };
         Ok(Self {
             root_repo_dir: canonical_root,
             out_dir,
@@ -309,13 +345,21 @@ impl WorkspaceRuntime {
             local_cache,
             scheduler,
             change_source,
+            persistence_policy,
             bzl_cache: DashMap::new(),
             materialize_locks: DashMap::new(),
             pruned_dirs: DashMap::new(),
             repo_graph_cache: Mutex::new(None),
             last_config_snapshot: Mutex::new(None),
             remote_cache_slot: Mutex::new(None),
+            default_remote: remote.map(|client| (client, allow_upload)),
         })
+    }
+
+    /// Flushes any dirty graph overlay and CAS stamps to SQLite atomically.
+    pub fn flush_state(&self) -> Result<bool> {
+        self.store
+            .commit_with_hook(|| self.local_cache.flush_stamps())
     }
 
     /// Starts a fresh per-command session reusing this runtime's hot store, caches, and watcher.
@@ -333,10 +377,28 @@ impl WorkspaceRuntime {
         let overrides = parse_repo_overrides(&args.repo_overrides)?;
         let repo_graph = self.resolve_repo_graph_cached(args.locked, args.offline, overrides)?;
         let toolchain_candidates = repo_graph.toolchain_order()?;
-        let config_values = repo_graph
+        let root_manifest = repo_graph
             .get(&repo_graph.root)
-            .map(|root_entry| root_entry.manifest.config.clone())
+            .map(|entry| &entry.manifest);
+        let config_values = root_manifest
+            .map(|manifest| manifest.config.clone())
             .unwrap_or_default();
+        let persistence_policy = args
+            .persistence
+            .map(PersistencePolicy::from)
+            .or_else(|| root_manifest.and_then(|manifest| manifest.persistence))
+            .unwrap_or(self.persistence_policy);
+        let watcher_env = env::var("WELD_WATCHER").ok();
+        let watcher_mode = resolve_watcher_mode(
+            args.watcher.map(WatcherMode::from),
+            watcher_env.as_deref(),
+            root_manifest.and_then(|manifest| manifest.watcher),
+        )?;
+        let change_source: Arc<dyn ChangeSource> = if watcher_mode == WatcherMode::Vcs {
+            Arc::new(DefaultChangeSource)
+        } else {
+            Arc::clone(&self.change_source)
+        };
         let mut cli_config_overrides = Vec::new();
         for raw in &args.config_overrides {
             cli_config_overrides.push(ConfigContext::parse_override(raw)?);
@@ -357,6 +419,8 @@ impl WorkspaceRuntime {
             store: Arc::clone(&self.store) as Arc<dyn GraphStore>,
             cache,
             scheduler,
+            change_source,
+            persistence_policy,
             repo_graph,
             config,
             target_config_id,
@@ -378,7 +442,7 @@ impl WorkspaceRuntime {
                 ..session
             }),
             Err(err) => {
-                self.change_source.invalidate_watch_state();
+                session.change_source.invalidate_watch_state();
                 let _ = self.store.rollback_uncommitted();
                 Err(err)
             }
@@ -453,7 +517,7 @@ impl WorkspaceRuntime {
                 .scheduler
                 .map_parallel(repo_entries, |(repo_id, root_dir, checkout_rev)| {
                     let mut local_stats = Stats::default();
-                    let outcome = self.change_source.reconcile_repo(
+                    let outcome = session.change_source.reconcile_repo(
                         &repo_id,
                         &root_dir,
                         checkout_rev.as_deref(),
@@ -531,6 +595,13 @@ impl WorkspaceRuntime {
             .as_deref()
             .or_else(|| repo_remote.map(|cfg| cfg.address.as_str()));
         let Some(addr) = address else {
+            if let Some((client, upload)) = &self.default_remote {
+                return Ok(LayeredCache::from_shared_local(
+                    Arc::clone(&self.local_cache),
+                    Some(Arc::clone(client)),
+                    *upload,
+                ));
+            }
             return Ok(LayeredCache::from_shared_local(
                 Arc::clone(&self.local_cache),
                 None,
@@ -672,10 +743,7 @@ impl CommandSession<'_> {
                 self.dirty_or_new_source_repos.insert(repo.clone());
                 let root = self.repo_root_of(repo)?;
                 let mut stats = Stats::default();
-                let obs = self
-                    .runtime
-                    .change_source
-                    .observe_file(&root, path, &mut stats)?;
+                let obs = self.change_source.observe_file(&root, path, &mut stats)?;
                 self.counters
                     .files_hashed
                     .fetch_add(stats.files_hashed, Ordering::Relaxed);
@@ -693,7 +761,7 @@ impl CommandSession<'_> {
             }
             Key::PackageDir { repo, pkg } => {
                 let root = self.repo_root_of(repo)?;
-                let obs = self.runtime.change_source.observe_dir(&root, pkg)?;
+                let obs = self.change_source.observe_dir(&root, pkg)?;
                 Ok(ComputedNode {
                     value: Value::PackageDir(obs),
                     edges: Vec::new(),
