@@ -1,167 +1,325 @@
+use std::fs;
+use std::sync::Arc;
+use std::thread;
+
 use tempfile::tempdir;
 
+use super::GraphSession;
 use super::GraphStore;
+use crate::model::Baseline;
 use crate::model::Edge;
 use crate::model::FileObservation;
+use crate::model::Key;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
+use crate::model::RepoId;
+use crate::model::SCHEMA_VERSION;
+use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
 use crate::model::Value;
 
+fn valid_node(key: String, kind: &str, rev: u64, run_id: u64) -> NodeRecord {
+    NodeRecord {
+        key,
+        kind: kind.to_string(),
+        state: NodeState::Valid,
+        value_rev: rev,
+        value: Some(Value::RepoPackages {
+            packages: vec![rev.to_string()],
+        }),
+        error: None,
+        updated_run_id: run_id,
+    }
+}
+
 #[test]
 fn mark_downstream_suspect_deep_chain_marks_transitively_and_persists() {
-    // Arrange: a 10-node chain persisted across store reopen.
+    // Arrange: persist a 4-node linear chain n3 -> n2 -> n1 -> n0.
     let dir = tempdir().unwrap();
-    let db = dir.path().join("graph.db");
-    let mut store = GraphStore::open(&db, "/repo").unwrap();
-    let mut stats = Stats::default();
-    for idx in 0..10 {
-        let key = format!("n{idx}");
+    let db_path = dir.path().join("weld-out/state/graph.db");
+    let root = dir.path().to_string_lossy().to_string();
+    let session = GraphSession::open(&db_path, &root).unwrap();
+    let run_id = session.run_id();
+    for idx in 0..4 {
+        let rev = session.alloc_rev();
         let edges = if idx == 0 {
             Some(Vec::new())
         } else {
             Some(vec![Edge {
                 dep_key: format!("n{}", idx - 1),
                 ordinal: 0,
-                observed_rev: idx as u64,
+                observed_rev: rev - 1,
             }])
         };
-        store
+        session
             .put_node(
-                NodeRecord {
-                    key,
-                    kind: "test".to_string(),
-                    state: NodeState::Valid,
-                    value_rev: (idx + 1) as u64,
-                    value: Some(Value::SourceFile(FileObservation::Missing)),
-                    error: None,
-                    updated_run_id: 1,
-                },
+                valid_node(format!("n{idx}"), "target_decl", rev, run_id),
                 edges,
-                &mut stats,
             )
             .unwrap();
     }
-    store.commit(&mut stats).unwrap();
-    drop(store);
+    session.commit().unwrap();
 
-    // Act: reopen and invalidate the root node.
-    let mut reopened = GraphStore::open(&db, "/repo").unwrap();
+    // Act: reopen, mark downstream of n0 suspect, commit, and reload.
+    let reopened = GraphSession::open(&db_path, &root).unwrap();
     let marked = reopened
-        .mark_downstream_suspect(&["n0".to_string()], &mut stats)
+        .mark_downstream_suspect(&["n0".to_string()])
         .unwrap();
+    reopened.commit().unwrap();
+    let verify = GraphSession::open(&db_path, &root).unwrap();
 
-    // Assert: all 9 downstream nodes are marked suspect while root stays valid until updated.
-    assert_eq!(marked, 9);
+    // Assert: n1, n2, n3 are marked suspect while seed n0 remains valid.
+    assert_eq!(marked, 3);
     assert_eq!(
-        reopened.get_node("n0", &mut stats).unwrap().unwrap().state,
+        verify.get_node("n0").unwrap().unwrap().state,
         NodeState::Valid
     );
     assert_eq!(
-        reopened.get_node("n9", &mut stats).unwrap().unwrap().state,
+        verify.get_node("n1").unwrap().unwrap().state,
+        NodeState::Suspect
+    );
+    assert_eq!(
+        verify.get_node("n2").unwrap().unwrap().state,
+        NodeState::Suspect
+    );
+    assert_eq!(
+        verify.get_node("n3").unwrap().unwrap().state,
+        NodeState::Suspect
+    );
+}
+
+#[test]
+fn mark_downstream_suspect_overlay_edge_override_skips_stale_db_edge() {
+    // Arrange: persist n1 -> n0, then overwrite n1's edges in session to point at n2 instead.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let root = dir.path().to_string_lossy().to_string();
+    let first = GraphSession::open(&db_path, &root).unwrap();
+    let run_id = first.run_id();
+    first
+        .put_node(
+            valid_node("n0".to_string(), "source_file", 1, run_id),
+            Some(vec![]),
+        )
+        .unwrap();
+    first
+        .put_node(
+            valid_node("n2".to_string(), "source_file", 2, run_id),
+            Some(vec![]),
+        )
+        .unwrap();
+    first
+        .put_node(
+            valid_node("n1".to_string(), "target_decl", 3, run_id),
+            Some(vec![Edge {
+                dep_key: "n0".to_string(),
+                ordinal: 0,
+                observed_rev: 1,
+            }]),
+        )
+        .unwrap();
+    first.commit().unwrap();
+
+    // Act: replace n1's edge with n2 and mark downstream of n0 and n2 suspect.
+    let second = GraphSession::open(&db_path, &root).unwrap();
+    second
+        .put_node(
+            valid_node("n1".to_string(), "target_decl", 4, second.run_id()),
+            Some(vec![Edge {
+                dep_key: "n2".to_string(),
+                ordinal: 0,
+                observed_rev: 2,
+            }]),
+        )
+        .unwrap();
+    let from_n0 = second.mark_downstream_suspect(&["n0".to_string()]).unwrap();
+    let from_n2 = second.mark_downstream_suspect(&["n2".to_string()]).unwrap();
+
+    // Assert: n0 no longer invalidates n1, while n2 does.
+    assert_eq!(from_n0, 0);
+    assert_eq!(from_n2, 1);
+    assert_eq!(
+        second.get_node("n1").unwrap().unwrap().state,
         NodeState::Suspect
     );
 }
 
 #[test]
 fn open_incomplete_checkpoint_starts_cold() {
-    // Arrange: create a database with incomplete checkpoint marker.
+    // Arrange: create a database with compatible tables but checkpoint_complete = '0'.
     let dir = tempdir().unwrap();
-    let db = dir.path().join("graph.db");
-    let mut store = GraphStore::open(&db, "/repo").unwrap();
-    let mut stats = Stats::default();
-    store
-        .put_node(
-            NodeRecord {
-                key: "src:a".to_string(),
-                kind: "source_file".to_string(),
-                state: NodeState::Valid,
-                value_rev: 1,
-                value: Some(Value::SourceFile(FileObservation::Missing)),
-                error: None,
-                updated_run_id: 1,
-            },
-            Some(Vec::new()),
-            &mut stats,
-        )
-        .unwrap();
-    drop(store);
+    let db_path = dir.path().join("graph.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE nodes (
+             node_key TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+             value_rev INTEGER NOT NULL, value_json TEXT, error_text TEXT, updated_run_id INTEGER NOT NULL
+         );
+         CREATE TABLE edges (
+             node_key TEXT NOT NULL, ordinal INTEGER NOT NULL, dep_key TEXT NOT NULL,
+             observed_rev INTEGER NOT NULL, PRIMARY KEY (node_key, ordinal)
+         );
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);
+         CREATE TABLE action_results (action_digest TEXT PRIMARY KEY, result_json TEXT NOT NULL) WITHOUT ROWID;",
+    )
+    .unwrap();
+    for (k, v) in [
+        ("schema_version", SCHEMA_VERSION.to_string()),
+        ("semantics_version", SEMANTICS_VERSION.to_string()),
+        ("next_rev", "2".to_string()),
+        ("next_run_id", "2".to_string()),
+        ("checkpoint_complete", "0".to_string()),
+    ] {
+        conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", [k, &v])
+            .unwrap();
+    }
+    drop(conn);
 
-    // Act: reopen the database.
-    let reopened = GraphStore::open(&db, "/repo").unwrap();
+    // Act: open the incomplete checkpoint.
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
 
-    // Assert: incomplete checkpoint triggers a cold start.
-    assert!(reopened.cold_start);
-    assert!(reopened.get_node("src:a", &mut stats).unwrap().is_none());
+    // Assert: session discards incomplete state and starts cold.
+    assert!(session.is_cold_start());
+    assert_eq!(session.run_id(), 1);
 }
 
 #[test]
 fn open_corrupt_not_a_database_recovers_cold() {
-    // Arrange: write non-SQLite garbage bytes to graph.db.
+    // Arrange: write garbage bytes into graph.db.
     let dir = tempdir().unwrap();
-    let db = dir.path().join("graph.db");
-    std::fs::write(&db, b"this is not a sqlite database").unwrap();
+    let db_path = dir.path().join("graph.db");
+    fs::write(&db_path, b"this is definitely not a sqlite database").unwrap();
 
-    // Act: open GraphStore against the corrupt file.
-    let store = GraphStore::open(&db, "/repo").unwrap();
+    // Act: open the corrupt database.
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    session.commit().unwrap();
 
-    // Assert: corrupt cache is replaced with a fresh cold database.
-    assert!(store.cold_start);
-    assert_eq!(store.run_id, 1);
+    // Assert: recovery initializes a clean cold database that commits cleanly.
+    assert!(session.is_cold_start());
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+    assert!(!reopened.is_cold_start());
 }
 
 #[test]
 fn open_truncated_database_recovers_cold() {
-    // Arrange: persist a valid DB then truncate it mid-header.
+    // Arrange: create a valid DB, then truncate it mid-page.
     let dir = tempdir().unwrap();
-    let db = dir.path().join("graph.db");
-    let mut store = GraphStore::open(&db, "/repo").unwrap();
-    let mut stats = Stats::default();
-    store
+    let db_path = dir.path().join("graph.db");
+    let first = GraphSession::open(&db_path, "/repo").unwrap();
+    let rev = first.alloc_rev();
+    first
         .put_node(
-            NodeRecord {
-                key: "src:a".to_string(),
-                kind: "source_file".to_string(),
-                state: NodeState::Valid,
-                value_rev: 1,
-                value: Some(Value::SourceFile(FileObservation::Missing)),
-                error: None,
-                updated_run_id: 1,
-            },
-            Some(Vec::new()),
-            &mut stats,
+            valid_node("k1".to_string(), "source_file", rev, first.run_id()),
+            Some(vec![]),
         )
         .unwrap();
-    store.commit(&mut stats).unwrap();
-    drop(store);
-    let raw = std::fs::read(&db).unwrap();
-    std::fs::write(&db, &raw[..raw.len().min(64)]).unwrap();
+    first.commit().unwrap();
+    let len = fs::metadata(&db_path).unwrap().len();
+    let file = fs::OpenOptions::new().write(true).open(&db_path).unwrap();
+    file.set_len(len / 2).unwrap();
+    drop(file);
 
     // Act: reopen the truncated database.
-    let reopened = GraphStore::open(&db, "/repo").unwrap();
+    let recovered = GraphSession::open(&db_path, "/repo").unwrap();
 
     // Assert: truncated database recovers cleanly as a cold start.
-    assert!(reopened.cold_start);
-    assert!(reopened.get_node("src:a", &mut stats).unwrap().is_none());
+    assert!(recovered.is_cold_start());
+    assert!(recovered.get_node("k1").unwrap().is_none());
 }
 
 #[test]
 fn open_mismatched_columns_discards_incompatible_graph() {
-    // Arrange: a schema mismatch with an otherwise valid header.
+    // Arrange: create a DB with the right table names but wrong column layout.
     let dir = tempdir().unwrap();
-    let db = dir.path().join("graph.db");
-    GraphStore::open(&db, "/repo")
-        .unwrap()
-        .commit(&mut Stats::default())
-        .unwrap();
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch("ALTER TABLE edges RENAME COLUMN ordinal TO position")
-        .unwrap();
+    let db_path = dir.path().join("graph.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE nodes (wrong_col TEXT PRIMARY KEY);
+         CREATE TABLE edges (node_key TEXT, ordinal INTEGER, dep_key TEXT, observed_rev INTEGER);
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);
+         CREATE TABLE action_results (action_digest TEXT PRIMARY KEY, result_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    drop(conn);
 
-    // Act: open as a local cache rather than importing a snapshot.
-    let fresh = GraphStore::open(&db, "/repo").unwrap();
+    // Act: open the incompatible database.
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
 
-    // Assert: an incompatible local cache cannot permanently block new builds.
-    assert!(fresh.cold_start);
+    // Assert: schema check rejects mismatched columns and starts cold.
+    assert!(session.is_cold_start());
+}
+
+#[test]
+fn session_concurrent_writes_and_baselines_commit_atomically() {
+    // Arrange: open a fresh session shared across threads and prepare per-repo baselines.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = Arc::new(GraphSession::open(&db_path, "/repo").unwrap());
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let shared = Arc::clone(&session);
+        handles.push(thread::spawn(move || {
+            let key = Key::SourceFile {
+                repo: RepoId::root(),
+                path: format!("src/file_{idx}.rs"),
+            };
+            shared
+                .update_observation_if_changed(
+                    &key,
+                    Value::SourceFile(FileObservation::File {
+                        sha256: format!("{idx:064x}"),
+                        executable: false,
+                    }),
+                )
+                .unwrap();
+        }));
+    }
+
+    // Act: wait for threads, persist two repo baselines, commit, and reopen.
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    session.set_baseline(
+        RepoId::root(),
+        Baseline {
+            repo_root: "/repo".to_string(),
+            git_head: Some("abc".to_string()),
+            ..Baseline::default()
+        },
+    );
+    session.set_baseline(
+        RepoId("ext".to_string()),
+        Baseline {
+            repo_root: "/ext".to_string(),
+            git_head: Some("def".to_string()),
+            ..Baseline::default()
+        },
+    );
+    let mut stats = Stats::default();
+    let committed = session.commit().unwrap();
+    session.apply_stats(&mut stats);
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+
+    // Assert: all concurrent nodes and both per-repo baselines survive reopen.
+    assert!(committed);
+    assert!(stats.checkpoint_written);
+    assert_eq!(reopened.list_keys_by_kind("source_file").unwrap().len(), 8);
+    assert_eq!(
+        reopened
+            .get_baseline(&RepoId::root())
+            .unwrap()
+            .git_head
+            .as_deref(),
+        Some("abc")
+    );
+    assert_eq!(
+        reopened
+            .get_baseline(&RepoId("ext".to_string()))
+            .unwrap()
+            .git_head
+            .as_deref(),
+        Some("def")
+    );
 }

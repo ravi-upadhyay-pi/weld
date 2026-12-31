@@ -1,0 +1,267 @@
+mod h2c;
+pub mod local;
+pub mod reapi;
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+
+use crate::cache::local::LocalCache;
+use crate::cache::reapi::ReapiClient;
+use crate::model::ActionResultValue;
+use crate::model::ArtifactValue;
+use crate::model::Digest;
+use crate::model::TreeManifest;
+
+/// Content-addressed blob storage interface implemented by local and layered caches.
+pub trait CasStore: Send + Sync {
+    fn contains(&self, digest: &Digest) -> Result<bool>;
+    fn find_missing(&self, digests: &[Digest]) -> Result<Vec<Digest>>;
+    fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>>;
+    fn get_to_file(&self, digest: &Digest, dest: &Path, executable: bool) -> Result<bool>;
+    fn put_bytes(&self, bytes: &[u8]) -> Result<Digest>;
+    fn put_file(&self, path: &Path) -> Result<Digest>;
+    fn local_blob_path(&self, digest: &Digest) -> Option<PathBuf>;
+}
+
+/// Action cache interface keyed strictly by canonical `action_digest`.
+pub trait ActionCache: Send + Sync {
+    fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>>;
+    fn put_action_result(&self, action_digest: &Digest, result: &ActionResultValue) -> Result<()>;
+}
+
+/// Unified cache boundary combining content-addressed blobs and action results.
+pub trait ArtifactCache: CasStore + ActionCache {}
+
+impl<T: CasStore + ActionCache> ArtifactCache for T {}
+
+/// Local-first cache optionally layered over a remote REAPI v2 `package-cache` server.
+pub struct LayeredCache {
+    local: Arc<LocalCache>,
+    remote: Option<Arc<ReapiClient>>,
+    allow_upload: bool,
+}
+
+impl LayeredCache {
+    /// Creates a local-only layered cache.
+    pub fn local_only(local: LocalCache) -> Self {
+        Self {
+            local: Arc::new(local),
+            remote: None,
+            allow_upload: false,
+        }
+    }
+
+    /// Creates a local-first cache backed by an optional REAPI v2 client.
+    pub fn with_remote(local: LocalCache, remote: ReapiClient, allow_upload: bool) -> Self {
+        Self {
+            local: Arc::new(local),
+            remote: Some(Arc::new(remote)),
+            allow_upload,
+        }
+    }
+
+    /// Returns a handle to the underlying local cache (used by `TreeCache` materialization).
+    pub fn local(&self) -> &LocalCache {
+        &self.local
+    }
+
+    /// Materializes an immutable directory manifest into `state_dir/trees/<digest>`,
+    /// pulling any missing file blobs from the remote CAS first.
+    pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
+        let mut needed = Vec::new();
+        for entry in &manifest.entries {
+            if entry.symlink_target.is_none() && !self.local.contains_blob(&entry.digest)? {
+                needed.push(entry.digest.clone());
+            }
+        }
+        if !needed.is_empty() {
+            self.fetch_missing_from_remote(&needed)?;
+        }
+        self.local.materialize_tree(manifest)
+    }
+
+    /// Resolves a `DownloadFile` blob through local CAS -> remote REAPI CAS -> download cache
+    /// before allowing network download.
+    pub fn resolve_download(
+        &self,
+        sha256: &str,
+        size_bytes: Option<u64>,
+    ) -> Result<Option<Digest>> {
+        if let Some(path) = self.local.verified_blob_path(sha256)? {
+            let actual_size = std::fs::metadata(path)?.len();
+            if size_bytes.is_none_or(|want| want == actual_size) {
+                return Ok(Some(Digest {
+                    sha256: sha256.to_string(),
+                    size_bytes: actual_size,
+                }));
+            }
+        }
+        if let Some(remote) = &self.remote
+            && let Some(size) = size_bytes
+        {
+            let digest = Digest {
+                sha256: sha256.to_string(),
+                size_bytes: size,
+            };
+            if let Some(bytes) = remote.get_blob(&digest)? {
+                return Ok(Some(self.local.put_bytes(&bytes)?));
+            }
+        }
+        self.local.ingest_from_download_cache(sha256, size_bytes)
+    }
+
+    /// Persists a verified downloaded file into the shared cross-repo download cache.
+    pub fn save_download_cache(&self, sha256: &str, path: &Path) -> Result<()> {
+        self.local.save_to_download_cache(sha256, path)
+    }
+
+    fn fetch_missing_from_remote(&self, digests: &[Digest]) -> Result<bool> {
+        let Some(remote) = &self.remote else {
+            return Ok(false);
+        };
+        let blobs = remote.batch_get_blobs(digests)?;
+        for digest in digests {
+            let Some(bytes) = blobs.get(&digest.sha256) else {
+                return Ok(false);
+            };
+            self.local.put_bytes(bytes)?;
+        }
+        Ok(true)
+    }
+
+    fn ensure_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
+        let mut missing = Vec::new();
+        for value in result.outputs.values() {
+            match value {
+                ArtifactValue::File { digest, .. } => {
+                    if !self.local.contains_blob(digest)? {
+                        missing.push(digest.clone());
+                    }
+                }
+                ArtifactValue::Directory { manifest } => {
+                    for entry in &manifest.entries {
+                        if entry.symlink_target.is_none()
+                            && !self.local.contains_blob(&entry.digest)?
+                        {
+                            missing.push(entry.digest.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        self.fetch_missing_from_remote(&missing)
+    }
+}
+
+impl CasStore for LayeredCache {
+    fn contains(&self, digest: &Digest) -> Result<bool> {
+        if self.local.contains_blob(digest)? {
+            return Ok(true);
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(false);
+        };
+        Ok(remote
+            .find_missing_blobs(std::slice::from_ref(digest))?
+            .is_empty())
+    }
+
+    fn find_missing(&self, digests: &[Digest]) -> Result<Vec<Digest>> {
+        let mut missing = Vec::new();
+        for digest in digests {
+            if !self.local.contains_blob(digest)? {
+                missing.push(digest.clone());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(missing);
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(missing);
+        };
+        remote.find_missing_blobs(&missing)
+    }
+
+    fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.local.get_bytes(digest)? {
+            return Ok(Some(bytes));
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        let Some(bytes) = remote.get_blob(digest)? else {
+            return Ok(None);
+        };
+        self.local.put_bytes(&bytes)?;
+        Ok(Some(bytes))
+    }
+
+    fn get_to_file(&self, digest: &Digest, dest: &Path, executable: bool) -> Result<bool> {
+        if self.local.get_to_file(digest, dest, executable)? {
+            return Ok(true);
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(false);
+        };
+        let Some(bytes) = remote.get_blob(digest)? else {
+            return Ok(false);
+        };
+        self.local.put_bytes(&bytes)?;
+        self.local.get_to_file(digest, dest, executable)
+    }
+
+    fn put_bytes(&self, bytes: &[u8]) -> Result<Digest> {
+        self.local.put_bytes(bytes)
+    }
+
+    fn put_file(&self, path: &Path) -> Result<Digest> {
+        self.local.put_file(path)
+    }
+
+    fn local_blob_path(&self, digest: &Digest) -> Option<PathBuf> {
+        self.local.verified_blob_path(&digest.sha256).ok().flatten()
+    }
+}
+
+impl ActionCache for LayeredCache {
+    fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
+        if let Some(local_result) = self.local.get_action_result(action_digest)?
+            && self.ensure_outputs_local(&local_result)?
+        {
+            return Ok(Some(local_result));
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        let Some(remote_result) = remote.get_action_result(action_digest)? else {
+            return Ok(None);
+        };
+        if !self.ensure_outputs_local(&remote_result)? {
+            return Ok(None);
+        }
+        self.local
+            .put_action_result(action_digest, &remote_result)?;
+        Ok(Some(remote_result))
+    }
+
+    fn put_action_result(&self, action_digest: &Digest, result: &ActionResultValue) -> Result<()> {
+        self.local.put_action_result(action_digest, result)?;
+        if !self.allow_upload {
+            return Ok(());
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        remote.upload_action_result(action_digest, result, &self.local)
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit_cache.rs"]
+mod tests;

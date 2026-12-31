@@ -1,0 +1,161 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use tempfile::tempdir;
+
+use super::ActionCache;
+use super::CasStore;
+use super::LayeredCache;
+use super::local::LocalCache;
+use super::local::file_matches;
+use crate::fs_util::sha256_bytes;
+use crate::model::ActionResultValue;
+use crate::model::ArtifactValue;
+use crate::model::Digest;
+use crate::model::TreeEntry;
+use crate::model::TreeManifest;
+
+#[test]
+fn local_cache_put_and_materialize_verified_blob_sets_requested_mode() {
+    // Arrange: open a local cache and store a regular payload.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"hello weld cas";
+
+    // Act: store bytes and materialize as executable.
+    let digest = local.put_bytes(payload).unwrap();
+    let dest = dir.path().join("bin/tool");
+    let materialized = local.get_to_file(&digest, &dest, true).unwrap();
+    let blob_mode = fs::metadata(local.blob_path(&digest.sha256).unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+
+    // Assert: CAS blob stays read-only 0444 while materialized copy is executable and matches.
+    assert!(materialized);
+    assert_eq!(blob_mode, 0o444);
+    assert!(file_matches(&dest, &digest.sha256, true));
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+}
+
+#[test]
+fn local_cache_corrupted_blob_is_evicted_and_replaced() {
+    // Arrange: store a blob, then corrupt its bytes on disk.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"verified-content";
+    let digest = local.put_bytes(payload).unwrap();
+    let blob_path = local.blob_path(&digest.sha256).unwrap();
+    fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&blob_path, b"corrupted").unwrap();
+
+    // Act: attempt to read corrupt blob, then re-store valid payload.
+    let after_corrupt = local.get_bytes(&digest).unwrap();
+    let restored_digest = local.put_bytes(payload).unwrap();
+    let after_restore = local.get_bytes(&restored_digest).unwrap();
+
+    // Assert: corrupt read returns None and re-store restores valid bytes.
+    assert!(after_corrupt.is_none());
+    assert_eq!(restored_digest, digest);
+    assert_eq!(after_restore.unwrap(), payload);
+}
+
+#[test]
+fn local_cache_materialize_tree_creates_readonly_files_and_relative_symlink() {
+    // Arrange: store two blobs and construct a TreeManifest with an executable file and symlink.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let lib_digest = local.put_bytes(b"lib-bytes").unwrap();
+    let bin_digest = local.put_bytes(b"#!/bin/sh\n").unwrap();
+    let manifest = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "bin/app".to_string(),
+            digest: bin_digest,
+            executable: true,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "lib/libfoo.so".to_string(),
+            digest: lib_digest,
+            executable: false,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "lib/libfoo.so.1".to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(b"libfoo.so"),
+                size_bytes: 9,
+            },
+            executable: false,
+            symlink_target: Some("libfoo.so".to_string()),
+        },
+    ]);
+
+    // Act: materialize the immutable tree twice.
+    let tree_dir = local.materialize_tree(&manifest).unwrap();
+    let second_dir = local.materialize_tree(&manifest).unwrap();
+
+    // Assert: tree directory is reused, executable bit is 0555, and symlink resolves inside tree.
+    assert_eq!(tree_dir, second_dir);
+    let bin_mode = fs::metadata(tree_dir.join("bin/app"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(bin_mode, 0o555);
+    assert_eq!(
+        fs::read_link(tree_dir.join("lib/libfoo.so.1")).unwrap(),
+        std::path::Path::new("libfoo.so")
+    );
+    assert_eq!(
+        fs::read(tree_dir.join("lib/libfoo.so.1")).unwrap(),
+        b"lib-bytes"
+    );
+}
+
+#[test]
+fn layered_cache_action_cache_and_download_cache_hit_without_network() {
+    // Arrange: configure a local cache with an isolated download cache containing a pre-seeded file.
+    let state = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let payload = b"downloaded-archive-bytes";
+    let digest = Digest {
+        sha256: sha256_bytes(payload),
+        size_bytes: payload.len() as u64,
+    };
+    fs::write(downloads.path().join(&digest.sha256), payload).unwrap();
+    let local = LocalCache::open(state.path())
+        .unwrap()
+        .with_download_cache_dir(Some(downloads.path().to_path_buf()));
+    let layered = LayeredCache::local_only(local);
+    let action_digest = Digest {
+        sha256: sha256_bytes(b"action-key"),
+        size_bytes: 10,
+    };
+
+    // Act: resolve download from download cache and store/read an action result.
+    let resolved = layered
+        .resolve_download(&digest.sha256, Some(digest.size_bytes))
+        .unwrap();
+    let mut outputs = BTreeMap::new();
+    outputs.insert(
+        "out.bin".to_string(),
+        ArtifactValue::File {
+            digest: digest.clone(),
+            executable: false,
+        },
+    );
+    let result = ActionResultValue {
+        action_digest: action_digest.sha256.clone(),
+        outputs,
+    };
+    layered.put_action_result(&action_digest, &result).unwrap();
+    let cached = layered.get_action_result(&action_digest).unwrap();
+
+    // Assert: download resolves into local CAS and action cache returns the stored result.
+    assert_eq!(resolved, Some(digest.clone()));
+    assert!(layered.contains(&digest).unwrap());
+    assert_eq!(cached, Some(result));
+}

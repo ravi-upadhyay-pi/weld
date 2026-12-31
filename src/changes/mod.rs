@@ -1,0 +1,386 @@
+mod git;
+mod observe;
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+
+use crate::changes::git::build_baseline;
+use crate::changes::git::compute_git_candidates;
+use crate::changes::git::filter_git_ignored;
+use crate::changes::git::inspect_git;
+#[cfg(test)]
+use crate::changes::git::parse_porcelain_z;
+use crate::changes::observe::observe_dirs_batch;
+use crate::model::Baseline;
+use crate::model::DirObservation;
+use crate::model::FileObservation;
+use crate::model::Key;
+use crate::model::RepoId;
+use crate::model::Stats;
+use crate::model::Value;
+use crate::model::label::parent_rel_dir;
+use crate::store::GraphStore;
+
+pub use crate::changes::git::is_git_ignored;
+pub use crate::changes::observe::discover_repo_packages;
+pub use crate::changes::observe::observe_dir;
+pub use crate::changes::observe::observe_file;
+
+/// Result of reconciling one repository's persisted baseline against live disk state.
+pub struct ReconcileOutcome {
+    pub mode: &'static str,
+    pub changed_keys: Vec<String>,
+}
+
+/// Boundary trait observing workspace files, directories, and repository deltas.
+pub trait ChangeSource: Send + Sync {
+    fn reconcile_repo(
+        &self,
+        repo_id: &RepoId,
+        repo_root: &Path,
+        store: &dyn GraphStore,
+        stats: &mut Stats,
+    ) -> Result<ReconcileOutcome>;
+    fn observe_file(
+        &self,
+        repo_root: &Path,
+        rel_path: &str,
+        stats: &mut Stats,
+    ) -> Result<FileObservation>;
+    fn observe_dir(&self, repo_root: &Path, package: &str) -> Result<DirObservation>;
+    fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>>;
+}
+
+/// Default Git-accelerated filesystem change source.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultChangeSource;
+
+/// Discovers the repository root from explicit override or walking up for `REPO.toml` or `.git`.
+pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return path
+            .canonicalize()
+            .map_err(|err| anyhow!("invalid --repo '{}': {err}", path.display()));
+    }
+    let mut cursor = cwd;
+    loop {
+        if cursor.join("REPO.toml").exists() || cursor.join(".git").exists() {
+            return cursor.canonicalize().map_err(Into::into);
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    bail!(
+        "could not locate repository root (no REPO.toml or .git found above '{}'); pass --repo",
+        cwd.display()
+    );
+}
+
+/// Reconciles changes for `repo_id` using the default Git-accelerated change source.
+pub fn reconcile_repo(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+    stats: &mut Stats,
+) -> Result<ReconcileOutcome> {
+    DefaultChangeSource.reconcile_repo(repo_id, repo_root, store, stats)
+}
+
+impl ChangeSource for DefaultChangeSource {
+    fn reconcile_repo(
+        &self,
+        repo_id: &RepoId,
+        repo_root: &Path,
+        store: &dyn GraphStore,
+        stats: &mut Stats,
+    ) -> Result<ReconcileOutcome> {
+        let repo_root_str = repo_root.to_string_lossy().to_string();
+        let git = inspect_git(repo_root);
+        let saved = store.get_baseline(repo_id);
+        let (outcome, ignored) = match saved {
+            None => (
+                ReconcileOutcome {
+                    mode: "cold",
+                    changed_keys: Vec::new(),
+                },
+                BTreeSet::new(),
+            ),
+            Some(saved_baseline) => {
+                let candidates = match git.as_ref() {
+                    Some(snap) => compute_git_candidates(repo_root, &saved_baseline, snap)?,
+                    None => None,
+                };
+                match candidates {
+                    Some(paths) => reconcile_git_delta(
+                        repo_id,
+                        repo_root,
+                        git.is_some(),
+                        saved_baseline,
+                        paths,
+                        store,
+                        stats,
+                    )?,
+                    None => {
+                        reconcile_rehash_fallback(repo_id, repo_root, git.is_some(), store, stats)?
+                    }
+                }
+            }
+        };
+        store.set_baseline(
+            repo_id.clone(),
+            build_baseline(&repo_root_str, git.as_ref(), ignored),
+        );
+        Ok(outcome)
+    }
+
+    fn observe_file(
+        &self,
+        repo_root: &Path,
+        rel_path: &str,
+        stats: &mut Stats,
+    ) -> Result<FileObservation> {
+        observe::observe_file(repo_root, rel_path, stats)
+    }
+
+    fn observe_dir(&self, repo_root: &Path, package: &str) -> Result<DirObservation> {
+        observe::observe_dir(repo_root, package)
+    }
+
+    fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>> {
+        observe::discover_repo_packages(repo_root)
+    }
+}
+
+fn reconcile_git_delta(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    has_git: bool,
+    saved: Baseline,
+    mut paths: BTreeSet<String>,
+    store: &dyn GraphStore,
+    stats: &mut Stats,
+) -> Result<(ReconcileOutcome, BTreeSet<String>)> {
+    paths.extend(saved.ignored_inputs.iter().cloned());
+    if paths.is_empty() {
+        return Ok((
+            ReconcileOutcome {
+                mode: "noop_clean",
+                changed_keys: Vec::new(),
+            },
+            saved.ignored_inputs,
+        ));
+    }
+    stats.git_delta_paths += paths.len() as u64;
+    stats.dirty_rechecked_paths += saved.dirty_paths.union(&saved.untracked_paths).count() as u64;
+    let (mut changed, checked_files) =
+        recheck_candidate_paths(repo_id, repo_root, store, &paths, stats)?;
+    let ignored_inputs = if has_git {
+        let mut candidates: Vec<String> = saved.ignored_inputs.iter().cloned().collect();
+        candidates.extend(checked_files);
+        filter_git_ignored(repo_root, &candidates)
+    } else {
+        BTreeSet::new()
+    };
+    if ignored_inputs != saved.ignored_inputs {
+        // Tracked/ignored transitions change directory visibility without changing file bytes.
+        let mut dirs = BTreeSet::new();
+        let mut check_packages = false;
+        for path in saved.ignored_inputs.symmetric_difference(&ignored_inputs) {
+            check_packages |= is_build_path(path);
+            insert_ancestor_dirs(path, &mut dirs);
+        }
+        changed.extend(recheck_dirs_and_packages(
+            repo_id,
+            repo_root,
+            store,
+            &dirs,
+            check_packages,
+        )?);
+    }
+    Ok((
+        ReconcileOutcome {
+            mode: "git_delta",
+            changed_keys: changed,
+        },
+        ignored_inputs,
+    ))
+}
+
+fn reconcile_rehash_fallback(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    has_git: bool,
+    store: &dyn GraphStore,
+    stats: &mut Stats,
+) -> Result<(ReconcileOutcome, BTreeSet<String>)> {
+    let (changed, observed_files) = rehash_all_observations(repo_id, repo_root, store, stats)?;
+    let ignored_inputs = if has_git {
+        filter_git_ignored(repo_root, &observed_files)
+    } else {
+        BTreeSet::new()
+    };
+    Ok((
+        ReconcileOutcome {
+            mode: "rehash_fallback",
+            changed_keys: changed,
+        },
+        ignored_inputs,
+    ))
+}
+
+fn recheck_candidate_paths(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+    paths: &BTreeSet<String>,
+    stats: &mut Stats,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut changed = Vec::new();
+    let mut checked_files = Vec::new();
+    let mut dirs_to_check = BTreeSet::new();
+    let mut check_repo_packages = false;
+    for path in paths {
+        let key = Key::SourceFile {
+            repo: repo_id.clone(),
+            path: path.clone(),
+        };
+        let encoded = key.encode();
+        if is_build_path(path) {
+            check_repo_packages = true;
+            insert_ancestor_dirs(path, &mut dirs_to_check);
+        }
+        if store.get_node(&encoded)?.is_none() {
+            insert_ancestor_dirs(path, &mut dirs_to_check);
+            continue;
+        }
+        checked_files.push(path.clone());
+        let value = Value::SourceFile(observe_file(repo_root, path, stats)?);
+        if store.update_observation_if_changed(&key, value)?.is_some() {
+            changed.push(encoded);
+            insert_ancestor_dirs(path, &mut dirs_to_check);
+        }
+    }
+    changed.extend(recheck_dirs_and_packages(
+        repo_id,
+        repo_root,
+        store,
+        &dirs_to_check,
+        check_repo_packages,
+    )?);
+    Ok((changed, checked_files))
+}
+
+fn rehash_all_observations(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+    stats: &mut Stats,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut changed = Vec::new();
+    let mut observed_files = Vec::new();
+    for encoded in store.list_keys_by_kind("source_file")? {
+        let Ok(Key::SourceFile { repo, path }) = Key::decode(&encoded) else {
+            continue;
+        };
+        if repo != *repo_id {
+            continue;
+        }
+        observed_files.push(path.clone());
+        let key = Key::SourceFile {
+            repo,
+            path: path.clone(),
+        };
+        let value = Value::SourceFile(observe_file(repo_root, &path, stats)?);
+        if store.update_observation_if_changed(&key, value)?.is_some() {
+            changed.push(encoded);
+        }
+    }
+    let mut dirs = BTreeSet::new();
+    for encoded in store.list_keys_by_kind("package_dir")? {
+        if let Ok(Key::PackageDir { repo, pkg }) = Key::decode(&encoded)
+            && repo == *repo_id
+        {
+            dirs.insert(pkg);
+        }
+    }
+    changed.extend(recheck_dirs_and_packages(
+        repo_id, repo_root, store, &dirs, true,
+    )?);
+    Ok((changed, observed_files))
+}
+
+fn recheck_dirs_and_packages(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+    dirs: &BTreeSet<String>,
+    check_repo_packages: bool,
+) -> Result<Vec<String>> {
+    let mut existing_dirs = Vec::new();
+    let mut packages = Vec::new();
+    for dir in dirs {
+        let key = Key::PackageDir {
+            repo: repo_id.clone(),
+            pkg: dir.clone(),
+        };
+        let encoded = key.encode();
+        if store.get_node(&encoded)?.is_some() {
+            existing_dirs.push((key, encoded));
+            packages.push(dir.clone());
+        }
+    }
+    let mut changed = Vec::new();
+    if !packages.is_empty() {
+        for ((key, encoded), obs) in existing_dirs
+            .into_iter()
+            .zip(observe_dirs_batch(repo_root, &packages)?)
+        {
+            if store
+                .update_observation_if_changed(&key, Value::PackageDir(obs))?
+                .is_some()
+            {
+                changed.push(encoded);
+            }
+        }
+    }
+    if check_repo_packages {
+        let pkg_key = Key::RepoPackages {
+            repo: repo_id.clone(),
+        };
+        let encoded = pkg_key.encode();
+        if store.get_node(&encoded)?.is_some() {
+            let value = Value::RepoPackages {
+                packages: discover_repo_packages(repo_root)?,
+            };
+            if store
+                .update_observation_if_changed(&pkg_key, value)?
+                .is_some()
+            {
+                changed.push(encoded);
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn is_build_path(path: &str) -> bool {
+    path == "BUILD" || path.ends_with("/BUILD")
+}
+
+fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {
+    let mut current = parent_rel_dir(path);
+    while dirs.insert(current.clone()) && !current.is_empty() {
+        current = parent_rel_dir(&current);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit_changes.rs"]
+mod tests;

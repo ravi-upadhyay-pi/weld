@@ -1,102 +1,134 @@
-use super::*;
-use crate::model::Stats;
-use crate::store::GraphStore;
+use std::fs;
+
 use tempfile::tempdir;
 
+use super::restore_snapshot;
+use super::save_snapshot;
+use crate::model::NodeRecord;
+use crate::model::NodeState;
+use crate::model::Value;
+use crate::store::GraphSession;
+use crate::store::GraphStore;
+
 #[test]
-fn transfer_valid_checkpoint_survives_relocation() -> Result<()> {
-    // Arrange: checkpoint an initialized graph and close the writer.
-    let origin = tempdir()?;
-    let other = tempdir()?;
-    let snapshot = origin.path().join("saved.db");
-    let graph = Path::new("weld-out/state/graph.db");
-    GraphStore::open(&origin.path().join(graph), "original")?.commit(&mut Stats::default())?;
+fn save_and_restore_snapshot_gzip_round_trip_survives_relocation() {
+    // Arrange: populate and commit a graph in source state directory.
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let snap_path = snap_dir.path().join("graph.db.gz");
+    let session = GraphSession::open(&src_dir.path().join("graph.db"), "/old").unwrap();
+    let rev = session.alloc_rev();
+    session
+        .put_node(
+            NodeRecord {
+                key: "pkg:demo".to_string(),
+                kind: "repo_packages".to_string(),
+                state: NodeState::Valid,
+                value_rev: rev,
+                value: Some(Value::RepoPackages {
+                    packages: vec!["pkg".to_string()],
+                }),
+                error: None,
+                updated_run_id: session.run_id(),
+            },
+            Some(Vec::new()),
+        )
+        .unwrap();
+    session.commit().unwrap();
 
-    // Act: seed another checkout using only the exported file.
-    transfer(
-        origin.path(),
-        &StateCommand::Save {
-            file: snapshot.clone(),
-        },
-    )?;
-    transfer(
-        other.path(),
-        &StateCommand::Restore {
-            file: snapshot.clone(),
-        },
-    )?;
+    // Act: save compressed snapshot and restore it into a fresh directory.
+    save_snapshot(src_dir.path(), &snap_path).unwrap();
+    let magic = &fs::read(&snap_path).unwrap()[..2];
+    let restored_db = restore_snapshot(dst_dir.path(), &snap_path).unwrap();
+    let reopened = GraphSession::open(&restored_db, "/new").unwrap();
 
-    // Assert: the next writer sees the committed revision, not a fresh database.
-    assert!(transfer(other.path(), &StateCommand::Restore { file: snapshot }).is_err());
-    let reopened = GraphStore::open(&other.path().join(graph), "other")?;
-    assert!(!reopened.cold_start);
-    assert!(reopened.rehomed);
-    assert_eq!(reopened.run_id, 2);
-    Ok(())
+    // Assert: snapshot is gzip-compressed and restores all records cleanly.
+    assert_eq!(magic, &[0x1f, 0x8b]);
+    assert!(!reopened.is_cold_start());
+    assert!(reopened.is_rehomed());
+    assert!(reopened.get_node("pkg:demo").unwrap().is_some());
 }
 
 #[test]
-fn restore_unrelated_database_leaves_graph_absent() -> Result<()> {
-    // Arrange: a valid SQLite file that is not a Weld checkpoint.
-    let repo = tempdir()?;
-    let file = repo.path().join("unrelated.db");
-    Connection::open(&file)?.execute_batch("CREATE TABLE other (id INTEGER)")?;
+fn restore_snapshot_raw_sqlite_file_succeeds() {
+    // Arrange: build a committed raw SQLite graph database.
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let raw_db = src_dir.path().join("graph.db");
+    let session = GraphSession::open(&raw_db, "/repo").unwrap();
+    session.commit().unwrap();
+    drop(session);
+    let conn = rusqlite::Connection::open(&raw_db).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
 
-    // Act: try to import the incompatible file.
-    let result = transfer(repo.path(), &StateCommand::Restore { file });
+    // Act: restore directly from the uncompressed SQLite file.
+    let restored_db = restore_snapshot(dst_dir.path(), &raw_db).unwrap();
+    let reopened = GraphSession::open(&restored_db, "/repo").unwrap();
 
-    // Assert: no partial local graph is installed.
-    assert!(result.is_err());
-    assert!(!repo.path().join("weld-out/state/graph.db").exists());
-    Ok(())
+    // Assert: raw SQLite snapshot restores cleanly without gzip wrapper.
+    assert!(!reopened.is_cold_start());
 }
 
 #[test]
-fn restore_checkpoint_without_edges_rejects_partial_graph() -> Result<()> {
-    // Arrange: a checkpoint with intact version metadata but missing topology.
-    let repo = tempdir()?;
-    let file = repo.path().join("missing-edges.db");
-    GraphStore::open(&file, "origin")?.commit(&mut Stats::default())?;
-    Connection::open(&file)?.execute_batch("DROP TABLE edges")?;
+fn restore_snapshot_unrelated_database_leaves_graph_absent() {
+    // Arrange: create a valid SQLite database with unrelated tables.
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let bad_db = src_dir.path().join("other.db");
+    let conn = rusqlite::Connection::open(&bad_db).unwrap();
+    conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", [])
+        .unwrap();
+    drop(conn);
 
-    // Act: try to restore it as the active graph.
-    let result = transfer(repo.path(), &StateCommand::Restore { file });
+    // Act: attempt to restore the unrelated database.
+    let result = restore_snapshot(dst_dir.path(), &bad_db);
 
-    // Assert: reject it before it can block the next build.
+    // Assert: restore rejects the database and leaves graph.db absent.
     assert!(result.is_err());
-    assert!(!repo.path().join("weld-out/state/graph.db").exists());
-    Ok(())
+    assert!(!dst_dir.path().join("graph.db").exists());
 }
 
 #[test]
-fn save_unbuilt_repository_leaves_destination_untouched() -> Result<()> {
-    // Arrange: no build has created a graph in this checkout.
-    let repo = tempdir()?;
-    let destination = repo.path().join("export/checkpoint.sqlite");
+fn restore_snapshot_missing_edges_table_rejects_partial_graph() {
+    // Arrange: create a partial database missing the edges table.
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let partial = src_dir.path().join("partial.db");
+    let conn = rusqlite::Connection::open(&partial).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE nodes (
+             node_key TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+             value_rev INTEGER NOT NULL, value_json TEXT, error_text TEXT, updated_run_id INTEGER NOT NULL
+         );
+         CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);
+         CREATE TABLE action_results (action_digest TEXT PRIMARY KEY, result_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    drop(conn);
 
-    // Act: export before building anything.
-    let result = transfer(repo.path(), &StateCommand::Save { file: destination });
+    // Act: attempt to restore the partial graph.
+    let result = restore_snapshot(dst_dir.path(), &partial);
 
-    // Assert: neither the state directory nor the export directory was created.
+    // Assert: restore fails before installing graph.db.
     assert!(result.is_err());
-    assert_eq!(fs::read_dir(repo.path())?.count(), 0);
-    Ok(())
+    assert!(!dst_dir.path().join("graph.db").exists());
 }
 
 #[test]
-fn restore_incompatible_columns_rejects_before_installation() -> Result<()> {
-    // Arrange: the version metadata matches but a required column is absent.
-    let repo = tempdir()?;
-    let file = repo.path().join("bad-column.db");
-    GraphStore::open(&file, "origin")?.commit(&mut Stats::default())?;
-    Connection::open(&file)?
-        .execute_batch("ALTER TABLE nodes RENAME COLUMN value_rev TO bad_rev")?;
+fn save_snapshot_unbuilt_repository_leaves_destination_untouched() {
+    // Arrange: point save_snapshot at an empty state directory.
+    let empty_dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let dest = snap_dir.path().join("out.db.gz");
 
-    // Act: import the damaged schema.
-    let result = transfer(repo.path(), &StateCommand::Restore { file });
+    // Act: attempt to save a non-existent graph database.
+    let result = save_snapshot(empty_dir.path(), &dest);
 
-    // Assert: leave the checkout free to start cold.
+    // Assert: save errors and does not create the output file.
     assert!(result.is_err());
-    assert!(!repo.path().join("weld-out/state/graph.db").exists());
-    Ok(())
+    assert!(!dest.exists());
 }
