@@ -725,11 +725,14 @@ fn collect_expr_refs(
                 if let ExprP::Identifier(ident) = &callee.node {
                     if locals.contains(&ident.node.ident) {
                         flags.has_unknown_call = true;
+                        if let Some(calls) = top_calls.as_deref_mut() {
+                            calls.has_unknown_call = true;
+                        }
                     } else {
                         flags.called_idents.insert(ident.node.ident.clone());
-                    }
-                    if let Some(calls) = top_calls.as_deref_mut() {
-                        calls.called_idents.insert(ident.node.ident.clone());
+                        if let Some(calls) = top_calls.as_deref_mut() {
+                            calls.called_idents.insert(ident.node.ident.clone());
+                        }
                     }
                 } else {
                     flags.has_unknown_call = true;

@@ -111,7 +111,6 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] doc: NoneOr<String>,
         #[starlark(require = named, default = false)] is_test: bool,
         #[starlark(require = named, default = false)] is_toolchain: bool,
-        #[starlark(require = named, default = false)] is_toolchain_rule: bool,
         #[starlark(require = named, default = NoneOr::None)] exec_compatible_with: NoneOr<
             Value<'v>,
         >,
@@ -139,7 +138,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
             attrs: attr_specs,
             doc: doc.into_option().unwrap_or_default(),
             is_test,
-            is_toolchain: is_toolchain || is_toolchain_rule,
+            is_toolchain,
             exec_compatible_with: exec_compat,
         })
     }

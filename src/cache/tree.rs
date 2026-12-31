@@ -5,11 +5,15 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use parking_lot::Mutex;
 use tempfile::tempdir_in;
 
 use crate::cache::local::LocalCache;
@@ -27,7 +31,7 @@ use crate::model::label::normalize_rel_path;
 use crate::model::validate_manifest_symlinks;
 
 impl LocalCache {
-    /// Returns the already-materialized immutable tree directory when present on disk.
+    /// Returns the already-materialized immutable tree directory when present and read-only on disk.
     pub fn existing_tree_dir(&self, tree_sha256: &str) -> Result<Option<PathBuf>> {
         validate_sha256(tree_sha256)?;
         let target_dir = self.trees_root.join(tree_sha256);
@@ -35,12 +39,10 @@ impl LocalCache {
             return Ok(None);
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
-            remove_if_exists(&target_dir)?;
             return Ok(None);
         }
         #[cfg(unix)]
         if (meta.permissions().mode() & 0o222) != 0 {
-            remove_if_exists(&target_dir)?;
             return Ok(None);
         }
         Ok(Some(target_dir))
@@ -48,10 +50,19 @@ impl LocalCache {
 
     /// Materializes `manifest` once into an immutable directory under `state_dir/trees/<digest>`.
     pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
-        if let Some(target_dir) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
+        let tree_sha = manifest.tree_digest.sha256.as_str();
+        if let Some(target_dir) = self.existing_tree_dir(tree_sha)? {
             return Ok(target_dir);
         }
-        let target_dir = self.trees_root.join(&manifest.tree_digest.sha256);
+        let lock = self.tree_lock(tree_sha);
+        let _guard = lock.lock();
+        if let Some(target_dir) = self.existing_tree_dir(tree_sha)? {
+            return Ok(target_dir);
+        }
+        let target_dir = self.trees_root.join(tree_sha);
+        if let Some(existing) = self.wait_or_clear_incomplete_tree(tree_sha, &target_dir)? {
+            return Ok(existing);
+        }
         validate_manifest_symlinks(&manifest.entries)?;
         let staging = tempdir_in(&self.trees_root)?;
         let mut seen = BTreeSet::new();
@@ -63,21 +74,58 @@ impl LocalCache {
             self.populate_tree_entry(staging.path(), &rel, entry)?;
         }
         let staging_path = staging.keep();
-        set_tree_dirs_readonly(&staging_path)?;
-        if let Some(existing) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
-            let _ = remove_if_exists(&staging_path);
-            return Ok(existing);
-        }
+        // Keep the top-level staging dir writable until after rename: macOS APFS rejects
+        // renaming a 0555 directory with EACCES because BSD rename updates its `..` entry.
+        set_tree_subdirs_readonly(&staging_path)?;
         match fs::rename(&staging_path, &target_dir) {
-            Ok(()) => Ok(target_dir),
+            Ok(()) => {
+                set_readonly_mode(&target_dir, true)?;
+                Ok(target_dir)
+            }
             Err(err) => {
                 let _ = remove_if_exists(&staging_path);
-                if let Some(existing) = self.existing_tree_dir(&manifest.tree_digest.sha256)? {
+                if let Some(existing) = self.await_existing_tree_dir(tree_sha)? {
                     return Ok(existing);
                 }
                 Err(err).with_context(|| format!("install tree {}", target_dir.display()))
             }
         }
+    }
+
+    fn tree_lock(&self, tree_sha: &str) -> Arc<Mutex<()>> {
+        self.tree_locks
+            .entry(tree_sha.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn await_existing_tree_dir(&self, tree_sha: &str) -> Result<Option<PathBuf>> {
+        for attempt in 0..10 {
+            if let Some(existing) = self.existing_tree_dir(tree_sha)? {
+                return Ok(Some(existing));
+            }
+            if attempt < 9 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(None)
+    }
+
+    fn wait_or_clear_incomplete_tree(
+        &self,
+        tree_sha: &str,
+        target_dir: &Path,
+    ) -> Result<Option<PathBuf>> {
+        let Ok(meta) = fs::symlink_metadata(target_dir) else {
+            return Ok(None);
+        };
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            if let Some(existing) = self.await_existing_tree_dir(tree_sha)? {
+                return Ok(Some(existing));
+            }
+        }
+        remove_if_exists(target_dir)?;
+        Ok(None)
     }
 
     fn populate_tree_entry(&self, root: &Path, rel: &str, entry: &TreeEntry) -> Result<()> {
@@ -138,7 +186,7 @@ impl LocalCache {
     }
 }
 
-fn set_tree_dirs_readonly(dir: &Path) -> Result<()> {
+fn set_tree_subdirs_readonly(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read tree dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -147,5 +195,10 @@ fn set_tree_dirs_readonly(dir: &Path) -> Result<()> {
             set_tree_dirs_readonly(&path)?;
         }
     }
+    Ok(())
+}
+
+fn set_tree_dirs_readonly(dir: &Path) -> Result<()> {
+    set_tree_subdirs_readonly(dir)?;
     set_readonly_mode(dir, true)
 }

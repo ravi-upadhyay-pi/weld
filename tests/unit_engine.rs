@@ -4,6 +4,7 @@ use std::fs;
 use std::iter;
 use std::path::Path;
 use std::process::Command;
+use std::slice;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
@@ -28,9 +29,13 @@ use crate::engine::action_dag::compute_critical_path_priorities;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::Scheduler;
+use crate::engine::scheduler::SlotAcquire;
 use crate::model::CanonicalLabel;
 use crate::model::ConfiguredLabel;
 use crate::model::Key;
+use crate::model::KeyKind;
+use crate::model::NodeRecord;
+use crate::model::NodeState;
 use crate::model::RepoId;
 use crate::model::Value;
 use crate::store::GraphSession;
@@ -3130,7 +3135,7 @@ fn build_repointing_weld_git_dep_alias_invalidates_alias_consumer_only() {
             &path.join("BUILD"),
             "export_file(name = \"msg\", src = \"msg.txt\", visibility = [\"PUBLIC\"])\n",
         );
-        run_git(path, &["init"]);
+        run_git(path, &["init", "-q", "-b", "main"]);
         run_git(path, &["config", "user.name", "Test"]);
         run_git(path, &["config", "user.email", "test@example.com"]);
         run_git(path, &["add", "."]);
@@ -3625,5 +3630,151 @@ my_rule(name = "t2", src = "in.txt")
     assert_eq!(
         fs::read_to_string(&second.materialized[0].path).unwrap(),
         "dyn:hello"
+    );
+}
+
+#[test]
+fn scheduler_shared_caller_preserves_wait_edge_until_all_subtasks_complete() {
+    // Arrange: caller owns slot `caller`, subtask 1 owns `target`, and subtask 2 shares the wait edge.
+    let scheduler = Scheduler::new(2).unwrap();
+    let caller_key = Key::ConfigValue {
+        repo: None,
+        section: "s".to_string(),
+        key: "caller".to_string(),
+    }
+    .encode();
+    let target_key = Key::ConfigValue {
+        repo: None,
+        section: "s".to_string(),
+        key: "target".to_string(),
+    }
+    .encode();
+    let SlotAcquire::Own(_caller_guard) = scheduler.acquire_slot(&caller_key, &[]).unwrap() else {
+        panic!("expected owner guard for caller");
+    };
+    let SlotAcquire::Own(target_guard) = scheduler
+        .acquire_slot(&target_key, slice::from_ref(&caller_key))
+        .unwrap()
+    else {
+        panic!("expected owner guard for target");
+    };
+    let SlotAcquire::Wait(shared_slot, waiter_caller) = scheduler
+        .acquire_slot(&target_key, slice::from_ref(&caller_key))
+        .unwrap()
+    else {
+        panic!("expected wait handle for shared target");
+    };
+    let record = NodeRecord {
+        key: target_key.clone(),
+        kind: KeyKind::ConfigValue,
+        state: NodeState::Valid,
+        value_rev: 1,
+        value: Some(Arc::new(Value::ConfigValue {
+            value: Some("ok".to_string()),
+        })),
+        error: None,
+        updated_run_id: 1,
+    };
+
+    // Act: complete subtask 1 while subtask 2 has not yet released its wait edge, then release subtask 2.
+    target_guard.complete(Ok(record));
+    let cycle_while_waiting = scheduler.acquire_slot(&caller_key, slice::from_ref(&target_key));
+    let _ = scheduler
+        .wait_for_slot(&shared_slot, &target_key, waiter_caller)
+        .unwrap();
+    let after_all_complete = scheduler.acquire_slot(&caller_key, slice::from_ref(&target_key));
+
+    // Assert: wait edge stays active until the final waiter releases it, then disappears cleanly.
+    let cycle_err = match cycle_while_waiting {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("expected cycle error while shared waiter edge remained active"),
+    };
+    assert!(
+        cycle_err.contains("dependency cycle detected"),
+        "{cycle_err}"
+    );
+    assert!(matches!(after_all_complete, Ok(SlotAcquire::Wait(..))));
+}
+
+#[test]
+#[cfg(unix)]
+fn build_chained_project_materializes_short_path_and_transitive_inputs() {
+    // Arrange: directory producer chained via `.project("a").project("b")` consumed directly and through `write(with_inputs=True)`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"chainproj\")\n");
+    write_text(&repo.join("payload.txt"), "v1");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _producer_impl(ctx):
+    bundle = ctx.actions.declare_output("bundle", dir = True)
+    ctx.actions.run(
+        ["/bin/sh", "-c", "mkdir -p \"$2/a\" && cp \"$1\" \"$2/a/b\"", "_", ctx.attrs.src, bundle.as_output()],
+    )
+    proj = bundle.project("a").project("b")
+    short_file = ctx.actions.write("short.txt", proj.short_path)
+    return [DefaultInfo(default_output = proj, sub_targets = {"short": [DefaultInfo(default_output = short_file)]})]
+
+def _consumer_impl(ctx):
+    proj = ctx.attrs.proj[DefaultInfo].default_outputs[0]
+    spec = ctx.actions.write("spec.txt", cmd_args(proj), with_inputs = True)
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cat \"$(cat \"$1\")\" > \"$2\"", "_", spec, out.as_output()],
+    )
+    return [DefaultInfo(default_output = out)]
+
+producer = rule(impl = _producer_impl, attrs = {"src": attrs.source()})
+consumer = rule(impl = _consumer_impl, attrs = {"proj": attrs.dep()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "producer", "consumer")
+producer(name = "prod", src = "payload.txt")
+consumer(name = "cons", proj = ":prod")
+"#,
+    );
+    let build_short = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//:prod[short]",
+    ])
+    .unwrap();
+    let build_prod =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:prod"])
+            .unwrap();
+    let build_cons =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:cons"])
+            .unwrap();
+
+    // Act: build short_path output, materialized projection, and transitive `with_inputs` consumer across an edit.
+    let short_res = execute(&build_short, repo).unwrap();
+    let prod_res = execute(&build_prod, repo).unwrap();
+    let prod_v1 = fs::read_to_string(&prod_res.materialized[0].path).unwrap();
+    let cons_v1 = execute(&build_cons, repo).unwrap();
+    let cons_v1_text = fs::read_to_string(&cons_v1.materialized[0].path).unwrap();
+    write_text(&repo.join("payload.txt"), "v2");
+    let cons_v2 = execute(&build_cons, repo).unwrap();
+
+    // Assert: flattened subpath is `"a/b"`, materialization matches, and transitive input edits rebuild consumer.
+    assert!(short_res.ok, "{:?}", short_res.error);
+    assert!(prod_res.ok, "{:?}", prod_res.error);
+    assert!(cons_v1.ok, "{:?}", cons_v1.error);
+    assert!(cons_v2.ok, "{:?}", cons_v2.error);
+    assert_eq!(
+        fs::read_to_string(&short_res.materialized[0].path).unwrap(),
+        "a/b"
+    );
+    assert!(prod_res.materialized[0].path.ends_with("bundle/a/b"));
+    assert_eq!(prod_v1, "v1");
+    assert_eq!(cons_v1_text, "v1");
+    assert_eq!(
+        fs::read_to_string(&cons_v2.materialized[0].path).unwrap(),
+        "v2"
     );
 }

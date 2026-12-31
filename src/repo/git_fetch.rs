@@ -2,10 +2,12 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::thread;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -16,7 +18,6 @@ use tempfile::TempDir;
 use url::Url;
 
 use crate::fs_util::ensure_private_cache_dir;
-
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::sha256_bytes;
 
@@ -341,16 +342,30 @@ fn extract_archive(mirror: &Path, rev: &str, dest: &Path) -> Result<()> {
         .stdout
         .take()
         .ok_or_else(|| anyhow!("missing git archive stdout pipe"))?;
-    let mut archive = Archive::new(stdout);
-    if let Err(err) = archive.unpack(dest) {
-        let _ = child.kill();
-        let _ = child.wait();
+    let mut stderr = child.stderr.take();
+    let (unpack_result, stderr_bytes) = thread::scope(|scope| {
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut archive = Archive::new(stdout);
+        let result = archive.unpack(dest);
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let err_bytes = err_handle.join().unwrap_or_default();
+        (result, err_bytes)
+    });
+    let status = child.wait().context("wait for git archive")?;
+    if let Err(err) = unpack_result {
         return Err(err).with_context(|| format!("unpack archive for '{rev}'"));
     }
-    let output = child.wait_with_output().context("wait for git archive")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git archive failed for '{rev}': {}", stderr.trim());
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        bail!("git archive failed for '{rev}': {}", stderr_text.trim());
     }
     Ok(())
 }

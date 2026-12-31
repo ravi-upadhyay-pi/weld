@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -13,14 +14,11 @@ use tempfile::NamedTempFile;
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
 use crate::exec::archive::extract_archive_to_manifest;
-pub(crate) use crate::fs_util::glob_matches;
-use crate::fs_util::validate_tree_symlink;
-use crate::model::validate_manifest_symlinks;
-use std::sync::Arc;
-
 use crate::exec::local::render_cmd_string_with_tsets;
+pub(crate) use crate::fs_util::glob_matches;
 use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::sha256_file;
+use crate::fs_util::validate_tree_symlink;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
 use crate::model::ArtifactId;
@@ -33,6 +31,7 @@ use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
+use crate::model::validate_manifest_symlinks;
 
 /// Executes any built-in in-process `ActionKind` (everything except `ActionKind::Run`).
 pub fn execute_builtin_action(

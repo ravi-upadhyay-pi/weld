@@ -438,44 +438,40 @@ impl CommandSession<'_> {
                 }
                 Ok(value.clone())
             }
-            ArtifactId::Projected { base, sub_path } => match base.as_ref() {
-                ArtifactId::Declared {
-                    owner,
-                    action_idx,
-                    short_path,
-                    ..
-                } => {
+            ArtifactId::Projected { base, sub_path } => {
+                if let Some((owner, action_idx, short_path, combined_sub_path)) =
+                    id.base_declared_with_subpath()
+                {
                     let proj_rec = self.demand_node(
                         &Key::ArtifactProjection {
                             owner: owner.clone(),
-                            action_idx: *action_idx,
-                            output_short_path: short_path.clone(),
-                            sub_path: sub_path.clone(),
+                            action_idx,
+                            output_short_path: short_path.to_string(),
+                            sub_path: combined_sub_path.clone(),
                         },
                         stack,
                     )?;
                     edges.push(make_edge(edges.len(), &proj_rec));
                     let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
-                        bail!("missing projected artifact '{short_path}/{sub_path}'");
+                        bail!("missing projected artifact '{short_path}/{combined_sub_path}'");
                     };
                     if check_presence {
                         self.ensure_artifact_present_or_recover(
                             owner,
-                            *action_idx,
+                            action_idx,
                             short_path,
-                            sub_path,
+                            &combined_sub_path,
                             value,
                             stack,
                         )?;
                     }
                     Ok(value.clone())
-                }
-                _ => {
+                } else {
                     let base_val =
                         self.resolve_artifact_value_inner(base, stack, edges, check_presence)?;
                     project_tree_subpath(&base_val, sub_path)
                 }
-            },
+            }
         }
     }
 
@@ -488,11 +484,10 @@ impl CommandSession<'_> {
         edges: &mut Vec<Edge>,
         resolved: &mut BTreeMap<ArtifactId, ArtifactValue>,
     ) -> Result<()> {
-        let declared = match id {
-            ArtifactId::Declared { .. } => id,
-            ArtifactId::Projected { base, .. } => base.as_ref(),
-            ArtifactId::Source { .. } => return Ok(()),
-        };
+        let mut declared = id;
+        while let ArtifactId::Projected { base, .. } = declared {
+            declared = base.as_ref();
+        }
         let ArtifactId::Declared {
             owner, action_idx, ..
         } = declared

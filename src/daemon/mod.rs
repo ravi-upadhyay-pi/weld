@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod client;
+#[cfg(unix)]
+mod paths;
 pub mod protocol;
 #[cfg(unix)]
 mod server;

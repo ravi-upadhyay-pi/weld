@@ -131,8 +131,6 @@ pub struct GraphSession {
     last_fingerprint: Mutex<Option<DbFingerprint>>,
     node_ids: DashMap<Vec<u8>, i64>,
     nodes: DashMap<Vec<u8>, NodeRecord>,
-    cached_config_keys: Mutex<Option<BTreeSet<Vec<u8>>>>,
-    cached_host_file_keys: Mutex<Option<BTreeSet<Vec<u8>>>>,
     dirty_node_keys: DashMap<Vec<u8>, ()>,
     dirty_promoted_keys: DashMap<Vec<u8>, u64>,
     edges: DashMap<Vec<u8>, Arc<[Edge]>>,
@@ -189,8 +187,6 @@ impl GraphSession {
             last_fingerprint: Mutex::new(initial_fp),
             node_ids: DashMap::new(),
             nodes: DashMap::new(),
-            cached_config_keys: Mutex::new(None),
-            cached_host_file_keys: Mutex::new(None),
             dirty_node_keys: DashMap::new(),
             dirty_promoted_keys: DashMap::new(),
             edges: DashMap::new(),
@@ -318,8 +314,6 @@ impl GraphSession {
         *self.last_fingerprint.lock() = Some(fingerprint);
         self.node_ids.clear();
         self.nodes.clear();
-        *self.cached_config_keys.lock() = None;
-        *self.cached_host_file_keys.lock() = None;
         self.edges.clear();
         self.tree_manifests.clear();
         self.tset_nodes.clear();
@@ -382,25 +376,11 @@ impl GraphSession {
 
     fn put_node_unlocked(&self, record: NodeRecord, edges: Option<Arc<[Edge]>>) {
         let key = record.key.clone();
-        let kind = record.kind;
         self.cache_embedded_manifests(&record);
         self.nodes.insert(key.clone(), record);
         self.dirty_node_keys.insert(key.clone(), ());
         self.dirty_promoted_keys.remove(&key);
         self.dirty_suspect_keys.remove(&key);
-        match kind {
-            KeyKind::ConfigValue => {
-                if let Some(keys) = self.cached_config_keys.lock().as_mut() {
-                    keys.insert(key.clone());
-                }
-            }
-            KeyKind::HostFile => {
-                if let Some(keys) = self.cached_host_file_keys.lock().as_mut() {
-                    keys.insert(key.clone());
-                }
-            }
-            _ => {}
-        }
         if let Some(edge_list) = edges {
             self.edges.insert(key.clone(), edge_list);
             self.dirty_edge_keys.insert(key, ());
@@ -770,22 +750,7 @@ impl GraphStore for GraphSession {
 
     fn list_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<Vec<u8>>> {
         let _guard = self.commit_lock.read();
-        let cache_slot = match kind {
-            KeyKind::ConfigValue => Some(&self.cached_config_keys),
-            KeyKind::HostFile => Some(&self.cached_host_file_keys),
-            _ => None,
-        };
-        let Some(slot) = cache_slot else {
-            return Ok(self.load_keys_by_kind_unlocked(kind)?.into_iter().collect());
-        };
-        let mut guard = slot.lock();
-        if let Some(cached) = guard.as_ref() {
-            return Ok(cached.iter().cloned().collect());
-        }
-        let keys = self.load_keys_by_kind_unlocked(kind)?;
-        let out: Vec<Vec<u8>> = keys.iter().cloned().collect();
-        *guard = Some(keys);
-        Ok(out)
+        Ok(self.load_keys_by_kind_unlocked(kind)?.into_iter().collect())
     }
 
     fn list_nodes_by_kind(&self, kind: KeyKind) -> Result<Vec<NodeRecord>> {

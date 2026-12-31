@@ -178,20 +178,7 @@ impl CommandSession<'_> {
                 self.counters
                     .map_items_reused
                     .fetch_add(1, Ordering::Relaxed);
-                let prev_edges = self.store.get_forward_edges(&encoded)?;
-                if prev_edges.as_ref() != common_edges.as_slice() {
-                    let promoted = NodeRecord {
-                        state: NodeState::Valid,
-                        error: None,
-                        updated_run_id: self.store.run_id(),
-                        ..prev_rec.clone()
-                    };
-                    self.store
-                        .put_node(promoted, Some(common_edges.clone().into()))?;
-                } else if prev_rec.state != NodeState::Valid {
-                    self.store
-                        .promote_node_valid(&encoded, self.store.run_id())?;
-                }
+                self.promote_reused_verdict(&encoded, prev_rec, &common_edges)?;
                 reports.insert(case.id, case_report_from_verdict(verdict.clone(), true));
                 continue;
             }

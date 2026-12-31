@@ -8,6 +8,7 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -17,6 +18,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use sha2::Digest as Sha2Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
@@ -57,6 +59,7 @@ pub struct LocalCache {
     pub(super) stamps: OnceLock<StampTables>,
     pub(super) stamps_dirty: AtomicBool,
     pub(super) force_verify: bool,
+    pub(super) tree_locks: DashMap<String, Arc<Mutex<()>>>,
 }
 
 impl LocalCache {
@@ -95,6 +98,7 @@ impl LocalCache {
             stamps: OnceLock::new(),
             stamps_dirty: AtomicBool::new(false),
             force_verify,
+            tree_locks: DashMap::new(),
         })
     }
 

@@ -178,6 +178,51 @@ fn artifact_id_canonical_rel_path_separates_source_ext_declared_and_projected() 
 }
 
 #[test]
+fn artifact_id_projected_flattens_and_resolves_nested_base_declared() {
+    // Arrange: a declared directory artifact projected via helper and via raw nested variants.
+    let owner = sample_configured("", "pkg", "bundle", "abcdef0123456789");
+    let declared = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 7,
+        short_path: "bundle".to_string(),
+        is_dir: true,
+    };
+    let raw_nested = ArtifactId::Projected {
+        base: Box::new(ArtifactId::Projected {
+            base: Box::new(declared.clone()),
+            sub_path: "a".to_string(),
+        }),
+        sub_path: "b".to_string(),
+    };
+
+    // Act: build a chained projection via `ArtifactId::projected` and resolve both forms.
+    let flattened = ArtifactId::projected(
+        ArtifactId::projected(declared.clone(), "a".to_string()),
+        "b".to_string(),
+    );
+    let flat_resolved = flattened.base_declared_with_subpath();
+    let nested_resolved = raw_nested.base_declared_with_subpath();
+
+    // Assert: helper flattens into one `Projected` node and both resolve to `(owner, 7, "bundle", "a/b")`.
+    assert_eq!(flattened.short_path(), "a/b");
+    assert_eq!(
+        flattened,
+        ArtifactId::Projected {
+            base: Box::new(declared),
+            sub_path: "a/b".to_string(),
+        }
+    );
+    assert_eq!(
+        flat_resolved,
+        Some((&owner, 7, "bundle", "a/b".to_string()))
+    );
+    assert_eq!(
+        nested_resolved,
+        Some((&owner, 7, "bundle", "a/b".to_string()))
+    );
+}
+
+#[test]
 fn tree_manifest_from_entries_sorts_deterministically() {
     // Arrange: identical directory entries provided in opposite orders.
     let first_entry = TreeEntry {

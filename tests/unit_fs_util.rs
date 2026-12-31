@@ -271,3 +271,24 @@ fn link_or_copy_file_existing_same_inode_leaves_no_orphan_temps() {
     assert!(leftovers.is_empty());
     assert_eq!(fs::read(&dest).unwrap(), b"same-inode");
 }
+
+#[test]
+fn is_abs_host_path_accepts_windows_drive_paths_and_rejects_relative() {
+    // Arrange: compare backslash/slash Windows absolute paths against drive-relative and colon-list paths.
+    let win_backslash = r"C:\Windows\System32\cmd.exe";
+    let win_slash = "D:/tools/clang.exe";
+    let drive_relative = "C:relative/file.txt";
+    let multi_colon = r"C:\a:D:\b";
+
+    // Act: classify each path string.
+    let backslash_ok = super::is_abs_host_path(win_backslash);
+    let slash_ok = super::is_abs_host_path(win_slash);
+    let relative_ok = super::is_abs_host_path(drive_relative);
+    let multi_colon_ok = super::is_abs_host_path(multi_colon);
+
+    // Assert: only single absolute drive-letter paths are accepted.
+    assert!(backslash_ok);
+    assert!(slash_ok);
+    assert!(!relative_ok);
+    assert!(!multi_colon_ok);
+}

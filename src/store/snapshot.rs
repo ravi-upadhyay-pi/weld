@@ -63,7 +63,7 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
     encoder.finish()?;
     gz_tmp.as_file().sync_all()?;
     gz_tmp.persist_noclobber(dest)?;
-    File::open(dest_dir)?.sync_all()?;
+    sync_dir(dest_dir)?;
     Ok(dest.to_path_buf())
 }
 
@@ -92,7 +92,7 @@ pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
     remove_sidecar_files(&dest)?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(&dest)?;
-    File::open(state_dir)?.sync_all()?;
+    sync_dir(state_dir)?;
     Ok(dest)
 }
 
@@ -120,6 +120,17 @@ fn stage_candidate_db(src: &Path, dest_dir: &Path) -> Result<NamedTempFile> {
     writer.flush()?;
     drop(writer);
     Ok(staged)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn validate_checkpoint(conn: &Connection) -> Result<()> {

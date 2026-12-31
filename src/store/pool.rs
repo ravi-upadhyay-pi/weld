@@ -87,7 +87,7 @@ impl Drop for PooledReader<'_> {
 }
 
 pub(crate) fn read_initial_fingerprint(
-    db_path: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] db_path: &Path,
     conn: &Connection,
     next_run_id: u64,
     next_rev: u64,
@@ -121,7 +121,10 @@ pub(crate) fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) 
     !prev.from_monitor || prev.data_version == current.data_version
 }
 
-pub(crate) fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {
+pub(crate) fn read_db_fingerprint(
+    #[cfg_attr(not(unix), allow(unused_variables))] db_path: &Path,
+    conn: &Connection,
+) -> Result<DbFingerprint> {
     #[cfg(unix)]
     let (dev, ino) = {
         let meta = fs::metadata(db_path)?;

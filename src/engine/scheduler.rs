@@ -83,7 +83,7 @@ pub struct Scheduler {
     jobs: usize,
     active_workers: AtomicUsize,
     in_flight: DashMap<Vec<u8>, Arc<InFlightSlot>>,
-    wait_graph: Mutex<HashMap<Vec<u8>, HashSet<Vec<u8>>>>,
+    wait_graph: Mutex<HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>>,
 }
 
 struct WorkerPermit<'a> {
@@ -188,9 +188,8 @@ impl<'a> InFlightGuard<'a> {
             *guard = Some(outcome);
             self.slot.ready.notify_all();
         }
-        self.scheduler.in_flight.remove(&self.key);
         self.scheduler
-            .remove_wait_edge(self.caller.as_deref(), &self.key);
+            .release_slot(&self.key, self.caller.as_deref());
     }
 }
 
@@ -208,9 +207,8 @@ impl Drop for InFlightGuard<'_> {
             *guard = Some(Err(err));
             self.slot.ready.notify_all();
         }
-        self.scheduler.in_flight.remove(&self.key);
         self.scheduler
-            .remove_wait_edge(self.caller.as_deref(), &self.key);
+            .release_slot(&self.key, self.caller.as_deref());
     }
 }
 
@@ -481,18 +479,12 @@ impl Scheduler {
                         format_encoded_cycle(stack, encoded)
                     );
                 }
-                wait_graph
-                    .entry(caller_key.to_vec())
-                    .or_default()
-                    .insert(encoded.to_vec());
+                add_wait_edge(&mut wait_graph, caller_key, encoded);
             }
             return Ok(SlotAcquire::Wait(existing.clone(), caller));
         }
         if let Some(caller_key) = caller.as_deref() {
-            wait_graph
-                .entry(caller_key.to_vec())
-                .or_default()
-                .insert(encoded.to_vec());
+            add_wait_edge(&mut wait_graph, caller_key, encoded);
         }
         let created = Arc::new(InFlightSlot {
             result: Mutex::new(None),
@@ -624,17 +616,15 @@ impl Scheduler {
         Ok((record, status))
     }
 
-    fn remove_wait_edge(&self, caller: Option<&[u8]>, target: &[u8]) {
-        let Some(caller_key) = caller else {
-            return;
-        };
+    fn release_slot(&self, key: &[u8], caller: Option<&[u8]>) {
         let mut wait_graph = self.wait_graph.lock();
-        if let Some(targets) = wait_graph.get_mut(caller_key) {
-            targets.remove(target);
-            if targets.is_empty() {
-                wait_graph.remove(caller_key);
-            }
-        }
+        self.in_flight.remove(key);
+        remove_wait_edge_locked(&mut wait_graph, caller, key);
+    }
+
+    fn remove_wait_edge(&self, caller: Option<&[u8]>, target: &[u8]) {
+        let mut wait_graph = self.wait_graph.lock();
+        remove_wait_edge_locked(&mut wait_graph, caller, target);
     }
 }
 
@@ -686,8 +676,44 @@ where
     }))
 }
 
+fn add_wait_edge(
+    wait_graph: &mut HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>,
+    caller: &[u8],
+    target: &[u8],
+) {
+    *wait_graph
+        .entry(caller.to_vec())
+        .or_default()
+        .entry(target.to_vec())
+        .or_insert(0) += 1;
+}
+
+fn remove_wait_edge_locked(
+    wait_graph: &mut HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>,
+    caller: Option<&[u8]>,
+    target: &[u8],
+) {
+    let Some(caller_key) = caller else {
+        return;
+    };
+    let Some(targets) = wait_graph.get_mut(caller_key) else {
+        return;
+    };
+    let Some(count) = targets.get_mut(target) else {
+        return;
+    };
+    if *count <= 1 {
+        targets.remove(target);
+    } else {
+        *count -= 1;
+    }
+    if targets.is_empty() {
+        wait_graph.remove(caller_key);
+    }
+}
+
 fn creates_wait_cycle(
-    wait_graph: &HashMap<Vec<u8>, HashSet<Vec<u8>>>,
+    wait_graph: &HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>,
     start: &[u8],
     target: &[u8],
 ) -> bool {
@@ -701,7 +727,7 @@ fn creates_wait_cycle(
             return true;
         }
         if let Some(next_nodes) = wait_graph.get(cursor) {
-            for next in next_nodes {
+            for next in next_nodes.keys() {
                 queue.push_back(next.as_slice());
             }
         }

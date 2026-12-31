@@ -37,10 +37,10 @@ use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
-use crate::daemon::client::compute_socket_path;
-use crate::daemon::client::current_exe_meta;
-use crate::daemon::client::meta_path;
-use crate::daemon::client::try_lock_daemon;
+use crate::daemon::paths::compute_socket_path;
+use crate::daemon::paths::current_exe_meta;
+use crate::daemon::paths::meta_path;
+use crate::daemon::paths::try_lock_daemon;
 use crate::daemon::protocol::ClientRequest;
 use crate::daemon::protocol::CommandResponse;
 use crate::daemon::protocol::DaemonMeta;
@@ -89,11 +89,12 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     let Some(_daemon_lock) = try_lock_daemon(repo_root)? else {
         return Ok(());
     };
+    let meta_file = meta_path(repo_root);
+    let _ = fs::remove_file(&meta_file);
     SHUTDOWN_SIGNALED.store(false, Ordering::Release);
     install_shutdown_handlers();
     let runtime = WorkspaceRuntime::open(repo_root, true, None)?;
     let sock_path = compute_socket_path(repo_root)?;
-    let meta_file = meta_path(repo_root);
     let meta = current_exe_meta(&sock_path)?;
     let encoded_meta = serde_json::to_vec_pretty(&meta)?;
     atomic_write_bytes(&meta_file, &encoded_meta, false)?;

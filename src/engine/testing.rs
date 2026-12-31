@@ -28,6 +28,7 @@ use crate::model::CanonicalProviderId;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
+use crate::model::Edge;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::KeyKind;
@@ -209,19 +210,7 @@ impl CommandSession<'_> {
             self.counters
                 .map_items_reused
                 .fetch_add(1, Ordering::Relaxed);
-            let prev_edges = self.store.get_forward_edges(&encoded)?;
-            if prev_edges.as_ref() != edges.as_slice() {
-                let promoted = NodeRecord {
-                    state: NodeState::Valid,
-                    error: None,
-                    updated_run_id: self.store.run_id(),
-                    ..prev.clone()
-                };
-                self.store.put_node(promoted, Some(edges.into()))?;
-            } else if prev.state != NodeState::Valid {
-                self.store
-                    .promote_node_valid(&encoded, self.store.run_id())?;
-            }
+            self.promote_reused_verdict(&encoded, &prev, &edges)?;
             return Ok(target_test_report(
                 &configured.target.canonical(),
                 vec![case_report_from_verdict(verdict.clone(), true)],
@@ -284,6 +273,28 @@ impl CommandSession<'_> {
             &configured.target.canonical(),
             vec![case_report_from_verdict(verdict, false)],
         ))
+    }
+
+    pub(super) fn promote_reused_verdict(
+        &self,
+        encoded: &[u8],
+        prev: &NodeRecord,
+        edges: &[Edge],
+    ) -> Result<()> {
+        let prev_edges = self.store.get_forward_edges(encoded)?;
+        if prev_edges.as_ref() != edges {
+            let promoted = NodeRecord {
+                state: NodeState::Valid,
+                error: None,
+                updated_run_id: self.store.run_id(),
+                ..prev.clone()
+            };
+            self.store.put_node(promoted, Some(edges.into()))?;
+        } else if prev.state != NodeState::Valid {
+            self.store
+                .promote_node_valid(encoded, self.store.run_id())?;
+        }
+        Ok(())
     }
 
     fn expand_test_target_inner(

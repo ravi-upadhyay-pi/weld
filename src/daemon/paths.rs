@@ -1,0 +1,154 @@
+use std::env;
+use std::fs;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::fs::TryLockError;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process;
+use std::time::UNIX_EPOCH;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+
+use crate::cli::WELD_VERSION;
+use crate::daemon::protocol::DaemonMeta;
+use crate::fs_util::ensure_private_cache_dir;
+use crate::fs_util::sha256_bytes;
+
+const META_NAME: &str = "daemon.meta";
+const LOCK_NAME: &str = "daemon.lock";
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+/// Attempts to acquire the non-blocking exclusive daemon lock for `repo_root`.
+pub(super) fn try_lock_daemon(repo_root: &Path) -> Result<Option<File>> {
+    let path = lock_path(repo_root);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open daemon lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("lock {}", path.display()))
+        }
+    }
+}
+
+/// Computes and prepares the private per-repo Unix domain socket path.
+pub(super) fn compute_socket_path(repo_root: &Path) -> Result<PathBuf> {
+    let digest = sha256_bytes(repo_root.as_os_str().as_bytes());
+    let file_name = format!("{}.sock", &digest[..16]);
+    let fallback_dir = PathBuf::from(format!("/tmp/weld-{}", unsafe { libc::geteuid() }));
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("weld"))
+        .filter(|dir| dir.join(&file_name).as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES)
+        .unwrap_or(fallback_dir);
+    ensure_private_cache_dir(&runtime_dir)?;
+    let sock_path = runtime_dir.join(file_name);
+    if sock_path.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        bail!(
+            "daemon socket path exceeds Unix limit: {}",
+            sock_path.display()
+        );
+    }
+    Ok(sock_path)
+}
+
+/// Returns the metadata file path under `repo_root/weld-out`.
+pub(super) fn meta_path(repo_root: &Path) -> PathBuf {
+    repo_root.join("weld-out").join(META_NAME)
+}
+
+/// Captures executable identity and environment fingerprint metadata for the current process.
+pub(super) fn current_exe_meta(sock_path: &Path) -> Result<DaemonMeta> {
+    let exe = env::current_exe().context("locate current weld executable")?;
+    let meta = fs::metadata(&exe).with_context(|| format!("stat {}", exe.display()))?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    Ok(DaemonMeta {
+        pid: process::id(),
+        exe_path: exe.to_string_lossy().to_string(),
+        exe_mtime_secs: modified.as_secs(),
+        exe_mtime_nanos: modified.subsec_nanos(),
+        exe_size: meta.len(),
+        version: WELD_VERSION.to_string(),
+        socket_path: sock_path.to_string_lossy().to_string(),
+        env_fingerprint: compute_env_fingerprint(),
+    })
+}
+
+/// Returns true when the daemon lock file exists and is held by another process.
+pub(super) fn daemon_lock_held(repo_root: &Path) -> bool {
+    let path = lock_path(repo_root);
+    if !path.exists() {
+        return false;
+    }
+    matches!(try_lock_daemon(repo_root), Ok(None))
+}
+
+/// Removes stale daemon metadata and socket files for `repo_root`.
+pub(super) fn cleanup_stale_files(repo_root: &Path) {
+    if let Some(meta) = read_meta(&meta_path(repo_root)) {
+        let _ = fs::remove_file(&meta.socket_path);
+    }
+    if let Ok(path) = compute_socket_path(repo_root) {
+        let _ = fs::remove_file(path);
+    }
+    let _ = fs::remove_file(meta_path(repo_root));
+}
+
+/// Returns true when `live` matches the expected binary identity, version, and env fingerprint.
+pub(super) fn meta_matches(live: &DaemonMeta, expected: &DaemonMeta) -> bool {
+    live.exe_path == expected.exe_path
+        && live.exe_mtime_secs == expected.exe_mtime_secs
+        && live.exe_mtime_nanos == expected.exe_mtime_nanos
+        && live.exe_size == expected.exe_size
+        && live.version == expected.version
+        && live.env_fingerprint == expected.env_fingerprint
+}
+
+/// Reads and parses `daemon.meta` if present and valid JSON.
+pub(super) fn read_meta(path: &Path) -> Option<DaemonMeta> {
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub(super) fn lock_path(repo_root: &Path) -> PathBuf {
+    repo_root.join("weld-out").join(LOCK_NAME)
+}
+
+fn compute_env_fingerprint() -> String {
+    let keys = [
+        "WELD_CACHE_DIR",
+        "WELD_DOWNLOAD_CACHE",
+        "WELD_WATCHER",
+        "HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+    ];
+    let mut encoded = Vec::new();
+    for key in keys {
+        encoded.extend_from_slice(key.as_bytes());
+        encoded.push(b'=');
+        if let Some(val) = env::var_os(key) {
+            encoded.push(1);
+            encoded.extend_from_slice(val.as_bytes());
+        } else {
+            encoded.push(0);
+        }
+        encoded.push(0);
+    }
+    sha256_bytes(&encoded)
+}

@@ -10,7 +10,7 @@ use starlark::values::dict::Dict;
 use starlark::values::structs::AllocStruct;
 
 use crate::engine::CommandSession;
-use crate::exec::local::is_abs_host_path;
+use crate::fs_util::is_abs_host_path;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;

@@ -149,7 +149,15 @@ pub fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
 
 /// Returns true when `raw` names a single absolute host path rather than a `//` label or `:` search path list.
 pub fn is_abs_host_path(raw: &str) -> bool {
-    raw.starts_with('/') && !raw.starts_with("//") && !raw.contains(':')
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        return !raw.contains(':');
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !raw[2..].contains(':')
 }
 
 /// Computes a normalized relative path from `base` to `target`.

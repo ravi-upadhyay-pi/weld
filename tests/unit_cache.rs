@@ -301,7 +301,7 @@ fn remap_remote_outputs_strips_structured_prefix_and_prefers_longest_suffix() {
 
 #[test]
 #[cfg(unix)]
-fn existing_tree_dir_rejects_symlink_and_writable_directory() {
+fn existing_tree_dir_rejects_symlink_and_writable_directory_and_materialize_replaces_them() {
     // Arrange: seed a symlink and a writable directory under trees/ plus an external target directory.
     let dir = tempdir().unwrap();
     let local = LocalCache::open(dir.path()).unwrap();
@@ -309,24 +309,49 @@ fn existing_tree_dir_rejects_symlink_and_writable_directory() {
     let external = dir.path().join("external");
     fs::create_dir_all(&external).unwrap();
     fs::write(external.join("keep.txt"), b"keep").unwrap();
+    let file_digest = local.put_bytes(b"clean-tree-file").unwrap();
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "sub/ok.txt".to_string(),
+        digest: file_digest,
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let tree_sha = manifest.tree_digest.sha256.clone();
     let symlink_sha = "a".repeat(64);
-    let writable_sha = "b".repeat(64);
     symlink(&external, trees_dir.join(&symlink_sha)).unwrap();
-    let writable_dir = trees_dir.join(&writable_sha);
+    let writable_dir = trees_dir.join(&tree_sha);
     fs::create_dir_all(&writable_dir).unwrap();
     fs::set_permissions(&writable_dir, Permissions::from_mode(0o755)).unwrap();
     fs::write(writable_dir.join("partial.txt"), b"partial").unwrap();
 
-    // Act: query both entries through existing_tree_dir.
+    // Act: query both through read-only existing_tree_dir, then materialize the writable tree.
     let symlink_hit = local.existing_tree_dir(&symlink_sha).unwrap();
-    let writable_hit = local.existing_tree_dir(&writable_sha).unwrap();
+    let writable_hit = local.existing_tree_dir(&tree_sha).unwrap();
+    let materialized = local.materialize_tree(&manifest).unwrap();
 
-    // Assert: both are rejected and removed while leaving the symlink target intact.
+    // Assert: read-only probe returns None without touching external symlink targets, and materialize installs a 0555 tree.
     assert!(symlink_hit.is_none());
     assert!(writable_hit.is_none());
-    assert!(fs::symlink_metadata(trees_dir.join(&symlink_sha)).is_err());
-    assert!(fs::symlink_metadata(&writable_dir).is_err());
     assert!(external.join("keep.txt").is_file());
+    assert_eq!(materialized, writable_dir);
+    assert_eq!(
+        fs::metadata(&materialized).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::metadata(materialized.join("sub"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert!(!materialized.join("partial.txt").exists());
+    assert_eq!(
+        fs::read(materialized.join("sub/ok.txt")).unwrap(),
+        b"clean-tree-file"
+    );
 }
 
 #[test]

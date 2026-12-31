@@ -25,7 +25,7 @@ use crate::changes::git::decode_git_baseline;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::changes::git::encode_git_baseline;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::changes::git::filter_git_ignored;
+use crate::changes::git::filter_git_ignored_rules;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::changes::git::ignore_config_stamps;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -280,7 +280,7 @@ impl ChangeSource for WatchChangeSource {
         {
             let delta_list: Vec<String> = paths.iter().cloned().collect();
             let now_ignored = if git_state.git_head.is_some() {
-                filter_git_ignored(repo_root, &delta_list)
+                filter_git_ignored_rules(repo_root, &delta_list)
             } else {
                 BTreeSet::new()
             };

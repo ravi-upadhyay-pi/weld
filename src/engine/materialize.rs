@@ -418,18 +418,19 @@ impl CommandSession<'_> {
                         is_dir: false,
                     });
                 }
-                ArtifactId::Projected { base, sub_path } => {
-                    if let ArtifactId::Declared {
-                        owner,
-                        action_idx,
-                        short_path,
-                        ..
-                    } = base.as_ref()
+                ArtifactId::Projected { .. } => {
+                    if let Some((owner, action_idx, short_path, sub_path)) =
+                        artifact_id.base_declared_with_subpath()
                     {
+                        let entry_path = if sub_path.is_empty() {
+                            short_path.to_string()
+                        } else {
+                            format!("{short_path}/{sub_path}")
+                        };
                         action_groups
-                            .entry((owner.clone(), *action_idx))
+                            .entry((owner.clone(), action_idx))
                             .or_default()
-                            .insert(format!("{short_path}/{sub_path}"), val);
+                            .insert(entry_path, val);
                     }
                 }
             }
@@ -489,21 +490,12 @@ impl CommandSession<'_> {
                         stack,
                     )?;
                 }
-                ArtifactId::Projected { base, sub_path } => {
-                    if let ArtifactId::Declared {
-                        owner,
-                        action_idx,
-                        short_path,
-                        ..
-                    } = base.as_ref()
+                ArtifactId::Projected { .. } => {
+                    if let Some((owner, action_idx, short_path, sub_path)) =
+                        artifact_id.base_declared_with_subpath()
                     {
                         self.ensure_artifact_present_or_recover(
-                            owner,
-                            *action_idx,
-                            short_path,
-                            sub_path,
-                            value,
-                            stack,
+                            owner, action_idx, short_path, &sub_path, value, stack,
                         )?;
                     }
                 }

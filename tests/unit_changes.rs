@@ -44,7 +44,7 @@ fn run_git(repo: &Path, args: &[&str]) {
 }
 
 fn init_git_repo(repo: &Path) {
-    run_git(repo, &["init", "-q"]);
+    run_git(repo, &["init", "-q", "-b", "main"]);
     run_git(repo, &["config", "user.email", "test@example.com"]);
     run_git(repo, &["config", "user.name", "Test"]);
 }
@@ -437,8 +437,8 @@ fn reconcile_repo_git_info_exclude_edit_invalidates_package_dir_and_repo_package
 }
 
 #[test]
-fn reconcile_repo_git_rm_cached_in_ignored_dir_invalidates_package_dir() {
-    // Arrange: force-tracked file inside an ignored directory with recorded PackageDir.
+fn reconcile_repo_force_tracked_file_in_ignored_dir_stays_excluded_from_package_dir() {
+    // Arrange: force-tracked file inside a `.gitignore`-matched directory with recorded PackageDir.
     let dir = tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap();
     init_git_repo(&repo);
@@ -450,14 +450,19 @@ fn reconcile_repo_git_rm_cached_in_ignored_dir_invalidates_package_dir() {
     run_git(&repo, &["commit", "-q", "-m", "init"]);
     let db_path = repo.join("weld-out/state/graph.db");
     let repo_str = repo.to_string_lossy().to_string();
-    let dir_key = {
+    let (dir_key, initial_has_gen) = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
         reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         record_source_file(&repo, &store, "gen/forced.txt");
         let dk = record_package_dir(&repo, &store, "");
+        let has_gen = observe_dir(&repo, "")
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.name == "gen");
         store.commit().unwrap();
-        dk
+        (dk, has_gen)
     };
 
     // Act: untrack `gen/forced.txt` keeping identical bytes, commit, and reconcile.
@@ -471,9 +476,10 @@ fn reconcile_repo_git_rm_cached_in_ignored_dir_invalidates_package_dir() {
         out
     };
 
-    // Assert: PackageDir is invalidated and drops the now-ignored `gen` directory.
+    // Assert: `--no-index` rule matching excludes `gen` both before and after untracking, leaving PackageDir unchanged.
+    assert!(!initial_has_gen);
     assert_eq!(outcome.mode, "git_delta");
-    assert!(outcome.changed_keys.contains(&dir_key));
+    assert!(!outcome.changed_keys.contains(&dir_key));
     assert!(
         !observe_dir(&repo, "")
             .unwrap()

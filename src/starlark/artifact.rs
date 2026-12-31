@@ -348,10 +348,10 @@ fn artifact_methods(builder: &mut MethodsBuilder) {
     fn project<'v>(this: Value<'v>, sub_path: &str, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let art = this.downcast_ref::<StarlarkArtifact>().expect("artifact");
         let norm = normalize_rel_path(sub_path).map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(ArtifactId::Projected {
-            base: Box::new(art.id.clone()),
-            sub_path: norm,
-        })))
+        Ok(heap.alloc(StarlarkArtifact::new(ArtifactId::projected(
+            art.id.clone(),
+            norm,
+        ))))
     }
 }
 

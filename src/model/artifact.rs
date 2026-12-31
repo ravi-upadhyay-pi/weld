@@ -50,6 +50,23 @@ pub enum ArtifactId {
 }
 
 impl ArtifactId {
+    /// Constructs a projected artifact, flattening nested projections into a single subpath.
+    pub fn projected(base: ArtifactId, sub_path: String) -> ArtifactId {
+        match base {
+            Self::Projected {
+                base: inner,
+                sub_path: prefix,
+            } => Self::Projected {
+                base: inner,
+                sub_path: format!("{prefix}/{sub_path}"),
+            },
+            other => Self::Projected {
+                base: Box::new(other),
+                sub_path,
+            },
+        }
+    }
+
     /// Computes the canonical repository- or output-tree-relative path for this artifact.
     pub fn canonical_rel_path(&self) -> String {
         match self {
@@ -86,6 +103,28 @@ impl ArtifactId {
                 ..
             } => Some((owner, short_path.as_str(), *is_dir)),
             Self::Projected { base, .. } => base.base_declared(),
+            Self::Source { .. } => None,
+        }
+    }
+
+    /// Returns `(owner, action_idx, short_path, combined_sub_path)` for a declared or projected artifact.
+    pub fn base_declared_with_subpath(&self) -> Option<(&ConfiguredLabel, u32, &str, String)> {
+        match self {
+            Self::Declared {
+                owner,
+                action_idx,
+                short_path,
+                ..
+            } => Some((owner, *action_idx, short_path.as_str(), String::new())),
+            Self::Projected { base, sub_path } => {
+                let (owner, action_idx, short_path, prefix) = base.base_declared_with_subpath()?;
+                let combined = if prefix.is_empty() {
+                    sub_path.clone()
+                } else {
+                    format!("{prefix}/{sub_path}")
+                };
+                Some((owner, action_idx, short_path, combined))
+            }
             Self::Source { .. } => None,
         }
     }

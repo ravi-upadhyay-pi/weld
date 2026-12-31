@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::changes::git::filter_git_ignored;
+use crate::changes::git::filter_git_ignored_rules;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::is_executable;
 use crate::fs_util::sha256_file;
@@ -140,7 +140,7 @@ pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<D
         }
         raw_dirs.push(raw);
     }
-    let ignored = filter_git_ignored(repo_root, &check_paths);
+    let ignored = filter_git_ignored_rules(repo_root, &check_paths);
     let mut observations = Vec::with_capacity(raw_dirs.len());
     for raw in raw_dirs {
         let Some(raw_entries) = raw else {

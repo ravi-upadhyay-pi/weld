@@ -504,19 +504,6 @@ fn materialize_dir_output(
         .map(|entry| entry.rel_path.clone())
         .collect();
     prune_stale_outputs(dest, &expected, &BTreeSet::new())?;
-    let mut missing = Vec::new();
-    let mut seen_missing = BTreeSet::new();
-    for entry in manifest.entries.iter() {
-        if entry.symlink_target.is_none()
-            && seen_missing.insert(entry.digest.sha256.as_str())
-            && !cache.contains_local(&entry.digest)?
-        {
-            missing.push(entry.digest.clone());
-        }
-    }
-    if !missing.is_empty() {
-        cache.fetch_missing_from_remote(&missing)?;
-    }
     let mut seen = BTreeSet::new();
     for entry in manifest.entries.iter() {
         let rel = normalize_rel_path(&entry.rel_path)?;

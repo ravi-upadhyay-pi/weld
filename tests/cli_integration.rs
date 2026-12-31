@@ -62,7 +62,7 @@ fn git_cmd(repo: &Path, args: &[&str]) {
 }
 
 fn init_git_repo(repo: &Path) {
-    git_cmd(repo, &["init", "-q"]);
+    git_cmd(repo, &["init", "-q", "-b", "main"]);
     git_cmd(repo, &["config", "user.email", "test@example.com"]);
     git_cmd(repo, &["config", "user.name", "Test User"]);
 }
@@ -1668,12 +1668,12 @@ fn lock_and_locked_build_with_git_subdir_succeed() {
 
     // Act: run `weld lock` then `weld build --locked //:msg`.
     let (lock_out, lock_json) = run_weld(root.path(), &["lock"]);
+    assert!(lock_out.status.success(), "{lock_json}");
     let lock_text = fs::read_to_string(root.path().join("WELD.lock")).unwrap();
     let lock_val: Value = serde_json::from_str(&lock_text).unwrap();
     let (build_out, build_json) = run_weld(root.path(), &["build", "--locked", "//:msg"]);
 
     // Assert: WELD.lock splits origin and subdir cleanly and locked build succeeds.
-    assert!(lock_out.status.success(), "{lock_json}");
     let entry = &lock_val["repos"][0];
     assert_eq!(entry["subdir"], "sub");
     assert!(!entry["origin"].as_str().unwrap().contains('#'));

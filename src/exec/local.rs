@@ -9,13 +9,13 @@ use std::io::Read;
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -25,9 +25,10 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::fs_util::is_abs_host_path;
 use crate::fs_util::is_executable;
 use crate::fs_util::lock_exec_spawn;
-use std::sync::Arc;
+use crate::fs_util::relative_path_from;
 
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
@@ -103,11 +104,6 @@ pub fn render_cmd_string_with_tsets(
     Ok(args.join("\n"))
 }
 
-/// Returns true when `raw` names a single absolute host path rather than a `//` label or `:` search path list.
-pub fn is_abs_host_path(raw: &str) -> bool {
-    raw.starts_with('/') && !raw.starts_with("//") && !raw.contains(':')
-}
-
 /// Executes `argv` inside `cwd` with a cleared environment, private `TMPDIR` /
 /// `WELD_SCRATCH_PATH`, and process-group cleanup on exit or drop.
 pub fn run_subprocess(
@@ -131,6 +127,8 @@ pub fn run_subprocess(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("TEMP", tmp_dir).env("TMP", tmp_dir);
     for (key, value) in env_map {
         cmd.env(key, value);
     }
@@ -320,43 +318,6 @@ fn apply_path_transforms(
         adjusted.push_str(suffix);
     }
     apply_transforms(&adjusted, spec)
-}
-
-/// Computes a normalized relative path from `base` to `target`.
-pub fn relative_path_from(target: &str, base: &str) -> String {
-    let target_parts = normalized_components(target);
-    let base_parts = normalized_components(base);
-    let common = target_parts
-        .iter()
-        .zip(base_parts.iter())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut out = vec![".."; base_parts.len() - common];
-    for segment in &target_parts[common..] {
-        out.push(*segment);
-    }
-    if out.is_empty() {
-        return ".".to_string();
-    }
-    out.join("/")
-}
-
-fn normalized_components(raw: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::Normal(segment) => {
-                if let Some(text) = segment.to_str() {
-                    parts.push(text);
-                }
-            }
-            Component::ParentDir => {
-                parts.pop();
-            }
-            _ => {}
-        }
-    }
-    parts
 }
 
 #[cfg(unix)]
