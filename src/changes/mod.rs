@@ -194,7 +194,7 @@ impl ChangeSource for DefaultChangeSource {
             });
         }
         let git = inspect_git(repo_root);
-        let (outcome, ignored) = match saved.as_ref().and_then(decode_git_baseline) {
+        let (outcome, ignored) = match saved.as_ref() {
             None => (
                 ReconcileOutcome {
                     mode: "cold",
@@ -206,26 +206,33 @@ impl ChangeSource for DefaultChangeSource {
                     BTreeSet::new()
                 },
             ),
-            Some(saved_git) => {
-                let candidates = match git.as_ref() {
-                    Some(snap) => compute_git_candidates(repo_root, &saved_git, snap)?,
-                    None => None,
-                };
-                match candidates {
-                    Some(paths) => reconcile_git_delta(
-                        repo_id,
-                        repo_root,
-                        git.is_some(),
-                        saved_git,
-                        paths,
-                        store,
-                        stats,
-                    )?,
-                    None => {
-                        reconcile_rehash_fallback(repo_id, repo_root, git.is_some(), store, stats)?
+            Some(saved_baseline) => match decode_git_baseline(saved_baseline) {
+                Some(saved_git) => {
+                    let candidates = match git.as_ref() {
+                        Some(snap) => compute_git_candidates(repo_root, &saved_git, snap)?,
+                        None => None,
+                    };
+                    match candidates {
+                        Some(paths) => reconcile_git_delta(
+                            repo_id,
+                            repo_root,
+                            git.is_some(),
+                            saved_git,
+                            paths,
+                            store,
+                            stats,
+                        )?,
+                        None => reconcile_rehash_fallback(
+                            repo_id,
+                            repo_root,
+                            git.is_some(),
+                            store,
+                            stats,
+                        )?,
                     }
                 }
-            }
+                None => reconcile_rehash_fallback(repo_id, repo_root, git.is_some(), store, stats)?,
+            },
         };
         store.set_baseline(
             repo_id.clone(),

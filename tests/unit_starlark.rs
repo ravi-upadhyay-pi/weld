@@ -1333,3 +1333,58 @@ fn bzl_exports_top_level_rebinding_order_invalidates_exports() {
     assert_ne!(d1.get("Y"), d2.get("Y"));
     assert_ne!(d1.get("X"), d2.get("X"));
 }
+
+#[test]
+fn bzl_exports_indirect_loaded_and_higher_order_mutations_invalidate_exports() {
+    // Arrange: .bzl modules mutating a global via a loaded helper wrapper and a higher-order callback.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let loaded_v1 = "load(\":h.bzl\", \"ext_put\")\nREG = {}\ndef _w(d, k, v):\n    ext_put(d, k, v)\n_ = _w(REG, \"k\", \"v1\")\ndef get():\n    return REG[\"k\"]\n";
+    let loaded_v2 = "load(\":h.bzl\", \"ext_put\")\nREG = {}\ndef _w(d, k, v):\n    ext_put(d, k, v)\n_ = _w(REG, \"k\", \"v2\")\ndef get():\n    return REG[\"k\"]\n";
+    let ho_v1 = "REG = {}\ndef _mut(d, k, v):\n    d[k] = v\ndef _apply(f, d, k, v):\n    f(d, k, v)\n_ = _apply(_mut, REG, \"k\", \"v1\")\ndef get():\n    return REG[\"k\"]\n";
+    let ho_v2 = "REG = {}\ndef _mut(d, k, v):\n    d[k] = v\ndef _apply(f, d, k, v):\n    f(d, k, v)\n_ = _apply(_mut, REG, \"k\", \"v2\")\ndef get():\n    return REG[\"k\"]\n";
+    let (l1, ll1) = parse_module("m.bzl", loaded_v1, &repo, "", true, &host).unwrap();
+    let (l2, ll2) = parse_module("m.bzl", loaded_v2, &repo, "", true, &host).unwrap();
+    let (h1, hl1) = parse_module("m.bzl", ho_v1, &repo, "", true, &host).unwrap();
+    let (h2, hl2) = parse_module("m.bzl", ho_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both indirect mutation patterns.
+    let ld1 = extract_bzl_exports(&l1, &ll1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let ld2 = extract_bzl_exports(&l2, &ll2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let hd1 = extract_bzl_exports(&h1, &hl1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let hd2 = extract_bzl_exports(&h2, &hl2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: indirect loaded and higher-order mutations fold into module_init and invalidate get.
+    assert_ne!(ld1.get("get"), ld2.get("get"));
+    assert_ne!(hd1.get("get"), hd2.get("get"));
+}
+
+#[test]
+fn bzl_exports_reordering_across_side_effect_invalidates_exports() {
+    // Arrange: two .bzl modules reordering a pure assignment across a top-level list mutation.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = "L = []\nL.append(1)\nY = L + []\n";
+    let src_v2 = "L = []\nY = L + []\nL.append(1)\n";
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both orderings.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: statement order is hashed whenever module_init is non-empty, invalidating Y.
+    assert_ne!(d1.get("Y"), d2.get("Y"));
+}

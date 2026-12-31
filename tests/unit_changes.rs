@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 use tempfile::tempdir;
+#[cfg(unix)]
+use tempfile::tempdir_in;
 
 #[cfg(target_os = "linux")]
 use super::ChangeSource;
@@ -21,6 +23,7 @@ use super::parse_porcelain_z;
 use super::reconcile_repo;
 use super::record_ignored_inputs_delta;
 use super::refresh_ignored_inputs;
+use crate::model::Baseline;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::RepoId;
@@ -763,7 +766,10 @@ fn is_ignored_repo_path_matches_builtin_dirs_only() {
 
 #[test]
 fn find_repo_root_skips_enclosing_workspace_only_weld_manifest() {
-    // Arrange: workspace dir with workspace-only WELD and nested app dir with repo WELD.
+    // Arrange: isolated workspace dir outside any enclosing WELD repo root.
+    #[cfg(unix)]
+    let dir = tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
     let dir = tempdir().unwrap();
     let ws = dir.path().canonicalize().unwrap();
     let app = ws.join("app");
@@ -907,6 +913,38 @@ fn reconcile_repo_git_prefix_change_falls_back_to_rehash() {
     let outcome = reconcile_repo(&RepoId::root(), &sub_b, None, &store, &mut stats).unwrap();
 
     // Assert: git_prefix mismatch triggers rehash_fallback and detects file.txt content change.
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert!(outcome.changed_keys.contains(&file_key));
+}
+
+#[test]
+fn reconcile_repo_corrupt_vcs_state_falls_back_to_rehash_and_detects_edit() {
+    // Arrange: git repo with a cached source file and an unparseable saved Baseline vcs_state.
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    init_git_repo(&root);
+    fs::write(root.join("a.txt"), "v1").unwrap();
+    commit_all(&root, "init");
+    let db_path = root.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &root.to_string_lossy()).unwrap();
+    let file_key = record_source_file(&root, &store, "a.txt");
+    store.set_baseline(
+        RepoId::root(),
+        Baseline {
+            repo_root: root.clone(),
+            checkout_rev: None,
+            vcs_kind: "git".to_string(),
+            vcs_state: vec![0xff, 0x00, 0xde, 0xad],
+        },
+    );
+    store.commit().unwrap();
+    fs::write(root.join("a.txt"), "v2").unwrap();
+    let mut stats = Stats::default();
+
+    // Act: reconcile with the corrupt persisted vcs_state.
+    let outcome = reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats).unwrap();
+
+    // Assert: falls back to rehash instead of cold no-op and flags the edited file.
     assert_eq!(outcome.mode, "rehash_fallback");
     assert!(outcome.changed_keys.contains(&file_key));
 }

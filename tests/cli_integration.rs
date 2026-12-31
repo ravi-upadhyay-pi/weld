@@ -2088,12 +2088,12 @@ ok_rule = rule(impl = _ok_impl, attrs = {})
     );
 
     // Act: build in --ui=agent mode, then run cquery and aquery --json.
-    let build_cmd = Command::new(env!("WELD_BIN"))
+    let build_cmd = Command::new(weld_bin())
         .current_dir(dir.path())
         .args(["--no-daemon", "--ui", "agent", "build", "//:hello"])
         .output()
         .unwrap();
-    let cquery_cmd = Command::new(env!("WELD_BIN"))
+    let cquery_cmd = Command::new(weld_bin())
         .current_dir(dir.path())
         .args(["--no-daemon", "cquery", "deps(//:hello)"])
         .output()
