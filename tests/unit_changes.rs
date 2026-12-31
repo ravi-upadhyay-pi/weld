@@ -379,7 +379,12 @@ fn reconcile_new_gitignored_file_in_glob_dir_stays_excluded_until_gitignore_chan
     );
     assert_eq!(after_unignore.mode, "rehash_fallback");
     assert_eq!(after_unignore.changed_keys, vec![dir_key]);
-    assert!(obs_after_unignore.entries.iter().any(|e| e.name == "second.gen"));
+    assert!(
+        obs_after_unignore
+            .entries
+            .iter()
+            .any(|e| e.name == "second.gen")
+    );
 }
 
 #[test]
@@ -463,4 +468,167 @@ fn reconcile_git_rm_cached_in_ignored_dir_invalidates_package_dir() {
     assert_eq!(outcome.mode, "git_delta");
     assert!(outcome.changed_keys.contains(&dir_key));
     assert!(!obs.entries.iter().any(|e| e.name == "gen"));
+}
+
+#[test]
+fn reconcile_dirty_and_deleted_ignored_submodule_falls_back_to_rehash() {
+    // Arrange: tracked gitlink `vendor/` with `ignore=all` configured and persisted `vendor/data.txt`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    let vendor = repo.join("vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    init_git_repo(&vendor);
+    fs::write(vendor.join("data.txt"), "v1").unwrap();
+    commit_all(&vendor, "vendor init");
+    run_git(
+        &repo,
+        &["-c", "advice.addEmbeddedRepo=false", "add", "vendor"],
+    );
+    run_git(&repo, &["commit", "-q", "-m", "add gitlink"]);
+    run_git(&repo, &["config", "diff.ignoreSubmodules", "all"]);
+    run_git(&repo, &["config", "submodule.vendor.ignore", "all"]);
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    let key = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile(&repo, &mut store, &mut stats).unwrap();
+        let k = record_source_file(&repo, &mut store, "vendor/data.txt");
+        store.commit(&mut stats).unwrap();
+        k
+    };
+
+    // Act: dirty `vendor/data.txt`, reconcile, revert it, reconcile, then delete `vendor/` and reconcile.
+    fs::write(vendor.join("data.txt"), "v2").unwrap();
+    let dirty_out = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile(&repo, &mut store, &mut stats).unwrap();
+        store.commit(&mut stats).unwrap();
+        out
+    };
+    fs::write(vendor.join("data.txt"), "v1").unwrap();
+    let revert_out = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile(&repo, &mut store, &mut stats).unwrap();
+        store.commit(&mut stats).unwrap();
+        out
+    };
+    fs::remove_dir_all(&vendor).unwrap();
+    let deleted_out = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile(&repo, &mut store, &mut stats).unwrap();
+        store.commit(&mut stats).unwrap();
+        out
+    };
+
+    // Assert: dirty ignored submodule, revert, and unstaged deletion all fall back and detect `vendor/data.txt`.
+    assert_eq!(dirty_out.mode, "rehash_fallback");
+    assert_eq!(dirty_out.changed_keys, vec![key.clone()]);
+    assert_eq!(revert_out.mode, "rehash_fallback");
+    assert_eq!(revert_out.changed_keys, vec![key.clone()]);
+    assert_eq!(deleted_out.mode, "rehash_fallback");
+    assert_eq!(deleted_out.changed_keys, vec![key]);
+}
+
+#[test]
+fn reconcile_committed_gitlink_deletion_and_untracked_nested_repo_fall_back_to_rehash() {
+    // Arrange: tracked gitlink `vendor/` and untracked nested repo `nested/` with persisted files.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    let vendor = repo.join("vendor");
+    fs::create_dir_all(&vendor).unwrap();
+    init_git_repo(&vendor);
+    fs::write(vendor.join("a.txt"), "a1").unwrap();
+    commit_all(&vendor, "v init");
+    run_git(
+        &repo,
+        &["-c", "advice.addEmbeddedRepo=false", "add", "vendor"],
+    );
+    run_git(&repo, &["commit", "-q", "-m", "add vendor"]);
+    let nested = repo.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    init_git_repo(&nested);
+    fs::write(nested.join("b.txt"), "b1").unwrap();
+    commit_all(&nested, "n init");
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    let (v_key, n_key) = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile(&repo, &mut store, &mut stats).unwrap();
+        let vk = record_source_file(&repo, &mut store, "vendor/a.txt");
+        let nk = record_source_file(&repo, &mut store, "nested/b.txt");
+        store.commit(&mut stats).unwrap();
+        (vk, nk)
+    };
+
+    // Act: remove untracked `nested/` first, then commit `git rm vendor`.
+    fs::remove_dir_all(&nested).unwrap();
+    let after_nested_rm = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile(&repo, &mut store, &mut stats).unwrap();
+        store.commit(&mut stats).unwrap();
+        out
+    };
+    fs::remove_dir_all(&vendor).unwrap();
+    run_git(&repo, &["rm", "-q", "vendor"]);
+    run_git(&repo, &["commit", "-q", "-m", "rm vendor"]);
+    let after_vendor_commit_rm = {
+        let mut store = GraphStore::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile(&repo, &mut store, &mut stats).unwrap();
+        store.commit(&mut stats).unwrap();
+        out
+    };
+
+    // Assert: both deletions trigger conservative rehash_fallback and invalidate nested files.
+    assert_eq!(after_nested_rm.mode, "rehash_fallback");
+    assert_eq!(after_nested_rm.changed_keys, vec![n_key]);
+    assert_eq!(after_vendor_commit_rm.mode, "rehash_fallback");
+    assert_eq!(after_vendor_commit_rm.changed_keys, vec![v_key]);
+}
+
+#[test]
+fn reconcile_subdir_repo_with_diff_relative_true_detects_committed_edits() {
+    // Arrange: parent Git repo with `diff.relative = true` and subdir Weld repo at `app/`.
+    let dir = tempdir().unwrap();
+    let mono = dir.path().canonicalize().unwrap();
+    init_git_repo(&mono);
+    run_git(&mono, &["config", "diff.relative", "true"]);
+    let app = mono.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("REPO.toml"), "[repo]\nname = \"app\"\n").unwrap();
+    fs::write(app.join("data.txt"), "v1").unwrap();
+    commit_all(&mono, "init");
+    let db_path = app.join("weld-out/state/graph.db");
+    let app_str = app.to_string_lossy().to_string();
+    let key = {
+        let mut store = GraphStore::open(&db_path, &app_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile(&app, &mut store, &mut stats).unwrap();
+        let k = record_source_file(&app, &mut store, "data.txt");
+        store.commit(&mut stats).unwrap();
+        k
+    };
+
+    // Act: modify and commit `app/data.txt`, then reconcile.
+    fs::write(app.join("data.txt"), "v2").unwrap();
+    commit_all(&mono, "v2");
+    let outcome = {
+        let mut store = GraphStore::open(&db_path, &app_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile(&app, &mut store, &mut stats).unwrap();
+        store.commit(&mut stats).unwrap();
+        out
+    };
+
+    // Assert: diff overrides `diff.relative=true` and detects the committed edit via git_delta.
+    assert_eq!(outcome.mode, "git_delta");
+    assert_eq!(outcome.changed_keys, vec![key]);
 }
