@@ -474,6 +474,7 @@ alias(name = "cyc_c", actual = ":cyc_a")
 
     // Assert: shared dependency is analyzed once and skipped clean on the second branch; cycle errors cleanly.
     assert!(dag.ok, "{:?}", dag.error);
+    assert_eq!(dag.materialized.len(), 1);
     assert_eq!(dag.stats.targets_analyzed, 4);
     assert_eq!(dag.stats.targets_skipped_clean, 1);
     assert!(!cycle.ok);

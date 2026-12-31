@@ -155,6 +155,9 @@ impl Engine {
             edges.push(edge(edges.len(), &dep_rec));
             outputs.extend(dep_arts);
         }
+        // The same artifact can reach a filegroup along several dependency paths.
+        let mut seen = BTreeSet::new();
+        outputs.retain(|art| seen.insert((art.producer_key.clone(), art.rel_path.clone())));
         Ok(TargetBuildValue {
             outputs,
             ..empty_target_build(&parsed.canonical(), false)

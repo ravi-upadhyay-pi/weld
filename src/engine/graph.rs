@@ -156,8 +156,8 @@ impl Engine {
             if let Some(popped) = self.active_stack.pop() {
                 self.active_set.remove(&popped);
             }
-            if let Some(parent) = frames.last_mut() {
-                parent.dep_records.insert(completed_label, rec);
+            if let Some(consumer) = frames.last_mut() {
+                consumer.dep_records.insert(completed_label, rec);
             } else {
                 return Ok(rec);
             }
