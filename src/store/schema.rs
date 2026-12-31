@@ -208,7 +208,9 @@ fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<Open
     if user_version != SCHEMA_VERSION {
         return Ok(None);
     }
-    let meta = read_all_meta(&conn)?;
+    let Ok(meta) = read_all_meta(&conn) else {
+        return Ok(None);
+    };
     let schema_ok = meta
         .get("schema_version")
         .and_then(|v| v.parse::<u32>().ok())
@@ -231,7 +233,9 @@ fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<Open
         .get("repo_root")
         .map(String::as_str)
         .unwrap_or_default();
-    let baselines = load_all_baselines(&conn)?;
+    let Ok(baselines) = load_all_baselines(&conn) else {
+        return Ok(None);
+    };
     Ok(Some(OpenedState {
         next_rev,
         run_id,

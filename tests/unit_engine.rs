@@ -3465,3 +3465,165 @@ fn scheduler_nested_map_parallel_fans_out_across_idle_workers() {
     assert_eq!(nested_results[0].as_ref().unwrap(), &vec![0usize, 1usize]);
     assert_eq!(nested_results[1].as_ref().unwrap(), &vec![1usize]);
 }
+
+#[test]
+fn scheduler_nested_diamond_shared_slot_never_deadlocks() {
+    // Arrange: 4-worker scheduler running 16 targets that nest map_parallel over overlapping diamond slots.
+    let dir = tempdir().unwrap();
+    let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
+    let scheduler = Arc::new(Scheduler::new(4).unwrap());
+    let targets: Vec<usize> = (0..16).collect();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker_store = Arc::clone(&store);
+    let worker_scheduler = Arc::clone(&scheduler);
+
+    // Act: demand outer target slots that nest parallel demands on shared mid and leaf slots.
+    let handle = thread::spawn(move || {
+        let outcomes = worker_scheduler.map_parallel(targets, |target_idx| {
+            let target_key = Key::ConfigValue {
+                repo: None,
+                section: "target".to_string(),
+                key: format!("t{target_idx}"),
+            };
+            worker_scheduler.demand(
+                worker_store.as_ref(),
+                &target_key,
+                &CallStack::default(),
+                false,
+                |stack| {
+                    let mid_ids = vec![target_idx % 4, (target_idx + 1) % 4];
+                    let mids = worker_scheduler.map_parallel(mid_ids, |mid_idx| {
+                        let mid_key = Key::ConfigValue {
+                            repo: None,
+                            section: "mid".to_string(),
+                            key: format!("m{mid_idx}"),
+                        };
+                        worker_scheduler.demand(
+                            worker_store.as_ref(),
+                            &mid_key,
+                            stack,
+                            false,
+                            |mid_stack| {
+                                let leaf_ids = vec![mid_idx % 2, (mid_idx + 1) % 2];
+                                let leaves = worker_scheduler.map_parallel(leaf_ids, |leaf_idx| {
+                                    let leaf_key = Key::ConfigValue {
+                                        repo: None,
+                                        section: "leaf".to_string(),
+                                        key: format!("l{leaf_idx}"),
+                                    };
+                                    worker_scheduler.demand(
+                                        worker_store.as_ref(),
+                                        &leaf_key,
+                                        mid_stack,
+                                        false,
+                                        |_| {
+                                            thread::sleep(Duration::from_millis(5));
+                                            Ok(ComputedNode {
+                                                value: Value::ConfigValue {
+                                                    value: Some(format!("leaf-{leaf_idx}")),
+                                                },
+                                                edges: Vec::new(),
+                                            })
+                                        },
+                                    )
+                                });
+                                for leaf in leaves {
+                                    leaf?;
+                                }
+                                thread::sleep(Duration::from_millis(5));
+                                Ok(ComputedNode {
+                                    value: Value::ConfigValue {
+                                        value: Some(format!("mid-{mid_idx}")),
+                                    },
+                                    edges: Vec::new(),
+                                })
+                            },
+                        )
+                    });
+                    for mid in mids {
+                        mid?;
+                    }
+                    Ok(ComputedNode {
+                        value: Value::ConfigValue {
+                            value: Some(format!("target-{target_idx}")),
+                        },
+                        edges: Vec::new(),
+                    })
+                },
+            )
+        });
+        let _ = done_tx.send(outcomes);
+    });
+    let outcomes = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("nested diamond scheduler deadlocked");
+    handle.join().unwrap();
+
+    // Assert: all 16 overlapping diamond targets completed cleanly without deadlock.
+    assert_eq!(outcomes.len(), 16);
+    assert!(outcomes.iter().all(Result::is_ok));
+}
+
+#[test]
+fn build_cross_module_dynamic_output_after_bzl_comment_edit_succeeds() {
+    // Arrange: a warm WorkspaceRuntime where defs.bzl loads my_impl from impls.bzl using dynamic_output.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"xdyncmt\")\n");
+    write_text(&repo.join("in.txt"), "hello");
+    let impls_v1 = r#"
+def _cb(ctx, artifacts, outputs, inp, out):
+    text = artifacts[inp].read_string()
+    ctx.actions.write(outputs[out], "dyn:" + text)
+
+def my_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.src],
+        outputs = [out],
+        f = _cb,
+        args = {"inp": ctx.attrs.src, "out": out},
+    )
+    return [DefaultInfo(default_output = out)]
+"#;
+    write_text(&repo.join("impls.bzl"), impls_v1);
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+load(":impls.bzl", "my_impl")
+my_rule = rule(impl = my_impl, attrs = {"src": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "my_rule")
+my_rule(name = "t1", src = "in.txt")
+my_rule(name = "t2", src = "in.txt")
+"#,
+    );
+    let runtime = WorkspaceRuntime::open(repo, false, None).unwrap();
+    let build_t1 =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:t1"])
+            .unwrap();
+    let build_t2 =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:t2"])
+            .unwrap();
+    let progress = ProgressReporter::disabled();
+
+    // Act: build t1, add a comment to impls.bzl (BzlExport cutoff), then build t2 on the same runtime.
+    let first = execute_on_runtime(&runtime, &build_t1, repo, &progress, Instant::now()).unwrap();
+    write_text(
+        &repo.join("impls.bzl"),
+        &format!("# comment-only edit\n{impls_v1}"),
+    );
+    let second = execute_on_runtime(&runtime, &build_t2, repo, &progress, Instant::now()).unwrap();
+
+    // Assert: defs.bzl reloaded against fresh impls.bzl so dynamic_output callback ptr_eq succeeds.
+    assert!(first.ok, "{:?}", first.error);
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "dyn:hello"
+    );
+}

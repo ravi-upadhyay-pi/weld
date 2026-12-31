@@ -159,14 +159,16 @@ impl GraphSession {
             let _lock = lock_state(&state_dir)?;
             open_or_init_db(db_path, repo_root)?
         };
-        let initial_conn = opened.read_conn.take();
-        let initial_fp = initial_conn.as_ref().and_then(|conn| {
-            read_initial_fingerprint(db_path, conn, opened.run_id, opened.next_rev).ok()
-        });
+        let initial_conn = match opened.read_conn.take() {
+            Some(conn) => conn,
+            None => open_read_conn(db_path)?,
+        };
+        let initial_fp =
+            read_initial_fingerprint(db_path, &initial_conn, opened.run_id, opened.next_rev).ok();
         let pool_size = thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4);
-        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size, initial_conn)?;
+        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size, Some(initial_conn))?;
         let baselines = DashMap::new();
         for (repo, baseline) in opened.baselines {
             baselines.insert(repo, baseline);
@@ -566,7 +568,9 @@ impl GraphSession {
             let reader = self.reader_pool.checkout()?;
             read_node_state(reader.conn(), key)?
         };
-        if db_state.is_none() || db_state == Some(NodeState::Suspect) {
+        if db_state.is_none()
+            || (db_state == Some(NodeState::Suspect) && !self.dirty_promoted_keys.contains_key(key))
+        {
             return Ok(false);
         }
         self.dirty_promoted_keys.remove(key);
@@ -947,6 +951,7 @@ impl GraphStore for GraphSession {
         let seed_set: HashSet<&[u8]> = seed_keys.iter().map(Vec::as_slice).collect();
         let mut marked = 0u64;
         if dirty_edge_snapshot.is_empty() {
+            let skip_persisted_suspect = self.dirty_promoted_keys.is_empty();
             let mut seed_ids = Vec::new();
             for key in seed_keys {
                 if let Some(id) = self.lookup_node_id(key)? {
@@ -957,7 +962,7 @@ impl GraphStore for GraphSession {
                 Vec::new()
             } else {
                 let reader = self.reader_pool.checkout()?;
-                mark_downstream_suspect_cte(reader.conn(), &seed_ids)?
+                mark_downstream_suspect_cte(reader.conn(), &seed_ids, skip_persisted_suspect)?
             };
             self.counters
                 .reverse_edges_read
@@ -967,8 +972,12 @@ impl GraphStore for GraphSession {
                 if seed_set.contains(key.as_slice()) {
                     continue;
                 }
-                // CTE already filters `state != Suspect`, avoiding N+1 `read_node_state` queries.
-                if self.mark_known_non_suspect(&key) {
+                if skip_persisted_suspect {
+                    // CTE already filters `state != Suspect`, avoiding N+1 `read_node_state` queries.
+                    if self.mark_known_non_suspect(&key) {
+                        marked += 1;
+                    }
+                } else if self.mark_single_suspect(&key)? {
                     marked += 1;
                 }
             }

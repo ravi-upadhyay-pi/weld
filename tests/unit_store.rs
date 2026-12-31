@@ -833,3 +833,37 @@ fn update_observation_if_changed_keeps_dirty_edges_empty_for_sqlite_cte() {
         Some(NodeState::Suspect)
     );
 }
+
+#[test]
+fn session_open_cold_db_detects_external_commit_on_next_begin_run() {
+    // Arrange: a fresh cold graph DB opened by session A (no pre-existing checkpoint_complete row).
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session_a = GraphSession::open(&db_path, "/repo").unwrap();
+    let _ = session_a.begin_run().unwrap();
+    let ext_key = b"external:node".to_vec();
+
+    // Act: external session B commits a node to disk, then session A starts its next run.
+    let session_b = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_b, _) = session_b.begin_run().unwrap();
+    session_b
+        .put_node(
+            valid_node(
+                ext_key.clone(),
+                KeyKind::ConfigValue,
+                session_b.alloc_rev(),
+                run_b,
+            ),
+            None,
+        )
+        .unwrap();
+    session_b.commit().unwrap();
+    let (_, reloaded) = session_a.begin_run().unwrap();
+
+    // Assert: session A captured an initial fingerprint on cold open and reloaded the external commit.
+    assert!(reloaded);
+    assert_eq!(
+        session_a.get_node_state(&ext_key).unwrap(),
+        Some(NodeState::Valid)
+    );
+}

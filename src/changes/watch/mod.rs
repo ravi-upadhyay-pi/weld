@@ -7,11 +7,14 @@ use std::collections::BTreeSet;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::mem;
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use dashmap::DashMap;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use parking_lot::Mutex;
 
 use crate::changes::ChangeSource;
@@ -47,24 +50,19 @@ trait PlatformWatcher: Send {
     fn drain_pending(&self);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
 struct DirtySet {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     initialized: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     overflowed: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     paths: BTreeSet<String>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct RepoWatchState {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     repo_root: PathBuf,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     dirty: Arc<Mutex<DirtySet>>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     ignore_files: Vec<(PathBuf, Option<FileStamp>)>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     watcher: Option<Box<dyn PlatformWatcher>>,
 }
 

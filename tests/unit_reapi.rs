@@ -1530,6 +1530,7 @@ fn h2c_upload_exceeding_initial_window_flushes_and_completes() {
     assert_eq!(server.state.lock().blobs[&sha].len(), 192 * 1024);
 }
 
+#[cfg(unix)]
 #[test]
 fn reapi_bwtb_evicted_remote_blob_recovers_by_bypassing_action_cache() {
     // Arrange: repo built once uploading to remote REAPI, then remote CAS blob evicted while AC entry remains.

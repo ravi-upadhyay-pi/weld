@@ -752,6 +752,7 @@ impl CommandSession<'_> {
             }
             Err(err) => {
                 if self.repo_graph.get(&parsed.target.repo).is_some() {
+                    alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
                     parsed.target.repo
                 } else {
                     return Err(err);

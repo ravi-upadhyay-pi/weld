@@ -26,6 +26,7 @@ pub(crate) const VCS_KIND_GIT: &str = "git";
 pub(crate) struct GitBaseline {
     pub(crate) git_head: Option<String>,
     pub(crate) is_shallow: bool,
+    pub(crate) git_prefix: String,
     pub(crate) dirty_paths: BTreeSet<String>,
     pub(crate) untracked_paths: BTreeSet<String>,
     pub(crate) ignored_inputs: BTreeSet<String>,
@@ -131,7 +132,7 @@ pub(super) fn compute_git_candidates(
     let Some(saved_head) = saved.git_head.as_deref() else {
         return Ok(None);
     };
-    if saved.ignore_rules_digest != snap.ignore_rules_digest {
+    if saved.ignore_rules_digest != snap.ignore_rules_digest || saved.git_prefix != snap.prefix {
         return Ok(None);
     }
     let mut paths: BTreeSet<String> = snap
@@ -273,6 +274,7 @@ pub(super) fn build_baseline(
         Some(snap) => GitBaseline {
             git_head: Some(snap.head.clone()),
             is_shallow: snap.is_shallow,
+            git_prefix: snap.prefix.clone(),
             dirty_paths: snap.dirty_paths.clone(),
             untracked_paths: snap.untracked_paths.clone(),
             ignored_inputs,

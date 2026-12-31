@@ -882,3 +882,31 @@ fn watch_change_source_handles_dir_rename_delete_and_recreate() {
     assert!(after_recreate.changed_keys.contains(&item_key));
     assert!(after_edit.changed_keys.contains(&item_key));
 }
+
+#[test]
+fn reconcile_repo_git_prefix_change_falls_back_to_rehash() {
+    // Arrange: one git repo with two subdirs at the same HEAD whose baseline was recorded for sub_a.
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    init_git_repo(&root);
+    let sub_a = root.join("sub_a");
+    let sub_b = root.join("sub_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+    fs::write(sub_a.join("file.txt"), "alpha").unwrap();
+    fs::write(sub_b.join("file.txt"), "beta").unwrap();
+    commit_all(&root, "init");
+    let db_path = root.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &sub_a.to_string_lossy()).unwrap();
+    let mut stats = Stats::default();
+    let _ = reconcile_repo(&RepoId::root(), &sub_a, None, &store, &mut stats).unwrap();
+    let file_key = record_source_file(&sub_a, &store, "file.txt");
+    store.commit().unwrap();
+
+    // Act: reconcile sub_b under the same RepoId (simulating repointing a same-repo local_dep subdir).
+    let outcome = reconcile_repo(&RepoId::root(), &sub_b, None, &store, &mut stats).unwrap();
+
+    // Assert: git_prefix mismatch triggers rehash_fallback and detects file.txt content change.
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert!(outcome.changed_keys.contains(&file_key));
+}

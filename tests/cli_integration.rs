@@ -2118,10 +2118,12 @@ ok_rule = rule(impl = _ok_impl, attrs = {})
     assert_eq!(aquery_json["aquery_actions"][0]["category"], "write");
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_on_demand_persistence_keeps_ram_overlay_until_state_flush() {
     // Arrange: repo configured with persistence(mode = "on_demand").
     let dir = tempdir().unwrap();
+    let _guard = DaemonGuard(dir.path().to_path_buf());
     write_file(
         &dir.path().join("WELD"),
         "repo(name = \"ondemand\")\npersistence(mode = \"on_demand\")\n",
@@ -2143,23 +2145,9 @@ gen = rule(impl = _gen_impl, attrs = {})
     );
 
     // Act: build via daemon (kept in RAM), verify SQLite not yet checkpointed, then flush and check fresh --no-daemon build.
-    let first = Command::new(env!("WELD_BIN"))
-        .current_dir(dir.path())
-        .args(["build", "//:a", "--json"])
-        .output()
-        .unwrap();
-    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
-    let flush = Command::new(env!("WELD_BIN"))
-        .current_dir(dir.path())
-        .args(["state", "flush", "--json"])
-        .output()
-        .unwrap();
-    let flush_json: Value = serde_json::from_slice(&flush.stdout).unwrap();
-    let stop = Command::new(env!("WELD_BIN"))
-        .current_dir(dir.path())
-        .args(["daemon", "stop"])
-        .output()
-        .unwrap();
+    let (first, first_json) = run_weld_daemon(dir.path(), &["build", "//:a"]);
+    let (flush, flush_json) = run_weld_daemon(dir.path(), &["state", "flush"]);
+    let (stop, _) = run_weld_daemon(dir.path(), &["daemon", "stop"]);
     let (_, after_flush_json) = run_weld(dir.path(), &["build", "//:a"]);
 
     // Assert: daemon build deferred SQLite commit; state flush persisted it so --no-daemon hits cleanly.
@@ -2173,10 +2161,12 @@ gen = rule(impl = _gen_impl, attrs = {})
     assert_eq!(after_flush_json["stats"]["actions_executed"], 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn daemon_on_demand_persistence_flushes_on_graceful_stop() {
     // Arrange: repo configured with persistence(mode = "on_demand").
     let dir = tempdir().unwrap();
+    let _guard = DaemonGuard(dir.path().to_path_buf());
     write_file(
         &dir.path().join("WELD"),
         "repo(name = \"stopflush\")\npersistence(mode = \"on_demand\")\n",
@@ -2198,17 +2188,8 @@ gen = rule(impl = _gen_impl, attrs = {})
     );
 
     // Act: build via daemon without explicit flush, stop daemon cleanly, then run --no-daemon build.
-    let first = Command::new(env!("WELD_BIN"))
-        .current_dir(dir.path())
-        .args(["build", "//:b", "--json"])
-        .output()
-        .unwrap();
-    let first_json: Value = serde_json::from_slice(&first.stdout).unwrap();
-    let stop = Command::new(env!("WELD_BIN"))
-        .current_dir(dir.path())
-        .args(["daemon", "stop"])
-        .output()
-        .unwrap();
+    let (first, first_json) = run_weld_daemon(dir.path(), &["build", "//:b"]);
+    let (stop, _) = run_weld_daemon(dir.path(), &["daemon", "stop"]);
     let (_, after_stop_json) = run_weld(dir.path(), &["build", "//:b"]);
 
     // Assert: graceful stop flushed the RAM overlay so fresh process skips Starlark and actions.
@@ -2218,6 +2199,73 @@ gen = rule(impl = _gen_impl, attrs = {})
     assert_eq!(after_stop_json["stats"]["cold_start"], false);
     assert_eq!(after_stop_json["stats"]["starlark_build_evals"], 0);
     assert_eq!(after_stop_json["stats"]["actions_executed"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_comment_edit_cquery_promote_then_real_edit_rebuilds_target() {
+    // Arrange: two targets sharing defs.bzl in a warm daemon.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "v1")
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "t1")
+gen(name = "t2")
+"#,
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: build t1+t2, comment edit + build t1 (persisting t2 Suspect), cquery t2 (promoting in RAM), real edit + build t2.
+    let (b1, j1) = run_weld_daemon(repo, &["build", "//:t1", "//:t2"]);
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"
+# comment-only edit
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "v1")
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    );
+    let (b2, j2) = run_weld_daemon(repo, &["build", "//:t1"]);
+    let (cq, jq) = run_weld_daemon(repo, &["cquery", "//:t2"]);
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "v2")
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+"#,
+    );
+    let (b3, j3) = run_weld_daemon(repo, &["build", "//:t2"]);
+    let out_content = fs::read_to_string(first_materialized_path(&j3)).unwrap();
+
+    // Assert: build t2 traversed through persisted-Suspect nodes, re-executed, and materialized v2.
+    assert!(b1.status.success(), "{j1}");
+    assert!(b2.status.success(), "{j2}");
+    assert!(cq.status.success(), "{jq}");
+    assert!(b3.status.success(), "{j3}");
+    assert_eq!(out_content, "v2");
 }
 
 #[test]
@@ -2256,6 +2304,7 @@ gen = rule(impl = _gen_impl, attrs = {})
     assert_eq!(fs::read_to_string(&keep_file).unwrap(), "do-not-delete");
 }
 
+#[cfg(unix)]
 #[test]
 fn build_hidden_tset_projection_stages_transitive_artifacts() {
     // Arrange: a rule attaching a transitive set projection exclusively via cmd_args.hidden().

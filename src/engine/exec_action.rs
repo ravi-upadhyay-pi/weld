@@ -288,6 +288,8 @@ impl CommandSession<'_> {
             next_idx,
             &host,
         )?;
+        let alias_reads = host.take_alias_reads();
+        self.record_alias_edges(&alias_reads, stack, &mut edges)?;
         let mut actions = eval_out.actions;
         let mut tset_nodes = eval_out.tset_nodes;
         remap_dynamic_action_indices(&mut actions, &spec.output_action_indices, next_idx, owner)?;

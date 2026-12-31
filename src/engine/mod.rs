@@ -128,11 +128,12 @@ impl Error for EvictionDigestChanged {}
 /// Single-flight coordination slot for CAS eviction recovery of one producer action.
 pub type RecoverySlot = Arc<(Mutex<Option<Result<Arc<Value>, SlotError>>>, Condvar)>;
 
-/// Frozen `.bzl` or `.json` module paired with all top-level binding names (including private).
+/// Frozen `.bzl` or `.json` module paired with all top-level binding names and transitive dep digests.
 #[derive(Debug, Clone)]
 pub struct CachedBzlModule {
     pub module: FrozenModule,
     pub names: Arc<[String]>,
+    pub dep_digests: Vec<(RepoId, String, String)>,
 }
 
 struct CachedRepoGraph {

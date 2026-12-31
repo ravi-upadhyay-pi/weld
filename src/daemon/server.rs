@@ -26,6 +26,7 @@ use libc::POLLIN;
 use libc::SIGINT;
 use libc::SIGTERM;
 use libc::c_int;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use libc::c_void;
 use libc::pollfd;
 use libc::sigaction;

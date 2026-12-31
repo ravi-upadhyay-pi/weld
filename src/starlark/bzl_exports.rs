@@ -37,14 +37,33 @@ use crate::fs_util::sha256_bytes;
 use crate::model::RepoId;
 
 const MUTATING_METHODS: &[&str] = &[
+    "add",
     "append",
     "clear",
     "extend",
+    "hidden",
     "insert",
     "pop",
+    "popitem",
+    "relative_to",
     "remove",
     "setdefault",
     "update",
+];
+
+const PURE_CALLABLES: &[&str] = &[
+    "cmd_args",
+    "glob",
+    "provider",
+    "provider_field",
+    "read_config",
+    "read_config_bool",
+    "read_config_int",
+    "read_root_config",
+    "rule",
+    "select",
+    "struct",
+    "transitive_set",
 ];
 
 /// Resolved `load(...)` statement mapping `(dep_repo, dep_path)` to `(local, remote)` symbol pairs.
@@ -60,6 +79,9 @@ pub struct ParsedLoad {
 pub struct BzlExportIndex {
     module_init_hashes: Vec<String>,
     module_init_refs: BTreeSet<String>,
+    top_level_stmt_hashes: Vec<String>,
+    has_rebinding: bool,
+    pending_assign_checks: Vec<PendingAssignInit>,
     bindings: BTreeMap<String, BindingSummary>,
 }
 
@@ -67,6 +89,28 @@ pub struct BzlExportIndex {
 struct BindingSummary {
     own_hashes: Vec<String>,
     free_refs: BTreeSet<String>,
+    is_local_def: bool,
+    may_mutate_any: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAssignInit {
+    digest: String,
+    refs: BTreeSet<String>,
+    called_idents: BTreeSet<String>,
+    has_unknown_call: bool,
+}
+
+#[derive(Default)]
+struct EffectFlags {
+    mutates_global: bool,
+    may_mutate_any: bool,
+}
+
+#[derive(Default)]
+struct TopLevelCalls {
+    called_idents: BTreeSet<String>,
+    has_unknown_call: bool,
 }
 
 impl BzlExportIndex {
@@ -75,8 +119,21 @@ impl BzlExportIndex {
         &self,
         config_digest_entries: &[(Option<&str>, &str, &str, Option<String>)],
     ) -> Result<BTreeMap<String, String>> {
+        let mut init_hashes = self.module_init_hashes.clone();
+        let mut init_refs = self.module_init_refs.clone();
+        for pending in &self.pending_assign_checks {
+            if pending.has_unknown_call
+                || pending
+                    .called_idents
+                    .iter()
+                    .any(|callee| self.callee_may_mutate(callee))
+            {
+                init_hashes.push(pending.digest.clone());
+                init_refs.extend(pending.refs.iter().cloned());
+            }
+        }
         let mut init_closure = BTreeSet::new();
-        self.expand_closure(self.module_init_refs.iter().cloned(), &mut init_closure);
+        self.expand_closure(init_refs.into_iter(), &mut init_closure);
         let init_binding_digests: Vec<(&str, &[String])> = init_closure
             .iter()
             .filter_map(|sym| {
@@ -85,10 +142,16 @@ impl BzlExportIndex {
                     .map(|entry| (sym.as_str(), entry.own_hashes.as_slice()))
             })
             .collect();
+        let order_hashes: &[String] = if self.has_rebinding {
+            &self.top_level_stmt_hashes
+        } else {
+            &[]
+        };
         let module_init_digest = sha256_bytes(&serde_json::to_vec(&json!({
-            "init": self.module_init_hashes,
+            "init": init_hashes,
             "refs": init_binding_digests,
             "config": config_digest_entries,
+            "order": order_hashes,
         }))?);
         let mut out = BTreeMap::new();
         for name in self.bindings.keys() {
@@ -109,6 +172,22 @@ impl BzlExportIndex {
             out.insert(name.clone(), digest);
         }
         Ok(out)
+    }
+
+    fn callee_may_mutate(&self, name: &str) -> bool {
+        let Some(entry) = self.bindings.get(name) else {
+            return true;
+        };
+        if !entry.is_local_def {
+            return true;
+        }
+        let mut closure = BTreeSet::new();
+        self.expand_closure(once(name.to_string()), &mut closure);
+        closure.iter().any(|sym| {
+            self.bindings
+                .get(sym)
+                .is_some_and(|binding| binding.may_mutate_any)
+        })
     }
 
     fn expand_closure<I>(&self, seeds: I, visited: &mut BTreeSet<String>)
@@ -133,10 +212,28 @@ impl BzlExportIndex {
         }
     }
 
-    fn add_binding(&mut self, name: String, hash: String, refs: BTreeSet<String>) {
+    fn add_binding(
+        &mut self,
+        name: String,
+        hash: String,
+        refs: BTreeSet<String>,
+        is_local_def: bool,
+        may_mutate_any: bool,
+    ) {
+        if let Some(existing) = self.bindings.get(&name) {
+            self.has_rebinding = true;
+            self.module_init_hashes
+                .extend(existing.own_hashes.iter().cloned());
+            self.module_init_refs
+                .extend(existing.free_refs.iter().cloned());
+            self.module_init_hashes.push(hash.clone());
+            self.module_init_refs.extend(refs.iter().cloned());
+        }
         let entry = self.bindings.entry(name).or_default();
         entry.own_hashes.push(hash);
         entry.free_refs.extend(refs);
+        entry.is_local_def |= is_local_def;
+        entry.may_mutate_any |= may_mutate_any;
     }
 
     fn add_module_init(&mut self, hash: String, refs: BTreeSet<String>) {
@@ -197,11 +294,13 @@ fn record_top_level_stmt(
         _ => {
             let mut hasher = AstHasher::new();
             hasher.hash_stmt(stmt);
+            let digest = hasher.finish();
             let mut refs = BTreeSet::new();
             let locals = BTreeSet::new();
-            let mut mutates_global = false;
-            collect_stmt_refs(stmt, &locals, &mut refs, &mut mutates_global);
-            index.add_module_init(hasher.finish(), refs);
+            let mut flags = EffectFlags::default();
+            collect_stmt_refs(stmt, &locals, &mut refs, &mut flags);
+            index.top_level_stmt_hashes.push(digest.clone());
+            index.add_module_init(digest, refs);
         }
     }
 }
@@ -210,13 +309,20 @@ fn record_top_level_def(def: &DefP<AstNoPayload>, index: &mut BzlExportIndex) {
     let mut hasher = AstHasher::new();
     hasher.hash_def(def);
     let mut refs = BTreeSet::new();
-    let mut mutates_global = false;
-    collect_def_refs(def, &BTreeSet::new(), &mut refs, &mut mutates_global);
+    let mut flags = EffectFlags::default();
+    collect_def_refs(def, &BTreeSet::new(), &mut refs, &mut flags);
     let digest = hasher.finish();
-    if mutates_global {
+    index.top_level_stmt_hashes.push(digest.clone());
+    if flags.mutates_global {
         index.add_module_init(digest.clone(), refs.clone());
     }
-    index.add_binding(def.name.node.ident.clone(), digest, refs);
+    index.add_binding(
+        def.name.node.ident.clone(),
+        digest,
+        refs,
+        true,
+        flags.may_mutate_any,
+    );
 }
 
 fn record_top_level_assign(assign: &AssignP<AstNoPayload>, index: &mut BzlExportIndex) {
@@ -224,29 +330,51 @@ fn record_top_level_assign(assign: &AssignP<AstNoPayload>, index: &mut BzlExport
     hasher.hash_assign(assign);
     let mut bound_names = Vec::new();
     let digest = hasher.finish();
+    index.top_level_stmt_hashes.push(digest.clone());
     if !extract_pure_target_names(&assign.lhs, &mut bound_names) {
         let mut refs = BTreeSet::new();
-        let mut mutates_global = false;
-        collect_assign_refs(assign, &BTreeSet::new(), &mut refs, &mut mutates_global);
+        let mut flags = EffectFlags::default();
+        collect_assign_refs(assign, &BTreeSet::new(), &mut refs, &mut flags);
         index.add_module_init(digest, refs);
         return;
     }
     let mut refs = BTreeSet::new();
-    let mut mutates_global = false;
+    let mut flags = EffectFlags::default();
+    let mut calls = TopLevelCalls::default();
     if let Some(ty) = &assign.ty {
-        collect_expr_refs(&ty.expr, &BTreeSet::new(), &mut refs, &mut mutates_global);
+        collect_expr_refs(
+            &ty.expr,
+            &BTreeSet::new(),
+            &mut refs,
+            &mut flags,
+            Some(&mut calls),
+        );
     }
     collect_expr_refs(
         &assign.rhs,
         &BTreeSet::new(),
         &mut refs,
-        &mut mutates_global,
+        &mut flags,
+        Some(&mut calls),
     );
-    if mutates_global {
+    if flags.mutates_global {
         index.add_module_init(digest.clone(), refs.clone());
+    } else if calls.has_unknown_call || !calls.called_idents.is_empty() {
+        index.pending_assign_checks.push(PendingAssignInit {
+            digest: digest.clone(),
+            refs: refs.clone(),
+            called_idents: calls.called_idents,
+            has_unknown_call: calls.has_unknown_call,
+        });
     }
     for name in bound_names {
-        index.add_binding(name, digest.clone(), refs.clone());
+        index.add_binding(
+            name,
+            digest.clone(),
+            refs.clone(),
+            false,
+            flags.may_mutate_any,
+        );
     }
 }
 
@@ -273,7 +401,15 @@ fn record_top_level_load(
             hasher.str(&load.module.node);
             hasher.str(&their.node);
         }
-        index.add_binding(local.node.ident.clone(), hasher.finish(), BTreeSet::new());
+        let digest = hasher.finish();
+        index.top_level_stmt_hashes.push(digest.clone());
+        index.add_binding(
+            local.node.ident.clone(),
+            digest,
+            BTreeSet::new(),
+            false,
+            false,
+        );
     }
 }
 
@@ -294,41 +430,41 @@ fn collect_def_refs(
     def: &DefP<AstNoPayload>,
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
 ) {
     let mut inner_locals = outer_locals.clone();
     for param in &def.params {
-        collect_param_outer_refs(param, outer_locals, refs, mutates_global);
+        collect_param_outer_refs(param, outer_locals, refs, flags);
         if let Some(ident) = param.ident() {
             inner_locals.insert(ident.node.ident.clone());
         }
     }
     if let Some(ret_ty) = &def.return_type {
-        collect_expr_refs(&ret_ty.expr, outer_locals, refs, mutates_global);
+        collect_expr_refs(&ret_ty.expr, outer_locals, refs, flags, None);
     }
     collect_local_bindings(&def.body, &mut inner_locals);
-    collect_stmt_refs(&def.body, &inner_locals, refs, mutates_global);
+    collect_stmt_refs(&def.body, &inner_locals, refs, flags);
 }
 
 fn collect_param_outer_refs(
     param: &AstParameter,
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
 ) {
     match &param.node {
         ParameterP::Slash | ParameterP::NoArgs => {}
         ParameterP::Normal(_, ty, default) => {
             if let Some(ty_expr) = ty {
-                collect_expr_refs(&ty_expr.expr, outer_locals, refs, mutates_global);
+                collect_expr_refs(&ty_expr.expr, outer_locals, refs, flags, None);
             }
             if let Some(default_expr) = default {
-                collect_expr_refs(default_expr, outer_locals, refs, mutates_global);
+                collect_expr_refs(default_expr, outer_locals, refs, flags, None);
             }
         }
         ParameterP::Args(_, ty) | ParameterP::KwArgs(_, ty) => {
             if let Some(ty_expr) = ty {
-                collect_expr_refs(&ty_expr.expr, outer_locals, refs, mutates_global);
+                collect_expr_refs(&ty_expr.expr, outer_locals, refs, flags, None);
             }
         }
     }
@@ -382,40 +518,43 @@ fn collect_stmt_refs(
     stmt: &AstStmt,
     locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
 ) {
     match &stmt.node {
         StmtP::Break | StmtP::Continue | StmtP::Pass | StmtP::Load(_) => {}
         StmtP::Return(Some(expr)) | StmtP::Expression(expr) => {
-            collect_expr_refs(expr, locals, refs, mutates_global);
+            collect_expr_refs(expr, locals, refs, flags, None);
         }
         StmtP::Return(None) => {}
-        StmtP::Assign(assign) => collect_assign_refs(assign, locals, refs, mutates_global),
+        StmtP::Assign(assign) => collect_assign_refs(assign, locals, refs, flags),
         StmtP::AssignModify(target, _, rhs) => {
-            mark_if_mutates_nonlocal(target, locals, mutates_global);
-            collect_target_expr_refs(target, locals, refs, mutates_global);
-            collect_expr_refs(rhs, locals, refs, mutates_global);
+            flags.may_mutate_any = true;
+            mark_if_mutates_nonlocal(target, locals, &mut flags.mutates_global);
+            collect_target_expr_refs(target, locals, refs, flags);
+            collect_expr_refs(rhs, locals, refs, flags, None);
         }
         StmtP::Statements(items) => {
             for item in items {
-                collect_stmt_refs(item, locals, refs, mutates_global);
+                collect_stmt_refs(item, locals, refs, flags);
             }
         }
         StmtP::If(cond, body) => {
-            collect_expr_refs(cond, locals, refs, mutates_global);
-            collect_stmt_refs(body, locals, refs, mutates_global);
+            collect_expr_refs(cond, locals, refs, flags, None);
+            collect_stmt_refs(body, locals, refs, flags);
         }
         StmtP::IfElse(cond, branches) => {
-            collect_expr_refs(cond, locals, refs, mutates_global);
-            collect_stmt_refs(&branches.0, locals, refs, mutates_global);
-            collect_stmt_refs(&branches.1, locals, refs, mutates_global);
+            collect_expr_refs(cond, locals, refs, flags, None);
+            collect_stmt_refs(&branches.0, locals, refs, flags);
+            collect_stmt_refs(&branches.1, locals, refs, flags);
         }
         StmtP::For(for_stmt) => {
-            collect_expr_refs(&for_stmt.over, locals, refs, mutates_global);
-            collect_target_expr_refs(&for_stmt.var, locals, refs, mutates_global);
-            collect_stmt_refs(&for_stmt.body, locals, refs, mutates_global);
+            mark_if_mutates_nonlocal(&for_stmt.var, locals, &mut flags.mutates_global);
+            mark_target_mutation(&for_stmt.var, locals, flags);
+            collect_expr_refs(&for_stmt.over, locals, refs, flags, None);
+            collect_target_expr_refs(&for_stmt.var, locals, refs, flags);
+            collect_stmt_refs(&for_stmt.body, locals, refs, flags);
         }
-        StmtP::Def(def) => collect_def_refs(def, locals, refs, mutates_global),
+        StmtP::Def(def) => collect_def_refs(def, locals, refs, flags),
     }
 }
 
@@ -423,40 +562,54 @@ fn collect_assign_refs(
     assign: &AssignP<AstNoPayload>,
     locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
 ) {
-    if matches!(
-        assign.lhs.node,
-        AssignTargetP::Index(_) | AssignTargetP::Dot(_, _)
-    ) {
-        mark_if_mutates_nonlocal(&assign.lhs, locals, mutates_global);
-    }
-    collect_target_expr_refs(&assign.lhs, locals, refs, mutates_global);
+    mark_target_mutation(&assign.lhs, locals, flags);
+    collect_target_expr_refs(&assign.lhs, locals, refs, flags);
     if let Some(ty) = &assign.ty {
-        collect_expr_refs(&ty.expr, locals, refs, mutates_global);
+        collect_expr_refs(&ty.expr, locals, refs, flags, None);
     }
-    collect_expr_refs(&assign.rhs, locals, refs, mutates_global);
+    collect_expr_refs(&assign.rhs, locals, refs, flags, None);
+}
+
+fn mark_target_mutation(
+    target: &AstAssignTarget,
+    locals: &BTreeSet<String>,
+    flags: &mut EffectFlags,
+) {
+    match &target.node {
+        AssignTargetP::Identifier(_) => {}
+        AssignTargetP::Tuple(items) => {
+            for item in items {
+                mark_target_mutation(item, locals, flags);
+            }
+        }
+        AssignTargetP::Index(_) | AssignTargetP::Dot(_, _) => {
+            flags.may_mutate_any = true;
+            mark_if_mutates_nonlocal(target, locals, &mut flags.mutates_global);
+        }
+    }
 }
 
 fn collect_target_expr_refs(
     target: &AstAssignTarget,
     locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
 ) {
     match &target.node {
         AssignTargetP::Identifier(_) => {}
         AssignTargetP::Tuple(items) => {
             for item in items {
-                collect_target_expr_refs(item, locals, refs, mutates_global);
+                collect_target_expr_refs(item, locals, refs, flags);
             }
         }
         AssignTargetP::Index(pair) => {
-            collect_expr_refs(&pair.0, locals, refs, mutates_global);
-            collect_expr_refs(&pair.1, locals, refs, mutates_global);
+            collect_expr_refs(&pair.0, locals, refs, flags, None);
+            collect_expr_refs(&pair.1, locals, refs, flags, None);
         }
         AssignTargetP::Dot(base, _) => {
-            collect_expr_refs(base, locals, refs, mutates_global);
+            collect_expr_refs(base, locals, refs, flags, None);
         }
     }
 }
@@ -473,16 +626,12 @@ fn mark_if_mutates_nonlocal(
             }
         }
         AssignTargetP::Index(pair) => {
-            if let Some(root) = expr_root_ident(&pair.0)
-                && !locals.contains(root)
-            {
+            if !expr_root_ident(&pair.0).is_some_and(|root| locals.contains(root)) {
                 *mutates_global = true;
             }
         }
         AssignTargetP::Dot(base, _) => {
-            if let Some(root) = expr_root_ident(base)
-                && !locals.contains(root)
-            {
+            if !expr_root_ident(base).is_some_and(|root| locals.contains(root)) {
                 *mutates_global = true;
             }
         }
@@ -491,6 +640,16 @@ fn mark_if_mutates_nonlocal(
                 mark_if_mutates_nonlocal(item, locals, mutates_global);
             }
         }
+    }
+}
+
+fn is_known_pure_callee(callee: &AstExpr) -> bool {
+    match &callee.node {
+        ExprP::Identifier(ident) => PURE_CALLABLES.contains(&ident.node.ident.as_str()),
+        ExprP::Dot(base, _) => {
+            matches!(&base.node, ExprP::Identifier(ident) if ident.node.ident == "attrs")
+        }
+        _ => false,
     }
 }
 
@@ -507,7 +666,8 @@ fn collect_expr_refs(
     expr: &AstExpr,
     locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
+    mut top_calls: Option<&mut TopLevelCalls>,
 ) {
     match &expr.node {
         ExprP::Identifier(ident) => {
@@ -518,72 +678,96 @@ fn collect_expr_refs(
         ExprP::Literal(_) => {}
         ExprP::Tuple(items) | ExprP::List(items) => {
             for item in items {
-                collect_expr_refs(item, locals, refs, mutates_global);
+                collect_expr_refs(item, locals, refs, flags, top_calls.as_deref_mut());
             }
         }
         ExprP::Dot(base, _)
         | ExprP::Not(base)
         | ExprP::Minus(base)
         | ExprP::Plus(base)
-        | ExprP::BitNot(base) => collect_expr_refs(base, locals, refs, mutates_global),
+        | ExprP::BitNot(base) => {
+            collect_expr_refs(base, locals, refs, flags, top_calls.as_deref_mut());
+        }
         ExprP::Call(callee, call_args) => {
             if let ExprP::Dot(receiver, attr) = &callee.node
                 && MUTATING_METHODS.contains(&attr.node.as_str())
-                && let Some(root) = expr_root_ident(receiver)
-                && !locals.contains(root)
             {
-                *mutates_global = true;
+                flags.may_mutate_any = true;
+                if !expr_root_ident(receiver).is_some_and(|root| locals.contains(root)) {
+                    flags.mutates_global = true;
+                }
             }
-            collect_expr_refs(callee, locals, refs, mutates_global);
+            if let Some(calls) = top_calls.as_deref_mut()
+                && !is_known_pure_callee(callee)
+            {
+                if let ExprP::Identifier(ident) = &callee.node {
+                    calls.called_idents.insert(ident.node.ident.clone());
+                } else {
+                    calls.has_unknown_call = true;
+                }
+            }
+            collect_expr_refs(callee, locals, refs, flags, top_calls.as_deref_mut());
             for arg in &call_args.args {
-                collect_expr_refs(arg.expr(), locals, refs, mutates_global);
+                collect_expr_refs(arg.expr(), locals, refs, flags, top_calls.as_deref_mut());
             }
         }
         ExprP::Index(pair) => {
-            collect_expr_refs(&pair.0, locals, refs, mutates_global);
-            collect_expr_refs(&pair.1, locals, refs, mutates_global);
+            collect_expr_refs(&pair.0, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&pair.1, locals, refs, flags, top_calls.as_deref_mut());
         }
         ExprP::Index2(triple) => {
-            collect_expr_refs(&triple.0, locals, refs, mutates_global);
-            collect_expr_refs(&triple.1, locals, refs, mutates_global);
-            collect_expr_refs(&triple.2, locals, refs, mutates_global);
+            collect_expr_refs(&triple.0, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&triple.1, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&triple.2, locals, refs, flags, top_calls.as_deref_mut());
         }
         ExprP::Slice(base, start, stop, step) => {
-            collect_expr_refs(base, locals, refs, mutates_global);
+            collect_expr_refs(base, locals, refs, flags, top_calls.as_deref_mut());
             for part in [start, stop, step].into_iter().flatten() {
-                collect_expr_refs(part, locals, refs, mutates_global);
+                collect_expr_refs(part, locals, refs, flags, top_calls.as_deref_mut());
             }
         }
         ExprP::Op(lhs, _, rhs) => {
-            collect_expr_refs(lhs, locals, refs, mutates_global);
-            collect_expr_refs(rhs, locals, refs, mutates_global);
+            collect_expr_refs(lhs, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(rhs, locals, refs, flags, top_calls.as_deref_mut());
         }
         ExprP::If(triple) => {
-            collect_expr_refs(&triple.0, locals, refs, mutates_global);
-            collect_expr_refs(&triple.1, locals, refs, mutates_global);
-            collect_expr_refs(&triple.2, locals, refs, mutates_global);
+            collect_expr_refs(&triple.0, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&triple.1, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&triple.2, locals, refs, flags, top_calls.as_deref_mut());
         }
         ExprP::Dict(entries) => {
             for (k, v) in entries {
-                collect_expr_refs(k, locals, refs, mutates_global);
-                collect_expr_refs(v, locals, refs, mutates_global);
+                collect_expr_refs(k, locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(v, locals, refs, flags, top_calls.as_deref_mut());
             }
         }
-        ExprP::Lambda(lambda) => collect_lambda_refs(lambda, locals, refs, mutates_global),
+        ExprP::Lambda(lambda) => collect_lambda_refs(lambda, locals, refs, flags),
         ExprP::ListComprehension(body, first_for, clauses) => {
-            let comp_locals =
-                collect_comp_clauses_refs(first_for, clauses, locals, refs, mutates_global);
-            collect_expr_refs(body, &comp_locals, refs, mutates_global);
+            let comp_locals = collect_comp_clauses_refs(
+                first_for,
+                clauses,
+                locals,
+                refs,
+                flags,
+                top_calls.as_deref_mut(),
+            );
+            collect_expr_refs(body, &comp_locals, refs, flags, top_calls.as_deref_mut());
         }
         ExprP::DictComprehension(pair, first_for, clauses) => {
-            let comp_locals =
-                collect_comp_clauses_refs(first_for, clauses, locals, refs, mutates_global);
-            collect_expr_refs(&pair.0, &comp_locals, refs, mutates_global);
-            collect_expr_refs(&pair.1, &comp_locals, refs, mutates_global);
+            let comp_locals = collect_comp_clauses_refs(
+                first_for,
+                clauses,
+                locals,
+                refs,
+                flags,
+                top_calls.as_deref_mut(),
+            );
+            collect_expr_refs(&pair.0, &comp_locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&pair.1, &comp_locals, refs, flags, top_calls.as_deref_mut());
         }
         ExprP::FString(fstr) => {
             for item in &fstr.expressions {
-                collect_expr_refs(item, locals, refs, mutates_global);
+                collect_expr_refs(item, locals, refs, flags, top_calls.as_deref_mut());
             }
         }
     }
@@ -593,16 +777,16 @@ fn collect_lambda_refs(
     lambda: &LambdaP<AstNoPayload>,
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
 ) {
     let mut inner_locals = outer_locals.clone();
     for param in &lambda.params {
-        collect_param_outer_refs(param, outer_locals, refs, mutates_global);
+        collect_param_outer_refs(param, outer_locals, refs, flags);
         if let Some(ident) = param.ident() {
             inner_locals.insert(ident.node.ident.clone());
         }
     }
-    collect_expr_refs(&lambda.body, &inner_locals, refs, mutates_global);
+    collect_expr_refs(&lambda.body, &inner_locals, refs, flags, None);
 }
 
 fn collect_comp_clauses_refs(
@@ -610,18 +794,33 @@ fn collect_comp_clauses_refs(
     clauses: &[ClauseP<AstNoPayload>],
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
-    mutates_global: &mut bool,
+    flags: &mut EffectFlags,
+    mut top_calls: Option<&mut TopLevelCalls>,
 ) -> BTreeSet<String> {
     let mut comp_locals = outer_locals.clone();
-    collect_expr_refs(&first_for.over, &comp_locals, refs, mutates_global);
+    collect_expr_refs(
+        &first_for.over,
+        &comp_locals,
+        refs,
+        flags,
+        top_calls.as_deref_mut(),
+    );
     collect_target_bindings(&first_for.var, &mut comp_locals);
     for clause in clauses {
         match clause {
             ClauseP::For(for_clause) => {
-                collect_expr_refs(&for_clause.over, &comp_locals, refs, mutates_global);
+                collect_expr_refs(
+                    &for_clause.over,
+                    &comp_locals,
+                    refs,
+                    flags,
+                    top_calls.as_deref_mut(),
+                );
                 collect_target_bindings(&for_clause.var, &mut comp_locals);
             }
-            ClauseP::If(cond) => collect_expr_refs(cond, &comp_locals, refs, mutates_global),
+            ClauseP::If(cond) => {
+                collect_expr_refs(cond, &comp_locals, refs, flags, top_calls.as_deref_mut());
+            }
         }
     }
     comp_locals

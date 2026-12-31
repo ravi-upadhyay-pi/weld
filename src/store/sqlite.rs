@@ -223,8 +223,7 @@ pub(crate) fn read_reverse_dependents(
             "SELECT DISTINCT n.node_id, n.key_blob
              FROM edges e
              JOIN nodes n ON n.node_id = e.node_id
-             WHERE e.dep_id IN ({placeholders}) AND n.state != {suspect}",
-            suspect = NodeState::Suspect.as_i64()
+             WHERE e.dep_id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
@@ -236,9 +235,11 @@ pub(crate) fn read_reverse_dependents(
 }
 
 /// Finds all transitive downstream nodes of `seed_ids` via an indexed integer recursive CTE.
+/// When `skip_persisted_suspect` is true, persisted-`Suspect` rows are omitted to avoid N+1 state reads.
 pub(crate) fn mark_downstream_suspect_cte(
     conn: &Connection,
     seed_ids: &[i64],
+    skip_persisted_suspect: bool,
 ) -> Result<Vec<(i64, Vec<u8>)>> {
     if seed_ids.is_empty() {
         return Ok(Vec::new());
@@ -265,11 +266,15 @@ pub(crate) fn mark_downstream_suspect_cte(
          SELECT n.node_id, n.key_blob
          FROM downstream d
          JOIN nodes n ON n.node_id = d.id
-         WHERE n.state != ?1",
+         WHERE (?1 = 0 OR n.state != ?2)",
     )?;
-    let rows = query.query_map(params![NodeState::Suspect.as_i64()], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
+    let rows = query.query_map(
+        params![
+            i64::from(skip_persisted_suspect),
+            NodeState::Suspect.as_i64()
+        ],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )?;
     Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 

@@ -237,14 +237,10 @@ impl CommandSession<'_> {
         Ok((rule, Some(frozen), Some(export_rec)))
     }
 
-    /// Loads a frozen `.bzl` or `.json` module matching the store's latest `BzlModule` digest.
+    /// Loads a frozen `.bzl` or `.json` module matching the store's latest `BzlModule` and transitive dep digests.
     pub(super) fn load_bzl_for_module(&self, repo: &RepoId, path: &str) -> Result<FrozenModule> {
-        let key = (repo.clone(), path.to_string());
-        if let Some(sha) = self.bzl_transitive_sha256(repo, path)
-            && let Some(entry) = self.runtime.bzl_cache.get(&key)
-            && entry.0 == sha
-        {
-            return Ok(entry.1.module.clone());
+        if let Some(module) = self.cached_bzl_if_fresh(repo, path) {
+            return Ok(module);
         }
         self.load_bzl_into_memory(repo, path, &mut Vec::new())
     }
@@ -257,11 +253,8 @@ impl CommandSession<'_> {
         visiting: &mut Vec<(RepoId, String)>,
     ) -> Result<FrozenModule> {
         let pair = (repo.clone(), path.to_string());
-        if let Some(sha) = self.bzl_transitive_sha256(repo, path)
-            && let Some(cached) = self.runtime.bzl_cache.get(&pair)
-            && cached.0 == sha
-        {
-            return Ok(cached.1.module.clone());
+        if let Some(module) = self.cached_bzl_if_fresh(repo, path) {
+            return Ok(module);
         }
         if let Some(pos) = visiting.iter().position(|item| item == &pair) {
             let mut cycle: Vec<String> = visiting[pos..]
@@ -362,6 +355,7 @@ impl CommandSession<'_> {
                     CachedBzlModule {
                         module: frozen,
                         names: Arc::from(["value".to_string()]),
+                        dep_digests: Vec::new(),
                     },
                 ),
             );
@@ -413,6 +407,7 @@ impl CommandSession<'_> {
             "deps": prepared.dep_digests,
             "config": config_digest_entries,
         }))?);
+        let dep_digests = self.collect_cached_dep_digests(&prepared.loaded_modules);
         self.runtime.bzl_cache.insert(
             (repo.clone(), path.to_string()),
             (
@@ -420,6 +415,7 @@ impl CommandSession<'_> {
                 CachedBzlModule {
                     module: frozen,
                     names: Arc::from(all_names),
+                    dep_digests,
                 },
             ),
         );
@@ -586,6 +582,7 @@ impl CommandSession<'_> {
                 CachedBzlModule {
                     module: frozen.clone(),
                     names: Arc::from(["value".to_string()]),
+                    dep_digests: Vec::new(),
                 },
             ),
         );
@@ -604,9 +601,10 @@ impl CommandSession<'_> {
         for load in parsed.loads {
             unique_loads.insert((load.repo, load.path));
         }
-        for (dep_repo, dep_path) in unique_loads {
-            let frozen = self.load_bzl_into_memory(&dep_repo, &dep_path, visiting)?;
-            modules.insert((dep_repo, dep_path), frozen);
+        let direct_deps: Vec<(RepoId, String)> = unique_loads.into_iter().collect();
+        for (dep_repo, dep_path) in &direct_deps {
+            let frozen = self.load_bzl_into_memory(dep_repo, dep_path, visiting)?;
+            modules.insert((dep_repo.clone(), dep_path.clone()), frozen);
         }
         let host = SessionEvalHost::new(self);
         self.counters
@@ -615,6 +613,7 @@ impl CommandSession<'_> {
         let (frozen, all_names, _) =
             eval_bzl_module_with_names(repo, path, &parsed.package, parsed.ast, &modules, &host)?;
         if let Some(sha) = self.bzl_transitive_sha256(repo, path) {
+            let dep_digests = self.collect_cached_dep_digests(&direct_deps);
             self.runtime.bzl_cache.insert(
                 (repo.clone(), path.to_string()),
                 (
@@ -622,11 +621,53 @@ impl CommandSession<'_> {
                     CachedBzlModule {
                         module: frozen.clone(),
                         names: Arc::from(all_names),
+                        dep_digests,
                     },
                 ),
             );
         }
         Ok(frozen)
+    }
+
+    fn cached_bzl_if_fresh(&self, repo: &RepoId, path: &str) -> Option<FrozenModule> {
+        let expected_sha = self.bzl_transitive_sha256(repo, path)?;
+        let key = (repo.clone(), path.to_string());
+        let entry = self.runtime.bzl_cache.get(&key)?;
+        if entry.0 != expected_sha {
+            return None;
+        }
+        let deps_fresh = entry
+            .1
+            .dep_digests
+            .iter()
+            .all(|(dep_repo, dep_path, dep_sha)| {
+                self.bzl_transitive_sha256(dep_repo, dep_path).as_deref() == Some(dep_sha.as_str())
+            });
+        deps_fresh.then(|| entry.1.module.clone())
+    }
+
+    fn collect_cached_dep_digests(
+        &self,
+        direct_deps: &[(RepoId, String)],
+    ) -> Vec<(RepoId, String, String)> {
+        let mut digests = BTreeMap::new();
+        for (dep_repo, dep_path) in direct_deps {
+            let key = (dep_repo.clone(), dep_path.clone());
+            if let Some(entry) = self.runtime.bzl_cache.get(&key) {
+                digests.entry(key).or_insert_with(|| entry.0.clone());
+                for (trans_repo, trans_path, trans_sha) in &entry.1.dep_digests {
+                    digests
+                        .entry((trans_repo.clone(), trans_path.clone()))
+                        .or_insert_with(|| trans_sha.clone());
+                }
+            } else if let Some(sha) = self.bzl_transitive_sha256(dep_repo, dep_path) {
+                digests.entry(key).or_insert(sha);
+            }
+        }
+        digests
+            .into_iter()
+            .map(|((repo, path), sha)| (repo, path, sha))
+            .collect()
     }
 
     fn bzl_transitive_sha256(&self, repo: &RepoId, path: &str) -> Option<String> {

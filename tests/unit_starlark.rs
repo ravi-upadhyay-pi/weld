@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -1248,4 +1249,87 @@ demo = rule(impl = _impl, attrs = {"src": attrs.source()})
     );
     assert_eq!(extra.get("src_is_dir"), Some(&ProviderValue::Bool(false)));
     assert_eq!(extra.get("out_is_dir"), Some(&ProviderValue::Bool(true)));
+}
+
+#[test]
+fn bzl_exports_helper_function_dict_mutation_invalidates_exports() {
+    // Arrange: two .bzl versions where a top-level assign invokes a local helper mutating its param dict.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = r#"
+REG = {}
+def _add(d, k, v):
+    d[k] = v
+_ = _add(REG, "k", "v1")
+"#;
+    let src_v2 = r#"
+REG = {}
+def _add(d, k, v):
+    d[k] = v
+_ = _add(REG, "k", "v2")
+"#;
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both module versions.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: helper mutation folded into module_init so REG's digest changed.
+    assert_ne!(d1.get("REG"), d2.get("REG"));
+}
+
+#[test]
+fn bzl_exports_cmd_args_add_mutation_invalidates_exports() {
+    // Arrange: two .bzl versions mutating a global CmdArgs via .add().
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = r#"
+BASE_CMD = cmd_args()
+_ = BASE_CMD.add("-Wall")
+"#;
+    let src_v2 = r#"
+BASE_CMD = cmd_args()
+_ = BASE_CMD.add("-Werror")
+"#;
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both module versions.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: .add() is treated as mutating so BASE_CMD's digest changed.
+    assert_ne!(d1.get("BASE_CMD"), d2.get("BASE_CMD"));
+}
+
+#[test]
+fn bzl_exports_top_level_rebinding_order_invalidates_exports() {
+    // Arrange: two .bzl versions with identical statements reordered across a top-level rebinding of X.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = "X = 1\nY = X\nX = 2\n";
+    let src_v2 = "X = 1\nX = 2\nY = X\n";
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both statement orderings.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: reordering across a rebinding invalidates Y (and X) via ordered module_init hashing.
+    assert_ne!(d1.get("Y"), d2.get("Y"));
+    assert_ne!(d1.get("X"), d2.get("X"));
 }
