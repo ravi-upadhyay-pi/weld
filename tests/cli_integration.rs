@@ -2065,3 +2065,55 @@ bundle(name = \"dir\")\n"
         "{dir_json}"
     );
 }
+
+#[test]
+fn cli_ui_agent_and_cquery_aquery_follow_stream_discipline() {
+    // Arrange: repo with a simple target and a failing action target.
+    let dir = tempdir().unwrap();
+    write_file(&dir.path().join("WELD"), "repo(name = \"ux\")\n");
+    write_file(
+        &dir.path().join("defs.bzl"),
+        r#"
+def _ok_impl(ctx):
+    out = ctx.actions.declare_output("ok.txt")
+    ctx.actions.write(out, "ok\n")
+    return [DefaultInfo(default_output = out)]
+
+ok_rule = rule(impl = _ok_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &dir.path().join("BUILD"),
+        "load(\":defs.bzl\", \"ok_rule\")\nok_rule(name = \"hello\")\n",
+    );
+
+    // Act: build in --ui=agent mode, then run cquery and aquery --json.
+    let build_cmd = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["--no-daemon", "--ui", "agent", "build", "//:hello"])
+        .output()
+        .unwrap();
+    let cquery_cmd = Command::new(env!("WELD_BIN"))
+        .current_dir(dir.path())
+        .args(["--no-daemon", "cquery", "deps(//:hello)"])
+        .output()
+        .unwrap();
+    let (aquery_cmd, aquery_json) = run_weld(dir.path(), &["aquery", "//:hello"]);
+
+    // Assert: agent build writes terse summary only to stderr; cquery/aquery write data to stdout.
+    assert!(build_cmd.status.success());
+    assert!(build_cmd.stdout.is_empty());
+    let build_err = String::from_utf8_lossy(&build_cmd.stderr);
+    assert!(
+        build_err.starts_with("ok: build 1 target in "),
+        "{build_err}"
+    );
+    assert!(cquery_cmd.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cquery_cmd.stdout).trim(),
+        "//:hello"
+    );
+    assert!(aquery_cmd.status.success(), "{aquery_json}");
+    assert_eq!(aquery_json["aquery_actions"][0]["owner"], "//:hello");
+    assert_eq!(aquery_json["aquery_actions"][0]["category"], "write");
+}

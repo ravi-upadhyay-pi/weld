@@ -43,11 +43,12 @@ use crate::changes::list_git_ignored;
 use crate::changes::refresh_ignored_inputs;
 use crate::cli::CliArgs;
 use crate::cli::Command;
+use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
-use crate::engine::commands::failed_output;
+use crate::engine::commands::failed_output_from_error;
 use crate::engine::commands::parse_repo_overrides;
 use crate::engine::commands::run_clean;
 use crate::engine::commands::run_lock;
@@ -90,6 +91,8 @@ pub struct EngineCounters {
     pub actions_executed: AtomicU64,
     pub action_cache_lookups: AtomicU64,
     pub action_cache_hits: AtomicU64,
+    pub action_cache_local_hits: AtomicU64,
+    pub action_cache_remote_hits: AtomicU64,
     pub map_items_executed: AtomicU64,
     pub map_items_reused: AtomicU64,
     pub map_items_failed: AtomicU64,
@@ -211,7 +214,7 @@ pub fn execute_on_runtime(
     progress: &ProgressReporter,
     start: Instant,
 ) -> Result<CommandOutput> {
-    progress.set_phase("Resolving");
+    progress.set_phase(BuildPhase::Resolving);
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
     let outcome = match &args.command {
@@ -235,6 +238,8 @@ pub fn execute_on_runtime(
             args: run_args,
         } => session.run_executable(target, &current_pkg, run_args, cwd),
         Command::Uquery { expr } => session.run_uquery(expr, &current_pkg),
+        Command::Cquery { expr } => session.run_cquery(expr, &current_pkg),
+        Command::Aquery { expr } => session.run_aquery(expr, &current_pkg),
         Command::Clean
         | Command::Lock
         | Command::Repo(_)
@@ -244,7 +249,7 @@ pub fn execute_on_runtime(
     };
     let mut output = match outcome {
         Ok(res) => res,
-        Err(err) => failed_output(commands::command_name(&args.command), format!("{err:#}")),
+        Err(err) => failed_output_from_error(commands::command_name(&args.command), &err),
     };
     commit_session_state(&session, &args.command, &output)?;
     session.finalize_stats(&mut output.stats, start);

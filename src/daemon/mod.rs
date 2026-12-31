@@ -9,6 +9,7 @@ use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::DaemonCommand;
 use crate::cli::progress::ProgressReporter;
+use crate::cli::progress::UiEvent;
 use crate::model::CommandOutput;
 
 /// Persisted metadata identifying a live workspace daemon process, socket, and environment fingerprint.
@@ -30,7 +31,7 @@ pub enum ClientRequest {
     Run {
         cli_args: Vec<String>,
         cwd: String,
-        stderr_is_tty: bool,
+        stream_events: bool,
     },
     Status,
     Stop,
@@ -39,8 +40,7 @@ pub enum ClientRequest {
 /// Streamed response frame emitted by the resident workspace daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerFrame {
-    Progress(String),
-    Stderr(String),
+    Event(UiEvent),
     Finished(CommandResponse),
 }
 
@@ -81,7 +81,12 @@ pub fn is_daemon_eligible(args: &CliArgs) -> bool {
     }
     matches!(
         args.command,
-        Command::Build { .. } | Command::Test { .. } | Command::Run { .. } | Command::Uquery { .. }
+        Command::Build { .. }
+            | Command::Test { .. }
+            | Command::Run { .. }
+            | Command::Uquery { .. }
+            | Command::Cquery { .. }
+            | Command::Aquery { .. }
     )
 }
 
@@ -111,15 +116,16 @@ pub fn run_command_via_daemon(
     repo_root: &Path,
     raw_args: &[String],
     cwd: &Path,
+    stream_events: bool,
     progress: &ProgressReporter,
 ) -> Result<CommandResponse> {
     #[cfg(unix)]
     {
-        unix::run_command_via_daemon(repo_root, raw_args, cwd, progress)
+        unix::run_command_via_daemon(repo_root, raw_args, cwd, stream_events, progress)
     }
     #[cfg(not(unix))]
     {
-        let _ = (repo_root, raw_args, cwd, progress);
+        let _ = (repo_root, raw_args, cwd, stream_events, progress);
         anyhow::bail!("weld daemon is only supported on Unix platforms")
     }
 }
@@ -146,10 +152,8 @@ mod unix {
     use std::fs::Permissions;
     use std::fs::TryLockError;
     use std::io::ErrorKind;
-    use std::io::IsTerminal;
     use std::io::Read;
     use std::io::Write;
-    use std::io::stderr;
     use std::mem;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -198,10 +202,11 @@ mod unix {
     use crate::cli::Command;
     use crate::cli::DaemonCommand;
     use crate::cli::WELD_VERSION;
+    use crate::cli::progress::BuildPhase;
     use crate::cli::progress::ProgressReporter;
     use crate::engine::WorkspaceRuntime;
     use crate::engine::commands::command_name;
-    use crate::engine::commands::failed_output;
+    use crate::engine::commands::failed_output_from_error;
     use crate::engine::commit_session_state;
     use crate::engine::execute_on_runtime;
     use crate::fs_util::atomic_write_bytes;
@@ -297,6 +302,7 @@ mod unix {
         repo_root: &Path,
         raw_args: &[String],
         cwd: &Path,
+        stream_events: bool,
         progress: &ProgressReporter,
     ) -> Result<CommandResponse> {
         let canonical = fs::canonicalize(repo_root)?;
@@ -304,7 +310,7 @@ mod unix {
         let req = ClientRequest::Run {
             cli_args: raw_args.to_vec(),
             cwd: cwd.to_string_lossy().to_string(),
-            stderr_is_tty: stderr().is_terminal(),
+            stream_events,
         };
         let initial_sock = read_meta(&meta_path(&canonical))
             .filter(|meta| meta_matches(meta, &expected))
@@ -357,8 +363,7 @@ mod unix {
             })?;
             first_frame = false;
             match frame {
-                ServerFrame::Progress(line) => progress.emit_external_line(&line),
-                ServerFrame::Stderr(msg) => progress.emit_external_error(&msg),
+                ServerFrame::Event(event) => progress.emit(event),
                 ServerFrame::Finished(resp) => return Ok(resp),
             }
         }
@@ -611,7 +616,7 @@ mod unix {
             ClientRequest::Run {
                 cli_args,
                 cwd,
-                stderr_is_tty,
+                stream_events,
             } => {
                 if state.shutdown.load(Ordering::Acquire) {
                     return;
@@ -625,7 +630,7 @@ mod unix {
                     &state,
                     &cli_args,
                     Path::new(&cwd),
-                    stderr_is_tty,
+                    stream_events,
                     &writer,
                 );
                 let _ = write_frame(&mut *writer.lock(), &ServerFrame::Finished(resp));
@@ -637,7 +642,7 @@ mod unix {
         state: &ServerState,
         cli_args: &[String],
         cwd: &Path,
-        stderr_is_tty: bool,
+        stream_events: bool,
         writer: &Arc<Mutex<UnixStream>>,
     ) -> CommandResponse {
         let start = Instant::now();
@@ -654,25 +659,14 @@ mod unix {
                 };
             }
         };
-        let progress_writer = Arc::clone(writer);
-        let err_writer = Arc::clone(writer);
-        let progress = ProgressReporter::with_stream(
-            parsed.progress,
-            parsed.json,
-            stderr_is_tty,
-            Arc::new(move |line| {
-                let _ = write_frame(
-                    &mut *progress_writer.lock(),
-                    &ServerFrame::Progress(line.to_string()),
-                );
-            }),
-            Arc::new(move |msg| {
-                let _ = write_frame(
-                    &mut *err_writer.lock(),
-                    &ServerFrame::Stderr(msg.to_string()),
-                );
-            }),
-        );
+        let progress = if stream_events {
+            let event_writer = Arc::clone(writer);
+            ProgressReporter::with_sink(Arc::new(move |event| {
+                let _ = write_frame(&mut *event_writer.lock(), &ServerFrame::Event(event));
+            }))
+        } else {
+            ProgressReporter::disabled()
+        };
         if let Command::Run { target, args } = &parsed.command {
             return match prepare_daemon_run(
                 &state.runtime,
@@ -692,15 +686,14 @@ mod unix {
                     error: output.error,
                 },
                 Err(err) => {
-                    let msg = format!("{err:#}");
-                    let output = failed_output("run", msg.clone());
+                    let output = failed_output_from_error("run", &err);
                     CommandResponse {
                         ok: false,
                         exit_code: 1,
                         output_json: serde_json::to_string(&output).ok(),
                         run_exec: None,
                         daemon_pid: state.meta.pid,
-                        error: Some(msg),
+                        error: output.error,
                     }
                 }
             };
@@ -725,15 +718,14 @@ mod unix {
                 }
             }
             Err(err) => {
-                let msg = format!("{err:#}");
-                let output = failed_output(command_name(&parsed.command), msg.clone());
+                let output = failed_output_from_error(command_name(&parsed.command), &err);
                 CommandResponse {
                     ok: false,
                     exit_code: 1,
                     output_json: serde_json::to_string(&output).ok(),
                     run_exec: None,
                     daemon_pid: state.meta.pid,
-                    error: Some(msg),
+                    error: output.error,
                 }
             }
         }
@@ -750,7 +742,7 @@ mod unix {
         progress: &ProgressReporter,
         start: Instant,
     ) -> Result<(CommandOutput, PreparedRunExec)> {
-        progress.set_phase("Resolving");
+        progress.set_phase(BuildPhase::Resolving);
         let session = runtime.begin_command(args, progress.clone())?;
         let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
         let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg) {
@@ -762,7 +754,7 @@ mod unix {
                     run_args.to_vec(),
                 )),
             ),
-            Err(err) => (failed_output("run", format!("{err:#}")), None),
+            Err(err) => (failed_output_from_error("run", &err), None),
         };
         commit_session_state(&session, &args.command, &output)?;
         session.finalize_stats(&mut output.stats, start);

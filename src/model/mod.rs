@@ -54,6 +54,8 @@ pub use provider::TSet;
 pub use provider::TSetNode;
 pub use provider::TraversalOrder;
 pub use provider::compute_tset_node_id;
+pub use report::ActionFailure;
+pub use report::AqueryAction;
 pub use report::BuiltOutput;
 pub use report::CommandOutput;
 pub use report::Stats;

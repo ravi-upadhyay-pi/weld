@@ -1,9 +1,29 @@
+use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use clap::Parser;
 use clap::error::ErrorKind;
+use parking_lot::Mutex;
+use tempfile::tempdir;
 
 use super::*;
+use crate::cli::progress::BuildPhase;
+use crate::cli::progress::UiEvent;
+use crate::cli::progress::UiRenderer;
+use crate::cli::render::format_action_failure;
+use crate::cli::render::write_command_output;
+use crate::cli::ui::ResolvedUi;
+use crate::cli::ui::UiContext;
+use crate::cli::ui::resolve_ui_context;
+use crate::cli::ui::strip_ansi;
+use crate::cli::ui::truncate_visible;
+use crate::model::ActionFailure;
+use crate::model::AqueryAction;
+use crate::model::CommandOutput;
+use crate::model::Stats;
 
 #[test]
 fn test_exact_case_preserves_rerun_filter_and_json() {
@@ -173,21 +193,352 @@ fn repo_inspect_and_workspace_status_parse_dir_and_json() {
 }
 
 #[test]
-fn progress_flag_parses_auto_plain_and_none() {
-    // Arrange: command lines with default, plain, and none progress modes.
-    let default_args = ["weld", "build", "//:app"];
-    let plain_args = ["weld", "--progress", "plain", "build", "//:app"];
-    let none_args = ["weld", "--progress", "none", "build", "//:app"];
+fn ui_flag_parses_all_modes_and_rejects_legacy_progress() {
+    // Arrange: command lines covering every --ui mode plus removed --progress flag.
+    let default_cli = CliArgs::try_parse_from(["weld", "build", "//:app"]).unwrap();
+    let interactive_cli =
+        CliArgs::try_parse_from(["weld", "--ui", "interactive", "build", "//:app"]).unwrap();
+    let agent_cli = CliArgs::try_parse_from(["weld", "--ui", "agent", "build", "//:app"]).unwrap();
+    let ci_cli = CliArgs::try_parse_from(["weld", "--ui", "ci", "build", "//:app"]).unwrap();
+    let quiet_cli = CliArgs::try_parse_from(["weld", "--ui", "quiet", "build", "//:app"]).unwrap();
 
-    // Act: parse each invocation.
-    let default_cli = CliArgs::try_parse_from(default_args).unwrap();
-    let plain_cli = CliArgs::try_parse_from(plain_args).unwrap();
-    let none_cli = CliArgs::try_parse_from(none_args).unwrap();
+    // Act: attempt parsing the removed legacy --progress flag.
+    let legacy_err = CliArgs::try_parse_from(["weld", "--progress", "plain", "build", "//:app"]);
 
-    // Assert: progress mode matches each explicit or default flag.
-    assert_eq!(default_cli.progress, ProgressMode::Auto);
-    assert_eq!(plain_cli.progress, ProgressMode::Plain);
-    assert_eq!(none_cli.progress, ProgressMode::None);
+    // Assert: --ui parses every variant and --progress is rejected.
+    assert_eq!(default_cli.ui, UiMode::Auto);
+    assert_eq!(interactive_cli.ui, UiMode::Interactive);
+    assert_eq!(agent_cli.ui, UiMode::Agent);
+    assert_eq!(ci_cli.ui, UiMode::Ci);
+    assert_eq!(quiet_cli.ui, UiMode::Quiet);
+    assert!(legacy_err.is_err());
+}
+
+#[test]
+fn cquery_and_aquery_parse_subcommands() {
+    // Arrange: command invocations for cquery and aquery.
+    let cquery_cli = CliArgs::try_parse_from(["weld", "cquery", "deps(//:app)"]).unwrap();
+    let aquery_cli = CliArgs::try_parse_from(["weld", "aquery", "inputs(//:app)"]).unwrap();
+
+    // Act: inspect parsed command variants.
+    let cquery_ok =
+        matches!(cquery_cli.command, Command::Cquery { ref expr } if expr == "deps(//:app)");
+    let aquery_ok =
+        matches!(aquery_cli.command, Command::Aquery { ref expr } if expr == "inputs(//:app)");
+
+    // Assert: both query commands bind their expression argument.
+    assert!(cquery_ok);
+    assert!(aquery_ok);
+}
+
+#[test]
+fn resolve_ui_context_prioritizes_json_flag_env_ci_agent_and_tty() {
+    // Arrange: environment maps covering each resolution tier.
+    let none = |_name: &str| None;
+    let weld_ci = |name: &str| (name == "WELD_UI").then(|| "ci".to_string());
+    let weld_bad = |name: &str| (name == "WELD_UI").then(|| "fancy".to_string());
+    let ci_env = |name: &str| (name == "GITHUB_ACTIONS").then(|| "true".to_string());
+    let agent_tty = |name: &str| (name == "GEMINI_CLI").then(|| "1".to_string());
+    let no_color = |name: &str| (name == "NO_COLOR").then(|| "1".to_string());
+
+    // Act: resolve contexts across combinations.
+    let json_wins = resolve_ui_context(UiMode::Interactive, true, ci_env, true, 120).unwrap();
+    let flag_wins = resolve_ui_context(UiMode::Quiet, false, ci_env, true, 120).unwrap();
+    let env_wins = resolve_ui_context(UiMode::Auto, false, weld_ci, true, 120).unwrap();
+    let env_invalid = resolve_ui_context(UiMode::Auto, false, weld_bad, true, 120);
+    let ci_ctx = resolve_ui_context(UiMode::Auto, false, ci_env, true, 120).unwrap();
+    let agent_ctx = resolve_ui_context(UiMode::Auto, false, agent_tty, true, 120).unwrap();
+    let tty_ctx = resolve_ui_context(UiMode::Auto, false, none, true, 10).unwrap();
+    let nocolor_ctx = resolve_ui_context(UiMode::Auto, false, no_color, true, 500).unwrap();
+    let pipe_ctx = resolve_ui_context(UiMode::Auto, false, none, false, 80).unwrap();
+
+    // Assert: precedence, color gating, and width clamping match the contract.
+    assert_eq!(json_wins.mode, ResolvedUi::Json);
+    assert_eq!(flag_wins.mode, ResolvedUi::Quiet);
+    assert_eq!(env_wins.mode, ResolvedUi::Ci);
+    assert!(env_invalid.is_err());
+    assert_eq!(ci_ctx.mode, ResolvedUi::Ci);
+    assert!(ci_ctx.github_actions);
+    assert!(!ci_ctx.color);
+    assert_eq!(agent_ctx.mode, ResolvedUi::Agent);
+    assert!(!agent_ctx.color);
+    assert_eq!(tty_ctx.mode, ResolvedUi::Interactive);
+    assert!(tty_ctx.color);
+    assert_eq!(tty_ctx.term_width, 40);
+    assert!(!nocolor_ctx.color);
+    assert_eq!(nocolor_ctx.term_width, 240);
+    assert_eq!(pipe_ctx.mode, ResolvedUi::Agent);
+}
+
+#[test]
+fn strip_ansi_and_truncate_visible_preserve_visible_budget() {
+    // Arrange: ANSI-colored text exceeding the target column budget.
+    let styled = "\x1b[1;31mhello world from weld\x1b[0m";
+
+    // Act: strip escapes and truncate to 10 visible characters.
+    let plain = strip_ansi(styled);
+    let truncated = truncate_visible(styled, 10);
+
+    // Assert: stripped text has no escape bytes and truncated visible text fits width 10.
+    assert_eq!(plain, "hello world from weld");
+    assert_eq!(strip_ansi(&truncated), "hello w...");
+    assert!(truncated.ends_with("\x1b[0m"));
+}
+
+#[test]
+fn ui_renderer_interactive_delays_and_erases_two_line_progress() {
+    // Arrange: interactive renderer with captured output sink and fixed start instant.
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_buf = Arc::clone(&captured);
+    let ctx = UiContext {
+        mode: ResolvedUi::Interactive,
+        color: false,
+        github_actions: false,
+        term_width: 40,
+    };
+    let renderer = UiRenderer::with_sink(
+        ctx,
+        Arc::new(move |chunk| sink_buf.lock().push(chunk.to_string())),
+    );
+    let base = Instant::now();
+
+    // Act: emit early work (within 100ms), then tick past 100ms, then finish cleanly.
+    renderer.apply_at(
+        UiEvent::PhaseChanged {
+            phase: BuildPhase::Building,
+        },
+        base,
+    );
+    renderer.apply_at(UiEvent::WorkAdded { count: 3 }, base);
+    renderer.apply_at(
+        UiEvent::WorkItemStarted {
+            owner: "//:a".to_string(),
+            idx: 0,
+            category: "Compile".to_string(),
+            identifier: "very/long/path/to/some/source_file.rs".to_string(),
+        },
+        base,
+    );
+    let early_count = captured.lock().len();
+    renderer.tick_at(base + Duration::from_millis(150));
+    renderer.finish();
+
+    // Assert: no flicker under 100ms, 2-line render clamped to 39 cols, and clean erase on finish.
+    let chunks = captured.lock().clone();
+    assert_eq!(early_count, 0);
+    assert_eq!(chunks.len(), 2);
+    for line in chunks[0].lines() {
+        assert!(line.chars().count() <= 39);
+    }
+    assert_eq!(chunks[1], "\x1b[1A\r\x1b[J");
+}
+
+#[test]
+fn ui_renderer_ci_emits_periodic_milestones_without_ansi() {
+    // Arrange: CI renderer capturing milestone output.
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_buf = Arc::clone(&captured);
+    let ctx = UiContext {
+        mode: ResolvedUi::Ci,
+        color: false,
+        github_actions: false,
+        term_width: 80,
+    };
+    let renderer = UiRenderer::with_sink(
+        ctx,
+        Arc::new(move |chunk| sink_buf.lock().push(chunk.to_string())),
+    );
+    let base = Instant::now();
+
+    // Act: start build, tick at 4s (silent), 5s (first), 14s (silent), and 15s (second).
+    renderer.apply_at(
+        UiEvent::PhaseChanged {
+            phase: BuildPhase::Building,
+        },
+        base,
+    );
+    renderer.apply_at(UiEvent::WorkAdded { count: 4 }, base);
+    renderer.tick_at(base + Duration::from_secs(4));
+    renderer.tick_at(base + Duration::from_secs(5));
+    renderer.tick_at(base + Duration::from_secs(14));
+    renderer.tick_at(base + Duration::from_secs(15));
+
+    // Assert: milestones appear at 00:05 and 00:15 without ANSI or carriage returns.
+    let chunks = captured.lock().clone();
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks[0].starts_with("[00:05] Building [0/4]"));
+    assert!(chunks[1].starts_with("[00:15] Building [0/4]"));
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| !chunk.contains('\r') && !chunk.contains('\x1b'))
+    );
+}
+
+#[test]
+fn render_agent_failure_bounds_lines_and_writes_full_log() {
+    // Arrange: failing action with 80 lines of ANSI-colored stderr and a temporary repo dir.
+    let dir = tempdir().unwrap();
+    let stderr_lines: Vec<String> = (1..=80)
+        .map(|idx| format!("\x1b[31mline {idx}\x1b[0m"))
+        .collect();
+    let failure = ActionFailure {
+        target: "//:app".to_string(),
+        category: "Compile".to_string(),
+        identifier: "app.o".to_string(),
+        command: vec!["cc".to_string(), "app.c".to_string()],
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: stderr_lines.join("\n"),
+        duration_ms: 42,
+    };
+    let ctx = UiContext {
+        mode: ResolvedUi::Agent,
+        color: false,
+        github_actions: false,
+        term_width: 80,
+    };
+
+    // Act: format failure in Agent mode with repo root.
+    let formatted = format_action_failure(&failure, ctx, Some(dir.path()));
+
+    // Assert: head 15 + tail 25 lines are kept, ANSI stripped, and full log written.
+    assert!(formatted.contains("line 1"));
+    assert!(formatted.contains("line 15"));
+    assert!(!formatted.contains("\nline 40\n"));
+    assert!(formatted.contains("line 56"));
+    assert!(formatted.contains("line 80"));
+    assert!(!formatted.contains('\x1b'));
+    assert!(formatted.contains("weld-out/logs/last-failure.log"));
+    let saved = fs::read_to_string(dir.path().join("weld-out/logs/last-failure.log")).unwrap();
+    assert!(saved.contains("line 40"));
+}
+
+#[test]
+fn render_ci_github_actions_emits_error_and_groups_long_command() {
+    // Arrange: failing action with a >200-char command in GitHub Actions CI mode.
+    let long_cmd: Vec<String> = (0..40).map(|idx| format!("--flag-{idx}=value")).collect();
+    let failure = ActionFailure {
+        target: "//:app".to_string(),
+        category: "Link".to_string(),
+        identifier: "app".to_string(),
+        command: long_cmd,
+        exit_code: 2,
+        stdout: String::new(),
+        stderr: "undefined symbol: foo\nmore detail".to_string(),
+        duration_ms: 100,
+    };
+    let ctx = UiContext {
+        mode: ResolvedUi::Ci,
+        color: false,
+        github_actions: true,
+        term_width: 80,
+    };
+
+    // Act: format failure in GitHub Actions CI mode.
+    let formatted = format_action_failure(&failure, ctx, None);
+
+    // Assert: emits ::group::Command for >200-char command and concise ::error annotation.
+    assert!(formatted.contains("::group::Command\n"));
+    assert!(formatted.contains("::endgroup::"));
+    assert!(formatted.contains("::error title=//%3Aapp Link::exit 2: undefined symbol: foo"));
+}
+
+#[test]
+fn render_stream_discipline_keeps_summaries_on_stderr_and_data_on_stdout() {
+    // Arrange: quiet build with materialized output and aquery result.
+    let build_out = CommandOutput {
+        command: "build".to_string(),
+        ok: true,
+        error: None,
+        failure: None,
+        targets: vec!["//:app".to_string()],
+        aquery_actions: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        run_exit_code: None,
+        stats: Stats {
+            baseline_mode: "watcher_clean".to_string(),
+            duration_ms: 12,
+            ..Stats::default()
+        },
+    };
+    let aquery_out = CommandOutput {
+        command: "aquery".to_string(),
+        ok: true,
+        error: None,
+        failure: None,
+        targets: Vec::new(),
+        aquery_actions: vec![AqueryAction {
+            owner: "//:app".to_string(),
+            action_idx: 0,
+            category: "Write".to_string(),
+            identifier: "out.txt".to_string(),
+            inputs: Vec::new(),
+            outputs: vec!["out.txt".to_string()],
+        }],
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        run_exit_code: None,
+        stats: Stats::default(),
+    };
+    let quiet = UiContext {
+        mode: ResolvedUi::Quiet,
+        color: false,
+        github_actions: false,
+        term_width: 80,
+    };
+    let interactive = UiContext {
+        mode: ResolvedUi::Interactive,
+        color: false,
+        github_actions: false,
+        term_width: 80,
+    };
+    let (mut b_out, mut b_err, mut q_out, mut q_err, mut a_out, mut a_err) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+
+    // Act: render build in interactive & quiet modes and aquery in quiet mode.
+    write_command_output(
+        &build_out,
+        interactive,
+        false,
+        false,
+        None,
+        &mut b_out,
+        &mut b_err,
+    );
+    write_command_output(
+        &build_out, quiet, false, false, None, &mut q_out, &mut q_err,
+    );
+    write_command_output(
+        &aquery_out,
+        quiet,
+        false,
+        false,
+        None,
+        &mut a_out,
+        &mut a_err,
+    );
+
+    // Assert: build summary goes strictly to stderr, quiet build is silent, aquery goes to stdout.
+    assert!(b_out.is_empty());
+    assert_eq!(
+        String::from_utf8(b_err).unwrap(),
+        "Built 1 target in 12ms (up-to-date, watcher_clean)\n"
+    );
+    assert!(q_out.is_empty());
+    assert!(q_err.is_empty());
+    assert_eq!(
+        String::from_utf8(a_out).unwrap(),
+        "//:app #0 Write out.txt\n"
+    );
+    assert!(a_err.is_empty());
 }
 
 #[test]

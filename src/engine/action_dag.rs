@@ -5,10 +5,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering as AtomicOrdering;
-use std::thread;
-use std::time::Duration;
 
 use anyhow::Error;
 use anyhow::Result;
@@ -16,6 +12,7 @@ use anyhow::anyhow;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
+use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
 use crate::engine::CommandSession;
 use crate::engine::exec_action::dynamic_action_matches;
@@ -48,6 +45,7 @@ const MAX_DYNAMIC_WAVES: usize = 16;
 pub(super) struct PrioritizedAction {
     pub(super) priority_ms: u64,
     pub(super) fanout: usize,
+    pub(super) discovery_order: usize,
     pub(super) node: ActionNode,
 }
 
@@ -56,6 +54,7 @@ impl Ord for PrioritizedAction {
         self.priority_ms
             .cmp(&other.priority_ms)
             .then_with(|| self.fanout.cmp(&other.fanout))
+            .then_with(|| other.discovery_order.cmp(&self.discovery_order))
             .then_with(|| other.node.cmp(&self.node))
     }
 }
@@ -70,6 +69,7 @@ struct ActionDagPlan {
     dependents: HashMap<ActionNode, Vec<ActionNode>>,
     in_degree: HashMap<ActionNode, usize>,
     priorities: HashMap<ActionNode, (u64, usize)>,
+    discovery_order: HashMap<ActionNode, usize>,
     labels: HashMap<ActionNode, (String, String)>,
     has_dynamic_wave: bool,
 }
@@ -94,6 +94,7 @@ impl ActiveNodeGuard<'_> {
         outcome: Result<NodeRecord>,
         dependents: &HashMap<ActionNode, Vec<ActionNode>>,
         priorities: &HashMap<ActionNode, (u64, usize)>,
+        discovery_order: &HashMap<ActionNode, usize>,
         progress: &ProgressReporter,
     ) {
         self.disarmed = true;
@@ -108,9 +109,11 @@ impl ActiveNodeGuard<'_> {
                             if *rem == 0 {
                                 let (priority_ms, fanout) =
                                     priorities.get(dep).copied().unwrap_or((1, 0));
+                                let order = discovery_order.get(dep).copied().unwrap_or(usize::MAX);
                                 guard.ready.push(PrioritizedAction {
                                     priority_ms,
                                     fanout,
+                                    discovery_order: order,
                                     node: dep.clone(),
                                 });
                             }
@@ -154,7 +157,7 @@ impl CommandSession<'_> {
         targets: &[(ConfiguredLabel, Option<String>)],
         stack: &CallStack,
     ) -> Result<()> {
-        self.progress.set_phase("Analyzing");
+        self.progress.set_phase(BuildPhase::Analyzing);
         let analyzed = self
             .scheduler
             .map_parallel(targets.to_vec(), |(configured, subtarget)| {
@@ -185,7 +188,7 @@ impl CommandSession<'_> {
         labels: &[CanonicalLabel],
         stack: &CallStack,
     ) -> Result<()> {
-        self.progress.set_phase("Analyzing");
+        self.progress.set_phase(BuildPhase::Analyzing);
         let config_id = self.target_config_id();
         let mut roots = Vec::new();
         for label in labels {
@@ -227,10 +230,10 @@ impl CommandSession<'_> {
         roots: &[ArtifactId],
         stack: &CallStack,
     ) -> Result<()> {
-        let jobs = self.scheduler.jobs();
-        if jobs <= 1 || roots.is_empty() {
+        if roots.is_empty() {
             return Ok(());
         }
+        let jobs = self.scheduler.jobs().max(1);
         for _ in 0..MAX_DYNAMIC_WAVES {
             let plan = self.discover_dirty_action_dag(roots, stack)?;
             if plan.in_degree.is_empty() {
@@ -254,6 +257,8 @@ impl CommandSession<'_> {
         let mut in_degree: HashMap<ActionNode, usize> = HashMap::new();
         let mut weights: HashMap<ActionNode, u64> = HashMap::new();
         let mut labels: HashMap<ActionNode, (String, String)> = HashMap::new();
+        let mut discovery_order: HashMap<ActionNode, usize> = HashMap::new();
+        let mut next_order = 0usize;
         let mut visited: HashSet<ActionNode> = HashSet::new();
         let mut queue: VecDeque<ActionNode> = VecDeque::new();
         let mut has_dynamic_wave = false;
@@ -263,6 +268,8 @@ impl CommandSession<'_> {
                 && self.is_action_dirty(&node)?
                 && visited.insert(node.clone())
             {
+                discovery_order.insert(node.clone(), next_order);
+                next_order += 1;
                 in_degree.entry(node.clone()).or_insert(0);
                 queue.push_back(node);
             }
@@ -282,6 +289,8 @@ impl CommandSession<'_> {
                             && self.is_action_dirty(&dep_node)?
                             && visited.insert(dep_node.clone())
                         {
+                            discovery_order.insert(dep_node.clone(), next_order);
+                            next_order += 1;
                             in_degree.entry(dep_node.clone()).or_insert(0);
                             queue.push_back(dep_node);
                         }
@@ -310,6 +319,8 @@ impl CommandSession<'_> {
                     continue;
                 }
                 if visited.insert(dep_node.clone()) {
+                    discovery_order.insert(dep_node.clone(), next_order);
+                    next_order += 1;
                     in_degree.entry(dep_node.clone()).or_insert(0);
                     queue.push_back(dep_node.clone());
                 }
@@ -322,6 +333,7 @@ impl CommandSession<'_> {
             dependents,
             in_degree,
             priorities,
+            discovery_order,
             labels,
             has_dynamic_wave,
         })
@@ -341,9 +353,15 @@ impl CommandSession<'_> {
                     return None;
                 }
                 let (priority_ms, fanout) = plan.priorities.get(node).copied().unwrap_or((1, 0));
+                let order = plan
+                    .discovery_order
+                    .get(node)
+                    .copied()
+                    .unwrap_or(usize::MAX);
                 Some(PrioritizedAction {
                     priority_ms,
                     fanout,
+                    discovery_order: order,
                     node: node.clone(),
                 })
             })
@@ -352,7 +370,8 @@ impl CommandSession<'_> {
             return Ok(false);
         }
         let worker_count = jobs.min(plan.in_degree.len()).max(1);
-        self.progress.start_build(plan.in_degree.len());
+        self.progress.set_phase(BuildPhase::Building);
+        self.progress.add_work(plan.in_degree.len());
         let state = Mutex::new(DagRuntime {
             ready,
             in_degree: plan.in_degree,
@@ -362,21 +381,9 @@ impl CommandSession<'_> {
         let condvar = Condvar::new();
         let dependents = &plan.dependents;
         let priorities = &plan.priorities;
+        let discovery_order = &plan.discovery_order;
         let labels = &plan.labels;
         let progress = &self.progress;
-        let ticker_stop = Arc::new(AtomicBool::new(false));
-        let ticker = progress.is_interactive().then(|| {
-            let stop = Arc::clone(&ticker_stop);
-            let reporter = progress.clone();
-            thread::spawn(move || {
-                while !stop.load(AtomicOrdering::Acquire) {
-                    thread::sleep(Duration::from_millis(100));
-                    if !stop.load(AtomicOrdering::Acquire) {
-                        reporter.tick();
-                    }
-                }
-            })
-        });
         self.scheduler.scope_workers(worker_count, || {
             loop {
                 let next_node = {
@@ -406,7 +413,7 @@ impl CommandSession<'_> {
                     .get(&next_node)
                     .map(|(cat, id)| (cat.as_str(), id.as_str()))
                     .unwrap_or(("action", owner_str.as_str()));
-                progress.action_started(&owner_str, next_node.1, category, identifier);
+                progress.work_item_started(&owner_str, next_node.1, category, identifier);
                 let outcome = self.demand_node(
                     &Key::ActionExec {
                         owner: next_node.0.clone(),
@@ -415,15 +422,10 @@ impl CommandSession<'_> {
                     stack,
                 );
                 let failed = outcome.is_err();
-                active_guard.finish(outcome, dependents, priorities, progress);
-                progress.action_finished(&owner_str, next_node.1, category, identifier, failed);
+                active_guard.finish(outcome, dependents, priorities, discovery_order, progress);
+                progress.work_item_finished(&owner_str, next_node.1, category, identifier, failed);
             }
         });
-        ticker_stop.store(true, AtomicOrdering::Release);
-        if let Some(handle) = ticker {
-            let _ = handle.join();
-        }
-        progress.finish();
         if let Some(err) = state.into_inner().first_error {
             return Err(err);
         }
@@ -585,7 +587,7 @@ impl CommandSession<'_> {
     }
 }
 
-fn artifact_action_node(id: &ArtifactId) -> Option<ActionNode> {
+pub(super) fn artifact_action_node(id: &ArtifactId) -> Option<ActionNode> {
     match id {
         ArtifactId::Declared {
             owner, action_idx, ..
@@ -603,7 +605,7 @@ fn find_dynamic_spec(analysis: &AnalysisResult, action_idx: u32) -> Option<&Dyna
     })
 }
 
-fn collect_kind_inputs(
+pub(super) fn collect_kind_inputs(
     kind: &ActionKind,
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
     out: &mut Vec<ArtifactId>,

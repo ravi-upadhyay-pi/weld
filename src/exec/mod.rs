@@ -10,8 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Error;
 use anyhow::Result;
-use anyhow::bail;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 
@@ -26,6 +26,7 @@ use crate::exec::staging::capture_outputs;
 use crate::exec::staging::prepare_output_dirs;
 use crate::exec::staging::stage_inputs_with_writable_cwd;
 use crate::fs_util::sha256_bytes;
+use crate::model::ActionFailure;
 use crate::model::ActionKind;
 use crate::model::ActionResultValue;
 use crate::model::ActionSpec;
@@ -105,27 +106,16 @@ impl LocalExecutor {
                 let outcome =
                     run_subprocess(ctx.exec_root, ctx.tmp_dir, &argv, &env_map, &run_cwd)?;
                 if outcome.exit_code != 0 {
-                    let mut details = Vec::new();
-                    let stderr = outcome.stderr.trim();
-                    let stdout = outcome.stdout.trim();
-                    if !stderr.is_empty() {
-                        details.push(format!("stderr:\n{stderr}"));
-                    }
-                    if !stdout.is_empty() {
-                        details.push(format!("stdout:\n{stdout}"));
-                    }
-                    let suffix = if details.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":\n{}", details.join("\n"))
-                    };
-                    bail!(
-                        "target '{}' action '{}' ({}) failed (exit {}){suffix}",
-                        ctx.owner.target.canonical(),
-                        ctx.action.category,
-                        ctx.action.identifier,
-                        outcome.exit_code
-                    );
+                    return Err(Error::new(ActionFailure {
+                        target: ctx.owner.target.canonical(),
+                        category: ctx.action.category.clone(),
+                        identifier: ctx.action.identifier.clone(),
+                        command: argv,
+                        exit_code: outcome.exit_code,
+                        stdout: outcome.stdout,
+                        stderr: outcome.stderr,
+                        duration_ms: outcome.duration_ms,
+                    }));
                 }
                 capture_outputs(
                     ctx.exec_root,

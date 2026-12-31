@@ -1,349 +1,535 @@
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
 use std::io::Write;
 use std::io::stderr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Error;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::Serialize;
 
-use crate::cli::ProgressMode;
+use crate::cli::render::format_action_failure;
+use crate::cli::ui::ResolvedUi;
+use crate::cli::ui::UiContext;
+use crate::cli::ui::format_elapsed_clock;
+use crate::cli::ui::truncate_visible;
+use crate::model::ActionFailure;
 
-const THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
+const INTERACTIVE_INTERVAL: Duration = Duration::from_millis(100);
+const CI_INITIAL_MILESTONE: Duration = Duration::from_secs(5);
+const CI_REPEAT_INTERVAL: Duration = Duration::from_secs(10);
 
-type ProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
-type ErrorCallback = Arc<dyn Fn(&str) + Send + Sync>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveStyle {
-    Silent,
-    Interactive,
-    Plain,
+/// High-level execution phase displayed by live UI renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BuildPhase {
+    Resolving,
+    Analyzing,
+    Building,
+    Testing,
 }
 
-struct ProgressState {
-    phase: String,
+impl BuildPhase {
+    /// Returns the human-readable phase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolving => "Resolving",
+            Self::Analyzing => "Analyzing",
+            Self::Building => "Building",
+            Self::Testing => "Testing",
+        }
+    }
+}
+
+/// Typed progress and failure event streamed from execution workers or daemon to the client UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiEvent {
+    PhaseChanged {
+        phase: BuildPhase,
+    },
+    WorkAdded {
+        count: usize,
+    },
+    WorkItemStarted {
+        owner: String,
+        idx: u32,
+        category: String,
+        identifier: String,
+    },
+    WorkItemFinished {
+        owner: String,
+        idx: u32,
+        category: String,
+        identifier: String,
+        failed: bool,
+    },
+    ActionFailed {
+        failure: ActionFailure,
+    },
+    ErrorMessage {
+        message: String,
+    },
+}
+
+type EventSink = Arc<dyn Fn(UiEvent) + Send + Sync>;
+type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct RendererState {
+    phase: BuildPhase,
     done: usize,
     total: usize,
     active: BTreeMap<(String, u32), (String, String, Instant)>,
     started_at: Instant,
     last_draw: Option<Instant>,
-    line_visible: bool,
-    last_phase_printed: String,
+    lines_drawn: u8,
+    next_ci_milestone: Duration,
 }
 
-impl Default for ProgressState {
+impl Default for RendererState {
     fn default() -> Self {
         Self {
-            phase: String::new(),
+            phase: BuildPhase::Resolving,
             done: 0,
             total: 0,
             active: BTreeMap::new(),
             started_at: Instant::now(),
             last_draw: None,
-            line_visible: false,
-            last_phase_printed: String::new(),
+            lines_drawn: 0,
+            next_ci_milestone: CI_INITIAL_MILESTONE,
         }
     }
 }
 
-/// Thread-safe live build progress reporter writing throttled status lines to stderr or a callback.
-#[derive(Clone)]
-pub struct ProgressReporter {
-    style: ActiveStyle,
-    immediate_errors: bool,
-    callback: Option<ProgressCallback>,
-    error_callback: Option<ErrorCallback>,
-    state: Arc<Mutex<ProgressState>>,
-    error_reported: Arc<AtomicBool>,
+/// Client-side renderer translating `UiEvent` values into interactive, CI, or silent output.
+pub struct UiRenderer {
+    ctx: UiContext,
+    sink: Option<OutputSink>,
+    state: Mutex<RendererState>,
+    error_reported: AtomicBool,
 }
 
-impl ProgressReporter {
-    /// Creates a reporter configured for CLI `mode` and whether `--json` suppresses stderr output.
-    pub fn new(mode: ProgressMode, json: bool) -> Self {
-        let style = if json || mode == ProgressMode::None {
-            ActiveStyle::Silent
-        } else if mode == ProgressMode::Plain {
-            ActiveStyle::Plain
-        } else if stderr().is_terminal() {
-            ActiveStyle::Interactive
-        } else {
-            ActiveStyle::Silent
-        };
+impl UiRenderer {
+    /// Creates a renderer writing live updates and immediate errors to stderr.
+    pub fn new(ctx: UiContext) -> Self {
         Self {
-            style,
-            immediate_errors: !json && mode != ProgressMode::None,
-            callback: None,
-            error_callback: None,
-            state: Arc::new(Mutex::new(ProgressState::default())),
-            error_reported: Arc::new(AtomicBool::new(false)),
+            ctx,
+            sink: None,
+            state: Mutex::new(RendererState::default()),
+            error_reported: AtomicBool::new(false),
         }
     }
 
-    /// Creates a silent reporter used by unit tests and callers without terminal output.
-    pub fn disabled() -> Self {
-        Self::new(ProgressMode::None, true)
-    }
-
-    /// Creates a reporter forwarding formatted status lines to `callback`.
-    pub fn with_callback(callback: ProgressCallback) -> Self {
+    /// Creates a renderer emitting raw output chunks to `sink` instead of stderr (for unit tests).
+    pub fn with_sink(ctx: UiContext, sink: OutputSink) -> Self {
         Self {
-            style: ActiveStyle::Interactive,
-            immediate_errors: false,
-            callback: Some(callback),
-            error_callback: None,
-            state: Arc::new(Mutex::new(ProgressState::default())),
-            error_reported: Arc::new(AtomicBool::new(false)),
+            ctx,
+            sink: Some(sink),
+            state: Mutex::new(RendererState::default()),
+            error_reported: AtomicBool::new(false),
         }
     }
 
-    /// Creates a reporter streaming progress and immediate error text to callbacks (used by daemon).
-    pub fn with_stream(
-        mode: ProgressMode,
-        json: bool,
-        stderr_is_tty: bool,
-        callback: ProgressCallback,
-        error_callback: ErrorCallback,
-    ) -> Self {
-        let style = if json || mode == ProgressMode::None {
-            ActiveStyle::Silent
-        } else if mode == ProgressMode::Plain {
-            ActiveStyle::Plain
-        } else if stderr_is_tty {
-            ActiveStyle::Interactive
-        } else {
-            ActiveStyle::Silent
-        };
-        Self {
-            style,
-            immediate_errors: !json && mode != ProgressMode::None,
-            callback: Some(callback),
-            error_callback: Some(error_callback),
-            state: Arc::new(Mutex::new(ProgressState::default())),
-            error_reported: Arc::new(AtomicBool::new(false)),
-        }
+    /// Returns true when this renderer periodically redraws on a background ticker.
+    pub fn needs_ticker(&self) -> bool {
+        matches!(self.ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci)
     }
 
-    /// Renders a pre-formatted status line received from a daemon stream.
-    pub fn emit_external_line(&self, line: &str) {
-        if self.style == ActiveStyle::Silent {
-            return;
-        }
-        let mut guard = self.state.lock();
-        if self.style == ActiveStyle::Plain {
-            let _ = writeln!(stderr(), "{line}");
-            return;
-        }
-        let mut out = stderr().lock();
-        let _ = write!(out, "\r\x1b[2K{line}");
-        let _ = out.flush();
-        guard.line_visible = true;
-    }
-
-    /// Prints an immediate error string received from a daemon stream and suppresses duplicates.
-    pub fn emit_external_error(&self, message: &str) {
-        if !self.immediate_errors || self.error_reported.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let mut guard = self.state.lock();
-        self.clear_interactive_line(&mut guard);
-        let _ = writeln!(stderr(), "error: {message}");
-        let _ = stderr().flush();
-    }
-
-    /// Returns true when interactive carriage-return updates benefit from a periodic clock tick.
-    pub fn is_interactive(&self) -> bool {
-        self.style == ActiveStyle::Interactive
-    }
-
-    /// Returns true if an action failure was already printed immediately to stderr.
+    /// Returns true once an immediate failure was printed and final output should not duplicate it.
     pub fn error_reported(&self) -> bool {
         self.error_reported.load(Ordering::Acquire)
     }
 
-    /// Switches the displayed build phase (`Resolving`, `Analyzing`, `Building`).
-    pub fn set_phase(&self, phase: &str) {
-        if self.style == ActiveStyle::Silent {
+    /// Applies one `UiEvent` at the current instant.
+    pub fn apply(&self, event: UiEvent) {
+        self.apply_at(event, Instant::now());
+    }
+
+    /// Triggers a timer redraw or milestone check at the current instant.
+    pub fn tick(&self) {
+        self.tick_at(Instant::now());
+    }
+
+    /// Applies one `UiEvent` using caller-supplied `now` for deterministic tests.
+    pub fn apply_at(&self, event: UiEvent, now: Instant) {
+        if !matches!(self.ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci) {
             return;
         }
-        let mut guard = self.state.lock();
-        if guard.phase == phase {
-            return;
-        }
-        guard.phase = phase.to_string();
-        if self.style == ActiveStyle::Plain {
-            if guard.last_phase_printed != phase {
-                guard.last_phase_printed = phase.to_string();
-                let line = format!("{phase}...");
-                if let Some(callback) = &self.callback {
-                    callback(&line);
-                } else {
-                    let _ = writeln!(stderr(), "{line}");
+        match event {
+            UiEvent::PhaseChanged { phase } => {
+                let mut state = self.state.lock();
+                if state.phase == phase {
+                    return;
+                }
+                let entering_distinct =
+                    matches!(phase, BuildPhase::Testing) || state.phase == BuildPhase::Testing;
+                state.phase = phase;
+                if entering_distinct {
+                    state.done = 0;
+                    state.total = 0;
+                    state.active.clear();
+                }
+                if self.ctx.mode == ResolvedUi::Interactive {
+                    self.draw_interactive(&mut state, now, false);
                 }
             }
-            return;
-        }
-        self.draw_interactive(&mut guard, true);
-    }
-
-    /// Initializes action progress counters for a newly discovered dirty DAG wave.
-    pub fn start_build(&self, total: usize) {
-        if self.style == ActiveStyle::Silent {
-            return;
-        }
-        let mut guard = self.state.lock();
-        guard.phase = "Building".to_string();
-        guard.done = 0;
-        guard.total = total;
-        guard.active.clear();
-        if self.style == ActiveStyle::Plain {
-            let line = format!("Building [0/{total}]...");
-            if let Some(callback) = &self.callback {
-                callback(&line);
-            } else {
-                let _ = writeln!(stderr(), "{line}");
+            UiEvent::WorkAdded { count } => {
+                if count == 0 {
+                    return;
+                }
+                let mut state = self.state.lock();
+                state.total = state.total.saturating_add(count);
+                if self.ctx.mode == ResolvedUi::Interactive {
+                    self.draw_interactive(&mut state, now, false);
+                }
             }
-            return;
-        }
-        self.draw_interactive(&mut guard, true);
-    }
-
-    /// Records the start of an active action worker.
-    pub fn action_started(&self, owner: &str, action_idx: u32, category: &str, identifier: &str) {
-        if self.style == ActiveStyle::Silent {
-            return;
-        }
-        let mut guard = self.state.lock();
-        guard.active.insert(
-            (owner.to_string(), action_idx),
-            (category.to_string(), identifier.to_string(), Instant::now()),
-        );
-        if self.style == ActiveStyle::Interactive {
-            self.draw_interactive(&mut guard, false);
-        }
-    }
-
-    /// Records action completion and updates counters or emits a plain milestone line.
-    pub fn action_finished(
-        &self,
-        owner: &str,
-        action_idx: u32,
-        category: &str,
-        identifier: &str,
-        failed: bool,
-    ) {
-        if self.style == ActiveStyle::Silent {
-            return;
-        }
-        let mut guard = self.state.lock();
-        guard.active.remove(&(owner.to_string(), action_idx));
-        if !failed {
-            guard.done = (guard.done + 1).min(guard.total.max(guard.done + 1));
-        }
-        if self.style == ActiveStyle::Plain {
-            let status = if failed { "FAIL" } else { "OK" };
-            let line = format!(
-                "[{}/{}] {status} {category} {identifier}",
-                guard.done, guard.total
-            );
-            if let Some(callback) = &self.callback {
-                callback(&line);
-            } else {
-                let _ = writeln!(stderr(), "{line}");
+            UiEvent::WorkItemStarted {
+                owner,
+                idx,
+                category,
+                identifier,
+            } => {
+                let mut state = self.state.lock();
+                state
+                    .active
+                    .insert((owner, idx), (category, identifier, now));
+                if self.ctx.mode == ResolvedUi::Interactive {
+                    self.draw_interactive(&mut state, now, false);
+                }
             }
-            return;
+            UiEvent::WorkItemFinished {
+                owner, idx, failed, ..
+            } => {
+                let mut state = self.state.lock();
+                state.active.remove(&(owner, idx));
+                if !failed {
+                    state.done = state.done.saturating_add(1);
+                    state.total = state.total.max(state.done);
+                }
+                if self.ctx.mode == ResolvedUi::Interactive {
+                    self.draw_interactive(&mut state, now, false);
+                }
+            }
+            UiEvent::ActionFailed { failure } => {
+                if self.error_reported.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let mut state = self.state.lock();
+                self.clear_interactive_locked(&mut state);
+                let text = format_action_failure(&failure, self.ctx, None);
+                self.write_raw(&format!("{text}\n"));
+            }
+            UiEvent::ErrorMessage { message } => {
+                if self.error_reported.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let mut state = self.state.lock();
+                self.clear_interactive_locked(&mut state);
+                self.write_raw(&format!("error: {message}\n"));
+            }
         }
-        self.draw_interactive(&mut guard, false);
     }
 
-    /// Redraws the interactive status line if the throttle interval has elapsed.
-    pub fn tick(&self) {
-        if self.style != ActiveStyle::Interactive {
+    /// Triggers a timer redraw or CI milestone check using caller-supplied `now`.
+    pub fn tick_at(&self, now: Instant) {
+        if self.ctx.mode == ResolvedUi::Interactive {
+            let mut state = self.state.lock();
+            self.draw_interactive(&mut state, now, false);
             return;
         }
-        let mut guard = self.state.lock();
-        self.draw_interactive(&mut guard, false);
+        if self.ctx.mode == ResolvedUi::Ci {
+            let mut state = self.state.lock();
+            let elapsed = now.duration_since(state.started_at);
+            if elapsed < state.next_ci_milestone {
+                return;
+            }
+            while state.next_ci_milestone <= elapsed {
+                state.next_ci_milestone += CI_REPEAT_INTERVAL;
+            }
+            let line = format_ci_milestone(&state, now);
+            self.write_raw(&format!("{line}\n"));
+        }
     }
 
-    /// Prints the first action failure immediately while sibling workers finish cleanly.
-    pub fn report_error(&self, err: &Error) {
-        if !self.immediate_errors || self.error_reported.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let message = format!("{err:#}");
-        if let Some(callback) = &self.error_callback {
-            callback(&message);
-            return;
-        }
-        let mut guard = self.state.lock();
-        self.clear_interactive_line(&mut guard);
-        let _ = writeln!(stderr(), "error: {message}");
-        let _ = stderr().flush();
-    }
-
-    /// Clears any active interactive status line cleanly before final command output prints.
+    /// Erases any active interactive progress lines before final command output prints.
     pub fn finish(&self) {
-        if self.style != ActiveStyle::Interactive {
+        if self.ctx.mode != ResolvedUi::Interactive {
             return;
         }
-        let mut guard = self.state.lock();
-        self.clear_interactive_line(&mut guard);
+        let mut state = self.state.lock();
+        self.clear_interactive_locked(&mut state);
     }
 
-    fn draw_interactive(&self, state: &mut ProgressState, force: bool) {
-        let now = Instant::now();
-        if state.last_draw.is_none() && now.duration_since(state.started_at) < THROTTLE_INTERVAL {
+    fn draw_interactive(&self, state: &mut RendererState, now: Instant, force: bool) {
+        let elapsed = now.duration_since(state.started_at);
+        if state.last_draw.is_none() && elapsed < INTERACTIVE_INTERVAL {
             return;
         }
         if !force
             && state
                 .last_draw
-                .is_some_and(|prev| now.duration_since(prev) < THROTTLE_INTERVAL)
+                .is_some_and(|prev| now.duration_since(prev) < INTERACTIVE_INTERVAL)
         {
             return;
         }
         state.last_draw = Some(now);
-        let line = format_status_line(state, now);
-        if let Some(callback) = &self.callback {
-            callback(&line);
-            return;
-        }
-        let mut out = stderr().lock();
-        let _ = write!(out, "\r\x1b[2K{line}");
-        let _ = out.flush();
-        state.line_visible = true;
+        let max_cols = self.ctx.term_width.saturating_sub(1).max(1);
+        let clear = clear_sequence(state.lines_drawn);
+        let (line_one, line_two) = format_interactive_lines(state, now, max_cols);
+        let (payload, drawn) = match line_two {
+            Some(second) => (format!("{clear}{line_one}\n{second}"), 2),
+            None => (format!("{clear}{line_one}"), 1),
+        };
+        self.write_raw(&payload);
+        state.lines_drawn = drawn;
     }
 
-    fn clear_interactive_line(&self, state: &mut ProgressState) {
-        if !state.line_visible {
+    fn clear_interactive_locked(&self, state: &mut RendererState) {
+        if state.lines_drawn == 0 {
+            return;
+        }
+        self.write_raw(clear_sequence(state.lines_drawn));
+        state.lines_drawn = 0;
+    }
+
+    fn write_raw(&self, chunk: &str) {
+        if let Some(sink) = &self.sink {
+            sink(chunk);
             return;
         }
         let mut out = stderr().lock();
-        let _ = write!(out, "\r\x1b[2K");
+        let _ = out.write_all(chunk.as_bytes());
         let _ = out.flush();
-        state.line_visible = false;
     }
 }
 
-fn format_status_line(state: &ProgressState, now: Instant) -> String {
-    if state.phase != "Building" || state.total == 0 {
-        return format!("{}...", state.phase);
+/// Stops the background UI ticker instantaneously via `Condvar` when dropped.
+pub struct TickGuard {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TickGuard {
+    fn spawn(renderer: Arc<UiRenderer>) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let (lock, condvar) = &*signal;
+            let mut stopped = lock.lock();
+            while !*stopped {
+                let _ = condvar.wait_for(&mut stopped, INTERACTIVE_INTERVAL);
+                if *stopped {
+                    break;
+                }
+                drop(stopped);
+                renderer.tick();
+                stopped = lock.lock();
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TickGuard {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.stop;
+        *lock.lock() = true;
+        condvar.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ReporterInner {
+    Renderer(Arc<UiRenderer>),
+    Sink(EventSink),
+    Disabled,
+}
+
+/// Thin cloneable facade routing `UiEvent` values to a local renderer, daemon sink, or no-op.
+#[derive(Clone)]
+pub struct ProgressReporter {
+    inner: ReporterInner,
+}
+
+impl ProgressReporter {
+    /// Creates a reporter backed by a client-side `UiRenderer`.
+    pub fn with_renderer(renderer: Arc<UiRenderer>) -> Self {
+        Self {
+            inner: ReporterInner::Renderer(renderer),
+        }
+    }
+
+    /// Creates a reporter forwarding raw `UiEvent` values to `sink` (used by the daemon server).
+    pub fn with_sink(sink: EventSink) -> Self {
+        Self {
+            inner: ReporterInner::Sink(sink),
+        }
+    }
+
+    /// Creates a silent reporter emitting no live progress or errors.
+    pub fn disabled() -> Self {
+        Self {
+            inner: ReporterInner::Disabled,
+        }
+    }
+
+    /// Starts a `Condvar`-driven background ticker when rendered interactively or in CI mode.
+    pub fn start_ticker(&self) -> Option<TickGuard> {
+        let ReporterInner::Renderer(renderer) = &self.inner else {
+            return None;
+        };
+        renderer
+            .needs_ticker()
+            .then(|| TickGuard::spawn(Arc::clone(renderer)))
+    }
+
+    /// Emits a raw `UiEvent` into the active renderer or event sink.
+    pub fn emit(&self, event: UiEvent) {
+        match &self.inner {
+            ReporterInner::Renderer(renderer) => renderer.apply(event),
+            ReporterInner::Sink(sink) => sink(event),
+            ReporterInner::Disabled => {}
+        }
+    }
+
+    /// Transitions the active execution phase.
+    pub fn set_phase(&self, phase: BuildPhase) {
+        self.emit(UiEvent::PhaseChanged { phase });
+    }
+
+    /// Adds newly discovered work items to the current phase total.
+    pub fn add_work(&self, count: usize) {
+        self.emit(UiEvent::WorkAdded { count });
+    }
+
+    /// Records start of an action or test work item.
+    pub fn work_item_started(&self, owner: &str, idx: u32, category: &str, identifier: &str) {
+        self.emit(UiEvent::WorkItemStarted {
+            owner: owner.to_string(),
+            idx,
+            category: category.to_string(),
+            identifier: identifier.to_string(),
+        });
+    }
+
+    /// Records completion of an action or test work item.
+    pub fn work_item_finished(
+        &self,
+        owner: &str,
+        idx: u32,
+        category: &str,
+        identifier: &str,
+        failed: bool,
+    ) {
+        self.emit(UiEvent::WorkItemFinished {
+            owner: owner.to_string(),
+            idx,
+            category: category.to_string(),
+            identifier: identifier.to_string(),
+            failed,
+        });
+    }
+
+    /// Emits the first action failure or error message while sibling workers finish cleanly.
+    pub fn report_error(&self, err: &Error) {
+        let event = match err.downcast_ref::<ActionFailure>() {
+            Some(failure) => UiEvent::ActionFailed {
+                failure: failure.clone(),
+            },
+            None => UiEvent::ErrorMessage {
+                message: format!("{err:#}"),
+            },
+        };
+        self.emit(event);
+    }
+
+    /// Clears any active interactive status lines before final command output prints.
+    pub fn finish(&self) {
+        if let ReporterInner::Renderer(renderer) = &self.inner {
+            renderer.finish();
+        }
+    }
+
+    /// Returns true if an immediate failure event was already printed by the renderer.
+    pub fn error_reported(&self) -> bool {
+        match &self.inner {
+            ReporterInner::Renderer(renderer) => renderer.error_reported(),
+            ReporterInner::Sink(_) | ReporterInner::Disabled => false,
+        }
+    }
+}
+
+fn clear_sequence(lines_drawn: u8) -> &'static str {
+    if lines_drawn >= 2 {
+        "\x1b[1A\r\x1b[J"
+    } else if lines_drawn == 1 {
+        "\r\x1b[J"
+    } else {
+        ""
+    }
+}
+
+fn format_interactive_lines(
+    state: &RendererState,
+    now: Instant,
+    max_cols: usize,
+) -> (String, Option<String>) {
+    let elapsed_secs = now.duration_since(state.started_at).as_secs();
+    let phase = state.phase.as_str();
+    let active_count = state.active.len();
+    let header =
+        if matches!(state.phase, BuildPhase::Building | BuildPhase::Testing) && state.total > 0 {
+            format!(
+                "[{}/{}] {phase} ({elapsed_secs}s, {active_count} running)",
+                state.done, state.total
+            )
+        } else {
+            format!("{phase} ({elapsed_secs}s)")
+        };
+    let line_one = truncate_visible(&header, max_cols);
+    let line_two = state
+        .active
+        .values()
+        .min_by_key(|(_, _, started)| *started)
+        .map(|(category, identifier, started)| {
+            let item_secs = now.duration_since(*started).as_secs();
+            truncate_visible(
+                &format!("  {category} {identifier} ({item_secs}s)"),
+                max_cols,
+            )
+        });
+    (line_one, line_two)
+}
+
+fn format_ci_milestone(state: &RendererState, now: Instant) -> String {
+    let clock = format_elapsed_clock(now.duration_since(state.started_at));
+    let phase = state.phase.as_str();
+    if !matches!(state.phase, BuildPhase::Building | BuildPhase::Testing) || state.total == 0 {
+        return format!("[{clock}] {phase}");
     }
     let active_count = state.active.len();
-    let oldest = state.active.values().min_by_key(|(_, _, started)| *started);
-    let Some((category, identifier, started)) = oldest else {
-        return format!(
-            "Building [{}/{}] ({active_count} running)",
-            state.done, state.total
-        );
-    };
-    let elapsed_secs = now.duration_since(*started).as_secs();
+    let slowest = state
+        .active
+        .values()
+        .min_by_key(|(_, _, started)| *started)
+        .map(|(category, identifier, started)| {
+            let item_secs = now.duration_since(*started).as_secs();
+            format!("; slowest: {category} {identifier} {item_secs}s")
+        })
+        .unwrap_or_default();
     format!(
-        "Building [{}/{}] ({active_count} running): {category} {identifier} ({elapsed_secs}s)",
+        "[{clock}] {phase} [{}/{}] ({active_count} running{slowest})",
         state.done, state.total
     )
 }

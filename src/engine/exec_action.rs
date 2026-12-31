@@ -8,6 +8,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 use serde_json::json;
 
+use crate::cache::CacheHitSource;
 use crate::cache::CasStore;
 use crate::engine::CommandSession;
 use crate::engine::loading::SessionEvalHost;
@@ -125,10 +126,22 @@ impl CommandSession<'_> {
         } else {
             None
         };
-        let action_result = if let Some(hit) = cached {
+        let action_result = if let Some((hit, source)) = cached {
             self.counters
                 .action_cache_hits
                 .fetch_add(1, Ordering::Relaxed);
+            match source {
+                CacheHitSource::Local => {
+                    self.counters
+                        .action_cache_local_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                CacheHitSource::Remote => {
+                    self.counters
+                        .action_cache_remote_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             hit
         } else {
             let sandbox = if action.kind.needs_sandbox() {

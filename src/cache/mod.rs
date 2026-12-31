@@ -19,6 +19,13 @@ use crate::model::ActionResultValue;
 use crate::model::Digest;
 use crate::model::TreeManifest;
 
+/// Origin layer that satisfied an action-cache lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheHitSource {
+    Local,
+    Remote,
+}
+
 /// Content-addressed blob storage interface implemented by local and layered caches.
 pub trait CasStore: Send + Sync {
     fn contains(&self, digest: &Digest) -> Result<bool>;
@@ -177,11 +184,11 @@ impl LayeredCache {
         action_digest: &Digest,
         owner_prefix: &str,
         expected_short_paths: &[String],
-    ) -> Result<Option<ActionResultValue>> {
+    ) -> Result<Option<(ActionResultValue, CacheHitSource)>> {
         if let Some(local_result) = self.local.get_action_result(action_digest)?
             && self.ensure_outputs_local(&local_result)?
         {
-            return Ok(Some(local_result));
+            return Ok(Some((local_result, CacheHitSource::Local)));
         }
         let Some(remote) = &self.remote else {
             return Ok(None);
@@ -194,7 +201,7 @@ impl LayeredCache {
             return Ok(None);
         }
         self.local.put_action_result(action_digest, &remapped)?;
-        Ok(Some(remapped))
+        Ok(Some((remapped, CacheHitSource::Remote)))
     }
 
     /// Stores locally by `short_path` and uploads to remote REAPI keyed by canonical workspace-relative paths.

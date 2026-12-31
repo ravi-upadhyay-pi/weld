@@ -1,5 +1,6 @@
 pub mod progress;
 pub mod render;
+pub mod ui;
 
 use std::path::PathBuf;
 
@@ -10,13 +11,15 @@ use clap::ValueEnum;
 /// Semantic version string shared by CLI `--version` and daemon binary checks.
 pub const WELD_VERSION: &str = "0.2.0";
 
-/// Controls how live build progress is rendered on stderr.
+/// Controls CLI presentation style across terminals, AI agents, and CI environments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum ProgressMode {
+pub enum UiMode {
     #[default]
     Auto,
-    Plain,
-    None,
+    Interactive,
+    Agent,
+    Ci,
+    Quiet,
 }
 
 /// Build, test, run, and query Starlark targets using a persistent local graph.
@@ -64,9 +67,9 @@ pub struct CliArgs {
     /// Print a machine-readable result on stdout.
     #[arg(long, global = true)]
     pub json: bool,
-    /// Control live build progress output on stderr.
-    #[arg(long, global = true, value_enum, default_value_t = ProgressMode::Auto)]
-    pub progress: ProgressMode,
+    /// Control CLI progress, colors, and summary formatting on stderr.
+    #[arg(long, global = true, value_enum, default_value_t = UiMode::Auto)]
+    pub ui: UiMode,
     /// Write incremental build counters to a separate file.
     #[arg(long, global = true, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,
@@ -107,6 +110,10 @@ pub enum Command {
     },
     /// Query declared targets and dependencies (`deps`, `rdeps`, `kind`, `set`).
     Uquery { expr: String },
+    /// Query configured targets and resolved dependencies (respects `select()` and skips incompatible targets).
+    Cquery { expr: String },
+    /// Query declared actions (`deps`, `rdeps`, `kind`, `inputs`, `outputs`, `set`).
+    Aquery { expr: String },
     /// Remove local build outputs and cached graph state under `weld-out/`.
     Clean,
     /// Resolve external repositories and write deterministic JSON `WELD.lock`.

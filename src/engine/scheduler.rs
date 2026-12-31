@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use anyhow::Error;
 use anyhow::Result;
@@ -16,6 +20,7 @@ use rayon::prelude::IntoParallelIterator;
 use rayon::prelude::ParallelIterator;
 
 use crate::engine::EvictionDigestChanged;
+use crate::model::ActionFailure;
 use crate::model::Edge;
 use crate::model::Key;
 use crate::model::NodeRecord;
@@ -77,26 +82,31 @@ pub enum SlotAcquire<'a> {
     Wait(Arc<InFlightSlot>, Option<Vec<u8>>),
 }
 
-/// Structured single-flight failure preserving typed eviction recovery errors across waiters.
+/// Structured single-flight failure preserving typed recovery and action failures across waiters.
 #[derive(Debug, Clone)]
 pub enum SlotError {
     EvictionDigestChanged(EvictionDigestChanged),
+    ActionFailure(ActionFailure),
     Other(String),
 }
 
 impl SlotError {
-    /// Converts an `anyhow::Error` while preserving `EvictionDigestChanged` structurally.
+    /// Converts an `anyhow::Error` while preserving typed errors structurally.
     pub fn from_anyhow(err: &Error) -> Self {
-        match err.downcast_ref::<EvictionDigestChanged>() {
-            Some(changed) => Self::EvictionDigestChanged(changed.clone()),
-            None => Self::Other(format!("{err:#}")),
+        if let Some(changed) = err.downcast_ref::<EvictionDigestChanged>() {
+            return Self::EvictionDigestChanged(changed.clone());
         }
+        if let Some(failure) = err.downcast_ref::<ActionFailure>() {
+            return Self::ActionFailure(failure.clone());
+        }
+        Self::Other(format!("{err:#}"))
     }
 
     /// Reconstructs an `anyhow::Error` for a waiter blocked on `encoded`.
     pub fn into_anyhow(self, encoded: &[u8]) -> Error {
         match self {
             Self::EvictionDigestChanged(changed) => changed.into(),
+            Self::ActionFailure(failure) => failure.into(),
             Self::Other(msg) => {
                 anyhow!("upstream '{}' failed: {msg}", Key::display_encoded(encoded))
             }
@@ -108,6 +118,8 @@ impl SlotError {
 pub struct InFlightSlot {
     result: Mutex<Option<Result<NodeRecord, SlotError>>>,
     ready: Condvar,
+    #[cfg(test)]
+    waiters: AtomicUsize,
 }
 
 struct WaitEdgeGuard<'a> {
@@ -324,6 +336,8 @@ impl Scheduler {
         let created = Arc::new(InFlightSlot {
             result: Mutex::new(None),
             ready: Condvar::new(),
+            #[cfg(test)]
+            waiters: AtomicUsize::new(0),
         });
         self.in_flight.insert(encoded.to_vec(), created.clone());
         Ok(SlotAcquire::Own(InFlightGuard {
@@ -349,6 +363,8 @@ impl Scheduler {
         };
         let mut guard = slot.result.lock();
         while guard.is_none() {
+            #[cfg(test)]
+            slot.waiters.fetch_add(1, Ordering::AcqRel);
             slot.ready.wait(&mut guard);
         }
         match guard.as_ref().expect("slot resolved") {
@@ -365,6 +381,13 @@ impl Scheduler {
         caller: Option<Vec<u8>>,
     ) -> Result<NodeRecord> {
         self.wait_for_slot(&slot, encoded, caller)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self, key: &Key) -> usize {
+        self.in_flight
+            .get(&key.encode())
+            .map_or(0, |slot| slot.waiters.load(Ordering::Acquire))
     }
 
     fn acquire_slot_for<'a>(

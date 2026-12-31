@@ -429,6 +429,7 @@ fn scheduler_panic_in_owner_wakes_waiter_with_error() {
     entered_rx.recv().unwrap();
     let s2 = Arc::clone(&scheduler);
     let st2 = Arc::clone(&store);
+    let key_copy = key.clone();
     let k2 = key;
     let waiter = thread::spawn(move || {
         s2.demand(st2.as_ref(), &k2, &CallStack::default(), false, |_| {
@@ -440,7 +441,10 @@ fn scheduler_panic_in_owner_wakes_waiter_with_error() {
             })
         })
     });
-    thread::sleep(Duration::from_millis(10));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while scheduler.waiter_count(&key_copy) == 0 && std::time::Instant::now() < deadline {
+        thread::yield_now();
+    }
     panic_tx.send(()).unwrap();
     let waiter_res = waiter.join().unwrap();
     let _ = owner.join();
@@ -1971,6 +1975,7 @@ fn compute_critical_path_priorities_ranks_deep_heavy_chain_before_shallow_leaf()
             PrioritizedAction {
                 priority_ms,
                 fanout,
+                discovery_order: 0,
                 node,
             }
         })
@@ -2748,4 +2753,139 @@ chain = rule(impl = _chain_impl, attrs = {"flag": attrs.string(), "deps": attrs.
         .join("\n")
         + "\n";
     assert_eq!(rendered, expected);
+}
+
+#[test]
+fn cquery_selects_active_branch_and_skips_incompatible_targets() {
+    // Arrange: a target selecting between active and inactive deps plus an incompatible sibling target.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"app\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _leaf_impl(ctx):
+    out = ctx.actions.declare_output(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.label.name)
+    return [DefaultInfo(default_output = out)]
+
+def _app_impl(ctx):
+    out = ctx.actions.declare_output("app.txt")
+    ctx.actions.write(out, "ok")
+    return [DefaultInfo(default_output = out)]
+
+leaf = rule(impl = _leaf_impl, attrs = {})
+app = rule(impl = _app_impl, attrs = {"deps": attrs.list(attrs.dep(), default = [])})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "leaf", "app")
+
+config_setting(name = "fast", values = {"mode.fast": "true"})
+constraint_setting(name = "os")
+constraint_value(name = "never_os", constraint_setting = ":os")
+
+leaf(name = "active_dep")
+leaf(name = "inactive_dep")
+leaf(name = "blocked", target_compatible_with = [":never_os"])
+app(
+    name = "main",
+    deps = select({
+        ":fast": [":active_dep"],
+        "DEFAULT": [":inactive_dep"],
+    }),
+)
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "-c",
+        "mode.fast=true",
+        "cquery",
+        "deps(//:main)",
+    ])
+    .unwrap();
+    let all_args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "cquery", "//..."])
+            .unwrap();
+
+    // Act: evaluate cquery for deps(//:main) with mode.fast=true and for //...
+    let deps_out = execute(&args, repo).unwrap();
+    let all_out = execute(&all_args, repo).unwrap();
+
+    // Assert: only active select branch appears in deps and incompatible target is skipped.
+    assert!(deps_out.ok, "{:?}", deps_out.error);
+    assert!(deps_out.targets.contains(&"//:main".to_string()));
+    assert!(deps_out.targets.contains(&"//:active_dep".to_string()));
+    assert!(!deps_out.targets.contains(&"//:inactive_dep".to_string()));
+    assert!(all_out.ok, "{:?}", all_out.error);
+    assert!(!all_out.targets.contains(&"//:blocked".to_string()));
+}
+
+#[test]
+fn aquery_kind_inputs_outputs_and_deps_inspect_action_graph() {
+    // Arrange: two-stage target where stage2 runs a tool taking stage1's output as input.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"app\")\n");
+    write_text(&repo.join("in.txt"), "hello\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _gen_impl(ctx):
+    out = ctx.actions.declare_output("stage1.txt")
+    ctx.actions.write(out, "s1")
+    return [DefaultInfo(default_output = out)]
+
+def _app_impl(ctx):
+    out = ctx.actions.declare_output("stage2.txt")
+    ctx.actions.run(
+        cmd_args("/bin/sh", "-c", "cp \"$1\" \"$2\"", "sh", ctx.attrs.src, out.as_output()),
+        category = "CopyStage",
+        identifier = "stage2.txt",
+    )
+    return [DefaultInfo(default_output = out)]
+
+gen = rule(impl = _gen_impl, attrs = {})
+app = rule(impl = _app_impl, attrs = {"src": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "gen", "app")
+gen(name = "s1")
+app(name = "s2", src = ":s1")
+"#,
+    );
+    let run = |expr: &str| {
+        let args =
+            CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "aquery", expr])
+                .unwrap();
+        execute(&args, repo).unwrap()
+    };
+
+    // Act: evaluate kind, deps, inputs, and outputs queries over the action graph.
+    let kind_out = run("kind('Copy*', deps(//:s2))");
+    let deps_out = run("deps(//:s2)");
+    let inputs_out = run("inputs(//:s2)");
+    let outputs_out = run("outputs(//:s2)");
+
+    // Assert: action categories, upstream actions, inputs, and outputs match exactly.
+    assert!(kind_out.ok, "{:?}", kind_out.error);
+    assert_eq!(kind_out.aquery_actions.len(), 1);
+    assert_eq!(kind_out.aquery_actions[0].owner, "//:s2");
+    assert_eq!(kind_out.aquery_actions[0].category, "CopyStage");
+    assert_eq!(kind_out.aquery_actions[0].identifier, "stage2.txt");
+    assert!(deps_out.ok, "{:?}", deps_out.error);
+    assert!(deps_out.aquery_actions.iter().any(|a| a.owner == "//:s1"));
+    assert!(deps_out.aquery_actions.iter().any(|a| a.owner == "//:s2"));
+    assert!(inputs_out.ok, "{:?}", inputs_out.error);
+    assert!(inputs_out.targets.iter().any(|p| p.ends_with("stage1.txt")));
+    assert!(outputs_out.ok, "{:?}", outputs_out.error);
+    assert_eq!(outputs_out.targets, vec!["stage2.txt"]);
 }

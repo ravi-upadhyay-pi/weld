@@ -8,20 +8,26 @@ use std::slice;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
 use crate::cli::CliArgs;
 use crate::cli::Command;
+use crate::cli::progress::BuildPhase;
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::materialize::collect_default_artifacts;
+use crate::engine::query::AqueryResult;
+use crate::engine::query::eval_aquery;
+use crate::engine::query::eval_cquery;
 use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
 use crate::exec::local::render_cmd_args_with_tsets;
 use crate::fs_util::remove_if_exists;
+use crate::model::ActionFailure;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
@@ -110,7 +116,9 @@ impl CommandSession<'_> {
             command: "build".to_string(),
             ok: true,
             error: None,
+            failure: None,
             targets: built_targets,
+            aquery_actions: Vec::new(),
             materialized,
             test_reports: Vec::new(),
             run_exit_code: None,
@@ -160,12 +168,20 @@ impl CommandSession<'_> {
                 (label.clone(), is_wildcard)
             })
             .collect();
+        self.progress.set_phase(BuildPhase::Testing);
+        self.progress.add_work(work_items.len());
         let results = self
             .scheduler
             .map_parallel(work_items, |(label, is_wildcard)| {
-                let (report, incompatible) = self.run_with_eviction_retry(|| {
-                    self.execute_test_target(&label, options, &stack)
-                })?;
+                let target_name = label.canonical();
+                self.progress
+                    .work_item_started(&target_name, 0, "Test", &target_name);
+                let outcome = self
+                    .run_with_eviction_retry(|| self.execute_test_target(&label, options, &stack));
+                let failed = outcome.as_ref().map_or(true, |(report, _)| !report.passed);
+                self.progress
+                    .work_item_finished(&target_name, 0, "Test", &target_name, failed);
+                let (report, incompatible) = outcome?;
                 if incompatible {
                     if !is_wildcard {
                         bail!(
@@ -191,7 +207,9 @@ impl CommandSession<'_> {
             command: "test".to_string(),
             ok: all_ok,
             error: None,
+            failure: None,
             targets: reported_labels,
+            aquery_actions: Vec::new(),
             materialized: Vec::new(),
             test_reports: reports,
             run_exit_code: None,
@@ -296,7 +314,9 @@ impl CommandSession<'_> {
                 command: "run".to_string(),
                 ok: true,
                 error: None,
+                failure: None,
                 targets: vec![label.canonical()],
+                aquery_actions: Vec::new(),
                 materialized,
                 test_reports: Vec::new(),
                 run_exit_code: None,
@@ -312,7 +332,47 @@ impl CommandSession<'_> {
             command: "uquery".to_string(),
             ok: true,
             error: None,
+            failure: None,
             targets: results,
+            aquery_actions: Vec::new(),
+            materialized: Vec::new(),
+            test_reports: Vec::new(),
+            run_exit_code: None,
+            stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn run_cquery(&self, expr: &str, current_pkg: &str) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let results = eval_cquery(self, expr, &self.repo_graph.root, current_pkg, &stack)?;
+        Ok(CommandOutput {
+            command: "cquery".to_string(),
+            ok: true,
+            error: None,
+            failure: None,
+            targets: results,
+            aquery_actions: Vec::new(),
+            materialized: Vec::new(),
+            test_reports: Vec::new(),
+            run_exit_code: None,
+            stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn run_aquery(&self, expr: &str, current_pkg: &str) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let (targets, aquery_actions) =
+            match eval_aquery(self, expr, &self.repo_graph.root, current_pkg, &stack)? {
+                AqueryResult::Actions(actions) => (Vec::new(), actions),
+                AqueryResult::Paths(paths) => (paths, Vec::new()),
+            };
+        Ok(CommandOutput {
+            command: "aquery".to_string(),
+            ok: true,
+            error: None,
+            failure: None,
+            targets,
+            aquery_actions,
             materialized: Vec::new(),
             test_reports: Vec::new(),
             run_exit_code: None,
@@ -379,6 +439,14 @@ impl CommandSession<'_> {
         stats.actions_executed = self.counters.actions_executed.load(Ordering::Relaxed);
         stats.action_cache_lookups = self.counters.action_cache_lookups.load(Ordering::Relaxed);
         stats.action_cache_hits = self.counters.action_cache_hits.load(Ordering::Relaxed);
+        stats.action_cache_local_hits = self
+            .counters
+            .action_cache_local_hits
+            .load(Ordering::Relaxed);
+        stats.action_cache_remote_hits = self
+            .counters
+            .action_cache_remote_hits
+            .load(Ordering::Relaxed);
         stats.map_items_executed = self.counters.map_items_executed.load(Ordering::Relaxed);
         stats.map_items_reused = self.counters.map_items_reused.load(Ordering::Relaxed);
         stats.map_items_failed = self.counters.map_items_failed.load(Ordering::Relaxed);
@@ -534,7 +602,9 @@ pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutpu
         command: "clean".to_string(),
         ok: true,
         error: None,
+        failure: None,
         targets: Vec::new(),
+        aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
         run_exit_code: None,
@@ -589,7 +659,9 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
         command: "lock".to_string(),
         ok: true,
         error: None,
+        failure: None,
         targets: Vec::new(),
+        aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
         run_exit_code: None,
@@ -608,6 +680,8 @@ pub(crate) fn command_name(cmd: &Command) -> &'static str {
         Command::Test { .. } => "test",
         Command::Run { .. } => "run",
         Command::Uquery { .. } => "uquery",
+        Command::Cquery { .. } => "cquery",
+        Command::Aquery { .. } => "aquery",
         Command::Clean => "clean",
         Command::Lock => "lock",
         Command::Repo(_) => "repo",
@@ -621,6 +695,8 @@ pub(crate) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
     match cmd {
         Command::Build { .. } | Command::Run { .. } | Command::Test { .. } => true,
         Command::Uquery { .. }
+        | Command::Cquery { .. }
+        | Command::Aquery { .. }
         | Command::Clean
         | Command::Lock
         | Command::Repo(_)
@@ -635,10 +711,19 @@ pub(crate) fn failed_output(command: &str, error: String) -> CommandOutput {
         command: command.to_string(),
         ok: false,
         error: Some(error),
+        failure: None,
         targets: Vec::new(),
+        aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
         run_exit_code: None,
         stats: Stats::default(),
+    }
+}
+
+pub(crate) fn failed_output_from_error(command: &str, err: &Error) -> CommandOutput {
+    CommandOutput {
+        failure: err.downcast_ref::<ActionFailure>().cloned(),
+        ..failed_output(command, format!("{err:#}"))
     }
 }

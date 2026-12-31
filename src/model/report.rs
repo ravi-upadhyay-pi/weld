@@ -1,3 +1,6 @@
+use std::error::Error;
+use std::fmt;
+
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -59,6 +62,54 @@ pub struct BuiltOutput {
     pub is_dir: bool,
 }
 
+/// Structured details captured when a `Run` action exits non-zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionFailure {
+    pub target: String,
+    pub category: String,
+    pub identifier: String,
+    pub command: Vec<String>,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+}
+
+impl fmt::Display for ActionFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "target '{}' action '{}' ({}) failed (exit {})",
+            self.target, self.category, self.identifier, self.exit_code
+        )?;
+        let stderr = self.stderr.trim();
+        let stdout = self.stdout.trim();
+        if !stderr.is_empty() || !stdout.is_empty() {
+            write!(f, ":")?;
+        }
+        if !stderr.is_empty() {
+            write!(f, "\nstderr:\n{stderr}")?;
+        }
+        if !stdout.is_empty() {
+            write!(f, "\nstdout:\n{stdout}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for ActionFailure {}
+
+/// Structured action entry emitted by `weld aquery --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AqueryAction {
+    pub owner: String,
+    pub action_idx: u32,
+    pub category: String,
+    pub identifier: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+}
+
 /// Structured execution statistics emitted via `--json` or `--stats-json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stats {
@@ -83,6 +134,10 @@ pub struct Stats {
     pub actions_executed: u64,
     pub action_cache_lookups: u64,
     pub action_cache_hits: u64,
+    #[serde(default)]
+    pub action_cache_local_hits: u64,
+    #[serde(default)]
+    pub action_cache_remote_hits: u64,
     pub map_items_executed: u64,
     pub map_items_reused: u64,
     pub map_items_failed: u64,
@@ -100,8 +155,12 @@ pub struct CommandOutput {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ActionFailure>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aquery_actions: Vec<AqueryAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materialized: Vec<BuiltOutput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
