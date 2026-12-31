@@ -128,11 +128,7 @@ fn eval_build_file_glob_excludes_gitignored_files_dirs_and_ignored_subpackage_bu
             .unwrap()
             .success()
     );
-    fs::write(
-        repo.join(".gitignore"),
-        "*.gen\nignored_dir/\nsub/BUILD\n",
-    )
-    .unwrap();
+    fs::write(repo.join(".gitignore"), "*.gen\nignored_dir/\nsub/BUILD\n").unwrap();
     fs::write(repo.join("keep.txt"), "ok").unwrap();
     fs::write(repo.join("drop.gen"), "ignored").unwrap();
     fs::create_dir_all(repo.join("ignored_dir")).unwrap();

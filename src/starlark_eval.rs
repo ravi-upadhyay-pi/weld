@@ -144,16 +144,13 @@ struct ResolvedFileLoader<'a> {
 
 impl FileLoader for ResolvedFileLoader<'_> {
     fn load(&self, path: &str) -> starlark::Result<FrozenModule> {
-        let resolved = resolve_bzl_load(path, self.current_package)
-            .map_err(starlark::Error::new_other)?;
-        self.modules
-            .get(&resolved)
-            .cloned()
-            .ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!(
-                    "loaded module '{resolved}' (from '{path}') was not prepared"
-                ))
-            })
+        let resolved =
+            resolve_bzl_load(path, self.current_package).map_err(starlark::Error::new_other)?;
+        self.modules.get(&resolved).cloned().ok_or_else(|| {
+            starlark::Error::new_other(anyhow::anyhow!(
+                "loaded module '{resolved}' (from '{path}') was not prepared"
+            ))
+        })
     }
 }
 
@@ -345,8 +342,10 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = UnpackList::default())] srcs: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] deps: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] tools: UnpackList<String>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        env: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] env: UnpackDictEntries<
+            String,
+            String,
+        >,
         #[starlark(require = named, default = false)] executable: bool,
         eval: &mut Evaluator,
     ) -> starlark::Result<NoneType> {
@@ -409,8 +408,10 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = UnpackList::default())] args: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] srcs: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] deps: UnpackList<String>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        env: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] env: UnpackDictEntries<
+            String,
+            String,
+        >,
         eval: &mut Evaluator,
     ) -> starlark::Result<NoneType> {
         let ctx = require_build_ctx(eval)?;
@@ -443,15 +444,18 @@ fn weld_builtins(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] name: String,
         #[starlark(require = named)] discover_tool: String,
         #[starlark(require = named)] run_tool: String,
-        #[starlark(require = named, default = UnpackList::default())]
-        discover_args: UnpackList<String>,
+        #[starlark(require = named, default = UnpackList::default())] discover_args: UnpackList<
+            String,
+        >,
         #[starlark(require = named, default = UnpackList::default())] run_args: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] srcs: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())]
         fingerprint_covered_srcs: UnpackList<String>,
         #[starlark(require = named, default = UnpackList::default())] deps: UnpackList<String>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        env: UnpackDictEntries<String, String>,
+        #[starlark(require = named, default = UnpackDictEntries::default())] env: UnpackDictEntries<
+            String,
+            String,
+        >,
         #[starlark(require = named, default = false)] batch: bool,
         #[starlark(require = named, default = 0)] max_batch_size: i32,
         eval: &mut Evaluator,
@@ -538,8 +542,7 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     match (pat.first(), path.first()) {
         (None, None) => true,
         (Some(&"**"), _) => {
-            match_segments(&pat[1..], path)
-                || (!path.is_empty() && match_segments(pat, &path[1..]))
+            match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
         }
         (Some(p), Some(s)) => wildcard_match(p, s) && match_segments(&pat[1..], &path[1..]),
         _ => false,

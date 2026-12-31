@@ -18,7 +18,9 @@ fn put_and_materialize_verified_blob_copies_with_requested_mode() {
 
     // Act: store bytes and materialize as executable.
     let (digest, size) = cas.put_bytes(payload).unwrap();
-    let ok = cas.materialize_to(&digest, &dest, true, &mut stats).unwrap();
+    let ok = cas
+        .materialize_to(&digest, &dest, true, &mut stats)
+        .unwrap();
 
     // Assert: file matches payload and mode without hardlinking.
     assert!(ok);
