@@ -36,23 +36,26 @@ use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
 use crate::model::validate_manifest_symlinks;
 
-/// Isolated execution directory with separate non-hidden `root` and `tmp` subdirectories.
+/// Isolated execution directory with a staged `root` under `weld-out/exec` and a short
+/// private `tmp` directory in the OS temp directory so Unix sockets under `TMPDIR` never
+/// overflow `sun_path` on deep repository paths.
 pub struct ExecSandbox {
     dir: Option<TempDir>,
+    tmp_dir: Option<TempDir>,
     root: PathBuf,
     tmp: PathBuf,
 }
 
 impl ExecSandbox {
-    /// Creates a new sandbox under `base_dir` using non-hidden directory names (`run-*/root`, `run-*/tmp`).
+    /// Creates a new sandbox with non-hidden `root` under `base_dir` and a short private `tmp`.
     pub fn new_in(base_dir: &Path) -> Result<Self> {
         let dir = Builder::new().prefix("run-").tempdir_in(base_dir)?;
         let root = dir.path().join("root");
-        let tmp = dir.path().join("tmp");
         fs::create_dir_all(&root)?;
-        fs::create_dir_all(&tmp)?;
+        let (tmp_dir, tmp) = create_short_tmp_dir(dir.path())?;
         Ok(Self {
             dir: Some(dir),
+            tmp_dir,
             root,
             tmp,
         })
@@ -71,11 +74,30 @@ impl ExecSandbox {
 
 impl Drop for ExecSandbox {
     fn drop(&mut self) {
+        if let Some(tmp_dir) = self.tmp_dir.take() {
+            let path = tmp_dir.keep();
+            let _ = remove_if_exists(&path);
+        }
         if let Some(dir) = self.dir.take() {
             let path = dir.keep();
             let _ = remove_if_exists(&path);
         }
     }
+}
+
+fn create_short_tmp_dir(fallback_parent: &Path) -> Result<(Option<TempDir>, PathBuf)> {
+    #[cfg(unix)]
+    if let Ok(tmp) = Builder::new().prefix("w-").tempdir_in("/tmp") {
+        let path = tmp.path().to_path_buf();
+        return Ok((Some(tmp), path));
+    }
+    if let Ok(tmp) = Builder::new().prefix("w-").tempdir() {
+        let path = tmp.path().to_path_buf();
+        return Ok((Some(tmp), path));
+    }
+    let path = fallback_parent.join("tmp");
+    fs::create_dir_all(&path)?;
+    Ok((None, path))
 }
 
 /// Stages all action inputs into `exec_root` using unified canonical relative paths.

@@ -829,22 +829,40 @@ fn run_subprocess_non_executable_tool_returns_error() {
 }
 
 #[test]
-fn exec_sandbox_new_in_uses_non_hidden_dirs_and_separates_tmp() {
-    // Arrange: create a parent directory for execution sandboxes.
+fn exec_sandbox_new_in_uses_non_hidden_dirs_and_short_private_tmp() {
+    // Arrange: create a deeply nested parent directory for execution sandboxes.
     let parent = tempdir().unwrap();
+    let deep = parent
+        .path()
+        .join("a".repeat(32))
+        .join("b".repeat(32))
+        .join("c".repeat(32));
+    fs::create_dir_all(&deep).unwrap();
 
-    // Act: create a new ExecSandbox inside parent.
-    let sandbox = ExecSandbox::new_in(parent.path()).unwrap();
+    // Act: create a new ExecSandbox inside the deep parent.
+    let sandbox = ExecSandbox::new_in(&deep).unwrap();
+    let tmp_path = sandbox.tmp_dir().to_path_buf();
 
-    // Assert: root and tmp are sibling non-hidden directories under a non-hidden run-* directory.
+    // Assert: root stays under deep with non-hidden components while tmp stays short, separate, and non-hidden.
     assert!(sandbox.root().is_dir());
-    assert!(sandbox.tmp_dir().is_dir());
-    assert!(!sandbox.tmp_dir().starts_with(sandbox.root()));
-    let rel_root = sandbox.root().strip_prefix(parent.path()).unwrap();
-    let rel_tmp = sandbox.tmp_dir().strip_prefix(parent.path()).unwrap();
-    for component in rel_root.components().chain(rel_tmp.components()) {
+    assert!(tmp_path.is_dir());
+    assert!(!tmp_path.starts_with(sandbox.root()));
+    let rel_root = sandbox.root().strip_prefix(&deep).unwrap();
+    for component in rel_root.components() {
         assert!(!component.as_os_str().to_string_lossy().starts_with('.'));
     }
+    let tmp_name = tmp_path.file_name().unwrap().to_string_lossy();
+    assert!(!tmp_name.starts_with('.'));
+    #[cfg(unix)]
+    assert!(
+        tmp_path.as_os_str().len() < 40,
+        "expected short Unix TMPDIR, got '{}'",
+        tmp_path.display()
+    );
+
+    // Assert: dropping the sandbox removes the private tmp directory too.
+    drop(sandbox);
+    assert!(!tmp_path.exists());
 }
 
 #[test]
