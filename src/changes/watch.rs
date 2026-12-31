@@ -23,7 +23,6 @@ use crate::store::GraphStore;
 struct DirtySet {
     initialized: bool,
     overflowed: bool,
-    ignore: Vec<String>,
     paths: BTreeSet<String>,
 }
 
@@ -68,11 +67,10 @@ impl ChangeSource for WatchChangeSource {
         repo_id: &RepoId,
         repo_root: &Path,
         checkout_rev: Option<&str>,
-        ignore: &[String],
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome> {
-        DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, ignore, store, stats)
+        DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
     }
 
     fn observe_file(
@@ -84,13 +82,12 @@ impl ChangeSource for WatchChangeSource {
         DefaultChangeSource.observe_file(repo_root, rel_path, stats)
     }
 
-    fn observe_dir(
-        &self,
-        repo_root: &Path,
-        pkg: &str,
-        ignore: &[String],
-    ) -> Result<DirObservation> {
-        DefaultChangeSource.observe_dir(repo_root, pkg, ignore)
+    fn observe_dir(&self, repo_root: &Path, pkg: &str) -> Result<DirObservation> {
+        DefaultChangeSource.observe_dir(repo_root, pkg)
+    }
+
+    fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>> {
+        DefaultChangeSource.discover_packages(repo_root)
     }
 }
 
@@ -101,7 +98,6 @@ impl ChangeSource for WatchChangeSource {
         repo_id: &RepoId,
         repo_root: &Path,
         checkout_rev: Option<&str>,
-        ignore: &[String],
         store: &dyn GraphStore,
         stats: &mut Stats,
     ) -> Result<ReconcileOutcome> {
@@ -110,7 +106,6 @@ impl ChangeSource for WatchChangeSource {
                 repo_id,
                 repo_root,
                 checkout_rev,
-                ignore,
                 store,
                 stats,
             );
@@ -127,11 +122,7 @@ impl ChangeSource for WatchChangeSource {
         }
         let needs_full = {
             let dirty = state.dirty.lock();
-            root_changed
-                || saved.is_none()
-                || !dirty.initialized
-                || dirty.overflowed
-                || dirty.ignore != ignore
+            root_changed || saved.is_none() || !dirty.initialized || dirty.overflowed
         };
         if needs_full {
             state.repo_root = repo_root.to_path_buf();
@@ -139,15 +130,10 @@ impl ChangeSource for WatchChangeSource {
             let mut dirty = state.dirty.lock();
             dirty.initialized = false;
             dirty.overflowed = false;
-            dirty.ignore = ignore.to_vec();
             dirty.paths.clear();
             drop(dirty);
             // Start watches before scanning disk to close the TOCTOU window.
-            match linux::InotifyWatcher::start(
-                repo_root.to_path_buf(),
-                ignore.to_vec(),
-                Arc::clone(&state.dirty),
-            ) {
+            match linux::InotifyWatcher::start(repo_root.to_path_buf(), Arc::clone(&state.dirty)) {
                 Ok(watcher) => {
                     state.watcher = Some(watcher);
                 }
@@ -159,7 +145,6 @@ impl ChangeSource for WatchChangeSource {
                 repo_id,
                 repo_root,
                 checkout_rev,
-                ignore,
                 store,
                 stats,
             )?;
@@ -181,14 +166,13 @@ impl ChangeSource for WatchChangeSource {
                 changed_keys: Vec::new(),
             });
         }
-        let mut changed =
-            match recheck_candidate_paths(repo_id, repo_root, ignore, store, &paths, stats) {
-                Ok(keys) => keys,
-                Err(err) => {
-                    state.dirty.lock().overflowed = true;
-                    return Err(err);
-                }
-            };
+        let mut changed = match recheck_candidate_paths(repo_id, repo_root, store, &paths, stats) {
+            Ok(keys) => keys,
+            Err(err) => {
+                state.dirty.lock().overflowed = true;
+                return Err(err);
+            }
+        };
         let mut direct_dirs = BTreeSet::new();
         for path in &paths {
             let key = Key::PackageDir {
@@ -208,8 +192,7 @@ impl ChangeSource for WatchChangeSource {
             }
         }
         if !direct_dirs.is_empty() {
-            match recheck_dirs_and_packages(repo_id, repo_root, ignore, store, &direct_dirs, false)
-            {
+            match recheck_dirs_and_packages(repo_id, repo_root, store, &direct_dirs, false) {
                 Ok(keys) => changed.extend(keys),
                 Err(err) => {
                     state.dirty.lock().overflowed = true;
@@ -239,26 +222,20 @@ impl ChangeSource for WatchChangeSource {
         DefaultChangeSource.observe_file(repo_root, rel_path, stats)
     }
 
-    fn observe_dir(
-        &self,
-        repo_root: &Path,
-        package: &str,
-        ignore: &[String],
-    ) -> Result<DirObservation> {
-        DefaultChangeSource.observe_dir(repo_root, package, ignore)
+    fn observe_dir(&self, repo_root: &Path, package: &str) -> Result<DirObservation> {
+        DefaultChangeSource.observe_dir(repo_root, package)
     }
 
     fn observe_dirs_batch(
         &self,
         repo_root: &Path,
         packages: &[String],
-        ignore: &[String],
     ) -> Result<Vec<DirObservation>> {
-        DefaultChangeSource.observe_dirs_batch(repo_root, packages, ignore)
+        DefaultChangeSource.observe_dirs_batch(repo_root, packages)
     }
 
-    fn discover_packages(&self, repo_root: &Path, ignore: &[String]) -> Result<Vec<String>> {
-        DefaultChangeSource.discover_packages(repo_root, ignore)
+    fn discover_packages(&self, repo_root: &Path) -> Result<Vec<String>> {
+        DefaultChangeSource.discover_packages(repo_root)
     }
 
     fn invalidate_watch_state(&self) {
@@ -328,7 +305,6 @@ mod linux {
     struct WatcherCore {
         fd: c_int,
         repo_root: PathBuf,
-        ignore: Vec<String>,
         wd_to_rel: HashMap<c_int, String>,
         rel_to_wd: HashMap<String, c_int>,
         dirty: Arc<Mutex<DirtySet>>,
@@ -343,11 +319,7 @@ mod linux {
     }
 
     impl InotifyWatcher {
-        pub(super) fn start(
-            repo_root: PathBuf,
-            ignore: Vec<String>,
-            dirty: Arc<Mutex<DirtySet>>,
-        ) -> Result<Self> {
+        pub(super) fn start(repo_root: PathBuf, dirty: Arc<Mutex<DirtySet>>) -> Result<Self> {
             let fd = unsafe { libc::inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
             if fd < 0 {
                 bail!("inotify_init1 failed: {}", std::io::Error::last_os_error());
@@ -362,7 +334,6 @@ mod linux {
             let mut core = WatcherCore {
                 fd,
                 repo_root: repo_root.clone(),
-                ignore,
                 wd_to_rel: HashMap::new(),
                 rel_to_wd: HashMap::new(),
                 dirty,
@@ -467,7 +438,7 @@ mod linux {
                 let Ok(entry_rel) = join_repo_rel(rel, &name) else {
                     continue;
                 };
-                if is_ignored_repo_path(&entry_rel, &name, &self.ignore) {
+                if is_ignored_repo_path(&entry_rel) {
                     continue;
                 }
                 if record_entries {
@@ -543,7 +514,7 @@ mod linux {
                 let Ok(rel_path) = join_repo_rel(&dir_rel, name) else {
                     continue;
                 };
-                if is_ignored_repo_path(&rel_path, name, &self.ignore) {
+                if is_ignored_repo_path(&rel_path) {
                     continue;
                 }
                 if name == ".gitignore" {

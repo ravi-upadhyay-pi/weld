@@ -1,0 +1,10 @@
+repo(
+    name = "weld",
+    toolchains = ["@third_party//:rust", "@third_party//:cxx"],
+)
+
+git_dep(
+    name = "third_party",
+    url = "https://github.com/ravi-upadhyay-pi/third-party.git",
+    rev = "a599043389098f9130c849f2a560760c32722bd9",
+)

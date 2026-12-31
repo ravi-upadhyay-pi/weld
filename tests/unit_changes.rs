@@ -86,17 +86,17 @@ fn record_repo_packages(repo: &Path, store: &dyn GraphStore) -> Vec<u8> {
 
 #[test]
 fn find_repo_root_nested_package_with_repo_weld_selects_root() {
-    // Arrange: create a root containing REPO.weld and a nested package directory.
+    // Arrange: create a root containing WELD and a nested package directory.
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    fs::write(root.join("REPO.weld"), "repo(name = \"demo\")\n").unwrap();
+    fs::write(root.join("WELD"), "repo(name = \"demo\")\n").unwrap();
     let nested = root.join("a/b/c");
     fs::create_dir_all(&nested).unwrap();
 
     // Act: discover repository root from the nested directory.
     let found = find_repo_root(None, &nested).unwrap();
 
-    // Assert: discovery walks up to the REPO.weld root.
+    // Assert: discovery walks up to the WELD root.
     assert_eq!(found, root);
 }
 
@@ -200,7 +200,7 @@ fn reconcile_repo_subdir_repo_weld_detects_dirty_and_committed_edits() {
     run_git(&git_root, &["config", "diff.relative", "true"]);
     let proj = git_root.join("proj");
     fs::create_dir_all(&proj).unwrap();
-    fs::write(proj.join("REPO.weld"), "repo(name = \"proj\")\n").unwrap();
+    fs::write(proj.join("WELD"), "repo(name = \"proj\")\n").unwrap();
     fs::write(proj.join("a.txt"), "v1").unwrap();
     commit_all(&git_root, "init");
     let db_path = proj.join("weld-out/state/graph.db");
@@ -575,35 +575,31 @@ fn reconcile_repo_unreachable_saved_head_falls_back_to_rehash() {
 
 #[test]
 fn discover_repo_packages_skips_nested_repo_weld_boundary() {
-    // Arrange: root repo with a regular package and a nested fixture repo declaring REPO.weld.
+    // Arrange: root repo with a regular package and a nested fixture repo declaring WELD.
     let dir = tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap();
-    fs::write(repo.join("REPO.weld"), "repo(name = \"root\")\n").unwrap();
+    fs::write(repo.join("WELD"), "repo(name = \"root\")\n").unwrap();
     fs::create_dir_all(repo.join("pkg")).unwrap();
     fs::write(repo.join("pkg/BUILD"), "").unwrap();
     fs::create_dir_all(repo.join("fixtures/subrepo/inner")).unwrap();
-    fs::write(
-        repo.join("fixtures/subrepo/REPO.weld"),
-        "repo(name = \"sub\")\n",
-    )
-    .unwrap();
+    fs::write(repo.join("fixtures/subrepo/WELD"), "repo(name = \"sub\")\n").unwrap();
     fs::write(repo.join("fixtures/subrepo/BUILD"), "").unwrap();
     fs::write(repo.join("fixtures/subrepo/inner/BUILD"), "").unwrap();
 
     // Act: discover packages inside the root repository.
     let packages = discover_repo_packages(&repo).unwrap();
 
-    // Assert: root package is discovered while nested REPO.weld subtree is skipped entirely.
+    // Assert: root package is discovered while nested WELD subtree is skipped entirely.
     assert_eq!(packages, vec!["pkg"]);
 }
 
 #[test]
 fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
-    // Arrange: git repo with `pkg/BUILD`, recorded RepoPackages baseline, then a new `pkg/REPO.weld`.
+    // Arrange: git repo with `pkg/BUILD`, recorded RepoPackages baseline, then a new `pkg/WELD`.
     let dir = tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap();
     init_git_repo(&repo);
-    fs::write(repo.join("REPO.weld"), "repo(name = \"root\")\n").unwrap();
+    fs::write(repo.join("WELD"), "repo(name = \"root\")\n").unwrap();
     fs::create_dir_all(repo.join("pkg")).unwrap();
     fs::write(repo.join("pkg/BUILD"), "").unwrap();
     commit_all(&repo, "init");
@@ -617,9 +613,9 @@ fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
         store.commit().unwrap();
         key
     };
-    fs::write(repo.join("pkg/REPO.weld"), "repo(name = \"nested\")\n").unwrap();
+    fs::write(repo.join("pkg/WELD"), "repo(name = \"nested\")\n").unwrap();
 
-    // Act: reconcile after adding the nested REPO.weld marker.
+    // Act: reconcile after adding the nested WELD marker.
     let store = GraphSession::open(&db_path, &repo_str).unwrap();
     let mut stats = Stats::default();
     let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
@@ -705,25 +701,38 @@ fn reconcile_repo_immutable_checkout_rev_skips_hashing_and_invalidates_on_rev_ch
 }
 
 #[test]
-fn is_ignored_repo_path_uses_configured_patterns_and_always_ignores_git_and_weld_out() {
-    // Arrange: configured ignore list covering scratch and nested cache dir.
-    let ignore = vec!["scratch".to_string(), "tmp/cache".to_string()];
+fn is_ignored_repo_path_matches_builtin_dirs_only() {
+    // Arrange: representative built-in and regular paths.
+    let paths = [".git/config", "weld-out", "buck-out/gen", "src/main.rs"];
 
-    // Act: classify representative paths.
-    let git_ignored = super::is_ignored_repo_path(".git/config", "config", &[]);
-    let out_ignored = super::is_ignored_repo_path("weld-out", "weld-out", &[]);
-    let buck_default = super::is_ignored_repo_path("buck-out", "buck-out", &[]);
-    let scratch_ignored = super::is_ignored_repo_path("scratch", "scratch", &ignore);
-    let nested_ignored = super::is_ignored_repo_path("tmp/cache/item", "item", &ignore);
-    let src_kept = super::is_ignored_repo_path("src/main.rs", "main.rs", &ignore);
+    // Act: classify each path.
+    let results: Vec<bool> = paths
+        .iter()
+        .map(|p| super::is_ignored_repo_path(p))
+        .collect();
 
-    // Assert: built-in ignores always apply, buck-out is no longer hardcoded, configured ignores match.
-    assert!(git_ignored);
-    assert!(out_ignored);
-    assert!(!buck_default);
-    assert!(scratch_ignored);
-    assert!(nested_ignored);
-    assert!(!src_kept);
+    // Assert: .git, weld-out, and buck-out are ignored; normal source files are kept.
+    assert_eq!(results, vec![true, true, true, false]);
+}
+
+#[test]
+fn find_repo_root_skips_enclosing_workspace_only_weld_manifest() {
+    // Arrange: workspace dir with workspace-only WELD and nested app dir with repo WELD.
+    let dir = tempdir().unwrap();
+    let ws = dir.path().canonicalize().unwrap();
+    let app = ws.join("app");
+    let nested = app.join("sub/pkg");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(ws.join("WELD"), "workspace(members = [\"app\"])\n").unwrap();
+    fs::write(app.join("WELD"), "repo(name = \"app\")\n").unwrap();
+
+    // Act: locate repo root from nested directory and from inside workspace dir itself.
+    let from_nested = find_repo_root(None, &nested).unwrap();
+    let from_ws = find_repo_root(None, &ws);
+
+    // Assert: nested resolves to app/; workspace-only WELD is not treated as a repo root.
+    assert_eq!(from_nested, app);
+    assert!(from_ws.is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -740,7 +749,7 @@ fn watch_change_source_reports_clean_delta_and_new_subdir_file() {
     let watcher = super::WatchChangeSource::new();
     let mut stats = Stats::default();
     let first = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     let a_key = record_source_file(&repo, &store, "a.txt");
     let root_dir_key = record_package_dir(&repo, &store, "");
@@ -748,21 +757,21 @@ fn watch_change_source_reports_clean_delta_and_new_subdir_file() {
 
     // Act: reconcile clean, edit a.txt, create sub/b.txt, then reconcile each.
     let clean = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     fs::write(repo.join("a.txt"), "v2").unwrap();
     let edited = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     fs::create_dir_all(repo.join("sub")).unwrap();
     fs::write(repo.join("sub/b.txt"), "new").unwrap();
     let created = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     let sub_b_key = record_source_file(&repo, &store, "sub/b.txt");
     fs::write(repo.join("sub/b.txt"), "new-v2").unwrap();
     let edited_sub = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
 
     // Assert: clean reports watcher_clean, edits and new subdir files report watcher_delta.
@@ -792,7 +801,7 @@ fn watch_change_source_handles_dir_rename_delete_and_recreate() {
     let watcher = super::WatchChangeSource::new();
     let mut stats = Stats::default();
     let _ = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     let item_key = record_source_file(&repo, &store, "sub/item.txt");
     store.commit().unwrap();
@@ -800,25 +809,25 @@ fn watch_change_source_handles_dir_rename_delete_and_recreate() {
     // Act: rename dir -> dir2, delete dir2, recreate dir/item.txt, and edit it.
     fs::rename(repo.join("sub"), repo.join("sub2")).unwrap();
     let after_rename = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     let moved_key = record_source_file(&repo, &store, "sub2/item.txt");
     store.commit().unwrap();
     fs::remove_dir_all(repo.join("sub2")).unwrap();
     let after_delete = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     store.commit().unwrap();
     fs::create_dir_all(repo.join("sub")).unwrap();
     fs::write(repo.join("sub/item.txt"), "v2").unwrap();
     let after_recreate = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
     let _ = record_source_file(&repo, &store, "sub/item.txt");
     store.commit().unwrap();
     fs::write(repo.join("sub/item.txt"), "v3").unwrap();
     let after_edit = watcher
-        .reconcile_repo(&RepoId::root(), &repo, None, &[], &store, &mut stats)
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
         .unwrap();
 
     // Assert: rename, delete, recreate, and subsequent edit all invalidate cleanly.

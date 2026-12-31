@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -12,6 +13,7 @@ use anyhow::Result;
 
 use crate::fs_util::sha256_bytes;
 use crate::model::Baseline;
+use crate::model::label::BUILTIN_IGNORED_DIRS;
 use crate::model::label::normalize_rel_path;
 
 pub(super) struct GitSnapshot {
@@ -29,7 +31,7 @@ enum MappedGitPath {
     Invalid,
 }
 
-pub(super) fn inspect_git(repo_root: &Path, ignore: &[String]) -> Option<GitSnapshot> {
+pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
     if !has_git_context(repo_root) {
         return None;
     }
@@ -51,7 +53,7 @@ pub(super) fn inspect_git(repo_root: &Path, ignore: &[String]) -> Option<GitSnap
         return None;
     };
     let prefix = normalize_git_prefix(prefix_raw)?;
-    let pathspecs = git_pathspecs(&prefix, ignore);
+    let pathspecs = git_pathspecs(&prefix);
     let status_args: Vec<&str> = [
         "-c",
         "core.fileMode=true",
@@ -76,7 +78,7 @@ pub(super) fn inspect_git(repo_root: &Path, ignore: &[String]) -> Option<GitSnap
         prefix,
         dirty_paths,
         untracked_paths,
-        ignore_rules_digest: compute_ignore_rules_digest(repo_root, exclude_path, ignore),
+        ignore_rules_digest: compute_ignore_rules_digest(repo_root, exclude_path),
     })
 }
 
@@ -86,7 +88,6 @@ pub(super) fn compute_git_candidates(
     repo_root: &Path,
     saved: &Baseline,
     snap: &GitSnapshot,
-    ignore: &[String],
 ) -> Result<Option<BTreeSet<String>>> {
     let Some(saved_head) = saved.git_head.as_deref() else {
         return Ok(None);
@@ -106,7 +107,7 @@ pub(super) fn compute_git_candidates(
         if !commit_exists(repo_root, saved_head) {
             return Ok(None);
         }
-        let pathspecs = git_pathspecs(&snap.prefix, ignore);
+        let pathspecs = git_pathspecs(&snap.prefix);
         let diff_args: Vec<&str> = [
             "-c",
             "diff.relative=false",
@@ -141,6 +142,35 @@ pub(super) fn compute_git_candidates(
         return Ok(None);
     }
     Ok(Some(paths))
+}
+
+/// Returns all repo-relative files matching `.gitignore` (tracked or untracked) in one Git call.
+pub fn list_git_ignored(repo_root: &Path) -> HashSet<String> {
+    if !has_git_context(repo_root) {
+        return HashSet::new();
+    }
+    let mut args = vec![
+        "ls-files",
+        "--ignored",
+        "--exclude-standard",
+        "--cached",
+        "--others",
+        "-z",
+        "--",
+        ".",
+    ];
+    let excludes: Vec<String> = BUILTIN_IGNORED_DIRS
+        .iter()
+        .map(|dir| format!(":!{dir}"))
+        .collect();
+    args.extend(excludes.iter().map(String::as_str));
+    let Some(raw) = run_git_stdout(repo_root, &args) else {
+        return HashSet::new();
+    };
+    raw.split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| normalize_rel_path(entry).ok())
+        .collect()
 }
 
 pub(super) fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
@@ -381,11 +411,7 @@ fn insert_mapped_path(
     }
 }
 
-fn compute_ignore_rules_digest(
-    repo_root: &Path,
-    exclude_path: &str,
-    ignore: &[String],
-) -> Option<String> {
+fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<String> {
     let global_path = run_git_stdout(
         repo_root,
         &["config", "--path", "--get", "core.excludesFile"],
@@ -411,11 +437,6 @@ fn compute_ignore_rules_digest(
             None => payload.push(0),
         }
         payload.push(0);
-    }
-    payload.extend_from_slice(b"repo_ignore");
-    for entry in ignore {
-        payload.push(0);
-        payload.extend_from_slice(entry.trim_matches('/').as_bytes());
     }
     Some(sha256_bytes(&payload))
 }
@@ -454,17 +475,11 @@ fn normalize_git_prefix(raw: &str) -> Option<String> {
     Some(format!("{norm}/"))
 }
 
-fn git_pathspecs(prefix: &str, ignore: &[String]) -> Vec<String> {
-    let mut specs = vec![".".to_string(), ":!weld-out".to_string()];
-    for raw in ignore {
-        let pattern = raw.trim_matches('/');
-        if pattern.is_empty() || matches!(pattern, ".git" | "weld-out") {
-            continue;
-        }
-        if pattern.contains(['*', '?']) {
-            specs.push(format!(":(exclude,glob){pattern}"));
-        } else {
-            specs.push(format!(":!{pattern}"));
+fn git_pathspecs(prefix: &str) -> Vec<String> {
+    let mut specs = vec![".".to_string()];
+    for dir in BUILTIN_IGNORED_DIRS {
+        if *dir != ".git" {
+            specs.push(format!(":!{dir}"));
         }
     }
     if prefix.is_empty() {

@@ -20,6 +20,7 @@ use super::manifest::LockedRepo;
 use super::manifest::format_lock_file;
 use super::manifest::parse_local_config;
 use super::manifest::parse_lock_file;
+use super::manifest::parse_manifest;
 use super::manifest::parse_repo_manifest;
 use super::manifest::parse_workspace_manifest;
 use crate::model::CanonicalLabel;
@@ -62,12 +63,11 @@ fn label(raw: &str) -> CanonicalLabel {
 
 #[test]
 fn manifest_and_lock_round_trip_preserve_entries() {
-    // Arrange: a REPO.weld with branch policy and a REPO.lock with unsorted entries.
+    // Arrange: a WELD manifest with branch policy and a WELD.lock with unsorted entries.
     let manifest_text = r#"
 repo(
     name = "app",
     toolchains = ["//tc:rust"],
-    ignore = ["dist/"],
     config = {"rust": {"opt_level": 3}},
     remote_cache = cache("https://cache.example.com", upload = True),
 )
@@ -104,7 +104,6 @@ local_dep(name = "helper", path = "../helper", subdir = "sub")
     // Assert: manifest sections parse accurately and lock entries are sorted JSON with version 1.
     assert_eq!(manifest.name, "app");
     assert_eq!(manifest.toolchains, vec!["//tc:rust"]);
-    assert_eq!(manifest.ignore, vec!["dist/"]);
     assert_eq!(manifest.config["rust"]["opt_level"], "3");
     assert!(manifest.remote_cache.unwrap().tls);
     assert_eq!(decoded_lock.version, 1);
@@ -115,7 +114,7 @@ local_dep(name = "helper", path = "../helper", subdir = "sub")
 
 #[test]
 fn parse_repo_manifest_rejects_duplicate_repo_duplicate_dep_and_conflicting_selectors() {
-    // Arrange: invalid REPO.weld snippets exercising strict declarative invariants.
+    // Arrange: invalid WELD snippets exercising strict declarative invariants.
     let double_repo = "repo(name = \"a\")\nrepo(name = \"b\")\n";
     let dup_dep = "local_dep(\"x\", \"../a\")\ngit_dep(\"x\", \"https://example.com/x.git\")\n";
     let rev_and_branch =
@@ -138,7 +137,7 @@ fn parse_repo_manifest_rejects_duplicate_repo_duplicate_dep_and_conflicting_sele
 
 #[test]
 fn parse_workspace_manifest_supports_workspace_dict_and_flat_local_repo() {
-    // Arrange: WORKSPACE.weld combining workspace(members, repos) and flat local_repo() calls.
+    // Arrange: WELD combining workspace(members, repos) and flat local_repo() calls.
     let doc = r#"
 workspace(
     members = ["app", "lib"],
@@ -288,7 +287,7 @@ fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
         &shared_dir,
         &[
             (
-                "REPO.weld",
+                "WELD",
                 "repo(name = \"shared\", toolchains = [\"//tc:shared\"])\n",
             ),
             ("lib.txt", "v1"),
@@ -299,13 +298,13 @@ fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
     let dep_a_manifest = format!(
         "repo(name = \"dep_a\", toolchains = [\"//tc:a\"])\ngit_dep(\"shared\", \"{shared_file_url}\", rev = \"{shared_rev}\")\n"
     );
-    init_git_repo(&dep_a_dir, &[("REPO.weld", &dep_a_manifest)]);
+    init_git_repo(&dep_a_dir, &[("WELD", &dep_a_manifest)]);
     let dep_b_dir = tmp.path().join("dep_b");
     let dep_b_manifest = format!(
         "repo(name = \"dep_b\")\ngit_dep(\"shared\", \"{}\", rev = \"{shared_rev}\")\n",
         shared_dir.display()
     );
-    init_git_repo(&dep_b_dir, &[("REPO.weld", &dep_b_manifest)]);
+    init_git_repo(&dep_b_dir, &[("WELD", &dep_b_manifest)]);
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     let root_manifest = format!(
@@ -313,7 +312,7 @@ fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
         dep_a_dir.display(),
         dep_b_dir.display()
     );
-    fs::write(root_dir.join("REPO.weld"), root_manifest).unwrap();
+    fs::write(root_dir.join("WELD"), root_manifest).unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
     let options = ResolveOptions {
         trusted_branch_fetch: true,
@@ -356,7 +355,7 @@ fn resolve_git_branch_wildcard_missing_branch_falls_back_to_default() {
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     fs::write(
-        root_dir.join("REPO.weld"),
+        root_dir.join("WELD"),
         format!(
             "git_dep(\"dep\", \"file://{}\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
             dep_dir.display()
@@ -388,7 +387,7 @@ fn resolve_git_branch_network_error_does_not_fall_back_to_default() {
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     fs::write(
-        root_dir.join("REPO.weld"),
+        root_dir.join("WELD"),
         format!(
             "git_dep(\"dep\", \"file://{}/does-not-exist\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
             tmp.path().display()
@@ -414,19 +413,19 @@ fn resolve_git_branch_network_error_does_not_fall_back_to_default() {
 
 #[test]
 fn resolve_git_locked_drift_against_pinned_rev_returns_error() {
-    // Arrange: REPO.weld pins one commit while REPO.lock locks a different commit.
+    // Arrange: WELD pins one commit while WELD.lock locks a different commit.
     let tmp = TempDir::new().unwrap();
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     let pinned = "a".repeat(40);
     let locked = "b".repeat(40);
     fs::write(
-        root_dir.join("REPO.weld"),
+        root_dir.join("WELD"),
         format!("git_dep(\"dep\", \"https://example.com/dep.git\", rev = \"{pinned}\")\n"),
     )
     .unwrap();
     fs::write(
-        root_dir.join("REPO.lock"),
+        root_dir.join("WELD.lock"),
         format_lock_file(&LockFile {
             version: LOCK_VERSION,
             repos: vec![LockedRepo {
@@ -463,7 +462,7 @@ fn resolve_git_offline_missing_mirror_returns_error() {
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     fs::write(
-        root_dir.join("REPO.weld"),
+        root_dir.join("WELD"),
         format!(
             "git_dep(\"dep\", \"file://{}\", rev = \"{dep_rev}\")\n",
             dep_dir.display()
@@ -496,9 +495,9 @@ fn resolve_nested_same_named_repos_allocate_distinct_ids() {
     fs::create_dir_all(&inner).unwrap();
     fs::create_dir_all(&outer).unwrap();
     fs::create_dir_all(&root).unwrap();
-    fs::write(inner.join("REPO.weld"), "repo(name = \"dup\")\n").unwrap();
+    fs::write(inner.join("WELD"), "repo(name = \"dup\")\n").unwrap();
     fs::write(
-        outer.join("REPO.weld"),
+        outer.join("WELD"),
         format!(
             "repo(name = \"dup\")\nlocal_dep(\"inner\", \"{}\")\n",
             inner.display()
@@ -506,7 +505,7 @@ fn resolve_nested_same_named_repos_allocate_distinct_ids() {
     )
     .unwrap();
     fs::write(
-        root.join("REPO.weld"),
+        root.join("WELD"),
         format!("local_dep(\"outer\", \"{}\")\n", outer.display()),
     )
     .unwrap();
@@ -548,14 +547,14 @@ fn resolve_remote_git_path_dep_escape_returns_error() {
     let rev = init_git_repo(
         &remote,
         &[(
-            "REPO.weld",
+            "WELD",
             "repo(name = \"remote\")\nlocal_dep(\"evil\", \"../outside\")\n",
         )],
     );
     let root = tmp.path().join("root");
     fs::create_dir_all(&root).unwrap();
     fs::write(
-        root.join("REPO.weld"),
+        root.join("WELD"),
         format!(
             "git_dep(\"remote\", \"file://{}\", rev = \"{rev}\")\n",
             remote.display()
@@ -580,12 +579,12 @@ fn resolve_root_override_unifies_transitive_git_dep() {
     let tmp = TempDir::new().unwrap();
     let local_lib = tmp.path().join("local_lib");
     fs::create_dir_all(&local_lib).unwrap();
-    fs::write(local_lib.join("REPO.weld"), "repo(name = \"local_lib\")\n").unwrap();
+    fs::write(local_lib.join("WELD"), "repo(name = \"local_lib\")\n").unwrap();
     let mid = tmp.path().join("mid");
     fs::create_dir_all(&mid).unwrap();
     let unreachable = "https://example.invalid/unreachable.git";
     fs::write(
-        mid.join("REPO.weld"),
+        mid.join("WELD"),
         format!(
             "repo(name = \"mid\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
             "0".repeat(40)
@@ -595,7 +594,7 @@ fn resolve_root_override_unifies_transitive_git_dep() {
     let root = tmp.path().join("root");
     fs::create_dir_all(&root).unwrap();
     fs::write(
-        root.join("REPO.weld"),
+        root.join("WELD"),
         format!(
             "local_dep(\"app\", \"{}\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
             mid.display(),
@@ -630,7 +629,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
     fs::create_dir_all(&cyc_a).unwrap();
     fs::create_dir_all(&cyc_b).unwrap();
     fs::write(
-        cyc_a.join("REPO.weld"),
+        cyc_a.join("WELD"),
         format!(
             "repo(name = \"a\")\nlocal_dep(\"b\", \"{}\")\n",
             cyc_b.display()
@@ -638,7 +637,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
     )
     .unwrap();
     fs::write(
-        cyc_b.join("REPO.weld"),
+        cyc_b.join("WELD"),
         format!(
             "repo(name = \"b\")\nlocal_dep(\"a\", \"{}\")\n",
             cyc_a.display()
@@ -647,11 +646,12 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
     .unwrap();
     let local_dep = tmp.path().join("local_dep");
     fs::create_dir_all(&local_dep).unwrap();
-    fs::write(local_dep.join("REPO.weld"), "repo(name = \"local_dep\")\n").unwrap();
-    let ws_root = tmp.path().join("ws_root");
+    fs::write(local_dep.join("WELD"), "repo(name = \"local_dep\")\n").unwrap();
+    let ws_parent = tmp.path().join("ws");
+    let ws_root = ws_parent.join("app");
     fs::create_dir_all(&ws_root).unwrap();
     fs::write(
-        ws_root.join("REPO.weld"),
+        ws_root.join("WELD"),
         format!(
             "git_dep(\"lib\", \"https://example.invalid/unreachable.git\", rev = \"{}\")\n",
             "0".repeat(40)
@@ -659,14 +659,14 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
     )
     .unwrap();
     fs::write(
-        ws_root.join("WORKSPACE.weld"),
+        ws_parent.join("WELD"),
         format!("local_repo(\"lib\", \"{}\")\n", local_dep.display()),
     )
     .unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
     let cli_dep = tmp.path().join("cli_dep");
     fs::create_dir_all(&cli_dep).unwrap();
-    fs::write(cli_dep.join("REPO.weld"), "repo(name = \"cli_dep\")\n").unwrap();
+    fs::write(cli_dep.join("WELD"), "repo(name = \"cli_dep\")\n").unwrap();
     let cli_overrides = BTreeMap::from([("lib".to_string(), cli_dep)]);
 
     // Act: trigger cycle error, workspace override, and CLI override precedence.
@@ -687,7 +687,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
         )
         .unwrap();
 
-    // Assert: cycle reported clearly and CLI override beats WORKSPACE.weld which beats remote git.
+    // Assert: cycle reported clearly and CLI override beats WELD which beats remote git.
     assert!(cycle_err.contains("cycle detected"));
     assert_eq!(
         ws_graph.resolve_alias(&RepoId::root(), "lib").unwrap(),
@@ -701,12 +701,12 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
 
 #[test]
 fn resolve_local_config_overrides_remote_cache_and_layers_config_sections() {
-    // Arrange: REPO.weld defines base remote_cache and config; .weld.local overrides both.
+    // Arrange: WELD defines base remote_cache and config; .weld.local overrides both.
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("app");
     fs::create_dir_all(&root).unwrap();
     fs::write(
-        root.join("REPO.weld"),
+        root.join("WELD"),
         r#"repo(
     name = "app",
     remote_cache = cache("old.invalid:8980", upload = False, tls = True),
@@ -727,7 +727,7 @@ config(build = {"profile": "release"}, extra = {"flag": "on"})
     // Act: resolve the repository graph.
     let graph = resolver.resolve(&root, &ResolveOptions::default()).unwrap();
 
-    // Assert: remote_cache is overridden and config keys merge over REPO.weld defaults.
+    // Assert: remote_cache is overridden and config keys merge over WELD defaults.
     let manifest = &graph.get(&RepoId::root()).unwrap().manifest;
     let remote = manifest.remote_cache.as_ref().unwrap();
     assert_eq!(remote.address, "127.0.0.1:9999");
@@ -788,7 +788,7 @@ fn parse_local_config_rejects_legacy_remote_cache_alias() {
 
 #[test]
 fn resolve_workspace_manifest_in_parent_dir_resolves_relative_to_workspace_dir() {
-    // Arrange: parent workspace holding WORKSPACE.weld with a sibling lib and nested member app.
+    // Arrange: parent workspace holding WELD with a sibling lib and nested member app.
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().canonicalize().unwrap();
     let app = ws.join("app");
@@ -796,25 +796,41 @@ fn resolve_workspace_manifest_in_parent_dir_resolves_relative_to_workspace_dir()
     fs::create_dir_all(&app).unwrap();
     fs::create_dir_all(&lib).unwrap();
     fs::write(
-        ws.join("WORKSPACE.weld"),
+        ws.join("WELD"),
         r#"workspace(members = ["app"], repos = {"lib": "lib"})
 "#,
     )
     .unwrap();
     fs::write(
-        app.join("REPO.weld"),
+        app.join("WELD"),
         r#"repo(name = "app")
 git_dep(name = "lib", url = "https://example.invalid/lib.git", rev = "0123456789012345678901234567890123456789")
 "#,
     )
     .unwrap();
-    fs::write(lib.join("REPO.weld"), "repo(name = \"lib\")\n").unwrap();
+    fs::write(lib.join("WELD"), "repo(name = \"lib\")\n").unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
 
     // Act: resolve from inside the nested member repo directory.
     let graph = resolver.resolve(&app, &ResolveOptions::default()).unwrap();
 
-    // Assert: workspace repo path resolved relative to WORKSPACE.weld directory, not app/.
+    // Assert: workspace repo path resolved relative to WELD directory, not app/.
     let lib_id = graph.resolve_alias(&RepoId::root(), "lib").unwrap();
     assert_eq!(graph.get(&lib_id).unwrap().root_dir, lib);
+}
+
+#[test]
+fn parse_manifest_rejects_mixing_repo_and_workspace_declarations() {
+    // Arrange: a WELD file combining repo() with workspace() and another combining git_dep() with local_repo().
+    let mixed_ws = "repo(name = \"a\")\nworkspace(members = [\"sub\"])\n";
+    let mixed_override =
+        "git_dep(\"x\", \"https://example.com/x.git\")\nlocal_repo(\"x\", \"../x\")\n";
+
+    // Act: parse both mixed manifests.
+    let res_ws = parse_manifest(mixed_ws);
+    let res_override = parse_manifest(mixed_override);
+
+    // Assert: mixing repository and workspace declarations fails explicitly.
+    assert!(res_ws.is_err());
+    assert!(res_override.is_err());
 }

@@ -108,7 +108,6 @@ fn glob_skips_subpackages_and_records_observed_dirs() {
         "",
         &["**/*.txt".to_string()],
         &["*.log".to_string()],
-        &[],
     )
     .unwrap();
 
@@ -628,7 +627,7 @@ fn glob_static_prefix_prunes_unrelated_directories() {
     write_text(&dir.path().join("other/sub/b.rs"), "b");
 
     // Act: evaluate glob with a static prefix before `**`.
-    let result = run_glob(dir.path(), "", &["src/**/*.rs".to_string()], &[], &[]).unwrap();
+    let result = run_glob(dir.path(), "", &["src/**/*.rs".to_string()], &[]).unwrap();
 
     // Assert: only `src` subtree was traversed and matched.
     assert_eq!(result.files, vec!["src/sub/a.rs"]);
@@ -1164,7 +1163,6 @@ fn glob_matches_double_star_across_nested_and_zero_segments() {
         "pkg",
         &["**/*.rs".to_string()],
         &["**/c.rs".to_string()],
-        &[],
     )
     .unwrap();
 

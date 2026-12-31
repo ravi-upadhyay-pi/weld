@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::iter;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
@@ -39,6 +40,21 @@ fn write_text(path: &Path, body: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, body).unwrap();
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -116,7 +132,7 @@ fn build_deep_chain_512_targets_completes_without_stack_overflow() {
     // Arrange: a repository with a 512-deep chain of alias targets.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"deep\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"deep\")\n");
     write_text(&repo.join("in.txt"), "root-value\n");
     let mut build = String::from("export_file(name = \"n0\", src = \"in.txt\")\n");
     for idx in 1..=512 {
@@ -143,7 +159,7 @@ fn uquery_deps_rdeps_kind_and_set_ops_work_across_select_branches() {
     // Arrange: a small graph with a select() branch edge and multiple rule kinds.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"qry\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"qry\")\n");
     write_text(&repo.join("a.txt"), "hello\n");
     write_text(
         &repo.join("BUILD"),
@@ -216,7 +232,7 @@ fn build_recursive_skips_incompatible_target_and_explicit_errors() {
     // Arrange: one compatible target and one incompatible target gated by an opposite OS constraint.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"compat\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"compat\")\n");
     write_text(&repo.join("ok.txt"), "ok\n");
     let incompatible_os = if cfg!(target_os = "windows") {
         "@weld//os:linux"
@@ -266,14 +282,14 @@ fn build_multi_repo_override_resolves_external_target_and_scopes_recursive() {
     let dir = tempdir().unwrap();
     let root_repo = dir.path().join("root");
     let dep_repo = dir.path().join("dep");
-    write_text(&dep_repo.join("REPO.weld"), "repo(name = \"dep\")\n");
+    write_text(&dep_repo.join("WELD"), "repo(name = \"dep\")\n");
     write_text(&dep_repo.join("msg.txt"), "from-dep\n");
     write_text(
         &dep_repo.join("BUILD"),
         "export_file(name = \"msg\", src = \"msg.txt\", visibility = [\"PUBLIC\"])\n",
     );
     write_text(
-        &root_repo.join("REPO.weld"),
+        &root_repo.join("WELD"),
         "repo(name = \"root\")\nlocal_dep(name = \"dep\", path = \"../dep\")\n",
     );
     write_text(
@@ -438,7 +454,7 @@ fn build_json_load_imports_value_and_invalidates_on_edit() {
     // Arrange: a repo loading data.json into a .bzl macro used by BUILD.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"jsload\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"jsload\")\n");
     write_text(&repo.join("data.json"), "{\"msg\": \"hello-v1\"}");
     write_text(
         &repo.join("defs.bzl"),
@@ -480,7 +496,7 @@ fn build_dynamic_output_reads_input_and_materializes_generated_output() {
     // Arrange: a rule emitting a dynamic_output callback that reads a generated file.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"dyn\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"dyn\")\n");
     write_text(&repo.join("in.txt"), "dynamic-payload");
     write_text(
         &repo.join("dyn.bzl"),
@@ -519,11 +535,11 @@ dyn_rule = rule(impl = _dyn_impl, attrs = {"src": attrs.source()})
 
 #[test]
 fn build_toolchain_dep_resolves_from_repo_weld_registry() {
-    // Arrange: a repo registering a toolchain in REPO.weld and a rule omitting its toolchain_dep attr.
+    // Arrange: a repo registering a toolchain in WELD and a rule omitting its toolchain_dep attr.
     let dir = tempdir().unwrap();
     let repo = dir.path();
     write_text(
-        &repo.join("REPO.weld"),
+        &repo.join("WELD"),
         "repo(name = \"tcdemo\", toolchains = [\"//tc:my_tc\"])\n",
     );
     write_text(
@@ -559,7 +575,7 @@ use_tc = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers = 
     // Act: build the consumer target.
     let out = execute(&args, repo).unwrap();
 
-    // Assert: toolchain resolved automatically from REPO.weld and supplied MyTcInfo.
+    // Assert: toolchain resolved automatically from WELD and supplied MyTcInfo.
     assert!(out.ok, "{:?}", out.error);
     assert_eq!(
         fs::read_to_string(&out.materialized[0].path).unwrap(),
@@ -572,7 +588,7 @@ fn build_bzl_impl_edit_and_top_level_config_invalidate_target() {
     // Arrange: a custom rule reading config at top level in .bzl and writing output in impl.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"bzlinv\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"bzlinv\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -636,7 +652,7 @@ fn build_ordinal_verify_suspect_handles_deleted_dep_after_edge_removal() {
     // Arrange: consumer depends on doomed; build, then delete doomed and remove edge from consumer.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"ord\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"ord\")\n");
     write_text(&repo.join("a.txt"), "hello");
     write_text(
         &repo.join("BUILD"),
@@ -667,7 +683,7 @@ fn build_transitive_validation_info_blocks_consumer_build() {
     // Arrange: transitive dependency attaches a failing ValidationInfo action.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"val\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"val\")\n");
     write_text(&repo.join("a.txt"), "ok");
     write_text(
         &repo.join("defs.bzl"),
@@ -708,7 +724,7 @@ fn build_directory_output_rebuild_preserves_directory_contents() {
     // Arrange: a rule declaring a directory output populated with a file.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"dirout\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"dirout\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -763,7 +779,7 @@ fn build_attrs_source_unwraps_single_output_and_host_select_and_transitive_incom
     } else {
         "@weld//os:windows"
     };
-    write_text(&repo.join("REPO.weld"), "repo(name = \"srcsel\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"srcsel\")\n");
     write_text(&repo.join("a.txt"), "ok");
     write_text(
         &repo.join("defs.bzl"),
@@ -831,7 +847,7 @@ fn uquery_hyphenated_labels_precedence_rdeps_outside_universe_and_comma_set() {
     // Arrange: hyphenated package and target names exercising `^` precedence, commas in `set`, and `rdeps`.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"hq\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"hq\")\n");
     write_text(&repo.join("my-pkg/a.txt"), "a");
     write_text(
         &repo.join("my-pkg/BUILD"),
@@ -874,7 +890,7 @@ fn test_empty_suite_and_export_file_copy_and_filegroup_dedup_work_cleanly() {
     // Arrange: empty test_suite, export_file(out=..., mode="copy"), and filegroup across packages sharing basename.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"misc\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"misc\")\n");
     write_text(&repo.join("p1/data.txt"), "one");
     write_text(&repo.join("p2/data.txt"), "two");
     write_text(
@@ -969,7 +985,7 @@ fn build_dynamic_output_multi_output_captured_artifact_intermediate_and_with_inp
     // Arrange: a dynamic_output rule binding 2 outputs in one action, an internal intermediate, and captured artifact arg.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"dyntest\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"dyntest\")\n");
     write_text(&repo.join("trigger.txt"), "go");
     write_text(&repo.join("payload.txt"), "payload-data");
     write_text(
@@ -1032,7 +1048,7 @@ fn build_alias_does_not_prune_target_sibling_outputs() {
     // Arrange: a producer emitting two outputs and an alias pointing only at one subtarget.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"aliasprune\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"aliasprune\")\n");
     write_text(
         &repo.join("BUILD"),
         r#"
@@ -1076,7 +1092,7 @@ fn uquery_kind_deps_skips_virtual_weld_and_scans_inline_location_and_exe() {
     // Arrange: a target referencing @weld//os:linux plus inline $(location ...) and $(exe ...).
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"uq\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"uq\")\n");
     write_text(&repo.join("in.txt"), "hi");
     write_text(
         &repo.join("BUILD"),
@@ -1119,7 +1135,7 @@ fn build_genrule_single_string_exe_cmd_and_at_scope_env_succeed() {
     // Arrange: a genrule with cmd = ":exe" (single string label) and env value starting with '@'.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"envscope\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"envscope\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r##"
@@ -1165,7 +1181,7 @@ fn build_toolchain_priority_edit_invalidates_consumer_and_skips_self_cycle() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
     write_text(
-        &repo.join("REPO.weld"),
+        &repo.join("WELD"),
         "repo(name = \"tcprio\", toolchains = [\"//tc:high\", \"//tc:low\", \"//tc:fallback\"])\n",
     );
     write_text(
@@ -1266,7 +1282,7 @@ fn build_toolchain_aarch64_constraint_normalizes_to_arm64() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
     write_text(
-        &repo.join("REPO.weld"),
+        &repo.join("WELD"),
         "repo(name = \"tcarch\", toolchains = [\"//tc:arm\"])\n",
     );
     write_text(
@@ -1330,7 +1346,7 @@ fn build_eviction_digest_changed_recovers_transitively_and_concurrently() {
     let repo = dir.path();
     let marker = dir.path().join("marker.txt");
     write_text(&marker, "v1");
-    write_text(&repo.join("REPO.weld"), "repo(name = \"evict\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"evict\")\n");
     write_text(
         &repo.join("BUILD"),
         &format!(
@@ -1383,7 +1399,7 @@ fn build_one_of_enforces_required_providers_and_ignores_string_labels() {
     // Arrange: a rule with OneOf(dep(providers=[NeedInfo])) and OneOf(list(string()), string()).
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"oneof\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"oneof\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -1429,7 +1445,7 @@ fn build_parallel_analysis_waiter_receives_real_error_message() {
     // Arrange: two consumers concurrently analyzing a failing shared dependency.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"parerr\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"parerr\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -1497,7 +1513,7 @@ fn test_single_test_stages_env_artifacts_in_exec_root() {
     // Arrange: a test rule referencing an artifact in env (with run_from_project_root accepted for compatibility).
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"rootenv\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"rootenv\")\n");
     write_text(&repo.join("data.txt"), "hello-root");
     write_text(
         &repo.join("defs.bzl"),
@@ -1538,7 +1554,7 @@ fn build_with_inputs_leaf_actions_execute_concurrently_in_action_dag() {
     let repo = dir.path();
     let sync_dir = dir.path().join("sync");
     fs::create_dir_all(&sync_dir).unwrap();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"dagpar\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"dagpar\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -1621,7 +1637,7 @@ fn prefetch_actions_for_targets_executes_transitive_validation_actions() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
     let marker = dir.path().join("validated.marker");
-    write_text(&repo.join("REPO.weld"), "repo(name = \"valdag\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"valdag\")\n");
     write_text(&repo.join("a.txt"), "ok");
     write_text(
         &repo.join("defs.bzl"),
@@ -1689,7 +1705,7 @@ fn prefetch_actions_for_targets_executes_intermediate_dynamic_output_actions() {
     let repo = dir.path();
     let sync_dir = dir.path().join("sync");
     fs::create_dir_all(&sync_dir).unwrap();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"dynint\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"dynint\")\n");
     write_text(&repo.join("trigger.txt"), "go");
     write_text(
         &repo.join("defs.bzl"),
@@ -1775,7 +1791,7 @@ fn build_parallel_targets_sharing_dir_output_materialize_without_race() {
     // Arrange: one directory producer and several aliases sharing its DefaultInfo directory output.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"sharedmat\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"sharedmat\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -1833,7 +1849,7 @@ fn build_write_with_inputs_source_edit_skips_write_and_rebuilds_downstream_run()
     // Arrange: a rule writing a cmd_args manifest with_inputs=True consumed by a Run action.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"writecut\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"writecut\")\n");
     write_text(&repo.join("data.txt"), "v1");
     write_text(
         &repo.join("defs.bzl"),
@@ -1878,7 +1894,7 @@ fn build_pure_builtin_write_skips_action_cache_and_sandbox() {
     // Arrange: a rule emitting only a pure in-memory write action.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"purewrite\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"purewrite\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -1973,7 +1989,7 @@ fn build_deep_tset_chain_normalizes_action_indices_and_deduplicates_tset_nodes()
     // Arrange: a 5-target chain where the leaf binds two outputs to one action and stores the second in a tset.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"tsetchain\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"tsetchain\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -2069,14 +2085,13 @@ chain(name = "n4", dep = ":n3")
 }
 
 #[test]
-fn build_repo_ignore_hides_scratch_files_from_glob_and_package_discovery() {
-    // Arrange: repo declaring ignore = ["scratch"] with a BUILD and text file inside scratch/.
+fn build_gitignore_hides_scratch_files_from_glob_and_package_discovery() {
+    // Arrange: git repo whose .gitignore excludes scratch/ while scratch/ holds a BUILD and text file.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(
-        &repo.join("REPO.weld"),
-        "repo(name = \"ign\", ignore = [\"scratch\"])\n",
-    );
+    run_git(repo, &["init", "-q", "-b", "main"]);
+    write_text(&repo.join("WELD"), "repo(name = \"ign\")\n");
+    write_text(&repo.join(".gitignore"), "scratch/\nweld-out/\n");
     write_text(&repo.join("keep.txt"), "kept");
     write_text(&repo.join("scratch/hidden.txt"), "hidden");
     write_text(
@@ -2102,11 +2117,76 @@ fn build_repo_ignore_hides_scratch_files_from_glob_and_package_discovery() {
 }
 
 #[test]
+fn build_gitignored_explicit_source_input_fails_fast() {
+    // Arrange: git repo with src/secret.txt listed in .gitignore and referenced explicitly in BUILD.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"]);
+    run_git(repo, &["config", "user.name", "Test User"]);
+    run_git(repo, &["config", "user.email", "test@example.com"]);
+    write_text(&repo.join("WELD"), "repo(name = \"sec\")\n");
+    write_text(&repo.join(".gitignore"), "src/secret.txt\nweld-out/\n");
+    write_text(&repo.join("src/secret.txt"), "top-secret");
+    write_text(
+        &repo.join("BUILD"),
+        "export_file(name = \"sec\", src = \"src/secret.txt\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:sec"])
+            .unwrap();
+
+    // Act: build the target referencing the gitignored input.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: build fails fast naming the gitignored source input.
+    assert!(!out.ok);
+    let err = out.error.unwrap_or_default();
+    assert!(
+        err.contains("src/secret.txt") && err.contains("ignored by .gitignore"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn build_adding_existing_input_to_gitignore_fails_on_rebuild() {
+    // Arrange: committed git repo whose input builds cleanly before being added to .gitignore.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    run_git(repo, &["init", "-q", "-b", "main"]);
+    run_git(repo, &["config", "user.name", "Test User"]);
+    run_git(repo, &["config", "user.email", "test@example.com"]);
+    write_text(&repo.join("WELD"), "repo(name = \"sec2\")\n");
+    write_text(&repo.join(".gitignore"), "weld-out/\n");
+    write_text(&repo.join("src/secret.txt"), "v1");
+    write_text(
+        &repo.join("BUILD"),
+        "export_file(name = \"sec\", src = \"src/secret.txt\")\n",
+    );
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-q", "-m", "init"]);
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:sec"])
+            .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+
+    // Act: add src/secret.txt to .gitignore and rebuild incrementally.
+    write_text(&repo.join(".gitignore"), "weld-out/\nsrc/secret.txt\n");
+    let err = execute(&args, repo).unwrap_err().to_string();
+
+    // Assert: rebuild detects the newly ignored explicit input and fails fast.
+    assert!(
+        err.contains("src/secret.txt") && err.contains("ignored by .gitignore"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn build_unrelated_config_flag_skips_all_target_analysis() {
     // Arrange: two targets where only :reader calls read_config("app", "mode").
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"cfgfine\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"cfgfine\")\n");
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -2185,7 +2265,7 @@ fn build_select_on_config_value_invalidates_only_on_used_key() {
     // Arrange: target using select() against config_setting(values = {"sel.mode": "fast"}).
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"selcfg\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"selcfg\")\n");
     write_text(&repo.join("slow.txt"), "slow");
     write_text(&repo.join("fast.txt"), "fast");
     write_text(
@@ -2237,7 +2317,7 @@ fn build_cross_module_dynamic_output_callback_executes_and_invalidates() {
     // Arrange: rule in rules.bzl passing dynamic_output callback defined in helper.bzl.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"xdyn\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"xdyn\")\n");
     write_text(&repo.join("in.txt"), "world");
     write_text(
         &repo.join("helper.bzl"),
@@ -2299,7 +2379,7 @@ fn build_partial_failure_commits_successful_sibling_and_reuses_on_retry() {
     // Arrange: independent targets :good and :bad where :bad emits both stdout and stderr before failing.
     let dir = tempdir().unwrap();
     let repo = dir.path();
-    write_text(&repo.join("REPO.weld"), "repo(name = \"partial\")\n");
+    write_text(&repo.join("WELD"), "repo(name = \"partial\")\n");
     write_text(&repo.join("flag.txt"), "fail");
     write_text(
         &repo.join("BUILD"),
@@ -2346,12 +2426,12 @@ genrule(
 
 #[test]
 fn build_external_repo_config_edit_invalidates_bzl_build_analysis_and_dynamic() {
-    // Arrange: root repo depending on @ext whose REPO.weld supplies config("ext", "tag").
+    // Arrange: root repo depending on @ext whose WELD supplies config("ext", "tag").
     let dir = tempdir().unwrap();
     let root_repo = dir.path().join("root");
     let ext_repo = dir.path().join("ext");
     write_text(
-        &ext_repo.join("REPO.weld"),
+        &ext_repo.join("WELD"),
         "repo(name = \"ext\", config = {\"ext\": {\"tag\": \"v1\"}})\n",
     );
     write_text(&ext_repo.join("in.txt"), "ok");
@@ -2388,7 +2468,7 @@ app(
 "#,
     );
     write_text(
-        &root_repo.join("REPO.weld"),
+        &root_repo.join("WELD"),
         "repo(name = \"root\")\nlocal_dep(name = \"ext\", path = \"../ext\")\n",
     );
     write_text(&root_repo.join("BUILD"), "");
@@ -2401,7 +2481,7 @@ app(
     ])
     .unwrap();
 
-    // Act: build v1, read v1 outputs, edit @ext/REPO.weld config to v2, and rebuild.
+    // Act: build v1, read v1 outputs, edit @ext/WELD config to v2, and rebuild.
     let o1 = execute(&args, &root_repo).unwrap();
     assert!(o1.ok, "{:?}", o1.error);
     let main1 = fs::read_to_string(
@@ -2421,7 +2501,7 @@ app(
     )
     .unwrap();
     write_text(
-        &ext_repo.join("REPO.weld"),
+        &ext_repo.join("WELD"),
         "repo(name = \"ext\", config = {\"ext\": {\"tag\": \"v2\"}})\n",
     );
     let o2 = execute(&args, &root_repo).unwrap();
@@ -2443,7 +2523,7 @@ app(
     )
     .unwrap();
 
-    // Assert: .bzl, BUILD, TargetAnalysis, and DynamicPlan all invalidated on @ext/REPO.weld edit.
+    // Assert: .bzl, BUILD, TargetAnalysis, and DynamicPlan all invalidated on @ext/WELD edit.
     assert_eq!(main1, "bzl=v1;build=v1;impl=v1");
     assert_eq!(dyn1, "v1");
     assert_eq!(main2, "bzl=v2;build=v2;impl=v2");
@@ -2457,7 +2537,7 @@ fn build_read_root_config_stays_isolated_from_external_repo_default() {
     let root_repo = dir.path().join("root");
     let ext_repo = dir.path().join("ext");
     write_text(
-        &ext_repo.join("REPO.weld"),
+        &ext_repo.join("WELD"),
         "repo(name = \"ext\", config = {\"shared\": {\"k\": \"ext-val\"}})\n",
     );
     write_text(
@@ -2479,7 +2559,7 @@ check = rule(impl = _check_impl, attrs = {})
         "load(\":defs.bzl\", \"check\")\ncheck(name = \"check\", visibility = [\"PUBLIC\"])\n",
     );
     write_text(
-        &root_repo.join("REPO.weld"),
+        &root_repo.join("WELD"),
         "repo(name = \"root\")\nlocal_dep(name = \"ext\", path = \"../ext\")\n",
     );
     write_text(&root_repo.join("BUILD"), "");
@@ -2523,7 +2603,7 @@ fn build_toolchain_config_setting_flag_edit_invalidates_dependent_target() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
     write_text(
-        &repo.join("REPO.weld"),
+        &repo.join("WELD"),
         "repo(name = \"tccfg\", toolchains = [\"//tc:fast\", \"//tc:slow\"])\n",
     );
     write_text(

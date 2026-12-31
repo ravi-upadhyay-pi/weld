@@ -26,7 +26,7 @@ use starlark::values::dict::Dict;
 use starlark::values::list::ListRef;
 use starlark::values::structs::AllocStruct;
 
-use crate::changes::observe_dirs_batch_with_ignore;
+use crate::changes::observe_dirs_batch;
 use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
@@ -92,23 +92,19 @@ pub struct DynamicEvalOutput {
     pub config_reads: Vec<(Option<RepoId>, String, String)>,
 }
 
-/// Callback trait resolving repo aliases, root repo display name, config values, ignores, and callbacks.
+/// Callback trait resolving repo aliases, root repo display name, config values, and callbacks.
 pub trait EvalHost {
     fn resolve_repo_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId>;
     fn read_config(&self, section: &str, key: &str) -> Option<String>;
     fn read_repo_config(&self, _repo: &RepoId, section: &str, key: &str) -> Option<String> {
         self.read_config(section, key)
     }
-    fn repo_ignore(&self, _repo: &RepoId) -> &[String] {
-        &[]
-    }
     fn observe_dirs_batch(
         &self,
         repo_root: &Path,
         packages: &[String],
-        ignore: &[String],
     ) -> Result<Vec<DirObservation>> {
-        observe_dirs_batch_with_ignore(repo_root, packages, ignore)
+        observe_dirs_batch(repo_root, packages)
     }
     fn root_repo_name(&self) -> &str {
         ""
@@ -263,9 +259,8 @@ impl<'a> EvalExtra<'a> {
             .repo_root
             .as_deref()
             .ok_or_else(|| anyhow!("glob() is only available inside BUILD files"))?;
-        let ignore = self.host.repo_ignore(&self.repo);
         let res = run_glob_with_observer(root, &self.package, include, exclude, &|dir, pkgs| {
-            self.host.observe_dirs_batch(dir, pkgs, ignore)
+            self.host.observe_dirs_batch(dir, pkgs)
         })?;
         self.observed_dirs.borrow_mut().extend(res.observed_dirs);
         Ok(res.files)

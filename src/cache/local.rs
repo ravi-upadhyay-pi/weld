@@ -56,7 +56,7 @@ use crate::model::label::normalize_rel_path;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
-const STAMP_CACHE_VERSION: u32 = 2;
+const STAMP_CACHE_VERSION: u32 = 1;
 const STAMP_CACHE_FILE: &str = "verified_stamps.bin";
 const AC_CACHE_VERSION: u32 = 1;
 

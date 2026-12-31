@@ -63,10 +63,10 @@ pub use report::TestOutcome;
 pub use report::TestVerdict;
 
 /// Persisted SQLite graph schema version.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 1;
 
 /// Evaluation and action semantics version; bump when invalidating cached graphs.
-pub const SEMANTICS_VERSION: u32 = 3;
+pub const SEMANTICS_VERSION: u32 = 1;
 
 /// Formats a dependency cycle from the repeated entry back to itself.
 pub fn format_cycle<T: Display>(stack: &[T], repeated: &T) -> String {

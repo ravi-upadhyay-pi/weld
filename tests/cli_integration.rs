@@ -81,7 +81,7 @@ fn write_file(path: &Path, content: &str) {
 
 fn create_weld_repo() -> TempDir {
     let dir = tempdir().unwrap();
-    write_file(&dir.path().join("REPO.weld"), "");
+    write_file(&dir.path().join("WELD"), "");
     dir
 }
 
@@ -377,7 +377,7 @@ mapped_test_rule(
 
 #[test]
 fn build_non_git_repo_falls_back_to_rehash_and_detects_edits() {
-    // Arrange: a directory with REPO.weld and no .git folder.
+    // Arrange: a directory with WELD and no .git folder.
     let dir = create_weld_repo();
     let repo = dir.path();
     let fixture = fixture_arg();
@@ -1546,15 +1546,14 @@ genrule(
 
 #[test]
 fn repo_inspect_json_reports_manifest_deps_and_cache() {
-    // Arrange: repository containing REPO.weld with git dep, local dep, toolchains, and cache.
+    // Arrange: repository containing WELD with git dep, local dep, toolchains, and cache.
     let dir = tempdir().unwrap();
     write_file(
-        &dir.path().join("REPO.weld"),
+        &dir.path().join("WELD"),
         r#"
 repo(
     name = "demo",
     toolchains = ["//tc:rust"],
-    ignore = ["dist/"],
     config = {"mode": {"opt": True}},
     remote_cache = cache("127.0.0.1:8980", upload = True, tls = False),
 )
@@ -1572,11 +1571,10 @@ local_dep("util", "../util", subdir = "pkg")
         .unwrap();
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
 
-    // Assert: parsed metadata and normalized canonical_origin match REPO.weld.
+    // Assert: parsed metadata and normalized canonical_origin match WELD.
     assert!(output.status.success(), "{json}");
     assert_eq!(json["name"], "demo");
     assert_eq!(json["toolchains"][0], "//tc:rust");
-    assert_eq!(json["ignore"][0], "dist/");
     assert_eq!(json["config"]["mode"]["opt"], "true");
     assert_eq!(json["remote_cache"]["address"], "127.0.0.1:8980");
     assert_eq!(json["deps"][0]["name"], "core");
@@ -1594,21 +1592,21 @@ fn workspace_status_json_detects_missing_repo_and_pin_conflicts() {
     let app = ws.path().join("app");
     let lib = ws.path().join("lib");
     write_file(
-        &app.join("REPO.weld"),
+        &app.join("WELD"),
         r#"
 repo(name = "app")
 git_dep("shared", "https://github.com/Org/Shared.git", rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 "#,
     );
     write_file(
-        &lib.join("REPO.weld"),
+        &lib.join("WELD"),
         r#"
 repo(name = "lib")
 git_dep("shared", "git@github.com:Org/Shared.git", rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 "#,
     );
     write_file(
-        &ws.path().join("WORKSPACE.weld"),
+        &ws.path().join("WELD"),
         r#"
 workspace(members = ["app", "lib"])
 local_repo("app", "app")
@@ -1648,10 +1646,7 @@ fn lock_and_locked_build_with_git_subdir_succeed() {
     // Arrange: a git repo hosting a Weld dep under subdir 'sub/' and a root repo pinning it via git_dep.
     let remote = tempdir().unwrap();
     init_git_repo(remote.path());
-    write_file(
-        &remote.path().join("sub/REPO.weld"),
-        "repo(name = \"subdep\")\n",
-    );
+    write_file(&remote.path().join("sub/WELD"), "repo(name = \"subdep\")\n");
     write_file(&remote.path().join("sub/msg.txt"), "from-subdir");
     write_file(
         &remote.path().join("sub/BUILD"),
@@ -1660,7 +1655,7 @@ fn lock_and_locked_build_with_git_subdir_succeed() {
     git_commit_all(remote.path(), "init subdir dep");
     let root = create_weld_repo();
     write_file(
-        &root.path().join("REPO.weld"),
+        &root.path().join("WELD"),
         &format!(
             "repo(name = \"app\")\ngit_dep(\"subdep\", \"file://{}\", branch = \"main\", subdir = \"sub\")\n",
             remote.path().display()
@@ -1673,11 +1668,11 @@ fn lock_and_locked_build_with_git_subdir_succeed() {
 
     // Act: run `weld lock` then `weld build --locked //:msg`.
     let (lock_out, lock_json) = run_weld(root.path(), &["lock"]);
-    let lock_text = fs::read_to_string(root.path().join("REPO.lock")).unwrap();
+    let lock_text = fs::read_to_string(root.path().join("WELD.lock")).unwrap();
     let lock_val: Value = serde_json::from_str(&lock_text).unwrap();
     let (build_out, build_json) = run_weld(root.path(), &["build", "--locked", "//:msg"]);
 
-    // Assert: REPO.lock splits origin and subdir cleanly and locked build succeeds.
+    // Assert: WELD.lock splits origin and subdir cleanly and locked build succeeds.
     assert!(lock_out.status.success(), "{lock_json}");
     let entry = &lock_val["repos"][0];
     assert_eq!(entry["subdir"], "sub");
@@ -1704,7 +1699,7 @@ fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
     let sub = root.path().join("sub");
     fs::create_dir_all(&sub).unwrap();
     write_file(
-        &root.path().join("REPO.weld"),
+        &root.path().join("WELD"),
         &format!(
             "repo(name = \"runner\")\nlocal_dep(\"ext\", \"{}\")\n",
             ext.path().display()
@@ -1975,7 +1970,7 @@ fn daemon_handles_repo_path_longer_than_sun_len() {
     fs::create_dir_all(&long_repo).unwrap();
     assert!(long_repo.to_string_lossy().len() > 110);
     let _guard = DaemonGuard(long_repo.clone());
-    write_file(&long_repo.join("REPO.weld"), "repo(name = \"longpath\")\n");
+    write_file(&long_repo.join("WELD"), "repo(name = \"longpath\")\n");
     write_file(&long_repo.join("a.txt"), "long-ok");
     write_file(
         &long_repo.join("BUILD"),

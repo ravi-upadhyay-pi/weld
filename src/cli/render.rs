@@ -55,11 +55,11 @@ pub fn print_human_output(output: &CommandOutput, show_outputs: bool, suppress_e
         println!("Cleaned weld-out/");
     }
     if output.command == "lock" && output.ok {
-        println!("Wrote REPO.lock");
+        println!("Wrote WELD.lock");
     }
 }
 
-/// Prints a concise human-readable summary of `REPO.weld`.
+/// Prints a concise human-readable summary of a repository `WELD` manifest.
 pub fn print_repo_inspect(report: &RepoInspectReport) {
     println!(
         "Repo: {}",
@@ -90,7 +90,7 @@ pub fn print_repo_inspect(report: &RepoInspectReport) {
     }
 }
 
-/// Prints a concise human-readable summary of `WORKSPACE.weld` status and conflicts.
+/// Prints a concise human-readable summary of workspace `WELD` status and conflicts.
 pub fn print_workspace_status(report: &WorkspaceStatusReport) {
     println!("Workspace: {}", report.root);
     if !report.members.is_empty() {

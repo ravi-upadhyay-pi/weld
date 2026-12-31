@@ -33,14 +33,15 @@ use crate::repo::manifest::LOCK_FILE_NAME;
 use crate::repo::manifest::LocalConfig;
 use crate::repo::manifest::LockFile;
 use crate::repo::manifest::LockedRepo;
+use crate::repo::manifest::MANIFEST_FILE;
+use crate::repo::manifest::ParsedManifest;
 use crate::repo::manifest::PathOverride;
-use crate::repo::manifest::REPO_MANIFEST_FILE;
 use crate::repo::manifest::RemoteCacheConfig;
 use crate::repo::manifest::RepoManifest;
-use crate::repo::manifest::WORKSPACE_MANIFEST_FILE;
 use crate::repo::manifest::WorkspaceManifest;
 use crate::repo::manifest::parse_local_config;
 use crate::repo::manifest::parse_lock_file;
+use crate::repo::manifest::parse_manifest;
 use crate::repo::manifest::parse_repo_manifest;
 use crate::repo::manifest::parse_workspace_manifest;
 
@@ -83,7 +84,6 @@ pub struct RepoInspectReport {
     pub name: String,
     pub deps: Vec<InspectedDep>,
     pub toolchains: Vec<String>,
-    pub ignore: Vec<String>,
     pub config: BTreeMap<String, BTreeMap<String, String>>,
     pub remote_cache: Option<RemoteCacheConfig>,
 }
@@ -134,21 +134,29 @@ pub struct ConflictPin {
     pub rev: String,
 }
 
-/// Walks upward from `start_dir` to locate the nearest directory containing `WORKSPACE.weld`.
+/// Returns true if `path` parses cleanly as a workspace-only `WELD` manifest.
+pub fn is_workspace_only_manifest(path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    matches!(parse_manifest(&content), Ok(ParsedManifest::Workspace(_)))
+}
+
+/// Walks upward from `start_dir` to locate the nearest directory containing a workspace `WELD` manifest.
 pub fn find_workspace_manifest(start_dir: &Path) -> Option<PathBuf> {
     let mut cursor = start_dir;
     loop {
-        if cursor.join(WORKSPACE_MANIFEST_FILE).is_file() {
+        let candidate = cursor.join(MANIFEST_FILE);
+        if candidate.is_file() && is_workspace_only_manifest(&candidate) {
             return cursor.canonicalize().ok();
         }
-        let parent = cursor.parent()?;
-        cursor = parent;
+        cursor = cursor.parent()?;
     }
 }
 
-/// Parses `<dir>/REPO.weld` into a machine-readable inspection report.
+/// Parses `<dir>/WELD` into a machine-readable inspection report.
 pub fn inspect_repo(dir: &Path) -> Result<RepoInspectReport> {
-    let manifest_path = dir.join(REPO_MANIFEST_FILE);
+    let manifest_path = dir.join(MANIFEST_FILE);
     let manifest = load_required_file(&manifest_path, parse_repo_manifest)?;
     let mut deps = Vec::with_capacity(manifest.deps.len());
     for (name, spec) in manifest.deps {
@@ -185,27 +193,22 @@ pub fn inspect_repo(dir: &Path) -> Result<RepoInspectReport> {
         name: manifest.name,
         deps,
         toolchains: manifest.toolchains,
-        ignore: manifest.ignore,
         config: manifest.config,
         remote_cache: manifest.remote_cache,
     })
 }
 
-/// Parses `<dir>/WORKSPACE.weld` and every member's `REPO.weld`, checking paths and pin conflicts.
+/// Parses `<dir>/WELD` (workspace manifest) and every member's `WELD`, checking paths and pin conflicts.
 pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
     let root = fs::canonicalize(dir)
         .with_context(|| format!("canonicalize workspace root {}", dir.display()))?;
-    let ws = load_required_file(
-        &root.join(WORKSPACE_MANIFEST_FILE),
-        parse_workspace_manifest,
-    )?;
+    let ws = load_required_file(&root.join(MANIFEST_FILE), parse_workspace_manifest)?;
     let mut scanned: BTreeMap<PathBuf, (String, RepoManifest)> = BTreeMap::new();
     for member in &ws.members {
         let member_dir = resolve_relative_dir(&root, member);
-        if member_dir.join(REPO_MANIFEST_FILE).is_file() {
+        if member_dir.join(MANIFEST_FILE).is_file() {
             let canonical = fs::canonicalize(&member_dir)?;
-            let manifest =
-                load_required_file(&canonical.join(REPO_MANIFEST_FILE), parse_repo_manifest)?;
+            let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
             let owner = if manifest.name.is_empty() {
                 member.clone()
             } else {
@@ -219,10 +222,9 @@ pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
         let resolved = resolve_override_path(&root, entry)?;
         let exists = resolved.is_dir();
         let mut repo_name = None;
-        if exists && resolved.join(REPO_MANIFEST_FILE).is_file() {
+        if exists && resolved.join(MANIFEST_FILE).is_file() {
             let canonical = fs::canonicalize(&resolved)?;
-            let manifest =
-                load_required_file(&canonical.join(REPO_MANIFEST_FILE), parse_repo_manifest)?;
+            let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
             if !manifest.name.is_empty() {
                 repo_name = Some(manifest.name.clone());
             }
@@ -316,17 +318,16 @@ impl RepoResolver for DefaultRepoResolver {
         let canonical_root = fs::canonicalize(root_dir)
             .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
         let mut root_manifest =
-            load_optional_file(&canonical_root, REPO_MANIFEST_FILE, parse_repo_manifest)?;
-        let (workspace_dir, workspace) = match find_workspace_manifest(&canonical_root) {
-            Some(dir) => {
-                let manifest = load_required_file(
-                    &dir.join(WORKSPACE_MANIFEST_FILE),
-                    parse_workspace_manifest,
-                )?;
-                (dir, manifest)
-            }
-            None => (canonical_root.clone(), WorkspaceManifest::default()),
-        };
+            load_optional_file(&canonical_root, MANIFEST_FILE, parse_repo_manifest)?;
+        let (workspace_dir, workspace) =
+            match canonical_root.parent().and_then(find_workspace_manifest) {
+                Some(dir) => {
+                    let manifest =
+                        load_required_file(&dir.join(MANIFEST_FILE), parse_workspace_manifest)?;
+                    (dir, manifest)
+                }
+                None => (canonical_root.clone(), WorkspaceManifest::default()),
+            };
         let local_cfg = load_optional_file(&canonical_root, LOCAL_CONFIG_FILE, parse_local_config)?;
         merge_local_config(&mut root_manifest, &local_cfg);
         let lock_file = load_optional_file(&canonical_root, LOCK_FILE_NAME, parse_lock_file)?;
@@ -574,7 +575,7 @@ impl<'a> ResolverState<'a> {
         let canonical_checkout = fs::canonicalize(&checkout_root)
             .with_context(|| format!("canonicalize checkout {}", checkout_root.display()))?;
         let root_dir = apply_subdir(&canonical_checkout, subdir)?;
-        let manifest = load_optional_file(&root_dir, REPO_MANIFEST_FILE, parse_repo_manifest)?;
+        let manifest = load_optional_file(&root_dir, MANIFEST_FILE, parse_repo_manifest)?;
         Ok(DepResolution::Fetched(Box::new(ResolvedDep {
             root_dir,
             origin,
@@ -605,7 +606,7 @@ impl<'a> ResolverState<'a> {
                 && entry.rev != pinned
             {
                 bail!(
-                    "locked revision drift for '{alias}': {LOCK_FILE_NAME} has '{}', {REPO_MANIFEST_FILE} pins '{pinned}'",
+                    "locked revision drift for '{alias}': {LOCK_FILE_NAME} has '{}', {MANIFEST_FILE} pins '{pinned}'",
                     entry.rev
                 );
             }
@@ -854,7 +855,7 @@ fn finish_local_dep(
         scope.root_dir = root_dir.clone();
     }
     let origin = canonical_origin_with_subdir(&root_dir.to_string_lossy(), None)?;
-    let manifest = load_optional_file(&root_dir, REPO_MANIFEST_FILE, parse_repo_manifest)?;
+    let manifest = load_optional_file(&root_dir, MANIFEST_FILE, parse_repo_manifest)?;
     Ok(ResolvedDep {
         root_dir,
         origin,

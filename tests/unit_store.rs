@@ -161,7 +161,7 @@ fn mark_downstream_suspect_overlay_edge_override_skips_stale_db_edge() {
 
 #[test]
 fn open_incomplete_checkpoint_starts_cold() {
-    // Arrange: create a database with v3 tables but checkpoint_complete = '0'.
+    // Arrange: create a database with schema tables but checkpoint_complete = '0'.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("graph.db");
     let conn = Connection::open(&db_path).unwrap();
@@ -202,8 +202,8 @@ fn open_incomplete_checkpoint_starts_cold() {
 }
 
 #[test]
-fn open_stale_schema_v2_database_resets_cold_to_v3() {
-    // Arrange: create a complete v2 schema database with legacy text columns.
+fn open_mismatched_schema_version_resets_cold() {
+    // Arrange: create a complete database carrying an unsupported schema version and legacy columns.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("graph.db");
     let conn = Connection::open(&db_path).unwrap();
@@ -214,15 +214,15 @@ fn open_stale_schema_v2_database_resets_cold_to_v3() {
              value_rev INTEGER NOT NULL, value_json TEXT, error_text TEXT, updated_run_id INTEGER NOT NULL
          );
          CREATE TABLE edges (
-             node_key TEXT NOT NULL, ordinal INTEGER NOT NULL, dep_key TEXT NOT NULL,
-             observed_rev INTEGER NOT NULL, PRIMARY KEY (node_key, ordinal)
+             node_key TEXT PRIMARY KEY, ordinal INTEGER NOT NULL, dep_key TEXT NOT NULL,
+             observed_rev INTEGER NOT NULL
          );
          CREATE TABLE repo_baselines (repo_id TEXT PRIMARY KEY, baseline_json TEXT NOT NULL);",
     )
     .unwrap();
     for (k, v) in [
-        ("schema_version", "2"),
-        ("semantics_version", "2"),
+        ("schema_version", "999"),
+        ("semantics_version", "999"),
         ("next_rev", "9"),
         ("next_run_id", "5"),
         ("checkpoint_complete", "1"),
@@ -232,7 +232,7 @@ fn open_stale_schema_v2_database_resets_cold_to_v3() {
     }
     drop(conn);
 
-    // Act: open with v3 GraphSession and commit.
+    // Act: open with GraphSession and commit.
     let session = GraphSession::open(&db_path, "/repo").unwrap();
     session.commit().unwrap();
     let verify = Connection::open(&db_path).unwrap();
@@ -244,7 +244,7 @@ fn open_stale_schema_v2_database_resets_cold_to_v3() {
         )
         .unwrap();
 
-    // Assert: stale v2 graph triggers a clean cold rebuild upgraded to schema v3.
+    // Assert: mismatched schema version triggers a clean cold rebuild at SCHEMA_VERSION.
     assert!(session.is_cold_start());
     assert_eq!(version, SCHEMA_VERSION.to_string());
 }

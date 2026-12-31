@@ -9,6 +9,7 @@ pub mod query;
 pub mod scheduler;
 pub mod testing;
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -37,6 +38,7 @@ use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::WatchChangeSource;
 use crate::changes::find_repo_root;
+use crate::changes::list_git_ignored;
 use crate::changes::refresh_ignored_inputs;
 use crate::cli::CliArgs;
 use crate::cli::Command;
@@ -57,7 +59,9 @@ use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
+use crate::model::FileObservation;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::RepoId;
 use crate::model::Stats;
@@ -152,6 +156,7 @@ pub struct CommandSession<'rt> {
     pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
     pub dirty_or_new_source_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<Vec<u8>>,
+    git_ignored_cache: DashMap<RepoId, Arc<HashSet<String>>>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
     pub offline: bool,
@@ -345,6 +350,7 @@ impl WorkspaceRuntime {
             recovery_slots: DashMap::new(),
             dirty_or_new_source_repos: DashSet::new(),
             counted_clean_targets: DashSet::new(),
+            git_ignored_cache: DashMap::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
             offline: args.offline,
@@ -364,39 +370,34 @@ impl WorkspaceRuntime {
     }
 
     fn reconcile_session_inputs(&self, session: &CommandSession<'_>) -> Result<String> {
-        let repo_entries: Vec<(RepoId, PathBuf, Option<String>, Vec<String>)> = session
+        let repo_entries: Vec<(RepoId, PathBuf, Option<String>)> = session
             .repo_graph
             .repos
             .iter()
-            .map(|(repo_id, entry)| {
-                (
-                    repo_id.clone(),
-                    entry.root_dir.clone(),
-                    entry.rev.clone(),
-                    entry.manifest.ignore.clone(),
-                )
-            })
+            .map(|(repo_id, entry)| (repo_id.clone(), entry.root_dir.clone(), entry.rev.clone()))
             .collect();
-        let reconcile_results = session.scheduler.map_parallel(
-            repo_entries,
-            |(repo_id, root_dir, checkout_rev, ignore)| {
-                let mut local_stats = Stats::default();
-                let outcome = self.change_source.reconcile_repo(
-                    &repo_id,
-                    &root_dir,
-                    checkout_rev.as_deref(),
-                    &ignore,
-                    session.store.as_ref(),
-                    &mut local_stats,
-                )?;
-                Ok((repo_id, outcome, local_stats))
-            },
-        );
+        let reconcile_results =
+            session
+                .scheduler
+                .map_parallel(repo_entries, |(repo_id, root_dir, checkout_rev)| {
+                    let mut local_stats = Stats::default();
+                    let outcome = self.change_source.reconcile_repo(
+                        &repo_id,
+                        &root_dir,
+                        checkout_rev.as_deref(),
+                        session.store.as_ref(),
+                        &mut local_stats,
+                    )?;
+                    Ok((repo_id, root_dir, outcome, local_stats))
+                });
         let mut mode = String::from("cold");
         for item in reconcile_results {
-            let (repo_id, outcome, local_stats) = item?;
+            let (repo_id, root_dir, outcome, local_stats) = item?;
             if repo_id == session.repo_graph.root {
                 mode = outcome.mode.to_string();
+            }
+            if outcome.mode == "rehash_fallback" {
+                session.check_existing_sources_not_gitignored(&repo_id, &root_dir)?;
             }
             if !outcome.changed_keys.is_empty()
                 || matches!(outcome.mode, "cold" | "rehash_fallback")
@@ -491,12 +492,36 @@ impl CommandSession<'_> {
             .unwrap_or("")
     }
 
-    /// Returns the configured `repo(ignore = ...)` patterns for `repo_id`.
-    pub fn repo_ignore(&self, repo_id: &RepoId) -> &[String] {
-        self.repo_graph
-            .get(repo_id)
-            .map(|entry| entry.manifest.ignore.as_slice())
-            .unwrap_or(&[])
+    fn git_ignored_set(&self, repo_id: &RepoId, repo_root: &Path) -> Arc<HashSet<String>> {
+        self.git_ignored_cache
+            .entry(repo_id.clone())
+            .or_insert_with(|| Arc::new(list_git_ignored(repo_root)))
+            .clone()
+    }
+
+    fn check_existing_sources_not_gitignored(
+        &self,
+        repo_id: &RepoId,
+        repo_root: &Path,
+    ) -> Result<()> {
+        let ignored = self.git_ignored_set(repo_id, repo_root);
+        if ignored.is_empty() {
+            return Ok(());
+        }
+        for encoded in self.store.list_keys_by_kind(KeyKind::SourceFile)? {
+            let Ok(Key::SourceFile { repo, path }) = Key::decode(&encoded) else {
+                continue;
+            };
+            if repo == *repo_id
+                && ignored.contains(&path)
+                && fs::symlink_metadata(repo_root.join(&path)).is_ok()
+            {
+                bail!(
+                    "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Reads a config value scoped to `Some(repo)` or root-only when `repo` is `None`.
@@ -572,6 +597,13 @@ impl CommandSession<'_> {
                 self.counters
                     .files_hashed
                     .fetch_add(stats.files_hashed, Ordering::Relaxed);
+                if !matches!(obs, FileObservation::Missing)
+                    && self.git_ignored_set(repo, &root).contains(path)
+                {
+                    bail!(
+                        "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
+                    );
+                }
                 Ok(ComputedNode {
                     value: Value::SourceFile(obs),
                     edges: Vec::new(),
@@ -579,10 +611,7 @@ impl CommandSession<'_> {
             }
             Key::PackageDir { repo, pkg } => {
                 let root = self.repo_root_of(repo)?;
-                let obs =
-                    self.runtime
-                        .change_source
-                        .observe_dir(&root, pkg, self.repo_ignore(repo))?;
+                let obs = self.runtime.change_source.observe_dir(&root, pkg)?;
                 Ok(ComputedNode {
                     value: Value::PackageDir(obs),
                     edges: Vec::new(),

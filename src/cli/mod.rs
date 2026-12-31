@@ -52,7 +52,7 @@ pub struct CliArgs {
     /// Upload locally executed action results to the remote REAPI v2 cache.
     #[arg(long = "remote-cache-upload", global = true)]
     pub remote_cache_upload: bool,
-    /// Require `REPO.lock` to cover all external Git dependencies without updates.
+    /// Require `WELD.lock` to cover all external Git dependencies without updates.
     #[arg(long, global = true)]
     pub locked: bool,
     /// Disable network access for Git fetches and remote cache requests.
@@ -106,9 +106,9 @@ pub enum Command {
     Uquery { expr: String },
     /// Remove local build outputs and cached graph state under `weld-out/`.
     Clean,
-    /// Resolve external repositories and write deterministic JSON `REPO.lock`.
+    /// Resolve external repositories and write deterministic JSON `WELD.lock`.
     Lock,
-    /// Inspect repository metadata declared in `REPO.weld`.
+    /// Inspect repository metadata declared in `WELD`.
     #[command(subcommand)]
     Repo(RepoCommand),
     /// Inspect multi-repo workspace members and dependency conflicts.
@@ -137,9 +137,9 @@ pub enum DaemonCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum RepoCommand {
-    /// Parse `REPO.weld` and print its resolved declaration.
+    /// Parse `WELD` and print its resolved declaration.
     Inspect {
-        /// Directory containing `REPO.weld` (defaults to current repo root).
+        /// Directory containing `WELD` (defaults to current repo root).
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
     },
@@ -147,9 +147,9 @@ pub enum RepoCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkspaceCommand {
-    /// Inspect `WORKSPACE.weld`, member paths, and cross-member pin conflicts.
+    /// Inspect a workspace `WELD` manifest, member paths, and cross-member pin conflicts.
     Status {
-        /// Workspace root directory (defaults to nearest ancestor with `WORKSPACE.weld`).
+        /// Workspace root directory (defaults to nearest ancestor with a workspace `WELD`).
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
     },

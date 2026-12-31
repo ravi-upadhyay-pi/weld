@@ -414,9 +414,12 @@ pub fn infer_current_package(repo_root: &Path, cwd: &Path) -> String {
     if text == "." { String::new() } else { text }
 }
 
+/// Directory names unconditionally excluded from repository discovery, globs, and Git scans.
+pub const BUILTIN_IGNORED_DIRS: &[&str] = &[".git", "weld-out", "buck-out"];
+
 /// Returns true if an entry name is always excluded from repository discovery and globs.
 pub fn is_ignored_repo_entry(name: &str) -> bool {
-    matches!(name, ".git" | "weld-out")
+    BUILTIN_IGNORED_DIRS.contains(&name)
 }
 
 /// Validates a target name segment, rejecting separators, brackets, whitespace, and dot segments.

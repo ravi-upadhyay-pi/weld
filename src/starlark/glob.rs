@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::changes::observe_dirs_batch_with_ignore;
+use crate::changes::observe_dirs_batch;
 use crate::exec::builtin_ops::glob_matches;
 use crate::model::DirObservation;
 use crate::model::label::join_repo_rel;
@@ -21,10 +21,9 @@ pub fn run_glob(
     package: &str,
     include: &[String],
     exclude: &[String],
-    ignore: &[String],
 ) -> Result<GlobResult> {
     run_glob_with_observer(repo_root, package, include, exclude, &|root, dirs| {
-        observe_dirs_batch_with_ignore(root, dirs, ignore)
+        observe_dirs_batch(root, dirs)
     })
 }
 

@@ -30,19 +30,25 @@ use starlark::values::starlark_value;
 use crate::starlark::impl_simple_alloc;
 
 pub const LOCK_VERSION: u32 = 1;
-pub const REPO_MANIFEST_FILE: &str = "REPO.weld";
-pub const WORKSPACE_MANIFEST_FILE: &str = "WORKSPACE.weld";
+pub const MANIFEST_FILE: &str = "WELD";
 pub const LOCAL_CONFIG_FILE: &str = ".weld.local";
-pub const LOCK_FILE_NAME: &str = "REPO.lock";
+pub const LOCK_FILE_NAME: &str = "WELD.lock";
 
-/// Parsed `REPO.weld` manifest describing repository identity, deps, toolchains, and config.
+/// Result of evaluating a unified `WELD` manifest file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedManifest {
+    Empty,
+    Repo(RepoManifest),
+    Workspace(WorkspaceManifest),
+}
+
+/// Parsed repository `WELD` manifest describing identity, deps, toolchains, and config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoManifest {
     pub name: String,
     pub deps: BTreeMap<String, DepSpec>,
     pub toolchains: Vec<String>,
     pub config: BTreeMap<String, BTreeMap<String, String>>,
-    pub ignore: Vec<String>,
     pub remote_cache: Option<RemoteCacheConfig>,
 }
 
@@ -77,21 +83,21 @@ pub struct RemoteCacheConfig {
     pub tls: bool,
 }
 
-/// Local path override entry used in `WORKSPACE.weld` and `.weld.local`.
+/// Local path override entry used in workspace `WELD` manifests and `.weld.local`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathOverride {
     pub path: String,
     pub subdir: Option<String>,
 }
 
-/// Parsed `WORKSPACE.weld` multi-repo workspace manifest.
+/// Parsed enclosing workspace `WELD` manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceManifest {
     pub members: Vec<String>,
     pub repos: BTreeMap<String, PathOverride>,
 }
 
-/// Single locked external repository entry persisted in `REPO.lock`.
+/// Single locked external repository entry persisted in `WELD.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockedRepo {
@@ -101,7 +107,7 @@ pub struct LockedRepo {
     pub rev: String,
 }
 
-/// Parsed JSON `REPO.lock` file.
+/// Parsed JSON `WELD.lock` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockFile {
@@ -151,24 +157,49 @@ impl BranchPolicy {
     }
 }
 
-/// Parses a declarative Starlark `REPO.weld` document.
-pub fn parse_repo_manifest(input: &str) -> Result<RepoManifest> {
-    let state = RepoEvalState::default();
+/// Parses a unified declarative Starlark `WELD` document as a repo or workspace manifest.
+pub fn parse_manifest(input: &str) -> Result<ParsedManifest> {
+    let state = ManifestEvalState::default();
     let globals = GlobalsBuilder::standard()
-        .with(register_repo_globals)
+        .with(register_manifest_globals)
         .build();
-    eval_manifest(REPO_MANIFEST_FILE, input, &globals, &state)?;
-    Ok(state.manifest.into_inner())
+    eval_manifest(MANIFEST_FILE, input, &globals, &state)?;
+    let has_repo = *state.has_repo_decls.borrow();
+    let has_workspace = *state.has_workspace_decls.borrow();
+    if has_repo && has_workspace {
+        bail!(
+            "{MANIFEST_FILE} cannot mix repository declarations (repo/git_dep/local_dep) with workspace declarations (workspace/local_repo)"
+        );
+    }
+    if has_repo {
+        return Ok(ParsedManifest::Repo(state.manifest.into_inner()));
+    }
+    if has_workspace {
+        return Ok(ParsedManifest::Workspace(state.workspace.into_inner()));
+    }
+    Ok(ParsedManifest::Empty)
 }
 
-/// Parses a declarative Starlark `WORKSPACE.weld` document.
+/// Parses a repository `WELD` manifest, rejecting workspace-only manifests.
+pub fn parse_repo_manifest(input: &str) -> Result<RepoManifest> {
+    match parse_manifest(input)? {
+        ParsedManifest::Repo(manifest) => Ok(manifest),
+        ParsedManifest::Empty => Ok(RepoManifest::default()),
+        ParsedManifest::Workspace(_) => {
+            bail!("{MANIFEST_FILE} defines a workspace manifest, not a repository manifest")
+        }
+    }
+}
+
+/// Parses an enclosing workspace `WELD` manifest, rejecting repository manifests.
 pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
-    let state = WorkspaceEvalState::default();
-    let globals = GlobalsBuilder::standard()
-        .with(register_workspace_globals)
-        .build();
-    eval_manifest(WORKSPACE_MANIFEST_FILE, input, &globals, &state)?;
-    Ok(state.manifest.into_inner())
+    match parse_manifest(input)? {
+        ParsedManifest::Workspace(manifest) => Ok(manifest),
+        ParsedManifest::Empty => Ok(WorkspaceManifest::default()),
+        ParsedManifest::Repo(_) => {
+            bail!("{MANIFEST_FILE} defines a repository manifest, not a workspace manifest")
+        }
+    }
 }
 
 /// Parses a declarative Starlark `.weld.local` document.
@@ -181,7 +212,7 @@ pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
     Ok(state.config.into_inner())
 }
 
-/// Parses a JSON `REPO.lock` document, rejecting unknown fields and unsupported versions.
+/// Parses a JSON `WELD.lock` document, rejecting unknown fields and unsupported versions.
 pub fn parse_lock_file(input: &str) -> Result<LockFile> {
     if input.trim().is_empty() {
         return Ok(LockFile::default());
@@ -212,7 +243,7 @@ pub fn format_lock_file(lock: &LockFile) -> String {
     out
 }
 
-/// Starlark value returned by `cache(...)` inside `REPO.weld`.
+/// Starlark value returned by `cache(...)` inside `WELD`.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize)]
 struct RemoteCacheValue {
     config: RemoteCacheConfig,
@@ -230,15 +261,13 @@ impl<'v> StarlarkValue<'v> for RemoteCacheValue {}
 impl_simple_alloc!(RemoteCacheValue);
 
 #[derive(Default, ProvidesStaticType)]
-struct RepoEvalState {
+struct ManifestEvalState {
     repo_called: RefCell<bool>,
-    manifest: RefCell<RepoManifest>,
-}
-
-#[derive(Default, ProvidesStaticType)]
-struct WorkspaceEvalState {
+    has_repo_decls: RefCell<bool>,
     workspace_called: RefCell<bool>,
-    manifest: RefCell<WorkspaceManifest>,
+    has_workspace_decls: RefCell<bool>,
+    manifest: RefCell<RepoManifest>,
+    workspace: RefCell<WorkspaceManifest>,
 }
 
 #[derive(Default, ProvidesStaticType)]
@@ -286,7 +315,7 @@ fn require_state<'v, 'a, 'e, S: ProvidesStaticType<'e> + 'e>(
 }
 
 #[starlark_module]
-fn register_repo_globals(builder: &mut GlobalsBuilder) {
+fn register_manifest_globals(builder: &mut GlobalsBuilder) {
     fn cache(
         address: &str,
         #[starlark(default = false)] upload: bool,
@@ -300,21 +329,18 @@ fn register_repo_globals(builder: &mut GlobalsBuilder) {
     fn repo<'v>(
         #[starlark(default = "")] name: &str,
         #[starlark(default = NoneOr::None)] toolchains: NoneOr<Value<'v>>,
-        #[starlark(default = NoneOr::None)] ignore: NoneOr<Value<'v>>,
         #[starlark(default = NoneOr::None)] config: NoneOr<Value<'v>>,
         #[starlark(default = NoneOr::None)] remote_cache: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<RepoEvalState>(eval)?;
+        let state = require_state::<ManifestEvalState>(eval)?;
         if *state.repo_called.borrow() {
             return Err(starlark::Error::new_other(anyhow!(
-                "repo() may only be called once in {REPO_MANIFEST_FILE}"
+                "repo() may only be called once in {MANIFEST_FILE}"
             )));
         }
         let parsed_toolchains =
             unpack_opt_string_list(toolchains, "toolchains").map_err(starlark::Error::new_other)?;
-        let parsed_ignore =
-            unpack_opt_string_list(ignore, "ignore").map_err(starlark::Error::new_other)?;
         let parsed_config = match config {
             NoneOr::None => BTreeMap::new(),
             NoneOr::Other(val) => unpack_config_dict(val).map_err(starlark::Error::new_other)?,
@@ -332,10 +358,10 @@ fn register_repo_globals(builder: &mut GlobalsBuilder) {
             ),
         };
         *state.repo_called.borrow_mut() = true;
+        *state.has_repo_decls.borrow_mut() = true;
         let mut manifest = state.manifest.borrow_mut();
         manifest.name = name.to_string();
         manifest.toolchains = parsed_toolchains;
-        manifest.ignore = parsed_ignore;
         manifest.config = parsed_config;
         manifest.remote_cache = parsed_cache;
         Ok(NoneOr::None)
@@ -350,7 +376,7 @@ fn register_repo_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<RepoEvalState>(eval)?;
+        let state = require_state::<ManifestEvalState>(eval)?;
         let rev_opt = none_or_to_opt(rev);
         let branch_opt = none_or_to_opt(branch);
         let branches_opt = match branches {
@@ -367,6 +393,7 @@ fn register_repo_globals(builder: &mut GlobalsBuilder) {
                 "git_dep '{name}' cannot specify more than one of 'rev', 'branch', and 'branches'"
             )));
         }
+        *state.has_repo_decls.borrow_mut() = true;
         let mut manifest = state.manifest.borrow_mut();
         insert_unique_dep(
             &mut manifest.deps,
@@ -389,7 +416,8 @@ fn register_repo_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<RepoEvalState>(eval)?;
+        let state = require_state::<ManifestEvalState>(eval)?;
+        *state.has_repo_decls.borrow_mut() = true;
         let mut manifest = state.manifest.borrow_mut();
         insert_unique_dep(
             &mut manifest.deps,
@@ -402,19 +430,16 @@ fn register_repo_globals(builder: &mut GlobalsBuilder) {
         .map_err(starlark::Error::new_other)?;
         Ok(NoneOr::None)
     }
-}
 
-#[starlark_module]
-fn register_workspace_globals(builder: &mut GlobalsBuilder) {
     fn workspace<'v>(
         #[starlark(default = NoneOr::None)] members: NoneOr<Value<'v>>,
         #[starlark(default = NoneOr::None)] repos: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<WorkspaceEvalState>(eval)?;
+        let state = require_state::<ManifestEvalState>(eval)?;
         if *state.workspace_called.borrow() {
             return Err(starlark::Error::new_other(anyhow!(
-                "workspace() may only be called once in {WORKSPACE_MANIFEST_FILE}"
+                "workspace() may only be called once in {MANIFEST_FILE}"
             )));
         }
         let parsed_members =
@@ -423,13 +448,14 @@ fn register_workspace_globals(builder: &mut GlobalsBuilder) {
             NoneOr::None => BTreeMap::new(),
             NoneOr::Other(val) => unpack_repo_overrides(val).map_err(starlark::Error::new_other)?,
         };
-        let mut manifest = state.manifest.borrow_mut();
+        let mut workspace = state.workspace.borrow_mut();
         for (name, entry) in parsed_repos {
-            insert_unique_override(&mut manifest.repos, &name, entry)
+            insert_unique_override(&mut workspace.repos, &name, entry)
                 .map_err(starlark::Error::new_other)?;
         }
-        manifest.members = parsed_members;
+        workspace.members = parsed_members;
         *state.workspace_called.borrow_mut() = true;
+        *state.has_workspace_decls.borrow_mut() = true;
         Ok(NoneOr::None)
     }
 
@@ -439,10 +465,11 @@ fn register_workspace_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] subdir: NoneOr<String>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<WorkspaceEvalState>(eval)?;
-        let mut manifest = state.manifest.borrow_mut();
+        let state = require_state::<ManifestEvalState>(eval)?;
+        *state.has_workspace_decls.borrow_mut() = true;
+        let mut workspace = state.workspace.borrow_mut();
         insert_unique_override(
-            &mut manifest.repos,
+            &mut workspace.repos,
             name,
             PathOverride {
                 path: path.to_string(),
@@ -545,7 +572,7 @@ fn insert_unique_dep(
         bail!("dependency name cannot be empty");
     }
     if deps.contains_key(name) {
-        bail!("duplicate dependency '{name}' in {REPO_MANIFEST_FILE}");
+        bail!("duplicate dependency '{name}' in {MANIFEST_FILE}");
     }
     deps.insert(name.to_string(), spec);
     Ok(())
