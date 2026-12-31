@@ -1146,3 +1146,28 @@ fn build_reverted_input_recovers_a_previous_action_result() {
     );
     assert_eq!(repeat["stats"]["action_cache_lookups"], 0);
 }
+
+#[test]
+fn build_redirected_output_directory_preserves_unrelated_files() {
+    // Arrange: a local link points outside the target's owned output tree.
+    let repo = create_git_weld_repo();
+    let other = tempdir().unwrap();
+    let marker = other.path().join("keep");
+    write_file(&marker, "unrelated");
+    write_file(&repo.path().join("input"), "data");
+    write_file(
+        &repo.path().join("BUILD"),
+        r#"export_file(name = "data", src = "input")"#,
+    );
+    let out = repo.path().join("weld-out/out/root");
+    fs::create_dir_all(&out).unwrap();
+    std::os::unix::fs::symlink(other.path(), out.join("data")).unwrap();
+
+    // Act: request output materialization.
+    let (status, report) = run_weld(repo.path(), &["build", "//:data"]);
+
+    // Assert: the redirected directory was neither pruned nor written to.
+    assert!(!status.status.success(), "{report}");
+    assert_eq!(fs::read_to_string(marker).unwrap(), "unrelated");
+    assert_eq!(fs::read_dir(other.path()).unwrap().count(), 1);
+}

@@ -70,7 +70,19 @@ impl Engine {
     ) -> Result<Vec<String>> {
         let parsed = TargetLabel::parse(label, "")?;
         let target_dir = self.out_dir.join(parsed.out_rel_dir());
-        let expected: BTreeSet<String> = build.outputs.iter().map(|a| a.rel_path.clone()).collect();
+        // Never prune a directory redirected outside the output tree by a local link.
+        for path in target_dir.ancestors().take_while(|p| *p != self.repo_root) {
+            if path.is_symlink() {
+                bail!("output directory is a symlink: {}", path.display());
+            }
+        }
+        let mut expected = BTreeSet::new();
+        for artifact in &build.outputs {
+            let path = &artifact.rel_path;
+            if crate::label::normalize_rel_path(path)? != *path || !expected.insert(path.clone()) {
+                bail!("invalid or duplicate output '{path}' for {label}");
+            }
+        }
         prune_stale_outputs(&target_dir, &expected)?;
         let mut materialized = Vec::with_capacity(build.outputs.len());
         for art in &build.outputs {
