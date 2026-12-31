@@ -1,12 +1,19 @@
 use std::collections::BTreeSet;
+use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::thread;
 
 use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
 
 use crate::cas::hash_file;
+use crate::cas::sha256_hex;
 use crate::label::is_ignored_repo_entry;
 use crate::label::normalize_rel_path;
 use crate::label::parent_rel_dir;
@@ -28,11 +35,11 @@ pub struct ReconcileOutcome {
 }
 
 /// Discovers the repository root from explicit override or walking up for `REPO.toml` or `.git`.
-pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<std::path::PathBuf> {
+pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return path
             .canonicalize()
-            .map_err(|err| anyhow::anyhow!("invalid --repo '{}': {err}", path.display()));
+            .map_err(|err| anyhow!("invalid --repo '{}': {err}", path.display()));
     }
     let mut cursor = cwd;
     loop {
@@ -44,7 +51,10 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<std::path::
         };
         cursor = parent;
     }
-    anyhow::bail!("could not locate repository root (no REPO.toml or .git found above '{}'); pass --repo", cwd.display());
+    bail!(
+        "could not locate repository root (no REPO.toml or .git found above '{}'); pass --repo",
+        cwd.display()
+    );
 }
 
 /// Reconciles changes since the saved baseline using Git delta when sound, else rehash fallback.
@@ -70,11 +80,11 @@ pub fn reconcile(
         }
         _ => None,
     };
-    let mut ignored_inputs = saved.ignored_inputs.clone();
     if let Some(mut paths) = candidate_paths {
         paths.extend(saved.ignored_inputs.iter().cloned());
         if paths.is_empty() {
-            let baseline = build_baseline(&repo_root_str, git_snapshot.as_ref(), ignored_inputs);
+            let baseline =
+                build_baseline(&repo_root_str, git_snapshot.as_ref(), saved.ignored_inputs);
             store.set_baseline(baseline);
             return Ok(ReconcileOutcome {
                 mode: "noop_clean",
@@ -86,9 +96,23 @@ pub fn reconcile(
             .dirty_paths
             .union(&saved.untracked_paths)
             .count() as u64;
-        let changed = recheck_candidate_paths(repo_root, store, &paths, stats)?;
-        if git_snapshot.is_some() {
-            refresh_ignored_inputs(repo_root, &mut ignored_inputs);
+        let (mut changed, checked_files) =
+            recheck_candidate_paths(repo_root, store, &paths, stats)?;
+        let ignored_inputs = if git_snapshot.is_some() {
+            let mut ignore_candidates: Vec<String> = saved.ignored_inputs.iter().cloned().collect();
+            ignore_candidates.extend(checked_files);
+            filter_git_ignored(repo_root, &ignore_candidates)
+        } else {
+            BTreeSet::new()
+        };
+        if ignored_inputs != saved.ignored_inputs {
+            // Tracked/ignored transitions (e.g. `git rm --cached`) change directory visibility without changing file bytes.
+            let flipped: Vec<String> = saved
+                .ignored_inputs
+                .symmetric_difference(&ignored_inputs)
+                .cloned()
+                .collect();
+            changed.extend(recheck_dirs_for_paths(repo_root, store, &flipped, stats)?);
         }
         let baseline = build_baseline(&repo_root_str, git_snapshot.as_ref(), ignored_inputs);
         store.set_baseline(baseline);
@@ -97,7 +121,12 @@ pub fn reconcile(
             changed_keys: changed,
         });
     }
-    let changed = rehash_all_observations(repo_root, store, stats)?;
+    let (changed, observed_files) = rehash_all_observations(repo_root, store, stats)?;
+    let ignored_inputs = if git_snapshot.is_some() {
+        filter_git_ignored(repo_root, &observed_files)
+    } else {
+        BTreeSet::new()
+    };
     let baseline = build_baseline(&repo_root_str, git_snapshot.as_ref(), ignored_inputs);
     store.set_baseline(baseline);
     Ok(ReconcileOutcome {
@@ -107,27 +136,43 @@ pub fn reconcile(
 }
 
 /// Observes a single repo-relative file path without mutating the graph.
+/// Reports `FileObservation::Symlink` for leaf or intermediate symlink components.
 pub fn observe_file(repo_root: &Path, rel_path: &str, stats: &mut Stats) -> Result<FileObservation> {
-    let full = repo_root.join(rel_path);
-    let Ok(meta) = fs::symlink_metadata(&full) else {
+    let mut cursor = repo_root.to_path_buf();
+    let mut last_meta = None;
+    for part in rel_path.split('/') {
+        cursor.push(part);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return Ok(FileObservation::Missing);
+        };
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&cursor)?;
+            return Ok(FileObservation::Symlink {
+                target: target.to_string_lossy().to_string(),
+            });
+        }
+        last_meta = Some(meta);
+    }
+    let Some(meta) = last_meta else {
         return Ok(FileObservation::Missing);
     };
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(&full)?;
-        return Ok(FileObservation::Symlink {
-            target: target.to_string_lossy().to_string(),
-        });
-    }
     if meta.is_dir() {
         return Ok(FileObservation::Directory);
     }
-    let (sha256, executable) = hash_file(&full)?;
+    let (sha256, executable) = hash_file(&cursor)?;
     stats.files_hashed += 1;
     Ok(FileObservation::File { sha256, executable })
 }
 
-/// Observes immediate entries of a package directory (excluding ignored directories).
+/// Observes immediate entries of a package directory (excluding ignored and gitignored entries).
 pub fn observe_dir(repo_root: &Path, package: &str) -> Result<DirObservation> {
+    if !package.is_empty() && has_symlink_component(repo_root, package) {
+        return Ok(DirObservation {
+            exists: false,
+            has_build_file: false,
+            entries: Vec::new(),
+        });
+    }
     let full = if package.is_empty() {
         repo_root.to_path_buf()
     } else {
@@ -140,16 +185,40 @@ pub fn observe_dir(repo_root: &Path, package: &str) -> Result<DirObservation> {
             entries: Vec::new(),
         });
     }
-    let mut entries = Vec::new();
-    let mut has_build_file = false;
+    let mut raw_entries = Vec::new();
     for entry in fs::read_dir(&full)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         if is_ignored_repo_entry(&name) {
             continue;
         }
-        let is_dir = entry.file_type()?.is_dir();
-        if !is_dir && name == "BUILD" {
+        let file_type = entry.file_type()?;
+        raw_entries.push((name, file_type.is_dir(), file_type.is_file()));
+    }
+    let check_paths: Vec<String> = raw_entries
+        .iter()
+        .map(|(name, is_dir, _)| {
+            let rel = if package.is_empty() {
+                name.clone()
+            } else {
+                format!("{package}/{name}")
+            };
+            if *is_dir { format!("{rel}/") } else { rel }
+        })
+        .collect();
+    let ignored = filter_git_ignored(repo_root, &check_paths);
+    let mut entries = Vec::new();
+    let mut has_build_file = false;
+    for (name, is_dir, is_file) in raw_entries {
+        let rel = if package.is_empty() {
+            name.clone()
+        } else {
+            format!("{package}/{name}")
+        };
+        if ignored.contains(&rel) {
+            continue;
+        }
+        if is_file && name == "BUILD" {
             has_build_file = true;
         }
         entries.push(DirEntryInfo { name, is_dir });
@@ -208,8 +277,16 @@ pub fn is_git_ignored(repo_root: &Path, rel_path: &str) -> bool {
 struct GitSnapshot {
     head: String,
     is_shallow: bool,
+    prefix: String,
     dirty_paths: BTreeSet<String>,
     untracked_paths: BTreeSet<String>,
+    ignore_rules_digest: Option<String>,
+}
+
+enum MappedGitPath {
+    InRepo(String),
+    Outside,
+    Invalid,
 }
 
 fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
@@ -218,24 +295,29 @@ fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
         .to_string();
     let shallow_raw = run_git_stdout(repo_root, &["rev-parse", "--is-shallow-repository"])?;
     let is_shallow = shallow_raw.trim() == "true";
-    let status_raw = run_git_stdout(
-        repo_root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "-uall",
-            "--",
-            ".",
-            ":!weld-out",
-        ],
-    )?;
-    let (dirty_paths, untracked_paths) = parse_porcelain_z(&status_raw)?;
+    let raw_prefix = run_git_stdout(repo_root, &["rev-parse", "--show-prefix"])?;
+    let prefix = normalize_git_prefix(&raw_prefix)?;
+    let pathspecs = git_pathspecs(&prefix);
+    let mut status_args = vec![
+        "-c",
+        "core.fileMode=true",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--",
+    ];
+    status_args.extend(pathspecs.iter().map(String::as_str));
+    let status_raw = run_git_stdout(repo_root, &status_args)?;
+    let (dirty_paths, untracked_paths) = parse_porcelain_z(&status_raw, &prefix)?;
+    let ignore_rules_digest = compute_ignore_rules_digest(repo_root);
     Some(GitSnapshot {
         head,
         is_shallow,
+        prefix,
         dirty_paths,
         untracked_paths,
+        ignore_rules_digest,
     })
 }
 
@@ -247,36 +329,40 @@ fn compute_git_candidates(
     let Some(saved_head) = saved.git_head.as_deref() else {
         return Ok(None);
     };
+    if saved.ignore_rules_digest != snap.ignore_rules_digest {
+        return Ok(None);
+    }
     let mut paths: BTreeSet<String> = BTreeSet::new();
     paths.extend(snap.dirty_paths.iter().cloned());
     paths.extend(snap.untracked_paths.iter().cloned());
     paths.extend(saved.dirty_paths.iter().cloned());
     paths.extend(saved.untracked_paths.iter().cloned());
     if saved_head != snap.head {
-        let Some(diff_raw) = run_git_stdout(
-            repo_root,
-            &[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                saved_head,
-                &snap.head,
-                "--",
-                ".",
-                ":!weld-out",
-            ],
-        ) else {
+        let pathspecs = git_pathspecs(&snap.prefix);
+        let mut diff_args = vec![
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            saved_head,
+            &snap.head,
+            "--",
+        ];
+        diff_args.extend(pathspecs.iter().map(String::as_str));
+        let Some(diff_raw) = run_git_stdout(repo_root, &diff_args) else {
             return Ok(None);
         };
         for item in diff_raw.split('\0') {
             if item.is_empty() {
                 continue;
             }
-            let Ok(norm) = normalize_rel_path(item) else {
-                return Ok(None);
-            };
-            paths.insert(norm);
+            match map_git_path(item, &snap.prefix) {
+                MappedGitPath::InRepo(rel) => {
+                    paths.insert(rel);
+                }
+                MappedGitPath::Outside => {}
+                MappedGitPath::Invalid => return Ok(None),
+            }
         }
     }
     if paths
@@ -293,8 +379,9 @@ fn recheck_candidate_paths(
     store: &mut GraphStore,
     paths: &BTreeSet<String>,
     stats: &mut Stats,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let mut changed = Vec::new();
+    let mut checked_files = Vec::new();
     let mut dirs_to_check = BTreeSet::new();
     let mut check_repo_packages = false;
     for path in paths {
@@ -308,6 +395,7 @@ fn recheck_candidate_paths(
             insert_ancestor_dirs(path, &mut dirs_to_check);
             continue;
         };
+        checked_files.push(path.clone());
         let obs = observe_file(repo_root, path, stats)?;
         let new_value = Value::SourceFile(obs.clone());
         let same = existing.value.as_ref().is_some_and(|v| v.semantic_eq(&new_value));
@@ -338,15 +426,16 @@ fn recheck_candidate_paths(
     if check_repo_packages && recheck_repo_packages(repo_root, store, stats)? {
         changed.push(Key::RepoPackages.encode());
     }
-    Ok(changed)
+    Ok((changed, checked_files))
 }
 
 fn rehash_all_observations(
     repo_root: &Path,
     store: &mut GraphStore,
     stats: &mut Stats,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let mut changed = Vec::new();
+    let mut observed_files = Vec::new();
     let file_keys = store.list_keys_by_kind("source_file", stats)?;
     for key in file_keys {
         let Some(Key::SourceFile { path }) = Key::decode(&key) else {
@@ -355,6 +444,7 @@ fn rehash_all_observations(
         let Some(existing) = store.get_node(&key, stats)? else {
             continue;
         };
+        observed_files.push(path.clone());
         let new_value = Value::SourceFile(observe_file(repo_root, &path, stats)?);
         let same = existing.value.as_ref().is_some_and(|v| v.semantic_eq(&new_value));
         if !same {
@@ -387,7 +477,7 @@ fn rehash_all_observations(
     if recheck_repo_packages(repo_root, store, stats)? {
         changed.push(Key::RepoPackages.encode());
     }
-    Ok(changed)
+    Ok((changed, observed_files))
 }
 
 fn recheck_dir(
@@ -458,8 +548,204 @@ fn recheck_repo_packages(
     Ok(true)
 }
 
-fn refresh_ignored_inputs(repo_root: &Path, ignored: &mut BTreeSet<String>) {
-    ignored.retain(|path| is_git_ignored(repo_root, path));
+fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+    if paths.is_empty() {
+        return BTreeSet::new();
+    }
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeSet::new();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return BTreeSet::new();
+    };
+    let output = thread::scope(|scope| {
+        scope.spawn(move || {
+            for path in paths {
+                if stdin.write_all(path.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
+                    break;
+                }
+            }
+        });
+        child.wait_with_output().ok()
+    });
+    let Some(output) = output else {
+        return BTreeSet::new();
+    };
+    if !output.status.success() {
+        return BTreeSet::new();
+    }
+    let Ok(stdout) = String::from_utf8(output.stdout) else {
+        return BTreeSet::new();
+    };
+    stdout
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| normalize_rel_path(entry).ok())
+        .collect()
+}
+
+fn has_symlink_component(repo_root: &Path, rel_path: &str) -> bool {
+    let mut cursor = repo_root.to_path_buf();
+    for part in rel_path.split('/').filter(|part| !part.is_empty()) {
+        cursor.push(part);
+        let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_git_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let norm = normalize_rel_path(trimmed.trim_end_matches('/')).ok()?;
+    Some(format!("{norm}/"))
+}
+
+fn git_pathspecs(prefix: &str) -> Vec<String> {
+    let mut specs = vec![".".to_string(), ":!weld-out".to_string()];
+    if prefix.is_empty() {
+        return specs;
+    }
+    specs.push(":(top).gitignore".to_string());
+    let parts: Vec<&str> = prefix.trim_end_matches('/').split('/').collect();
+    let mut ancestor = String::new();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        if !ancestor.is_empty() {
+            ancestor.push('/');
+        }
+        ancestor.push_str(part);
+        specs.push(format!(":(top){ancestor}/.gitignore"));
+    }
+    specs
+}
+
+fn map_git_path(raw: &str, prefix: &str) -> MappedGitPath {
+    let Ok(norm) = normalize_rel_path(raw) else {
+        return MappedGitPath::Invalid;
+    };
+    if prefix.is_empty() {
+        return MappedGitPath::InRepo(norm);
+    }
+    if let Some(rel) = norm.strip_prefix(prefix) {
+        if rel.is_empty() {
+            return MappedGitPath::Outside;
+        }
+        return MappedGitPath::InRepo(rel.to_string());
+    }
+    if is_ancestor_gitignore(&norm, prefix) {
+        return MappedGitPath::InRepo(".gitignore".to_string());
+    }
+    MappedGitPath::Outside
+}
+
+fn is_ancestor_gitignore(norm: &str, prefix: &str) -> bool {
+    if norm == ".gitignore" {
+        return true;
+    }
+    let Some(dir) = norm.strip_suffix("/.gitignore") else {
+        return false;
+    };
+    prefix.starts_with(&format!("{dir}/")) && prefix.len() > dir.len() + 1
+}
+
+fn recheck_dirs_for_paths(
+    repo_root: &Path,
+    store: &mut GraphStore,
+    paths: &[String],
+    stats: &mut Stats,
+) -> Result<Vec<String>> {
+    let mut dirs_to_check = BTreeSet::new();
+    let mut check_repo_packages = false;
+    for path in paths {
+        if path == "BUILD" || path.ends_with("/BUILD") {
+            check_repo_packages = true;
+        }
+        insert_ancestor_dirs(path, &mut dirs_to_check);
+    }
+    let mut changed = Vec::new();
+    for dir in dirs_to_check {
+        if recheck_dir(repo_root, store, &dir, stats)? {
+            changed.push(Key::PackageDir { package: dir }.encode());
+        }
+    }
+    if check_repo_packages && recheck_repo_packages(repo_root, store, stats)? {
+        changed.push(Key::RepoPackages.encode());
+    }
+    Ok(changed)
+}
+
+fn compute_ignore_rules_digest(repo_root: &Path) -> Option<String> {
+    let mut paths = Vec::new();
+    if let Some(raw_exclude) =
+        run_git_stdout(repo_root, &["rev-parse", "--git-path", "info/exclude"])
+    {
+        let trimmed = raw_exclude.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            paths.push(if path.is_absolute() {
+                path
+            } else {
+                repo_root.join(path)
+            });
+        }
+    }
+    if let Some(raw_global) = run_git_stdout(
+        repo_root,
+        &["config", "--path", "--get", "core.excludesFile"],
+    ) {
+        let trimmed = raw_global.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            paths.push(if path.is_absolute() {
+                path
+            } else {
+                repo_root.join(path)
+            });
+        }
+    } else if let Some(default_global) = default_global_excludes_path() {
+        paths.push(default_global);
+    }
+    let mut payload = Vec::new();
+    for path in paths {
+        payload.extend_from_slice(path.to_string_lossy().as_bytes());
+        payload.push(0);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                payload.push(1);
+                payload.extend_from_slice(&bytes);
+            }
+            Err(_) => payload.push(0),
+        }
+        payload.push(0);
+    }
+    Some(sha256_hex(&payload))
+}
+
+fn default_global_excludes_path() -> Option<PathBuf> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("git/ignore"));
+    }
+    let home = env::var("HOME").ok()?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".config/git/ignore"))
 }
 
 fn build_baseline(
@@ -475,6 +761,7 @@ fn build_baseline(
             dirty_paths: snap.dirty_paths.clone(),
             untracked_paths: snap.untracked_paths.clone(),
             ignored_inputs,
+            ignore_rules_digest: snap.ignore_rules_digest.clone(),
         },
         None => Baseline {
             repo_root: repo_root.to_string(),
@@ -483,6 +770,7 @@ fn build_baseline(
             dirty_paths: BTreeSet::new(),
             untracked_paths: BTreeSet::new(),
             ignored_inputs,
+            ignore_rules_digest: None,
         },
     }
 }
@@ -511,7 +799,7 @@ fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {
     }
 }
 
-fn parse_porcelain_z(raw: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+fn parse_porcelain_z(raw: &str, prefix: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     let mut dirty = BTreeSet::new();
     let mut untracked = BTreeSet::new();
     let mut iter = raw.split('\0');
@@ -529,11 +817,22 @@ fn parse_porcelain_z(raw: &str) -> Option<(BTreeSet<String>, BTreeSet<String>)> 
         } else {
             &mut dirty
         };
-        let norm = normalize_rel_path(path).ok()?;
-        target.insert(norm);
+        match map_git_path(path, prefix) {
+            MappedGitPath::InRepo(rel) => {
+                target.insert(rel);
+            }
+            MappedGitPath::Outside => {}
+            MappedGitPath::Invalid => return None,
+        }
         if code.starts_with('R') || code.starts_with('C') {
             let orig = iter.next()?;
-            dirty.insert(normalize_rel_path(orig).ok()?);
+            match map_git_path(orig, prefix) {
+                MappedGitPath::InRepo(rel) => {
+                    dirty.insert(rel);
+                }
+                MappedGitPath::Outside => {}
+                MappedGitPath::Invalid => return None,
+            }
         }
     }
     Some((dirty, untracked))

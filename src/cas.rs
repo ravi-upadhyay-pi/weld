@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -6,6 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use sha2::Digest;
 use sha2::Sha256;
@@ -35,7 +37,7 @@ impl Cas {
         let digest = sha256_hex(bytes);
         let size = bytes.len() as u64;
         let path = self.blob_path(&digest)?;
-        if path.exists() {
+        if self.get_verified_bytes(&digest)?.is_some() {
             return Ok((digest, size));
         }
         if let Some(parent) = path.parent() {
@@ -45,18 +47,25 @@ impl Cas {
         tmp.write_all(bytes)?;
         tmp.as_file().sync_all()?;
         tmp.persist(&path)
-            .map_err(|err| anyhow::anyhow!("persist CAS blob {}: {}", path.display(), err.error))?;
+            .map_err(|err| anyhow!("persist CAS blob {}: {}", path.display(), err.error))?;
         Ok((digest, size))
     }
 
-    /// Checks whether `dest` already exists with matching digest and executable bit.
+    /// Reads and verifies a CAS blob by digest, deleting any corrupt entry on disk.
     pub fn get_verified_bytes(&self, digest: &str) -> Result<Option<Vec<u8>>> {
         let path = self.blob_path(digest)?;
-        if !path.exists() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            if meta.file_type().is_symlink() {
+                remove_if_present(&path)?;
+            }
             return Ok(None);
         }
         let bytes = fs::read(&path).with_context(|| format!("read CAS blob {}", path.display()))?;
         if sha256_hex(&bytes) != digest {
+            remove_if_present(&path)?;
             return Ok(None);
         }
         Ok(Some(bytes))
@@ -76,7 +85,7 @@ impl Cas {
         };
         let parent = dest
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("destination has no parent: {}", dest.display()))?;
+            .ok_or_else(|| anyhow!("destination has no parent: {}", dest.display()))?;
         fs::create_dir_all(parent)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
@@ -85,7 +94,7 @@ impl Cas {
             .set_permissions(fs::Permissions::from_mode(mode))?;
         tmp.as_file().sync_all()?;
         tmp.persist(dest)
-            .map_err(|err| anyhow::anyhow!("materialize {}: {}", dest.display(), err.error))?;
+            .map_err(|err| anyhow!("materialize {}: {}", dest.display(), err.error))?;
         stats.artifacts_materialized += 1;
         Ok(true)
     }
@@ -130,6 +139,14 @@ pub fn hash_file(path: &Path) -> Result<(String, bool)> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let executable = (meta.permissions().mode() & 0o111) != 0;
     Ok((sha256_hex(&bytes), executable))
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("remove corrupt CAS blob {}", path.display())),
+    }
 }
 
 #[cfg(test)]
