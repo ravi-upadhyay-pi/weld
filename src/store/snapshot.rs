@@ -5,8 +5,11 @@ use std::fs::File;
 use std::io;
 use std::io::BufWriter;
 use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -17,11 +20,13 @@ use flate2::write::GzEncoder;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use tempfile::NamedTempFile;
+use tempfile::tempdir_in;
 
-use crate::store::sqlite::has_compatible_schema;
-use crate::store::sqlite::lock_state;
-
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+use crate::fs_util::GZIP_MAGIC;
+use crate::store::schema::SQLITE_BUSY_TIMEOUT_MS;
+use crate::store::schema::has_compatible_schema;
+use crate::store::schema::lock_state;
+use crate::store::schema::remove_sidecar_files;
 
 /// Exports a validated gzip-compressed snapshot of `state_dir/graph.db` to `dest`.
 pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
@@ -35,20 +40,21 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
     );
     let conn = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .with_context(|| format!("open checkpoint {}", source.display()))?;
+    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     validate_checkpoint(&conn)?;
     let dest_dir = dest
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dest_dir)?;
-    let vacuum_tmp = NamedTempFile::new_in(dest_dir)?;
-    let vacuum_path = vacuum_tmp
-        .path()
+    let vacuum_dir = tempdir_in(dest_dir)?;
+    let vacuum_file = vacuum_dir.path().join("vacuum.db");
+    let vacuum_path = vacuum_file
         .to_str()
         .context("non-UTF-8 snapshot directory")?;
     conn.execute("VACUUM INTO ?1", [vacuum_path])?;
     drop(conn);
-    let mut raw_reader = File::open(vacuum_tmp.path())?;
+    let mut raw_reader = File::open(&vacuum_file)?;
     let gz_tmp = NamedTempFile::new_in(dest_dir)?;
     let mut encoder = GzEncoder::new(BufWriter::new(gz_tmp.as_file()), Compression::default());
     io::copy(&mut raw_reader, &mut encoder)?;
@@ -75,6 +81,7 @@ pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
         .with_context(|| format!("open checkpoint {}", src.display()))?;
     validate_checkpoint(&conn)?;
     drop(conn);
+    remove_sidecar_files(&dest)?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(&dest)?;
     File::open(state_dir)?.sync_all()?;
@@ -85,7 +92,9 @@ fn stage_candidate_db(src: &Path, dest_dir: &Path) -> Result<NamedTempFile> {
     let mut header = [0u8; 2];
     let mut input = File::open(src).with_context(|| format!("open {}", src.display()))?;
     let is_gzip = input.read_exact(&mut header).is_ok() && header == GZIP_MAGIC;
-    let mut input = File::open(src).with_context(|| format!("reopen {}", src.display()))?;
+    input
+        .seek(SeekFrom::Start(0))
+        .with_context(|| format!("rewind {}", src.display()))?;
     let mut staged = NamedTempFile::new_in(dest_dir)?;
     if is_gzip {
         let mut decoder = GzDecoder::new(input);

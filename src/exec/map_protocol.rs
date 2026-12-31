@@ -66,10 +66,9 @@ pub fn run_discover(
     env: &BTreeMap<String, String>,
     known_inputs: &BTreeSet<String>,
 ) -> Result<(BTreeMap<String, TestCaseSpec>, String)> {
-    let manifest_path = exec_root.join("out/manifest.json");
-    if let Some(parent) = manifest_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let tmp_dir = exec_root.join(".weld-tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let manifest_path = tmp_dir.join("manifest.json");
     let mut full_env = env.clone();
     full_env.insert(
         "WELD_MANIFEST".to_string(),
@@ -98,11 +97,10 @@ pub fn run_test_batch(
     env: &BTreeMap<String, String>,
     batch: &[TestCaseSpec],
 ) -> Result<BTreeMap<String, BatchReportEntry>> {
-    let request_path = exec_root.join("request.json");
-    let report_path = exec_root.join("out/report.json");
-    if let Some(parent) = report_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let tmp_dir = exec_root.join(".weld-tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let request_path = tmp_dir.join("request.json");
+    let report_path = tmp_dir.join("report.json");
     let request = BatchRequest {
         cases: batch
             .iter()
@@ -233,13 +231,16 @@ pub fn compute_map_item_digest(
     platform: &PlatformSpec,
 ) -> Result<String> {
     let covered: BTreeSet<&ArtifactId> = spec.fingerprint_covered_inputs.iter().collect();
-    let by_path: BTreeMap<String, (&ArtifactId, &ArtifactValue)> = inputs
+    let by_path: BTreeMap<String, &ArtifactValue> = inputs
         .iter()
-        .map(|(id, val)| (id.canonical_rel_path(), (id, val)))
+        .map(|(id, val)| (id.canonical_rel_path(), val))
         .collect();
-    let mut case_inputs = Vec::with_capacity(case.inputs.len());
-    for rel in &case.inputs {
-        let Some((_, val)) = by_path.get(rel) else {
+    let mut sorted_case_inputs = case.inputs.clone();
+    sorted_case_inputs.sort();
+    sorted_case_inputs.dedup();
+    let mut case_inputs = Vec::with_capacity(sorted_case_inputs.len());
+    for rel in &sorted_case_inputs {
+        let Some(val) = by_path.get(rel) else {
             bail!(
                 "case '{}' input '{rel}' missing from staged inputs",
                 case.id
@@ -247,12 +248,19 @@ pub fn compute_map_item_digest(
         };
         case_inputs.push((rel.as_str(), *val));
     }
-    let uncovered: Vec<(String, &ArtifactValue)> = spec
-        .inputs
-        .iter()
-        .filter(|id| !covered.contains(id))
-        .filter_map(|id| inputs.get(id).map(|val| (id.canonical_rel_path(), val)))
-        .collect();
+    let mut uncovered: BTreeMap<String, &ArtifactValue> = BTreeMap::new();
+    for id in &spec.inputs {
+        if covered.contains(id) {
+            continue;
+        }
+        let Some(val) = inputs.get(id) else {
+            bail!(
+                "uncovered map input '{}' missing from staged inputs",
+                id.canonical_rel_path()
+            );
+        };
+        uncovered.insert(id.canonical_rel_path(), val);
+    }
     let payload = serde_json::json!({
         "map_name": spec.map_name,
         "run_cmd": spec.run_cmd,

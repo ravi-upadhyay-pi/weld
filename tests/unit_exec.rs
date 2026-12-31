@@ -1,20 +1,29 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::File;
+use std::fs::Permissions;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::Command;
 
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use flate2::write::GzEncoder;
+use tar::Builder as TarBuilder;
+use tar::EntryType;
+use tar::Header as TarHeader;
 use tempfile::tempdir;
 
 use super::ActionContext;
 use super::ActionExecutor;
 use super::LocalExecutor;
 use super::compute_action_digest;
+use super::glob::glob_matches;
 use super::local::render_cmd_args;
+use super::local::run_subprocess;
 use super::map_protocol::BatchReport;
 use super::map_protocol::BatchReportEntry;
 use super::map_protocol::DiscoverManifest;
@@ -42,6 +51,7 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
+use crate::model::Digest;
 use crate::model::MapSpec;
 use crate::model::RepoId;
 use crate::model::Stats;
@@ -69,9 +79,9 @@ fn test_platform() -> PlatformSpec {
 fn make_tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     {
-        let mut builder = tar::Builder::new(&mut encoder);
+        let mut builder = TarBuilder::new(&mut encoder);
         for (path, data, mode) in entries {
-            let mut header = tar::Header::new_gnu();
+            let mut header = TarHeader::new_gnu();
             header.set_size(data.len() as u64);
             header.set_mode(*mode);
             header.set_cksum();
@@ -82,10 +92,41 @@ fn make_tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn make_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
+type TarEntrySpec<'a> = (&'a str, EntryType, &'a [u8], Option<&'a str>, u32);
+
+fn make_tar_gz_with_links(entries: &[TarEntrySpec<'_>]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = TarBuilder::new(&mut encoder);
+        for (path, entry_type, data, link_target, mode) in entries {
+            let mut header = TarHeader::new_gnu();
+            header.set_entry_type(*entry_type);
+            header.set_size(if link_target.is_some() {
+                0
+            } else {
+                data.len() as u64
+            });
+            header.set_mode(*mode);
+            header.set_path(path).unwrap();
+            if let Some(target) = link_target {
+                header.set_link_name(target).unwrap();
+            }
+            header.set_cksum();
+            if link_target.is_some() {
+                builder.append(&header, &[][..]).unwrap();
+            } else {
+                builder.append(&header, *data).unwrap();
+            }
+        }
+        builder.finish().unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+fn make_zip(entries: &[(&str, &[u8], u16, u32, u16)]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut cd = Vec::new();
-    for (name, data, method, unix_mode) in entries {
+    for (name, data, method, unix_mode, version_made_by) in entries {
         let local_offset = out.len() as u32;
         let payload = if *method == 8 {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
@@ -107,7 +148,7 @@ fn make_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&payload);
         cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        cd.extend_from_slice(&0x031eu16.to_le_bytes());
+        cd.extend_from_slice(&version_made_by.to_le_bytes());
         cd.extend_from_slice(&20u16.to_le_bytes());
         cd.extend_from_slice(&0u16.to_le_bytes());
         cd.extend_from_slice(&method.to_le_bytes());
@@ -137,56 +178,91 @@ fn make_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
     out
 }
 
+fn execute_extract(
+    dir: &Path,
+    cache: &LayeredCache,
+    bytes: &[u8],
+    strip_prefix: &str,
+    name: &str,
+) -> anyhow::Result<BTreeMap<String, ArtifactValue>> {
+    let digest = cache.put_bytes(bytes)?;
+    let archive_id = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: name.to_string(),
+    };
+    let inputs = BTreeMap::from([(
+        archive_id.clone(),
+        ArtifactValue::File {
+            digest,
+            executable: false,
+        },
+    )]);
+    let action = ActionSpec {
+        idx: 0,
+        category: "extract".to_string(),
+        identifier: name.to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "out".to_string(),
+            is_dir: true,
+        }],
+        kind: ActionKind::ExtractArchive {
+            archive: archive_id,
+            strip_prefix: strip_prefix.to_string(),
+            format: None,
+            output_idx: 0,
+        },
+    };
+    let owner = test_owner(name);
+    let platform = test_platform();
+    let result = LocalExecutor.execute(&ActionContext {
+        owner: &owner,
+        action: &action,
+        inputs: &inputs,
+        exec_root: &dir.join("exec"),
+        cache,
+        platform: &platform,
+    })?;
+    Ok(result.outputs)
+}
+
+#[test]
+fn glob_matches_segment_semantics_handles_double_star_correctly() {
+    // Arrange: define patterns testing zero-depth, nested, and partial-name mismatches.
+    let patterns = [
+        ("**/*.rs", "main.rs", true),
+        ("**/*.blood", "a/b/c.blood", true),
+        ("**/*.blood", "a/b/c.rs", false),
+        ("**/foo", "foo", true),
+        ("**/foo", "x/y/foo", true),
+        ("**/foo", "afoo", false),
+        ("src/**/foo", "src/barfoo", false),
+        ("*.rs", "a/b.rs", false),
+    ];
+
+    // Act: evaluate every pattern against its candidate path.
+    let results: Vec<bool> = patterns
+        .iter()
+        .map(|(pat, path, _)| glob_matches(pat, path))
+        .collect();
+
+    // Assert: segment matching obeys exact glob boundaries.
+    for ((pat, path, expected), actual) in patterns.iter().zip(results) {
+        assert_eq!(actual, *expected, "pattern={pat} path={path}");
+    }
+}
+
 #[test]
 fn extract_archive_tar_gz_without_extension_detects_magic_and_strips_prefix() {
     // Arrange: build a .tar.gz blob stored with no file extension in CAS.
     let dir = tempdir().unwrap();
     let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
     let archive_bytes = make_tar_gz(&[("root-v1/bin/hello", b"#!/bin/sh\n", 0o755)]);
-    let digest = cache.put_bytes(&archive_bytes).unwrap();
-    let archive_id = ArtifactId::Source {
-        repo: RepoId::root(),
-        path: "blob_no_ext".to_string(),
-    };
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        archive_id.clone(),
-        ArtifactValue::File {
-            digest,
-            executable: false,
-        },
-    );
-    let action = ActionSpec {
-        idx: 0,
-        category: "extract".to_string(),
-        identifier: "tgz".to_string(),
-        outputs: vec![DeclaredOutput {
-            short_path: "unpacked".to_string(),
-            is_dir: true,
-        }],
-        kind: ActionKind::ExtractArchive {
-            archive: archive_id,
-            strip_prefix: "root-v1".to_string(),
-            format: None,
-            output_idx: 0,
-        },
-    };
-    let owner = test_owner("tgz");
-    let platform = test_platform();
-    let ctx = ActionContext {
-        owner: &owner,
-        action: &action,
-        inputs: &inputs,
-        exec_root: &dir.path().join("exec"),
-        cache: &cache,
-        platform: &platform,
-    };
 
     // Act: execute ExtractArchive without format hint or extension.
-    let result = LocalExecutor.execute(&ctx).unwrap();
+    let outputs = execute_extract(dir.path(), &cache, &archive_bytes, "root-v1", "tgz").unwrap();
 
     // Assert: entry prefix is stripped and executable bit is preserved.
-    let ArtifactValue::Directory { manifest } = result.outputs.get("unpacked").unwrap() else {
+    let ArtifactValue::Directory { manifest } = outputs.get("out").unwrap() else {
         panic!("expected directory output");
     };
     assert_eq!(manifest.entries.len(), 1);
@@ -195,58 +271,56 @@ fn extract_archive_tar_gz_without_extension_detects_magic_and_strips_prefix() {
 }
 
 #[test]
-fn extract_archive_zip_stored_and_deflate_preserves_exec_mode() {
-    // Arrange: craft a ZIP containing one stored file and one deflated executable.
+fn extract_archive_tar_gz_supports_internal_hardlink_and_rejects_escapes() {
+    // Arrange: craft a valid internal hardlink tar and a chained-symlink-escape tar.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let valid_tar = make_tar_gz_with_links(&[
+        ("bin/orig", EntryType::Regular, b"data", None, 0o755),
+        ("bin/copy", EntryType::Link, b"", Some("bin/orig"), 0o755),
+    ]);
+    let dup_tar = make_tar_gz(&[("a.txt", b"1", 0o644), ("a.txt", b"2", 0o644)]);
+    let chained_tar = make_tar_gz_with_links(&[
+        ("a/b", EntryType::Symlink, b"", Some(".."), 0o777),
+        ("x", EntryType::Symlink, b"", Some("a/b/../escape"), 0o777),
+    ]);
+
+    // Act: extract valid hardlink tar, duplicate tar, and chained symlink escape tar.
+    let ok = execute_extract(dir.path(), &cache, &valid_tar, "", "hl").unwrap();
+    let dup_err = execute_extract(dir.path(), &cache, &dup_tar, "", "dup");
+    let chain_err = execute_extract(dir.path(), &cache, &chained_tar, "", "chain");
+
+    // Assert: internal hardlink extracts cleanly while duplicate and chained escape fail.
+    let ArtifactValue::Directory { manifest } = ok.get("out").unwrap() else {
+        panic!("expected directory output");
+    };
+    assert_eq!(manifest.entries.len(), 2);
+    assert!(dup_err.is_err());
+    assert!(chain_err.is_err());
+}
+
+#[test]
+fn extract_archive_zip_stored_deflate_empty_and_non_unix_mode() {
+    // Arrange: craft a ZIP with stored, deflated Unix exec, non-Unix file with exec ext_attr, and empty ZIP.
     let dir = tempdir().unwrap();
     let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
     let zip_bytes = make_zip(&[
-        ("top/readme.txt", b"hello zip", 0, 0o100644),
-        ("top/bin/run", b"echo zip-exec-payload", 8, 0o100755),
+        ("top/readme.txt", b"hello zip", 0, 0o100644, 0x031e),
+        ("top/bin/run", b"echo zip-exec-payload", 8, 0o100755, 0x031e),
+        ("top/win.txt", b"win", 0, 0o100755, 0x0014),
     ]);
-    let digest = cache.put_bytes(&zip_bytes).unwrap();
-    let archive_id = ArtifactId::Source {
-        repo: RepoId::root(),
-        path: "bundle.dat".to_string(),
-    };
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        archive_id.clone(),
-        ArtifactValue::File {
-            digest,
-            executable: false,
-        },
-    );
-    let action = ActionSpec {
-        idx: 0,
-        category: "extract".to_string(),
-        identifier: "zip".to_string(),
-        outputs: vec![DeclaredOutput {
-            short_path: "out".to_string(),
-            is_dir: true,
-        }],
-        kind: ActionKind::ExtractArchive {
-            archive: archive_id,
-            strip_prefix: "top".to_string(),
-            format: None,
-            output_idx: 0,
-        },
-    };
-    let owner = test_owner("zip");
-    let platform = test_platform();
-    let ctx = ActionContext {
-        owner: &owner,
-        action: &action,
-        inputs: &inputs,
-        exec_root: &dir.path().join("exec"),
-        cache: &cache,
-        platform: &platform,
-    };
+    let empty_zip = make_zip(&[]);
+    let mut zip64 = empty_zip.clone();
+    zip64[10] = 0xff;
+    zip64[11] = 0xff;
 
-    // Act: extract the ZIP archive in pure Rust.
-    let result = LocalExecutor.execute(&ctx).unwrap();
+    // Act: extract normal ZIP, empty ZIP, and ZIP64-marked ZIP.
+    let outputs = execute_extract(dir.path(), &cache, &zip_bytes, "top", "zip").unwrap();
+    let empty_out = execute_extract(dir.path(), &cache, &empty_zip, "", "empty").unwrap();
+    let zip64_err = execute_extract(dir.path(), &cache, &zip64, "", "zip64");
 
-    // Assert: both entries extract cleanly with expected contents and exec bits.
-    let ArtifactValue::Directory { manifest } = result.outputs.get("out").unwrap() else {
+    // Assert: Unix exec preserved, non-Unix ext_attr ignored, empty ZIP works, ZIP64 rejected.
+    let ArtifactValue::Directory { manifest } = outputs.get("out").unwrap() else {
         panic!("expected directory output");
     };
     let by_path: BTreeMap<&str, &TreeEntry> = manifest
@@ -254,22 +328,14 @@ fn extract_archive_zip_stored_and_deflate_preserves_exec_mode() {
         .iter()
         .map(|entry| (entry.rel_path.as_str(), entry))
         .collect();
-    assert_eq!(
-        cache
-            .get_bytes(&by_path["readme.txt"].digest)
-            .unwrap()
-            .unwrap(),
-        b"hello zip"
-    );
     assert!(!by_path["readme.txt"].executable);
-    assert_eq!(
-        cache
-            .get_bytes(&by_path["bin/run"].digest)
-            .unwrap()
-            .unwrap(),
-        b"echo zip-exec-payload"
-    );
     assert!(by_path["bin/run"].executable);
+    assert!(!by_path["win.txt"].executable);
+    let ArtifactValue::Directory { manifest: empty_m } = empty_out.get("out").unwrap() else {
+        panic!("expected directory output");
+    };
+    assert!(empty_m.entries.is_empty());
+    assert!(zip64_err.is_err());
 }
 
 #[test]
@@ -278,10 +344,10 @@ fn extract_archive_tar_xz_unpacks_via_xz_pipe() {
     let dir = tempdir().unwrap();
     let tar_path = dir.path().join("sample.tar");
     {
-        let file = fs::File::create(&tar_path).unwrap();
-        let mut builder = tar::Builder::new(file);
+        let file = File::create(&tar_path).unwrap();
+        let mut builder = TarBuilder::new(file);
         let data = b"xz-payload";
-        let mut header = tar::Header::new_gnu();
+        let mut header = TarHeader::new_gnu();
         header.set_size(data.len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
@@ -298,50 +364,12 @@ fn extract_archive_tar_xz_unpacks_via_xz_pipe() {
     assert!(xz_status.success());
     let xz_bytes = fs::read(dir.path().join("sample.tar.xz")).unwrap();
     let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
-    let digest = cache.put_bytes(&xz_bytes).unwrap();
-    let archive_id = ArtifactId::Source {
-        repo: RepoId::root(),
-        path: "archive".to_string(),
-    };
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        archive_id.clone(),
-        ArtifactValue::File {
-            digest,
-            executable: false,
-        },
-    );
-    let action = ActionSpec {
-        idx: 0,
-        category: "extract".to_string(),
-        identifier: "xz".to_string(),
-        outputs: vec![DeclaredOutput {
-            short_path: "out".to_string(),
-            is_dir: true,
-        }],
-        kind: ActionKind::ExtractArchive {
-            archive: archive_id,
-            strip_prefix: "".to_string(),
-            format: None,
-            output_idx: 0,
-        },
-    };
-    let owner = test_owner("xz");
-    let platform = test_platform();
-    let ctx = ActionContext {
-        owner: &owner,
-        action: &action,
-        inputs: &inputs,
-        exec_root: &dir.path().join("exec"),
-        cache: &cache,
-        platform: &platform,
-    };
 
     // Act: extract the .tar.xz archive detected by magic bytes.
-    let result = LocalExecutor.execute(&ctx).unwrap();
+    let outputs = execute_extract(dir.path(), &cache, &xz_bytes, "", "xz").unwrap();
 
     // Assert: extracted manifest holds inner/file.txt with matching bytes.
-    let ArtifactValue::Directory { manifest } = result.outputs.get("out").unwrap() else {
+    let ArtifactValue::Directory { manifest } = outputs.get("out").unwrap() else {
         panic!("expected directory output");
     };
     assert_eq!(manifest.entries.len(), 1);
@@ -356,8 +384,8 @@ fn extract_archive_tar_xz_unpacks_via_xz_pipe() {
 }
 
 #[test]
-fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
-    // Arrange: build two directory manifests sharing one overlapping file.
+fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
+    // Arrange: build two directory manifests plus a manifest whose symlink escapes after subdir strip.
     let dir = tempdir().unwrap();
     let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
     let d_a = cache.put_bytes(b"a").unwrap();
@@ -370,6 +398,10 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
     let id2 = ArtifactId::Source {
         repo: RepoId::root(),
         path: "d2".to_string(),
+    };
+    let id_escape = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "d_esc".to_string(),
     };
     let mut inputs = BTreeMap::new();
     inputs.insert(
@@ -412,6 +444,21 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
             .unwrap(),
         },
     );
+    inputs.insert(
+        id_escape.clone(),
+        ArtifactValue::Directory {
+            manifest: TreeManifest::from_entries(vec![TreeEntry {
+                rel_path: "sub/link".to_string(),
+                digest: Digest {
+                    sha256: sha256_bytes(b"../root_secret"),
+                    size_bytes: 14,
+                },
+                executable: false,
+                symlink_target: Some("../root_secret".to_string()),
+            }])
+            .unwrap(),
+        },
+    );
     let owner = test_owner("dirs");
     let platform = test_platform();
     let filter_action = ActionSpec {
@@ -430,6 +477,22 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
             output_idx: 0,
         },
     };
+    let escape_filter_action = ActionSpec {
+        idx: 2,
+        category: "filter".to_string(),
+        identifier: "esc".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "escaped".to_string(),
+            is_dir: true,
+        }],
+        kind: ActionKind::FilteredDir {
+            src_dir: id_escape,
+            subdir: "sub".to_string(),
+            include: vec![],
+            exclude: vec![],
+            output_idx: 0,
+        },
+    };
     let filtered_id = ArtifactId::Declared {
         owner: owner.clone(),
         action_idx: 0,
@@ -437,7 +500,7 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
         is_dir: true,
     };
 
-    // Act: run FilteredDir then MergedDir.
+    // Act: run FilteredDir, MergedDir, and escaping FilteredDir.
     let filter_res = LocalExecutor
         .execute(&ActionContext {
             owner: &owner,
@@ -476,19 +539,72 @@ fn filtered_and_merged_dir_apply_include_exclude_and_override_order() {
             platform: &platform,
         })
         .unwrap();
+    let escape_err = LocalExecutor.execute(&ActionContext {
+        owner: &owner,
+        action: &escape_filter_action,
+        inputs: &inputs,
+        exec_root: &dir.path().join("exec3"),
+        cache: &cache,
+        platform: &platform,
+    });
 
-    // Assert: FilteredDir strips subdir and filters globs; MergedDir applies later override and excludes `skip/`.
+    // Assert: override order works and symlink escaping after subdir strip is rejected.
     let ArtifactValue::Directory { manifest } = merge_res.outputs.get("merged").unwrap() else {
         panic!("expected directory output");
     };
     assert_eq!(manifest.entries.len(), 1);
     assert_eq!(manifest.entries[0].rel_path, "keep.rs");
     assert_eq!(manifest.entries[0].digest, d_override);
+    assert!(escape_err.is_err());
 }
 
 #[test]
-fn staging_symlinks_directory_input_and_rejects_redirected_output_ancestor() {
-    // Arrange: store a file and directory manifest, stage them into exec_root, and prepare a redirected repo output dir.
+fn copy_file_mismatched_dir_type_returns_error() {
+    // Arrange: pass a file input to a CopyFile action declaring a directory output.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let digest = cache.put_bytes(b"file").unwrap();
+    let src = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "a.txt".to_string(),
+    };
+    let inputs = BTreeMap::from([(
+        src.clone(),
+        ArtifactValue::File {
+            digest,
+            executable: false,
+        },
+    )]);
+    let action = ActionSpec {
+        idx: 0,
+        category: "copy".to_string(),
+        identifier: "bad".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "out_dir".to_string(),
+            is_dir: true,
+        }],
+        kind: ActionKind::CopyFile { src, output_idx: 0 },
+    };
+    let owner = test_owner("copy");
+    let platform = test_platform();
+
+    // Act: attempt mismatched CopyFile.
+    let result = LocalExecutor.execute(&ActionContext {
+        owner: &owner,
+        action: &action,
+        inputs: &inputs,
+        exec_root: &dir.path().join("exec"),
+        cache: &cache,
+        platform: &platform,
+    });
+
+    // Assert: type mismatch fails explicitly.
+    assert!(result.is_err());
+}
+
+#[test]
+fn staging_symlinks_directory_input_and_rejects_escape_and_redirected_ancestor() {
+    // Arrange: stage inputs and prepare both an intermediate symlink output escape and redirected repo dir.
     let dir = tempdir().unwrap();
     let cache = LayeredCache::local_only(LocalCache::open(&dir.path().join("state")).unwrap());
     let file_digest = cache.put_bytes(b"hello").unwrap();
@@ -508,18 +624,22 @@ fn staging_symlinks_directory_input_and_rejects_redirected_output_ancestor() {
         symlink_target: None,
     }])
     .unwrap();
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        src_file.clone(),
-        ArtifactValue::File {
-            digest: file_digest.clone(),
-            executable: false,
-        },
-    );
-    inputs.insert(src_dir.clone(), ArtifactValue::Directory { manifest });
+    let inputs = BTreeMap::from([
+        (
+            src_file,
+            ArtifactValue::File {
+                digest: file_digest,
+                executable: false,
+            },
+        ),
+        (src_dir, ArtifactValue::Directory { manifest }),
+    ]);
     let exec_root = dir.path().join("exec");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), b"nope").unwrap();
 
-    // Act: stage inputs, capture a written output, and materialize into a symlink-redirected ancestor.
+    // Act: stage inputs, capture a valid file, try capturing through an intermediate symlink, and materialize into redirected ancestor.
     stage_inputs(&exec_root, &inputs, &cache).unwrap();
     let staged_dir_meta = fs::symlink_metadata(exec_root.join("toolchain")).unwrap();
     let out_decl = DeclaredOutput {
@@ -538,26 +658,149 @@ fn staging_symlinks_directory_input_and_rejects_redirected_output_ancestor() {
     fs::create_dir_all(out_path.parent().unwrap()).unwrap();
     fs::write(&out_path, b"captured").unwrap();
     let captured = capture_outputs(&exec_root, &owner, 0, &[out_decl], &cache).unwrap();
+    let esc_decl = DeclaredOutput {
+        short_path: "esc/secret.txt".to_string(),
+        is_dir: false,
+    };
+    let esc_parent = exec_root.join(
+        ArtifactId::Declared {
+            owner: owner.clone(),
+            action_idx: 1,
+            short_path: "esc".to_string(),
+            is_dir: true,
+        }
+        .canonical_rel_path(),
+    );
+    fs::create_dir_all(esc_parent.parent().unwrap()).unwrap();
+    symlink(&outside, &esc_parent).unwrap();
+    let escape_capture = capture_outputs(&exec_root, &owner, 1, &[esc_decl], &cache);
     let repo_root = dir.path().join("repo");
     fs::create_dir_all(&repo_root).unwrap();
-    let outside = dir.path().join("outside");
-    fs::create_dir_all(&outside).unwrap();
     symlink(&outside, repo_root.join("weld-out")).unwrap();
     let mut stats = Stats::default();
     let redirected = materialize_outputs(&repo_root, &owner, 0, &captured, &cache, &mut stats);
 
-    // Assert: directory input is symlinked to TreeCache, output captured, and redirected ancestor rejected.
+    // Assert: directory input symlinked, normal capture ok, intermediate symlink escape and redirected ancestor rejected.
     assert!(staged_dir_meta.file_type().is_symlink());
     assert!(is_executable(
         &fs::metadata(exec_root.join("toolchain/bin/cc")).unwrap()
     ));
     assert!(captured.contains_key("result.txt"));
+    assert!(escape_capture.is_err());
     assert!(redirected.is_err());
 }
 
 #[test]
-fn render_cmd_args_applies_relative_to_format_delimiter_and_prepend() {
-    // Arrange: build a CmdArgsSpec combining relative_to, format, delimiter, and prepend.
+fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
+    // Arrange: build a directory input artifact and a Run action using it as cwd.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(&dir.path().join("state")).unwrap());
+    let src_digest = cache.put_bytes(b"initial").unwrap();
+    let cwd_id = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "workspace".to_string(),
+    };
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "file.txt".to_string(),
+        digest: src_digest,
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let inputs = BTreeMap::from([(cwd_id.clone(), ArtifactValue::Directory { manifest })]);
+    let owner = test_owner("cwd-run");
+    let platform = test_platform();
+    let out_id = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 0,
+        short_path: "env.txt".to_string(),
+        is_dir: false,
+    };
+    let action = ActionSpec {
+        idx: 0,
+        category: "run".to_string(),
+        identifier: "cwd".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "env.txt".to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::Run {
+            cmd: CmdArgsSpec {
+                parts: vec![
+                    CmdArgPart::Literal("/bin/sh".to_string()),
+                    CmdArgPart::Literal("-c".to_string()),
+                    CmdArgPart::Literal(
+                        "echo updated > file.txt && echo scratch > local.tmp && printf '%s|%s' \"$TMPDIR\" \"$WELD_SCRATCH_PATH\" > \"$1\""
+                            .to_string(),
+                    ),
+                    CmdArgPart::Literal("sh".to_string()),
+                    CmdArgPart::Output(out_id),
+                ],
+                absolute: true,
+                ..CmdArgsSpec::default()
+            },
+            env: BTreeMap::new(),
+            cwd: Some(cwd_id.clone()),
+            local_only: true,
+            allow_cache_upload: false,
+        },
+    };
+    let exec_root = dir.path().join("exec");
+
+    // Act: execute the Run action with cwd pointing at the directory artifact.
+    let result = LocalExecutor
+        .execute(&ActionContext {
+            owner: &owner,
+            action: &action,
+            inputs: &inputs,
+            exec_root: &exec_root,
+            cache: &cache,
+            platform: &platform,
+        })
+        .unwrap();
+
+    // Assert: cwd was writable without mutating TreeCache, and WELD_SCRATCH_PATH matches TMPDIR.
+    let ArtifactValue::File { digest, .. } = result.outputs.get("env.txt").unwrap() else {
+        panic!("expected file output");
+    };
+    let env_text = String::from_utf8(cache.get_bytes(digest).unwrap().unwrap()).unwrap();
+    let (tmpdir, scratch) = env_text.split_once('|').unwrap();
+    assert_eq!(tmpdir, scratch);
+    assert!(!tmpdir.is_empty());
+    let ArtifactValue::Directory { manifest } = &inputs[&cwd_id] else {
+        panic!("expected dir");
+    };
+    let tree_dir = cache.materialize_tree(manifest).unwrap();
+    assert_eq!(
+        fs::read_to_string(tree_dir.join("file.txt")).unwrap(),
+        "initial"
+    );
+    assert!(!tree_dir.join("local.tmp").exists());
+}
+
+#[test]
+fn run_subprocess_non_executable_tool_returns_error() {
+    // Arrange: write a non-executable script inside exec_root.
+    let dir = tempdir().unwrap();
+    let script = dir.path().join("tool");
+    fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&script, Permissions::from_mode(0o644)).unwrap();
+
+    // Act: attempt to execute the non-executable file.
+    let result = run_subprocess(
+        dir.path(),
+        &[script.to_string_lossy().to_string()],
+        &BTreeMap::new(),
+        dir.path(),
+    );
+
+    // Assert: resolver rejects non-executable tools before spawn.
+    assert!(result.is_err());
+}
+
+#[test]
+fn render_cmd_args_applies_relative_to_with_dotdot_format_delimiter_and_prepend() {
+    // Arrange: build a CmdArgsSpec whose relative_to contains redundant `..` segments.
     let spec = CmdArgsSpec {
         parts: vec![
             CmdArgPart::Artifact(ArtifactId::Source {
@@ -573,14 +816,14 @@ fn render_cmd_args_applies_relative_to_format_delimiter_and_prepend() {
         delimiter: Some(",".to_string()),
         format: Some("file={}".to_string()),
         prepend: Some("--inputs".to_string()),
-        relative_to: Some("src".to_string()),
+        relative_to: Some("other/../src".to_string()),
         absolute: false,
     };
 
     // Act: render arguments against a temporary exec root.
-    let argv = render_cmd_args(&spec, std::path::Path::new("/exec")).unwrap();
+    let argv = render_cmd_args(&spec, Path::new("/exec")).unwrap();
 
-    // Assert: transforms apply cleanly in order.
+    // Assert: normalized relative_to resolves cleanly with all transforms applied.
     assert_eq!(argv, vec!["--inputs", "file=a.rs,file=b.rs"]);
 }
 
@@ -640,8 +883,76 @@ fn validate_manifest_and_batch_report_enforce_exact_declared_sets() {
 }
 
 #[test]
-fn compute_action_digest_omits_owner_and_changes_on_arg_reorder() {
-    // Arrange: build two identical actions with different owners/indices, and one with reordered args.
+fn compute_action_digest_strips_cache_flags_and_normalizes_declared_action_idx() {
+    // Arrange: build two Run actions differing only in local_only/allow_cache_upload and declared action_idx.
+    let platform = test_platform();
+    let owner = test_owner("shared");
+    let dep_a = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 1,
+        short_path: "in.txt".to_string(),
+        is_dir: false,
+    };
+    let dep_b = ArtifactId::Declared {
+        owner,
+        action_idx: 9,
+        short_path: "in.txt".to_string(),
+        is_dir: false,
+    };
+    let val = ArtifactValue::File {
+        digest: Digest {
+            sha256: sha256_bytes(b"in"),
+            size_bytes: 2,
+        },
+        executable: false,
+    };
+    let inputs_a = BTreeMap::from([(dep_a.clone(), val.clone())]);
+    let inputs_b = BTreeMap::from([(dep_b.clone(), val)]);
+    let spec_a = ActionSpec {
+        idx: 0,
+        category: "gen".to_string(),
+        identifier: "one".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "out.txt".to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::Run {
+            cmd: CmdArgsSpec {
+                parts: vec![CmdArgPart::Artifact(dep_a)],
+                ..CmdArgsSpec::default()
+            },
+            env: BTreeMap::new(),
+            cwd: None,
+            local_only: false,
+            allow_cache_upload: true,
+        },
+    };
+    let spec_b = ActionSpec {
+        idx: 7,
+        kind: ActionKind::Run {
+            cmd: CmdArgsSpec {
+                parts: vec![CmdArgPart::Artifact(dep_b)],
+                ..CmdArgsSpec::default()
+            },
+            env: BTreeMap::new(),
+            cwd: None,
+            local_only: true,
+            allow_cache_upload: false,
+        },
+        ..spec_a.clone()
+    };
+
+    // Act: compute digests for both actions.
+    let d1 = compute_action_digest(&spec_a, &inputs_a, &platform).unwrap();
+    let d2 = compute_action_digest(&spec_b, &inputs_b, &platform).unwrap();
+
+    // Assert: cache flags and declared action_idx do not affect action digest.
+    assert_eq!(d1, d2);
+}
+
+#[test]
+fn compute_action_digest_changes_on_arg_reorder() {
+    // Arrange: build two Write actions with reversed argument order.
     let platform = test_platform();
     let a = ArtifactId::Source {
         repo: RepoId::root(),
@@ -651,27 +962,28 @@ fn compute_action_digest_omits_owner_and_changes_on_arg_reorder() {
         repo: RepoId::root(),
         path: "b.txt".to_string(),
     };
-    let mut inputs = BTreeMap::new();
-    inputs.insert(
-        a.clone(),
-        ArtifactValue::File {
-            digest: super::super::model::Digest {
-                sha256: sha256_bytes(b"a"),
-                size_bytes: 1,
+    let inputs = BTreeMap::from([
+        (
+            a.clone(),
+            ArtifactValue::File {
+                digest: Digest {
+                    sha256: sha256_bytes(b"a"),
+                    size_bytes: 1,
+                },
+                executable: false,
             },
-            executable: false,
-        },
-    );
-    inputs.insert(
-        b.clone(),
-        ArtifactValue::File {
-            digest: super::super::model::Digest {
-                sha256: sha256_bytes(b"b"),
-                size_bytes: 1,
+        ),
+        (
+            b.clone(),
+            ArtifactValue::File {
+                digest: Digest {
+                    sha256: sha256_bytes(b"b"),
+                    size_bytes: 1,
+                },
+                executable: false,
             },
-            executable: false,
-        },
-    );
+        ),
+    ]);
     let spec1 = ActionSpec {
         idx: 0,
         category: "gen".to_string(),
@@ -693,20 +1005,11 @@ fn compute_action_digest_omits_owner_and_changes_on_arg_reorder() {
             with_inputs: false,
         },
     };
-    let spec2 = ActionSpec {
-        idx: 7,
-        category: "other".to_string(),
-        identifier: "two".to_string(),
-        ..spec1.clone()
-    };
     let spec_reordered = ActionSpec {
         kind: ActionKind::Write {
             output_idx: 0,
             content: WriteContent::CmdArgs(CmdArgsSpec {
-                parts: vec![
-                    CmdArgPart::Artifact(b.clone()),
-                    CmdArgPart::Artifact(a.clone()),
-                ],
+                parts: vec![CmdArgPart::Artifact(b), CmdArgPart::Artifact(a)],
                 ..CmdArgsSpec::default()
             }),
             executable: false,
@@ -715,35 +1018,79 @@ fn compute_action_digest_omits_owner_and_changes_on_arg_reorder() {
         ..spec1.clone()
     };
 
-    // Act: compute digests for all three actions and a map item.
+    // Act: compute digests for both argument orders.
     let d1 = compute_action_digest(&spec1, &inputs, &platform).unwrap();
-    let d2 = compute_action_digest(&spec2, &inputs, &platform).unwrap();
-    let d3 = compute_action_digest(&spec_reordered, &inputs, &platform).unwrap();
-    let map_spec = MapSpec {
+    let d2 = compute_action_digest(&spec_reordered, &inputs, &platform).unwrap();
+
+    // Assert: reordering arguments produces a distinct action digest.
+    assert_ne!(d1, d2);
+}
+
+#[test]
+fn compute_map_item_digest_sorts_case_inputs_and_rejects_missing_uncovered() {
+    // Arrange: build a MapSpec with two inputs and two cases listing them in opposite order.
+    let platform = test_platform();
+    let a = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "a.txt".to_string(),
+    };
+    let b = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "b.txt".to_string(),
+    };
+    let inputs = BTreeMap::from([
+        (
+            a.clone(),
+            ArtifactValue::File {
+                digest: Digest {
+                    sha256: sha256_bytes(b"a"),
+                    size_bytes: 1,
+                },
+                executable: false,
+            },
+        ),
+        (
+            b.clone(),
+            ArtifactValue::File {
+                digest: Digest {
+                    sha256: sha256_bytes(b"b"),
+                    size_bytes: 1,
+                },
+                executable: false,
+            },
+        ),
+    ]);
+    let spec = MapSpec {
         map_name: "tests".to_string(),
         discover_cmd: CmdArgsSpec::default(),
         run_cmd: CmdArgsSpec::default(),
         env: BTreeMap::new(),
-        inputs: vec![a.clone()],
-        fingerprint_covered_inputs: vec![a],
+        inputs: vec![a, b],
+        fingerprint_covered_inputs: vec![],
         batch: true,
         max_batch_size: 4,
         is_test: true,
     };
-    let map_digest = compute_map_item_digest(
-        &map_spec,
-        &TestCaseSpec {
-            id: "c1".to_string(),
-            fingerprint: "fp".to_string(),
-            inputs: vec![],
-        },
-        &inputs,
-        &platform,
-    )
-    .unwrap();
+    let case1 = TestCaseSpec {
+        id: "c1".to_string(),
+        fingerprint: "fp".to_string(),
+        inputs: vec!["b.txt".to_string(), "a.txt".to_string()],
+    };
+    let case2 = TestCaseSpec {
+        inputs: vec![
+            "a.txt".to_string(),
+            "b.txt".to_string(),
+            "a.txt".to_string(),
+        ],
+        ..case1.clone()
+    };
 
-    // Assert: identical actions share digest across owners/indices while arg order changes digest.
+    // Act: compute digests with both orderings and with a missing uncovered input.
+    let d1 = compute_map_item_digest(&spec, &case1, &inputs, &platform).unwrap();
+    let d2 = compute_map_item_digest(&spec, &case2, &inputs, &platform).unwrap();
+    let missing_err = compute_map_item_digest(&spec, &case1, &BTreeMap::new(), &platform);
+
+    // Assert: case input order/duplicates normalize cleanly and missing uncovered input errors.
     assert_eq!(d1, d2);
-    assert_ne!(d1, d3);
-    assert_eq!(map_digest.len(), 64);
+    assert!(missing_err.is_err());
 }

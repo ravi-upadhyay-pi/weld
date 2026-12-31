@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use tempfile::tempdir;
 
@@ -9,6 +11,7 @@ use super::CasStore;
 use super::LayeredCache;
 use super::local::LocalCache;
 use super::local::file_matches;
+use super::local::validate_sha256;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
@@ -48,7 +51,7 @@ fn local_cache_corrupted_blob_is_evicted_and_replaced() {
     let payload = b"verified-content";
     let digest = local.put_bytes(payload).unwrap();
     let blob_path = local.blob_path(&digest.sha256).unwrap();
-    fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&blob_path, Permissions::from_mode(0o644)).unwrap();
     fs::write(&blob_path, b"corrupted").unwrap();
 
     // Act: attempt to read corrupt blob, then re-store valid payload.
@@ -63,7 +66,7 @@ fn local_cache_corrupted_blob_is_evicted_and_replaced() {
 }
 
 #[test]
-fn local_cache_materialize_tree_creates_readonly_files_and_relative_symlink() {
+fn local_cache_materialize_tree_creates_readonly_dirs_files_and_relative_symlink() {
     // Arrange: store two blobs and construct a TreeManifest with an executable file and symlink.
     let dir = tempdir().unwrap();
     let local = LocalCache::open(dir.path()).unwrap();
@@ -98,22 +101,76 @@ fn local_cache_materialize_tree_creates_readonly_files_and_relative_symlink() {
     let tree_dir = local.materialize_tree(&manifest).unwrap();
     let second_dir = local.materialize_tree(&manifest).unwrap();
 
-    // Assert: tree directory is reused, executable bit is 0555, and symlink resolves inside tree.
+    // Assert: tree directories are 0555, executable bit is 0555, and symlink resolves inside tree.
     assert_eq!(tree_dir, second_dir);
+    let tree_mode = fs::metadata(&tree_dir).unwrap().permissions().mode() & 0o777;
+    let bin_dir_mode = fs::metadata(tree_dir.join("bin"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
     let bin_mode = fs::metadata(tree_dir.join("bin/app"))
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
+    assert_eq!(tree_mode, 0o555);
+    assert_eq!(bin_dir_mode, 0o555);
     assert_eq!(bin_mode, 0o555);
     assert_eq!(
         fs::read_link(tree_dir.join("lib/libfoo.so.1")).unwrap(),
-        std::path::Path::new("libfoo.so")
+        Path::new("libfoo.so")
     );
     assert_eq!(
         fs::read(tree_dir.join("lib/libfoo.so.1")).unwrap(),
         b"lib-bytes"
     );
+}
+
+#[test]
+fn local_cache_materialize_tree_rejects_chained_symlink_escape() {
+    // Arrange: build a manifest where `a/b -> ..` and `x -> a/b/../escape` bypass naive depth checks.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let manifest = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "a/b".to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(b".."),
+                size_bytes: 2,
+            },
+            executable: false,
+            symlink_target: Some("..".to_string()),
+        },
+        TreeEntry {
+            rel_path: "x".to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(b"a/b/../escape"),
+                size_bytes: 13,
+            },
+            executable: false,
+            symlink_target: Some("a/b/../escape".to_string()),
+        },
+    ])
+    .unwrap();
+
+    // Act: attempt to materialize the escaping chained symlink manifest.
+    let result = local.materialize_tree(&manifest);
+
+    // Assert: chained symlink escape is rejected.
+    assert!(result.is_err());
+}
+
+#[test]
+fn validate_sha256_uppercase_hex_returns_error() {
+    // Arrange: construct a 64-character uppercase hex digest.
+    let upper = "A".repeat(64);
+
+    // Act: validate the digest string.
+    let result = validate_sha256(&upper);
+
+    // Assert: uppercase hex digests are rejected.
+    assert!(result.is_err());
 }
 
 #[test]

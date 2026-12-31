@@ -12,6 +12,8 @@ use crate::model::DirObservation;
 use crate::model::FileObservation;
 use crate::model::Stats;
 use crate::model::label::is_ignored_repo_entry;
+use crate::model::label::join_repo_rel;
+use crate::model::label::normalize_rel_path;
 
 struct RawEntry {
     name: String,
@@ -27,9 +29,10 @@ pub fn observe_file(
     rel_path: &str,
     stats: &mut Stats,
 ) -> Result<FileObservation> {
+    let norm = normalize_rel_path(rel_path)?;
     let mut cursor = repo_root.to_path_buf();
     let mut last_meta = None;
-    for part in rel_path.split('/') {
+    for part in norm.split('/') {
         cursor.push(part);
         let Ok(meta) = fs::symlink_metadata(&cursor) else {
             return Ok(FileObservation::Missing);
@@ -47,6 +50,9 @@ pub fn observe_file(
     };
     if meta.is_dir() {
         return Ok(FileObservation::Directory);
+    }
+    if !meta.is_file() {
+        return Ok(FileObservation::Missing);
     }
     let (sha256, _size) = sha256_file(&cursor)?;
     stats.files_hashed += 1;
@@ -79,7 +85,7 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
             }
             for entry in obs.entries {
                 if entry.is_dir {
-                    next_level.push(join_rel(&pkg, &entry.name));
+                    next_level.push(join_repo_rel(&pkg, &entry.name)?);
                 }
             }
         }
@@ -161,21 +167,13 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
         }
         let file_type = entry.file_type()?;
         raw_entries.push(RawEntry {
-            rel: join_rel(package, &name),
+            rel: join_repo_rel(package, &name)?,
             name,
             is_dir: file_type.is_dir(),
             is_file: file_type.is_file(),
         });
     }
     Ok(Some(raw_entries))
-}
-
-fn join_rel(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
 }
 
 fn missing_dir() -> DirObservation {

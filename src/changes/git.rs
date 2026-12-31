@@ -232,7 +232,10 @@ pub(super) fn parse_porcelain_z(
         if entry.is_empty() {
             continue;
         }
-        if entry.len() < 4 {
+        if entry.len() < 4
+            || entry.as_bytes().get(2) != Some(&b' ')
+            || !entry.as_bytes()[..2].is_ascii()
+        {
             return None;
         }
         let code = &entry[..2];
@@ -373,18 +376,22 @@ fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<S
     .map(|raw| resolve_repo_path(repo_root, &raw))
     .unwrap_or_else(default_global_excludes_path);
     let mut payload = Vec::new();
-    for path in [resolve_repo_path(repo_root, exclude_path), global_path]
-        .into_iter()
-        .flatten()
-    {
-        payload.extend_from_slice(path.to_string_lossy().as_bytes());
+    let slots = [
+        (
+            b"info/exclude".as_slice(),
+            resolve_repo_path(repo_root, exclude_path),
+        ),
+        (b"global_excludes".as_slice(), global_path),
+    ];
+    for (slot, path) in slots {
+        payload.extend_from_slice(slot);
         payload.push(0);
-        match fs::read(&path) {
-            Ok(bytes) => {
+        match path.and_then(|file_path| fs::read(file_path).ok()) {
+            Some(bytes) => {
                 payload.push(1);
                 payload.extend_from_slice(&bytes);
             }
-            Err(_) => payload.push(0),
+            None => payload.push(0),
         }
         payload.push(0);
     }

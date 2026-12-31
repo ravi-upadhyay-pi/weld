@@ -93,6 +93,23 @@ pub fn reconcile_repo(
     DefaultChangeSource.reconcile_repo(repo_id, repo_root, store, stats)
 }
 
+/// Refreshes `baseline.ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
+pub fn refresh_ignored_inputs(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+) -> Result<()> {
+    let Some(mut baseline) = store.get_baseline(repo_id) else {
+        return Ok(());
+    };
+    if baseline.git_head.is_none() {
+        return Ok(());
+    }
+    baseline.ignored_inputs = collect_ignored_source_inputs(repo_id, repo_root, store)?;
+    store.set_baseline(repo_id.clone(), baseline);
+    Ok(())
+}
+
 impl ChangeSource for DefaultChangeSource {
     fn reconcile_repo(
         &self,
@@ -110,7 +127,11 @@ impl ChangeSource for DefaultChangeSource {
                     mode: "cold",
                     changed_keys: Vec::new(),
                 },
-                BTreeSet::new(),
+                if git.is_some() {
+                    collect_ignored_source_inputs(repo_id, repo_root, store)?
+                } else {
+                    BTreeSet::new()
+                },
             ),
             Some(saved_baseline) => {
                 let candidates = match git.as_ref() {
@@ -179,12 +200,9 @@ fn reconcile_git_delta(
     }
     stats.git_delta_paths += paths.len() as u64;
     stats.dirty_rechecked_paths += saved.dirty_paths.union(&saved.untracked_paths).count() as u64;
-    let (mut changed, checked_files) =
-        recheck_candidate_paths(repo_id, repo_root, store, &paths, stats)?;
+    let mut changed = recheck_candidate_paths(repo_id, repo_root, store, &paths, stats)?;
     let ignored_inputs = if has_git {
-        let mut candidates: Vec<String> = saved.ignored_inputs.iter().cloned().collect();
-        candidates.extend(checked_files);
-        filter_git_ignored(repo_root, &candidates)
+        collect_ignored_source_inputs(repo_id, repo_root, store)?
     } else {
         BTreeSet::new()
     };
@@ -241,9 +259,8 @@ fn recheck_candidate_paths(
     store: &dyn GraphStore,
     paths: &BTreeSet<String>,
     stats: &mut Stats,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<Vec<String>> {
     let mut changed = Vec::new();
-    let mut checked_files = Vec::new();
     let mut dirs_to_check = BTreeSet::new();
     let mut check_repo_packages = false;
     for path in paths {
@@ -260,7 +277,6 @@ fn recheck_candidate_paths(
             insert_ancestor_dirs(path, &mut dirs_to_check);
             continue;
         }
-        checked_files.push(path.clone());
         let value = Value::SourceFile(observe_file(repo_root, path, stats)?);
         if store.update_observation_if_changed(&key, value)?.is_some() {
             changed.push(encoded);
@@ -274,7 +290,7 @@ fn recheck_candidate_paths(
         &dirs_to_check,
         check_repo_packages,
     )?);
-    Ok((changed, checked_files))
+    Ok(changed)
 }
 
 fn rehash_all_observations(
@@ -368,6 +384,22 @@ fn recheck_dirs_and_packages(
         }
     }
     Ok(changed)
+}
+
+fn collect_ignored_source_inputs(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+) -> Result<BTreeSet<String>> {
+    let mut observed_paths = Vec::new();
+    for encoded in store.list_keys_by_kind("source_file")? {
+        if let Ok(Key::SourceFile { repo, path }) = Key::decode(&encoded)
+            && repo == *repo_id
+        {
+            observed_paths.push(path);
+        }
+    }
+    Ok(filter_git_ignored(repo_root, &observed_paths))
 }
 
 fn is_build_path(path: &str) -> bool {

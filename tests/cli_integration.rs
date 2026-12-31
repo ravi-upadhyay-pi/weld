@@ -657,10 +657,10 @@ fn build_copied_snapshot_at_new_path_revalidates_and_reuses_unchanged_outputs() 
     // Act: build in repo B without editing files.
     let (res, json) = run_weld(repo_b, &["build", "//:app"]);
 
-    // Assert: snapshot is reused via revalidation with zero cold start and zero actions executed.
+    // Assert: relocated clean Git checkout hits noop_clean with zero cold start and zero actions executed.
     assert!(res.status.success(), "{json}");
     assert_eq!(json["stats"]["cold_start"], false);
-    assert_eq!(json["stats"]["baseline_mode"], "rehash_fallback");
+    assert_eq!(json["stats"]["baseline_mode"], "noop_clean");
     assert_eq!(json["stats"]["actions_executed"], 0);
     assert_eq!(
         fs::read_to_string(first_materialized_path(&json)).unwrap(),

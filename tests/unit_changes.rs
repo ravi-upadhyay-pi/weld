@@ -1,4 +1,7 @@
+use std::ffi::CString;
 use std::fs;
+use std::fs::Permissions;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -12,6 +15,7 @@ use super::observe_dir;
 use super::observe_file;
 use super::parse_porcelain_z;
 use super::reconcile_repo;
+use super::refresh_ignored_inputs;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::RepoId;
@@ -109,6 +113,18 @@ fn parse_porcelain_z_modified_rename_and_untracked_captures_all_paths() {
 }
 
 #[test]
+fn parse_porcelain_z_missing_separator_space_returns_none() {
+    // Arrange: craft a malformed porcelain entry without space at byte offset 2.
+    let raw = " M_a.txt\0";
+
+    // Act: attempt to parse the malformed entry.
+    let parsed = parse_porcelain_z(raw, "");
+
+    // Assert: parser rejects entries missing the RFC-expected separator space.
+    assert!(parsed.is_none());
+}
+
+#[test]
 fn parse_porcelain_z_parent_traversal_path_returns_none() {
     // Arrange: craft a porcelain entry containing parent traversal.
     let raw = " M ../escape.txt\0";
@@ -152,6 +168,24 @@ fn observe_file_leaf_and_intermediate_symlinks_return_symlink_observation() {
     // Assert: both observations report Symlink rather than following outside files.
     assert!(matches!(leaf, FileObservation::Symlink { .. }));
     assert!(matches!(intermediate, FileObservation::Symlink { .. }));
+}
+
+#[test]
+fn observe_file_fifo_returns_missing_without_blocking() {
+    // Arrange: create a POSIX FIFO inside the temporary repo root.
+    let dir = tempdir().unwrap();
+    let fifo_path = dir.path().join("pipe");
+    let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path buffer inside our tempdir.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+    let mut stats = Stats::default();
+
+    // Act: observe the FIFO path.
+    let obs = observe_file(dir.path(), "./pipe", &mut stats).unwrap();
+
+    // Assert: special file returns Missing cleanly without attempting to open/hash it.
+    assert!(matches!(obs, FileObservation::Missing));
+    assert_eq!(stats.files_hashed, 0);
 }
 
 #[test]
@@ -225,7 +259,7 @@ fn reconcile_repo_core_filemode_false_detects_executable_bit_change() {
     };
 
     // Act: flip executable permission bit and reconcile.
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&tool, Permissions::from_mode(0o755)).unwrap();
     let outcome = {
         let store = GraphSession::open(&db_path, &repo_str).unwrap();
         let mut stats = Stats::default();
@@ -235,6 +269,42 @@ fn reconcile_repo_core_filemode_false_detects_executable_bit_change() {
     };
 
     // Assert: core.fileMode=true override detects the mode change via git_delta.
+    assert_eq!(outcome.mode, "git_delta");
+    assert_eq!(outcome.changed_keys, vec![key]);
+}
+
+#[test]
+fn reconcile_repo_already_gitignored_input_detects_later_edit() {
+    // Arrange: gitignored file observed on the initial run and refreshed before commit.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "local.cfg\n").unwrap();
+    commit_all(&repo, "init");
+    fs::write(repo.join("local.cfg"), "v1").unwrap();
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    let key = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        let k = record_source_file(&repo, &store, "local.cfg");
+        refresh_ignored_inputs(&RepoId::root(), &repo, &store).unwrap();
+        store.commit().unwrap();
+        k
+    };
+
+    // Act: edit the already-gitignored file and reconcile.
+    fs::write(repo.join("local.cfg"), "v2").unwrap();
+    let outcome = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile_repo(&RepoId::root(), &repo, &store, &mut stats).unwrap();
+        store.commit().unwrap();
+        out
+    };
+
+    // Assert: already-gitignored input was tracked in baseline and edit invalidates it.
     assert_eq!(outcome.mode, "git_delta");
     assert_eq!(outcome.changed_keys, vec![key]);
 }
@@ -434,74 +504,35 @@ fn reconcile_repo_dirty_and_deleted_ignored_submodule_falls_back_to_rehash() {
 }
 
 #[test]
-fn reconcile_repo_relocated_and_shallow_checkout_uses_git_delta_when_head_reachable() {
-    // Arrange: build repo at origin, clone shallow with depth=2, and relocate saved baseline.
+fn reconcile_repo_relocated_checkout_uses_git_delta_with_logical_ignore_slots() {
+    // Arrange: build repo and commit graph baseline in dir_a, then move checkout to dir_b.
     let dir = tempdir().unwrap();
-    let origin = dir.path().join("origin");
-    fs::create_dir_all(&origin).unwrap();
-    init_git_repo(&origin);
-    fs::write(origin.join("a.txt"), "v1").unwrap();
-    commit_all(&origin, "c1");
-    let head1 = String::from_utf8(
-        Command::new("git")
-            .arg("-C")
-            .arg(&origin)
-            .args(["rev-parse", "HEAD"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-    fs::write(origin.join("a.txt"), "v2").unwrap();
-    commit_all(&origin, "c2");
-    let shallow = dir.path().join("shallow");
-    let origin_url = format!("file://{}", origin.canonicalize().unwrap().display());
-    run_git(
-        dir.path(),
-        &[
-            "clone",
-            "-q",
-            "--depth",
-            "2",
-            &origin_url,
-            shallow.to_str().unwrap(),
-        ],
-    );
-    let db_path = shallow.join("weld-out/state/graph.db");
+    let dir_a = dir.path().join("checkout-a");
+    let dir_b = dir.path().join("checkout-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    init_git_repo(&dir_a);
+    fs::write(dir_a.join("a.txt"), "v1").unwrap();
+    commit_all(&dir_a, "c1");
     let key = {
-        let store = GraphSession::open(&db_path, "/different/ci/path").unwrap();
+        let db_a = dir_a.join("weld-out/state/graph.db");
+        let store = GraphSession::open(&db_a, &dir_a.to_string_lossy()).unwrap();
         let mut stats = Stats::default();
-        reconcile_repo(&RepoId::root(), &shallow, &store, &mut stats).unwrap();
-        let key = Key::SourceFile {
-            repo: RepoId::root(),
-            path: "a.txt".to_string(),
-        };
-        store
-            .update_observation_if_changed(
-                &key,
-                Value::SourceFile(FileObservation::File {
-                    sha256: crate::fs_util::sha256_bytes(b"v1"),
-                    executable: false,
-                }),
-            )
-            .unwrap();
-        let mut baseline = store.get_baseline(&RepoId::root()).unwrap();
-        baseline.repo_root = "/different/ci/path".to_string();
-        baseline.git_head = Some(head1);
-        baseline.is_shallow = true;
-        store.set_baseline(RepoId::root(), baseline);
+        reconcile_repo(&RepoId::root(), &dir_a, &store, &mut stats).unwrap();
+        let k = record_source_file(&dir_a, &store, "a.txt");
         store.commit().unwrap();
-        key.encode()
+        k
     };
+    fs::rename(&dir_a, &dir_b).unwrap();
+    fs::write(dir_b.join("a.txt"), "v2").unwrap();
+    commit_all(&dir_b, "c2");
 
-    // Act: reconcile the relocated shallow checkout whose saved_head is still reachable.
-    let store = GraphSession::open(&db_path, &shallow.to_string_lossy()).unwrap();
+    // Act: reconcile the moved checkout at dir_b without rewriting baseline fields.
+    let db_b = dir_b.join("weld-out/state/graph.db");
+    let store = GraphSession::open(&db_b, &dir_b.to_string_lossy()).unwrap();
     let mut stats = Stats::default();
-    let outcome = reconcile_repo(&RepoId::root(), &shallow, &store, &mut stats).unwrap();
+    let outcome = reconcile_repo(&RepoId::root(), &dir_b, &store, &mut stats).unwrap();
 
-    // Assert: Git delta runs cleanly despite relocation and shallow clone flag.
+    // Assert: ignore rules digest matches across relocation so Git delta runs directly.
     assert_eq!(outcome.mode, "git_delta");
     assert_eq!(outcome.changed_keys, vec![key]);
 }

@@ -30,6 +30,7 @@ use crate::cache::reapi::ReapiClient;
 use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::find_repo_root;
+use crate::changes::refresh_ignored_inputs;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::config::ConfigContext;
@@ -161,6 +162,9 @@ pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
         Err(err) => failed_output(command_name(&args.command), format!("{err:#}")),
     };
     if should_commit(&args.command, &output) {
+        for (repo_id, entry) in &session.repo_graph.repos {
+            refresh_ignored_inputs(repo_id, &entry.root_dir, session.store.as_ref())?;
+        }
         session.store.commit()?;
     }
     session.finalize_stats(&mut output.stats, start);

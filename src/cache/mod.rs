@@ -1,9 +1,14 @@
 mod h2c;
+mod hpack;
 pub mod local;
+mod proto;
 pub mod reapi;
+mod reapi_codec;
 
+use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::slice;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -11,7 +16,6 @@ use anyhow::Result;
 use crate::cache::local::LocalCache;
 use crate::cache::reapi::ReapiClient;
 use crate::model::ActionResultValue;
-use crate::model::ArtifactValue;
 use crate::model::Digest;
 use crate::model::TreeManifest;
 
@@ -68,6 +72,23 @@ impl LayeredCache {
         &self.local
     }
 
+    /// Ensures `digest` is materialized in local CAS, fetching from remote REAPI CAS if missing.
+    pub fn ensure_local_blob(&self, digest: &Digest) -> Result<Option<PathBuf>> {
+        if let Some(path) = self.local.verified_blob_path(&digest.sha256)?
+            && fs::metadata(&path)?.len() == digest.size_bytes
+        {
+            return Ok(Some(path));
+        }
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        let Some(bytes) = remote.get_blob(digest)? else {
+            return Ok(None);
+        };
+        self.local.put_bytes(&bytes)?;
+        self.local.verified_blob_path(&digest.sha256)
+    }
+
     /// Materializes an immutable directory manifest into `state_dir/trees/<digest>`,
     /// pulling any missing file blobs from the remote CAS first.
     pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
@@ -91,7 +112,7 @@ impl LayeredCache {
         size_bytes: Option<u64>,
     ) -> Result<Option<Digest>> {
         if let Some(path) = self.local.verified_blob_path(sha256)? {
-            let actual_size = std::fs::metadata(path)?.len();
+            let actual_size = fs::metadata(path)?.len();
             if size_bytes.is_none_or(|want| want == actual_size) {
                 return Ok(Some(Digest {
                     sha256: sha256.to_string(),
@@ -134,22 +155,9 @@ impl LayeredCache {
 
     fn ensure_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
         let mut missing = Vec::new();
-        for value in result.outputs.values() {
-            match value {
-                ArtifactValue::File { digest, .. } => {
-                    if !self.local.contains_blob(digest)? {
-                        missing.push(digest.clone());
-                    }
-                }
-                ArtifactValue::Directory { manifest } => {
-                    for entry in &manifest.entries {
-                        if entry.symlink_target.is_none()
-                            && !self.local.contains_blob(&entry.digest)?
-                        {
-                            missing.push(entry.digest.clone());
-                        }
-                    }
-                }
+        for digest in result.referenced_file_digests() {
+            if !self.local.contains_blob(&digest)? {
+                missing.push(digest);
             }
         }
         if missing.is_empty() {
@@ -168,7 +176,7 @@ impl CasStore for LayeredCache {
             return Ok(false);
         };
         Ok(remote
-            .find_missing_blobs(std::slice::from_ref(digest))?
+            .find_missing_blobs(slice::from_ref(digest))?
             .is_empty())
     }
 

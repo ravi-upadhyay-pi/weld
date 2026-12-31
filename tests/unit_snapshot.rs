@@ -1,5 +1,6 @@
 use std::fs;
 
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 use super::restore_snapshot;
@@ -51,6 +52,47 @@ fn save_and_restore_snapshot_gzip_round_trip_survives_relocation() {
 }
 
 #[test]
+fn restore_snapshot_stale_sidecars_are_removed_before_install() {
+    // Arrange: create a valid snapshot and place stale -wal/-shm/-journal files in destination dir.
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let snap_dir = tempdir().unwrap();
+    let snap_path = snap_dir.path().join("graph.db.gz");
+    let session = GraphSession::open(&src_dir.path().join("graph.db"), "/old").unwrap();
+    let rev = session.alloc_rev();
+    session
+        .put_node(
+            NodeRecord {
+                key: "pkg:clean".to_string(),
+                kind: "repo_packages".to_string(),
+                state: NodeState::Valid,
+                value_rev: rev,
+                value: Some(Value::RepoPackages {
+                    packages: vec!["clean".to_string()],
+                }),
+                error: None,
+                updated_run_id: session.run_id(),
+            },
+            Some(Vec::new()),
+        )
+        .unwrap();
+    session.commit().unwrap();
+    save_snapshot(src_dir.path(), &snap_path).unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        fs::write(dst_dir.path().join(format!("graph.db{suffix}")), b"stale").unwrap();
+    }
+
+    // Act: restore snapshot into directory with stale sidecars and reopen.
+    let restored_db = restore_snapshot(dst_dir.path(), &snap_path).unwrap();
+    let reopened = GraphSession::open(&restored_db, "/new").unwrap();
+
+    // Assert: stale journal is removed and restored database opens warm with snapshot data.
+    assert!(!dst_dir.path().join("graph.db-journal").exists());
+    assert!(!reopened.is_cold_start());
+    assert!(reopened.get_node("pkg:clean").unwrap().is_some());
+}
+
+#[test]
 fn restore_snapshot_raw_sqlite_file_succeeds() {
     // Arrange: build a committed raw SQLite graph database.
     let src_dir = tempdir().unwrap();
@@ -59,7 +101,7 @@ fn restore_snapshot_raw_sqlite_file_succeeds() {
     let session = GraphSession::open(&raw_db, "/repo").unwrap();
     session.commit().unwrap();
     drop(session);
-    let conn = rusqlite::Connection::open(&raw_db).unwrap();
+    let conn = Connection::open(&raw_db).unwrap();
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .unwrap();
     drop(conn);
@@ -78,7 +120,7 @@ fn restore_snapshot_unrelated_database_leaves_graph_absent() {
     let src_dir = tempdir().unwrap();
     let dst_dir = tempdir().unwrap();
     let bad_db = src_dir.path().join("other.db");
-    let conn = rusqlite::Connection::open(&bad_db).unwrap();
+    let conn = Connection::open(&bad_db).unwrap();
     conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)", [])
         .unwrap();
     drop(conn);
@@ -97,7 +139,7 @@ fn restore_snapshot_missing_edges_table_rejects_partial_graph() {
     let src_dir = tempdir().unwrap();
     let dst_dir = tempdir().unwrap();
     let partial = src_dir.path().join("partial.db");
-    let conn = rusqlite::Connection::open(&partial).unwrap();
+    let conn = Connection::open(&partial).unwrap();
     conn.execute_batch(
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE nodes (

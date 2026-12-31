@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::io::Read;
 use std::io::Write;
 use std::path::Component;
 use std::path::Path;
@@ -11,9 +15,14 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use sha2::Digest as Sha2Digest;
+use sha2::Sha256;
 use tempfile::NamedTempFile;
 use tempfile::tempdir_in;
 
+use crate::fs_util::check_no_symlinks;
+use crate::fs_util::create_symlink;
+use crate::fs_util::hex_encode;
 use crate::fs_util::is_executable;
 use crate::fs_util::link_or_copy_file;
 use crate::fs_util::remove_if_exists;
@@ -21,11 +30,13 @@ use crate::fs_util::set_readonly_mode;
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::sha256_file;
 use crate::model::ActionResultValue;
-use crate::model::ArtifactValue;
 use crate::model::Digest;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
+
+const COPY_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Local content-addressed blob store, immutable `TreeCache`, action cache, and download cache.
 pub struct LocalCache {
@@ -119,9 +130,13 @@ impl LocalCache {
         Ok(Digest { sha256, size_bytes })
     }
 
-    /// Streams `src_path` into a read-only CAS blob without buffering the entire file in memory.
+    /// Streams `src_path` into a read-only CAS blob in a single read-and-hash pass.
     pub fn put_file(&self, src_path: &Path) -> Result<Digest> {
-        let (sha256, size_bytes) = sha256_file(src_path)?;
+        let mut reader = File::open(src_path)
+            .with_context(|| format!("open {} for CAS ingest", src_path.display()))?;
+        let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
+        let (sha256, size_bytes) = copy_and_hash(&mut reader, tmp.as_file_mut())
+            .with_context(|| format!("hash and copy {}", src_path.display()))?;
         if self.verified_blob_path(&sha256)?.is_some() {
             return Ok(Digest { sha256, size_bytes });
         }
@@ -130,23 +145,29 @@ impl LocalCache {
             .parent()
             .ok_or_else(|| anyhow!("CAS blob has no parent: {}", dest.display()))?;
         fs::create_dir_all(parent)?;
-        let mut reader = File::open(src_path)
-            .with_context(|| format!("open {} for CAS ingest", src_path.display()))?;
-        let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
-        io::copy(&mut reader, &mut tmp)?;
         set_readonly_mode(tmp.path(), false)?;
         tmp.persist(&dest)
             .map_err(|err| anyhow!("persist CAS blob {}: {}", dest.display(), err.error))?;
         Ok(Digest { sha256, size_bytes })
     }
 
-    /// Reads and verifies a CAS blob into memory.
+    /// Reads and verifies a CAS blob into memory in a single pass.
     pub fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
-        let Some(path) = self.verified_blob_path(&digest.sha256)? else {
+        let path = self.blob_path(&digest.sha256)?;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             return Ok(None);
         };
-        let bytes = fs::read(&path).with_context(|| format!("read CAS blob {}", path.display()))?;
-        if bytes.len() as u64 != digest.size_bytes {
+        if !meta.is_file() {
+            if meta.file_type().is_symlink() {
+                remove_if_exists(&path)?;
+            }
+            return Ok(None);
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            remove_if_exists(&path)?;
+            return Ok(None);
+        };
+        if bytes.len() as u64 != digest.size_bytes || sha256_bytes(&bytes) != digest.sha256 {
             remove_if_exists(&path)?;
             return Ok(None);
         }
@@ -169,15 +190,26 @@ impl LocalCache {
     /// Materializes `manifest` once into an immutable directory under `state_dir/trees/<digest>`.
     pub fn materialize_tree(&self, manifest: &TreeManifest) -> Result<PathBuf> {
         validate_sha256(&manifest.tree_digest.sha256)?;
+        validate_manifest_symlinks(&manifest.entries)?;
         let target_dir = self.trees_root.join(&manifest.tree_digest.sha256);
         if target_dir.is_dir() {
             return Ok(target_dir);
         }
         let staging = tempdir_in(&self.trees_root)?;
+        let mut seen = BTreeSet::new();
         for entry in &manifest.entries {
-            self.populate_tree_entry(staging.path(), entry)?;
+            let rel = normalize_rel_path(&entry.rel_path)?;
+            if !seen.insert(rel.clone()) {
+                bail!("duplicate entry '{rel}' in tree manifest");
+            }
+            self.populate_tree_entry(staging.path(), &rel, entry)?;
         }
         let staging_path = staging.keep();
+        set_tree_dirs_readonly(&staging_path)?;
+        if target_dir.is_dir() {
+            let _ = remove_if_exists(&staging_path);
+            return Ok(target_dir);
+        }
         match fs::rename(&staging_path, &target_dir) {
             Ok(()) => Ok(target_dir),
             Err(err) => {
@@ -222,27 +254,6 @@ impl LocalCache {
         Ok(())
     }
 
-    /// Returns true if every file blob referenced by `result` is present and valid locally.
-    pub fn contains_all_outputs(&self, result: &ActionResultValue) -> Result<bool> {
-        for value in result.outputs.values() {
-            match value {
-                ArtifactValue::File { digest, .. } => {
-                    if !self.contains_blob(digest)? {
-                        return Ok(false);
-                    }
-                }
-                ArtifactValue::Directory { manifest } => {
-                    for entry in &manifest.entries {
-                        if entry.symlink_target.is_none() && !self.contains_blob(&entry.digest)? {
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(true)
-    }
-
     /// Checks the shared download cache for `sha256` and ingests matching bytes into local CAS.
     pub fn ingest_from_download_cache(
         &self,
@@ -257,12 +268,12 @@ impl LocalCache {
         if !path.is_file() {
             return Ok(None);
         }
-        let (actual_hash, size_bytes) = sha256_file(&path)?;
-        if actual_hash != sha256 || expected_size.is_some_and(|want| want != size_bytes) {
+        let digest = self.put_file(&path)?;
+        if digest.sha256 != sha256 || expected_size.is_some_and(|want| want != digest.size_bytes) {
             let _ = remove_if_exists(&path);
             return Ok(None);
         }
-        Ok(Some(self.put_file(&path)?))
+        Ok(Some(digest))
     }
 
     /// Saves a verified downloaded file into the shared download cache.
@@ -284,31 +295,53 @@ impl LocalCache {
         Ok(())
     }
 
-    fn populate_tree_entry(&self, root: &Path, entry: &TreeEntry) -> Result<()> {
-        let rel = normalize_rel_path(&entry.rel_path)?;
-        let dest = root.join(&rel);
+    fn populate_tree_entry(&self, root: &Path, rel: &str, entry: &TreeEntry) -> Result<()> {
+        let dest = check_no_symlinks(root, rel)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         if let Some(target) = &entry.symlink_target {
-            validate_tree_symlink(&rel, target)?;
+            validate_tree_symlink(rel, target)?;
             create_symlink(target, &dest)?;
             return Ok(());
         }
-        let Some(blob_path) = self.verified_blob_path(&entry.digest.sha256)? else {
-            bail!(
+        let blob_path = self.blob_path(&entry.digest.sha256)?;
+        let meta = fs::symlink_metadata(&blob_path).map_err(|_| {
+            anyhow!(
                 "missing CAS blob '{}' for tree entry '{rel}'",
                 entry.digest.sha256
+            )
+        })?;
+        if !meta.is_file() || meta.len() != entry.digest.size_bytes {
+            remove_if_exists(&blob_path)?;
+            bail!(
+                "invalid CAS blob '{}' for tree entry '{rel}'",
+                entry.digest.sha256
             );
-        };
-        if !entry.executable && fs::hard_link(&blob_path, &dest).is_ok() {
-            return Ok(());
+        }
+        if !entry.executable {
+            let Some(verified) = self.verified_blob_path(&entry.digest.sha256)? else {
+                bail!(
+                    "missing CAS blob '{}' for tree entry '{rel}'",
+                    entry.digest.sha256
+                );
+            };
+            if fs::hard_link(&verified, &dest).is_ok() {
+                return Ok(());
+            }
         }
         let mut reader = File::open(&blob_path)?;
         let mut writer = File::create(&dest)?;
-        io::copy(&mut reader, &mut writer)?;
-        set_readonly_mode(&dest, entry.executable)?;
-        Ok(())
+        let (actual_hash, actual_size) = copy_and_hash(&mut reader, &mut writer)?;
+        if actual_hash != entry.digest.sha256 || actual_size != entry.digest.size_bytes {
+            let _ = remove_if_exists(&dest);
+            let _ = remove_if_exists(&blob_path);
+            bail!(
+                "corrupt CAS blob '{}' for tree entry '{rel}'",
+                entry.digest.sha256
+            );
+        }
+        set_readonly_mode(&dest, entry.executable)
     }
 
     fn ac_path(&self, sha256: &str) -> Result<PathBuf> {
@@ -331,9 +364,13 @@ pub fn file_matches(path: &Path, expected_sha256: &str, expected_exec: bool) -> 
     sha256_file(path).is_ok_and(|(actual, _)| actual == expected_sha256)
 }
 
-/// Validates that `sha256` is a 64-character lowercase/ASCII hex string.
+/// Validates that `sha256` is a 64-character lowercase hexadecimal string.
 pub(crate) fn validate_sha256(sha256: &str) -> Result<()> {
-    if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
         bail!("invalid sha256 digest '{sha256}'");
     }
     Ok(())
@@ -341,7 +378,11 @@ pub(crate) fn validate_sha256(sha256: &str) -> Result<()> {
 
 /// Ensures a symlink inside an immutable tree stays relative and cannot escape the tree root.
 pub(crate) fn validate_tree_symlink(entry_rel: &str, target: &str) -> Result<()> {
-    if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.contains('\0')
+    {
         bail!("unsafe symlink target '{target}' at '{entry_rel}'");
     }
     let mut depth: isize = entry_rel
@@ -365,6 +406,84 @@ pub(crate) fn validate_tree_symlink(entry_rel: &str, target: &str) -> Result<()>
     Ok(())
 }
 
+/// Validates every symlink and chained symlink traversal inside a directory manifest.
+pub(crate) fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
+    let mut symlinks = BTreeMap::new();
+    for entry in entries {
+        if let Some(target) = &entry.symlink_target {
+            let rel = normalize_rel_path(&entry.rel_path)?;
+            validate_tree_symlink(&rel, target)?;
+            symlinks.insert(rel, target.clone());
+        }
+    }
+    validate_symlink_map(&symlinks)
+}
+
+/// Validates chained symlink paths from `(entry_rel, target)` pairs without constructing `TreeEntry`s.
+pub(crate) fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Result<()> {
+    for (entry_rel, target) in symlinks {
+        let mut current: Vec<String> = entry_rel
+            .rsplit_once('/')
+            .map_or(Vec::new(), |(parent, _)| {
+                parent.split('/').map(ToString::to_string).collect()
+            });
+        let mut remaining: VecDeque<String> = target.split('/').map(ToString::to_string).collect();
+        let mut hops = 0usize;
+        while let Some(segment) = remaining.pop_front() {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                if current.pop().is_none() {
+                    bail!("chained symlink '{entry_rel}' -> '{target}' escapes directory root");
+                }
+                continue;
+            }
+            current.push(segment);
+            let candidate = current.join("/");
+            if let Some(next_target) = symlinks.get(&candidate) {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    bail!("symlink cycle or excessive chain depth at '{entry_rel}'");
+                }
+                validate_tree_symlink(&candidate, next_target)?;
+                current.pop();
+                for part in next_target.split('/').rev() {
+                    remaining.push_front(part.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_and_hash(reader: &mut impl Read, writer: &mut impl Write) -> Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; COPY_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok((hex_encode(&hasher.finalize()), total));
+        }
+        hasher.update(&buffer[..count]);
+        writer.write_all(&buffer[..count])?;
+        total += count as u64;
+    }
+}
+
+fn set_tree_dirs_readonly(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("read tree dir {}", dir.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            set_tree_dirs_readonly(&path)?;
+        }
+    }
+    set_readonly_mode(dir, true)
+}
+
 fn default_download_cache_dir() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("WELD_DOWNLOAD_CACHE")
         && !explicit.is_empty()
@@ -380,18 +499,4 @@ fn default_download_cache_dir() -> Option<PathBuf> {
         .ok()
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".cache/weld/downloads"))
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &str, dest: &Path) -> Result<()> {
-    use std::os::unix::fs::symlink;
-    symlink(target, dest).with_context(|| format!("symlink {} -> {target}", dest.display()))
-}
-
-#[cfg(not(unix))]
-fn create_symlink(_target: &str, dest: &Path) -> Result<()> {
-    bail!(
-        "symlinks are unsupported on this platform: {}",
-        dest.display()
-    )
 }

@@ -6,6 +6,7 @@ use serde_json::Value as JsonValue;
 
 use crate::model::artifact::ArtifactId;
 use crate::model::artifact::ArtifactValue;
+use crate::model::artifact::Digest;
 use crate::model::label::RepoId;
 use crate::model::provider::CmdArgsSpec;
 use crate::model::provider::ProviderValue;
@@ -139,5 +140,23 @@ impl ActionResultValue {
                 .iter()
                 .zip(other.outputs.iter())
                 .all(|((lk, lv), (rk, rv))| lk == rk && lv.semantic_eq(rv))
+    }
+
+    /// Collects every non-symlink file digest referenced by this result's outputs.
+    pub fn referenced_file_digests(&self) -> Vec<Digest> {
+        let mut digests = Vec::new();
+        for value in self.outputs.values() {
+            match value {
+                ArtifactValue::File { digest, .. } => digests.push(digest.clone()),
+                ArtifactValue::Directory { manifest } => {
+                    for entry in &manifest.entries {
+                        if entry.symlink_target.is_none() {
+                            digests.push(entry.digest.clone());
+                        }
+                    }
+                }
+            }
+        }
+        digests
     }
 }

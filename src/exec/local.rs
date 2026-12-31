@@ -1,17 +1,21 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::thread;
 use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::fs_util::is_executable;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::label::normalize_rel_path;
@@ -24,9 +28,116 @@ pub struct SubprocessOutput {
     pub duration_ms: u64,
 }
 
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: i32,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: u32) -> Self {
+        Self { pgid: pid as i32 }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.pgid > 0 {
+            // SAFETY: `self.pgid` was assigned by `Command::process_group(0)` for this child.
+            unsafe {
+                libc::killpg(self.pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// Evaluates a `CmdArgsSpec` into an argument list using canonical paths relative to `exec_root`.
 pub fn render_cmd_args(spec: &CmdArgsSpec, exec_root: &Path) -> Result<Vec<String>> {
     render_cmd_args_with_base(spec, exec_root, false, None)
+}
+
+/// Renders a `CmdArgsSpec` into a single string suitable for environment variables or text files.
+pub fn render_cmd_string(spec: &CmdArgsSpec, exec_root: &Path) -> Result<String> {
+    let args = render_cmd_args(spec, exec_root)?;
+    if spec.delimiter.is_some() {
+        return Ok(args.join(""));
+    }
+    Ok(args.join("\n"))
+}
+
+/// Returns true when `raw` names an absolute host path rather than a `//` target label.
+pub fn is_abs_host_path(raw: &str) -> bool {
+    raw.starts_with('/') && !raw.starts_with("//")
+}
+
+/// Executes `argv` inside `cwd` with a cleared environment, private `TMPDIR` /
+/// `WELD_SCRATCH_PATH`, and process-group cleanup on exit or drop.
+pub fn run_subprocess(
+    exec_root: &Path,
+    argv: &[String],
+    env_map: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<SubprocessOutput> {
+    let (program_raw, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow!("command expanded to empty argv"))?;
+    let program = resolve_program(exec_root, program_raw, env_map)?;
+    let tmp_dir = exec_root.join(".weld-tmp");
+    fs::create_dir_all(&tmp_dir)?;
+    let mut cmd = Command::new(&program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("TMPDIR", &tmp_dir)
+        .env("WELD_SCRATCH_PATH", &tmp_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env_map {
+        cmd.env(key, value);
+    }
+    configure_process_group(&mut cmd);
+    let start = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn '{}'", program.display()))?;
+    #[cfg(unix)]
+    let _pg_guard = ProcessGroupGuard::new(child.id());
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (stdout_bytes, stderr_bytes) = thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        (
+            out_handle.join().unwrap_or_default(),
+            err_handle.join().unwrap_or_default(),
+        )
+    });
+    let status = child
+        .wait()
+        .with_context(|| format!("wait '{}'", program.display()))?;
+    let exit_code = status
+        .code()
+        .ok_or_else(|| anyhow!("process '{}' terminated by signal", program.display()))?;
+    Ok(SubprocessOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
 }
 
 fn render_cmd_args_with_base(
@@ -74,59 +185,6 @@ fn render_cmd_args_with_base(
     Ok(out)
 }
 
-/// Renders a `CmdArgsSpec` into a single string suitable for environment variables or text files.
-pub fn render_cmd_string(spec: &CmdArgsSpec, exec_root: &Path) -> Result<String> {
-    let args = render_cmd_args(spec, exec_root)?;
-    if spec.delimiter.is_some() {
-        return Ok(args.join(""));
-    }
-    Ok(args.join("\n"))
-}
-
-/// Returns true when `raw` names an absolute host path rather than a `//` target label.
-pub fn is_abs_host_path(raw: &str) -> bool {
-    raw.starts_with('/') && !raw.starts_with("//")
-}
-
-/// Executes `argv` inside `cwd` with a cleared environment, private `TMPDIR`, and process-group isolation.
-pub fn run_subprocess(
-    exec_root: &Path,
-    argv: &[String],
-    env_map: &BTreeMap<String, String>,
-    cwd: &Path,
-) -> Result<SubprocessOutput> {
-    let (program_raw, args) = argv
-        .split_first()
-        .ok_or_else(|| anyhow::anyhow!("command expanded to empty argv"))?;
-    let program = resolve_program(exec_root, program_raw, env_map)?;
-    let tmp_dir = exec_root.join(".weld-tmp");
-    fs::create_dir_all(&tmp_dir)?;
-    let mut cmd = Command::new(&program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .env("TMPDIR", &tmp_dir)
-        .stdin(Stdio::null());
-    for (key, value) in env_map {
-        cmd.env(key, value);
-    }
-    configure_process_group(&mut cmd);
-    let start = Instant::now();
-    let output = cmd
-        .output()
-        .with_context(|| format!("spawn '{}'", program.display()))?;
-    let exit_code = output
-        .status
-        .code()
-        .ok_or_else(|| anyhow::anyhow!("process '{}' terminated by signal", program.display()))?;
-    Ok(SubprocessOutput {
-        exit_code,
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        duration_ms: start.elapsed().as_millis() as u64,
-    })
-}
-
 fn resolve_program(
     exec_root: &Path,
     program_raw: &str,
@@ -134,13 +192,13 @@ fn resolve_program(
 ) -> Result<PathBuf> {
     if is_abs_host_path(program_raw) {
         let path = PathBuf::from(program_raw);
-        if !path.is_file() {
-            bail!("declared absolute tool '{program_raw}' does not exist");
+        if is_executable_file(&path) {
+            return Ok(path);
         }
-        return Ok(path);
+        bail!("declared absolute tool '{program_raw}' does not exist or is not executable");
     }
     let staged = exec_root.join(program_raw);
-    if staged.is_file() {
+    if is_executable_file(&staged) {
         return Ok(staged);
     }
     if !program_raw.contains('/')
@@ -148,12 +206,16 @@ fn resolve_program(
     {
         for dir in env::split_paths(explicit_path) {
             let candidate = dir.join(program_raw);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
         }
     }
-    bail!("tool '{program_raw}' not found in staged inputs or explicit PATH")
+    bail!("tool '{program_raw}' not found or not executable in staged inputs or explicit PATH")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && is_executable(&meta))
 }
 
 fn apply_transforms(value: &str, spec: &CmdArgsSpec) -> Result<String> {
@@ -182,20 +244,8 @@ fn apply_path_transforms(
 }
 
 fn relative_path_from(target: &str, base: &str) -> String {
-    let target_parts: Vec<&str> = Path::new(target)
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(segment) => segment.to_str(),
-            _ => None,
-        })
-        .collect();
-    let base_parts: Vec<&str> = Path::new(base)
-        .components()
-        .filter_map(|part| match part {
-            Component::Normal(segment) => segment.to_str(),
-            _ => None,
-        })
-        .collect();
+    let target_parts = normalized_components(target);
+    let base_parts = normalized_components(base);
     let common = target_parts
         .iter()
         .zip(base_parts.iter())
@@ -209,6 +259,24 @@ fn relative_path_from(target: &str, base: &str) -> String {
         return ".".to_string();
     }
     out.join("/")
+}
+
+fn normalized_components(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(segment) => {
+                if let Some(text) = segment.to_str() {
+                    parts.push(text);
+                }
+            }
+            Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
+    parts
 }
 
 #[cfg(unix)]

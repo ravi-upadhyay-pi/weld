@@ -140,11 +140,13 @@ impl RepoResolver for DefaultRepoResolver {
     fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph> {
         let canonical_root = fs::canonicalize(root_dir)
             .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
-        let root_manifest = load_optional_file(&canonical_root, "REPO.toml", parse_repo_manifest)?;
+        let mut root_manifest =
+            load_optional_file(&canonical_root, "REPO.toml", parse_repo_manifest)?;
         let workspace =
             load_optional_file(&canonical_root, "WORKSPACE.toml", parse_workspace_manifest)?;
         let local_cfg =
             load_optional_file(&canonical_root, ".weld.local.toml", parse_local_config)?;
+        merge_local_config(&mut root_manifest, &local_cfg);
         let lock_file = load_optional_file(&canonical_root, "REPO.lock", parse_lock_file)?;
         let branch = options
             .current_branch
@@ -532,6 +534,18 @@ impl<'a> ResolverState<'a> {
             return Ok(candidate);
         }
         RepoId::parse(&format!("{preferred}-{}", short_hash(origin)))
+    }
+}
+
+fn merge_local_config(manifest: &mut RepoManifest, local_cfg: &LocalConfig) {
+    if let Some(remote_cache) = &local_cfg.remote_cache {
+        manifest.remote_cache = Some(remote_cache.clone());
+    }
+    for (section, entries) in &local_cfg.config {
+        let target = manifest.config.entry(section.clone()).or_default();
+        for (key, value) in entries {
+            target.insert(key.clone(), value.clone());
+        }
     }
 }
 

@@ -1,19 +1,10 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::fs::File;
-use std::fs::OpenOptions;
-use std::io::ErrorKind;
-use std::path::Path;
-use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
 use rusqlite::Connection;
-use rusqlite::Error as RusqliteError;
-use rusqlite::ErrorCode;
-use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
+use rusqlite::Result as RusqliteResult;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 
@@ -23,21 +14,8 @@ use crate::model::Edge;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::RepoId;
-use crate::model::SCHEMA_VERSION;
-use crate::model::SEMANTICS_VERSION;
 use crate::model::Value;
-
-const SQL_CHUNK_SIZE: usize = 500;
-const SQLITE_CACHE_KB: i64 = -32_768;
-const SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
-
-pub(crate) struct OpenedState {
-    pub(crate) next_rev: u64,
-    pub(crate) run_id: u64,
-    pub(crate) baselines: BTreeMap<RepoId, Baseline>,
-    pub(crate) cold_start: bool,
-    pub(crate) rehomed: bool,
-}
+use crate::store::schema::SQL_CHUNK_SIZE;
 
 struct StoredNodeRow {
     kind: String,
@@ -46,98 +24,6 @@ struct StoredNodeRow {
     value_json: Option<String>,
     error: Option<String>,
     updated_run_id: i64,
-}
-
-/// Acquires an exclusive advisory lock guarding DB open, commit, and snapshot transfer.
-pub(crate) fn lock_state(dir: &Path) -> Result<File> {
-    fs::create_dir_all(dir).with_context(|| format!("create state dir {}", dir.display()))?;
-    let path = dir.join("graph.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("open graph lock {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock {}", path.display()))?;
-    Ok(file)
-}
-
-/// Opens an existing compatible WAL database or initializes a fresh schema on cold/corrupt state.
-pub(crate) fn open_or_init_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
-    match try_open_or_init(db_path, repo_root) {
-        Ok(state) => Ok(state),
-        Err(err) if is_sqlite_corruption(&err) => {
-            remove_corrupt_db_files(db_path)?;
-            let conn = open_write_conn(db_path)?;
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            init_fresh_db(&conn, repo_root)?;
-            conn.execute_batch("COMMIT;")?;
-            Ok(fresh_opened_state())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Opens a read-write SQLite connection configured with Weld's WAL pragmas.
-pub(crate) fn open_write_conn(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
-    configure_connection(&conn)?;
-    Ok(conn)
-}
-
-/// Opens a read-only SQLite connection suitable for lock-free concurrent reads in WAL mode.
-pub(crate) fn open_read_conn(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open readonly {}", db_path.display()))?;
-    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
-    conn.execute_batch(&format!(
-        "PRAGMA cache_size = {SQLITE_CACHE_KB};
-         PRAGMA foreign_keys = OFF;"
-    ))?;
-    Ok(conn)
-}
-
-/// Validates table set, exact column layout, schema/semantics versions, and completion metadata.
-pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
-    let tables: u32 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master
-         WHERE type = 'table'
-           AND name IN ('meta','nodes','edges','repo_baselines','action_results')",
-        [],
-        |row| row.get(0),
-    )?;
-    if tables != 5 {
-        return Ok(false);
-    }
-    let expected_columns = [
-        ("meta", "key,value"),
-        (
-            "nodes",
-            "node_key,kind,state,value_rev,value_json,error_text,updated_run_id",
-        ),
-        ("edges", "node_key,ordinal,dep_key,observed_rev"),
-        ("repo_baselines", "repo_id,baseline_json"),
-        ("action_results", "action_digest,result_json"),
-    ];
-    for (table, expected) in expected_columns {
-        let actual: String = conn.query_row(
-            "SELECT group_concat(name, ',' ORDER BY cid) FROM pragma_table_info(?1)",
-            [table],
-            |row| row.get(0),
-        )?;
-        if actual != expected {
-            return Ok(false);
-        }
-    }
-    let schema_ok = read_meta_u64(conn, "schema_version")? == Some(SCHEMA_VERSION as u64);
-    let semantics_ok = read_meta_u64(conn, "semantics_version")? == Some(SEMANTICS_VERSION as u64);
-    let complete_ok = read_meta(conn, "checkpoint_complete")?.as_deref() == Some("1");
-    Ok(schema_ok
-        && semantics_ok
-        && complete_ok
-        && read_meta_u64(conn, "next_rev")?.is_some_and(|n| n > 0)
-        && read_meta_u64(conn, "next_run_id")?.is_some_and(|n| n > 0))
 }
 
 /// Loads a single node record by encoded key from `conn`.
@@ -179,6 +65,13 @@ pub(crate) fn read_node(conn: &Connection, key: &str) -> Result<Option<NodeRecor
     }))
 }
 
+/// Reads only the persisted state column for `key`, avoiding full JSON deserialization.
+pub(crate) fn read_node_state(conn: &Connection, key: &str) -> Result<Option<NodeState>> {
+    let mut stmt = conn.prepare_cached("SELECT state FROM nodes WHERE node_key = ?1")?;
+    let raw: Option<String> = stmt.query_row(params![key], |r| r.get(0)).optional()?;
+    Ok(raw.map(|text| NodeState::parse(&text).unwrap_or(NodeState::Suspect)))
+}
+
 /// Reads ordered forward edges (`node_key -> dep_key`) for `node_key`.
 pub(crate) fn read_forward_edges(conn: &Connection, node_key: &str) -> Result<Vec<Edge>> {
     let mut stmt = conn.prepare_cached(
@@ -192,11 +85,7 @@ pub(crate) fn read_forward_edges(conn: &Connection, node_key: &str) -> Result<Ve
             observed_rev: r.get::<_, i64>(2)? as u64,
         })
     })?;
-    let mut edges = Vec::new();
-    for row in rows {
-        edges.push(row?);
-    }
-    Ok(edges)
+    Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
 /// Reads immediate downstream dependents (`consumer_key`s) referencing any key in `dep_keys`.
@@ -210,9 +99,7 @@ pub(crate) fn read_reverse_dependents(
         let sql = format!("SELECT DISTINCT node_key FROM edges WHERE dep_key IN ({placeholders})");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| r.get::<_, String>(0))?;
-        for row in rows {
-            out.push(row?);
-        }
+        out.extend(rows.collect::<RusqliteResult<Vec<_>>>()?);
     }
     Ok(out)
 }
@@ -247,11 +134,7 @@ pub(crate) fn mark_downstream_suspect_cte(
          SELECT key FROM downstream",
     )?;
     let rows = query.query_map([], |r| r.get::<_, String>(0))?;
-    let mut affected = Vec::new();
-    for row in rows {
-        affected.push(row?);
-    }
-    Ok(affected)
+    Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
 /// Lists all persisted node keys matching `kind`.
@@ -259,19 +142,16 @@ pub(crate) fn list_keys_by_kind(conn: &Connection, kind: &str) -> Result<Vec<Str
     let mut stmt =
         conn.prepare_cached("SELECT node_key FROM nodes WHERE kind = ?1 ORDER BY node_key")?;
     let rows = stmt.query_map(params![kind], |r| r.get::<_, String>(0))?;
-    let mut keys = Vec::new();
-    for row in rows {
-        keys.push(row?);
-    }
-    Ok(keys)
+    Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
 /// Upserts a node record into `nodes`.
 pub(crate) fn upsert_node(conn: &Connection, record: &NodeRecord) -> Result<()> {
-    let value_json = match &record.value {
-        Some(val) => Some(serde_json::to_string(val)?),
-        None => None,
-    };
+    let value_json = record
+        .value
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let mut stmt = conn.prepare_cached(
         "INSERT INTO nodes (node_key, kind, state, value_rev, value_json, error_text, updated_run_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -376,149 +256,6 @@ pub(crate) fn upsert_action_result(
     )?;
     stmt.execute(params![action_digest, serde_json::to_string(result)?])?;
     Ok(())
-}
-
-/// Writes a key-value entry into `meta`.
-pub(crate) fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )?;
-    stmt.execute(params![key, value])?;
-    Ok(())
-}
-
-fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
-    let conn = open_write_conn(db_path)?;
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    if !has_compatible_schema(&conn)? {
-        init_fresh_db(&conn, repo_root)?;
-        conn.execute_batch("COMMIT;")?;
-        return Ok(fresh_opened_state());
-    }
-    let next_rev = read_meta_u64(&conn, "next_rev")?.unwrap_or(1);
-    let run_id = read_meta_u64(&conn, "next_run_id")?.unwrap_or(1);
-    let saved_root = read_meta(&conn, "repo_root")?.unwrap_or_default();
-    let baselines = load_all_baselines(&conn)?;
-    conn.execute_batch("ROLLBACK;")?;
-    Ok(OpenedState {
-        next_rev,
-        run_id,
-        baselines,
-        cold_start: false,
-        rehomed: saved_root != repo_root,
-    })
-}
-
-fn fresh_opened_state() -> OpenedState {
-    OpenedState {
-        next_rev: 1,
-        run_id: 1,
-        baselines: BTreeMap::new(),
-        cold_start: true,
-        rehomed: false,
-    }
-}
-
-fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS action_results;
-         DROP TABLE IF EXISTS repo_baselines;
-         DROP TABLE IF EXISTS edges;
-         DROP TABLE IF EXISTS nodes;
-         DROP TABLE IF EXISTS meta;
-         CREATE TABLE meta (
-             key TEXT PRIMARY KEY,
-             value TEXT NOT NULL
-         );
-         CREATE TABLE nodes (
-             node_key TEXT PRIMARY KEY,
-             kind TEXT NOT NULL,
-             state TEXT NOT NULL,
-             value_rev INTEGER NOT NULL,
-             value_json TEXT,
-             error_text TEXT,
-             updated_run_id INTEGER NOT NULL
-         );
-         CREATE TABLE edges (
-             node_key TEXT NOT NULL,
-             ordinal INTEGER NOT NULL,
-             dep_key TEXT NOT NULL,
-             observed_rev INTEGER NOT NULL,
-             PRIMARY KEY (node_key, ordinal)
-         );
-         CREATE TABLE repo_baselines (
-             repo_id TEXT PRIMARY KEY,
-             baseline_json TEXT NOT NULL
-         );
-         CREATE TABLE action_results (
-             action_digest TEXT PRIMARY KEY,
-             result_json TEXT NOT NULL
-         ) WITHOUT ROWID;
-         CREATE INDEX idx_edges_dep ON edges(dep_key, node_key);
-         CREATE INDEX idx_nodes_kind ON nodes(kind);
-         CREATE INDEX idx_nodes_state ON nodes(state);",
-    )?;
-    write_meta(conn, "schema_version", &SCHEMA_VERSION.to_string())?;
-    write_meta(conn, "semantics_version", &SEMANTICS_VERSION.to_string())?;
-    write_meta(conn, "repo_root", repo_root)?;
-    write_meta(conn, "next_rev", "1")?;
-    write_meta(conn, "next_run_id", "1")?;
-    write_meta(conn, "checkpoint_complete", "0")?;
-    Ok(())
-}
-
-fn configure_connection(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
-    conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA cache_size = {SQLITE_CACHE_KB};
-         PRAGMA foreign_keys = OFF;"
-    ))?;
-    Ok(())
-}
-
-fn is_sqlite_corruption(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<RusqliteError>(),
-            Some(RusqliteError::SqliteFailure(ffi, _))
-                if matches!(ffi.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-        )
-    })
-}
-
-fn remove_corrupt_db_files(db_path: &Path) -> Result<()> {
-    let base = db_path.as_os_str().to_string_lossy();
-    let candidates = [
-        db_path.to_path_buf(),
-        PathBuf::from(format!("{base}-journal")),
-        PathBuf::from(format!("{base}-wal")),
-        PathBuf::from(format!("{base}-shm")),
-    ];
-    for candidate in candidates {
-        match fs::remove_file(&candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("remove corrupt {}", candidate.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-        r.get(0)
-    })
-    .optional()
-    .map_err(Into::into)
-}
-
-fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
-    Ok(read_meta(conn, key)?.and_then(|v| v.parse::<u64>().ok()))
 }
 
 fn sql_placeholders(count: usize) -> String {

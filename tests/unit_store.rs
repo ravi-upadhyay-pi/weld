@@ -1,7 +1,9 @@
 use std::fs;
+use std::fs::OpenOptions;
 use std::sync::Arc;
 use std::thread;
 
+use rusqlite::Connection;
 use tempfile::tempdir;
 
 use super::GraphSession;
@@ -149,7 +151,7 @@ fn open_incomplete_checkpoint_starts_cold() {
     // Arrange: create a database with compatible tables but checkpoint_complete = '0'.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("graph.db");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE nodes (
@@ -216,7 +218,7 @@ fn open_truncated_database_recovers_cold() {
         .unwrap();
     first.commit().unwrap();
     let len = fs::metadata(&db_path).unwrap().len();
-    let file = fs::OpenOptions::new().write(true).open(&db_path).unwrap();
+    let file = OpenOptions::new().write(true).open(&db_path).unwrap();
     file.set_len(len / 2).unwrap();
     drop(file);
 
@@ -233,7 +235,7 @@ fn open_mismatched_columns_discards_incompatible_graph() {
     // Arrange: create a DB with the right table names but wrong column layout.
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("graph.db");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
     conn.execute_batch(
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE nodes (wrong_col TEXT PRIMARY KEY);
@@ -249,6 +251,93 @@ fn open_mismatched_columns_discards_incompatible_graph() {
 
     // Assert: schema check rejects mismatched columns and starts cold.
     assert!(session.is_cold_start());
+}
+
+#[test]
+fn session_concurrent_mutations_and_commits_preserve_valid_state_and_monotonic_rev() {
+    // Arrange: seed a root -> downstream chain and share a session across concurrent threads.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = Arc::new(GraphSession::open(&db_path, "/repo").unwrap());
+    let run_id = session.run_id();
+    let seed_rev = session.alloc_rev();
+    session
+        .put_node(
+            valid_node("seed".to_string(), "source_file", seed_rev, run_id),
+            Some(vec![]),
+        )
+        .unwrap();
+    let dep_rev = session.alloc_rev();
+    session
+        .put_node(
+            valid_node("dep".to_string(), "target_decl", dep_rev, run_id),
+            Some(vec![Edge {
+                dep_key: "seed".to_string(),
+                ordinal: 0,
+                observed_rev: seed_rev,
+            }]),
+        )
+        .unwrap();
+    session.commit().unwrap();
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let shared = Arc::clone(&session);
+        handles.push(thread::spawn(move || {
+            for iter in 0..10 {
+                let rev = shared.alloc_rev();
+                let key = Key::SourceFile {
+                    repo: RepoId::root(),
+                    path: format!("src/file_{idx}_{iter}.rs"),
+                };
+                shared
+                    .put_node(
+                        valid_node(key.encode(), "source_file", rev, shared.run_id()),
+                        Some(vec![]),
+                    )
+                    .unwrap();
+                if iter % 3 == 0 {
+                    let _ = shared.mark_downstream_suspect(&["seed".to_string()]);
+                }
+                if iter % 5 == 0 {
+                    let _ = shared.commit();
+                }
+            }
+        }));
+    }
+
+    // Act: wait for stress threads, overwrite `dep` back to Valid, commit, and reopen.
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    session
+        .mark_downstream_suspect(&["seed".to_string()])
+        .unwrap();
+    let final_rev = session.alloc_rev();
+    session
+        .put_node(
+            valid_node(
+                "dep".to_string(),
+                "target_decl",
+                final_rev,
+                session.run_id(),
+            ),
+            Some(vec![Edge {
+                dep_key: "seed".to_string(),
+                ordinal: 0,
+                observed_rev: seed_rev,
+            }]),
+        )
+        .unwrap();
+    session.commit().unwrap();
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+
+    // Assert: all 80 writes survived, `dep` stayed Valid, and next_rev strictly exceeds final_rev.
+    assert_eq!(reopened.list_keys_by_kind("source_file").unwrap().len(), 81);
+    assert_eq!(
+        reopened.get_node("dep").unwrap().unwrap().state,
+        NodeState::Valid
+    );
+    assert!(reopened.alloc_rev() > final_rev);
 }
 
 #[test]

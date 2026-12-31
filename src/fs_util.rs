@@ -9,6 +9,8 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 use std::path::Component;
@@ -27,6 +29,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use tempfile::NamedTempFile;
 
+pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const SHORT_HASH_HEX_LEN: usize = 8;
 const HEX_DIGITS: [char; 16] = [
@@ -222,6 +225,35 @@ pub fn set_readonly_mode(path: &Path, _executable: bool) -> Result<()> {
         .with_context(|| format!("set readonly {}", path.display()))
 }
 
+/// Sets writable file mode bits (`0o755` when executable, else `0o644`) on Unix.
+#[cfg(unix)]
+pub fn set_file_mode(path: &Path, executable: bool) -> Result<()> {
+    let mode = if executable { 0o755 } else { 0o644 };
+    fs::set_permissions(path, Permissions::from_mode(mode))
+        .with_context(|| format!("chmod {}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn set_file_mode(_path: &Path, _executable: bool) -> Result<()> {
+    Ok(())
+}
+
+/// Creates a symlink at `dest` pointing to `target`.
+#[cfg(unix)]
+pub fn create_symlink(target: impl AsRef<Path>, dest: &Path) -> Result<()> {
+    let target = target.as_ref();
+    symlink(target, dest)
+        .with_context(|| format!("symlink {} -> {}", dest.display(), target.display()))
+}
+
+#[cfg(not(unix))]
+pub fn create_symlink(_target: impl AsRef<Path>, dest: &Path) -> Result<()> {
+    bail!(
+        "symlinks are unsupported on this platform: {}",
+        dest.display()
+    )
+}
+
 fn atomic_write_from(
     dest: &Path,
     executable: bool,
@@ -231,7 +263,7 @@ fn atomic_write_from(
     fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     write_fn(&mut tmp)?;
-    set_file_mode(tmp.as_file(), executable)?;
+    set_open_file_mode(tmp.as_file(), executable)?;
     tmp.as_file()
         .sync_all()
         .with_context(|| format!("sync temp for {}", dest.display()))?;
@@ -358,14 +390,14 @@ fn ignore_not_found(result: io::Result<()>, action: &str, path: &Path) -> Result
 }
 
 #[cfg(unix)]
-fn set_file_mode(file: &File, executable: bool) -> Result<()> {
+fn set_open_file_mode(file: &File, executable: bool) -> Result<()> {
     let mode = if executable { 0o755 } else { 0o644 };
     file.set_permissions(Permissions::from_mode(mode))
         .context("fchmod temp file")
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_file: &File, _executable: bool) -> Result<()> {
+fn set_open_file_mode(_file: &File, _executable: bool) -> Result<()> {
     Ok(())
 }
 

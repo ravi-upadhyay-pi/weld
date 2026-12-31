@@ -820,3 +820,56 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
         RepoId::parse("cli_dep").unwrap()
     );
 }
+
+#[test]
+fn resolve_local_config_overrides_remote_cache_and_layers_config_sections() {
+    // Arrange: REPO.toml defines base remote_cache and config; .weld.local.toml overrides both.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("REPO.toml"),
+        r#"[repo]
+name = "app"
+
+[remote_cache]
+address = "old.invalid:8980"
+upload = false
+tls = true
+
+[config.build]
+profile = "debug"
+jobs = "2"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".weld.local.toml"),
+        r#"[remote_cache]
+address = "127.0.0.1:9999"
+upload = true
+tls = false
+
+[config.build]
+profile = "release"
+
+[config.extra]
+flag = "on"
+"#,
+    )
+    .unwrap();
+    let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
+
+    // Act: resolve the repository graph.
+    let graph = resolver.resolve(&root, &ResolveOptions::default()).unwrap();
+
+    // Assert: remote_cache is overridden and config keys merge over REPO.toml defaults.
+    let manifest = &graph.get(&RepoId::root()).unwrap().manifest;
+    let remote = manifest.remote_cache.as_ref().unwrap();
+    assert_eq!(remote.address, "127.0.0.1:9999");
+    assert!(remote.upload);
+    assert!(!remote.tls);
+    assert_eq!(manifest.config["build"]["profile"], "release");
+    assert_eq!(manifest.config["build"]["jobs"], "2");
+    assert_eq!(manifest.config["extra"]["flag"], "on");
+}
