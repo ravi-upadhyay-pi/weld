@@ -6,6 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -212,13 +213,12 @@ pub fn parse_module(
         .map_err(|err| anyhow!("{err}"))?;
     let mut loads = BTreeSet::new();
     for load in ast.loads() {
-        let (parsed_repo, path) = resolve_bzl_load(load.module_id, current_repo, package)?;
-        let resolved_repo = if parsed_repo == *current_repo {
-            current_repo.clone()
-        } else {
-            host.resolve_repo_alias(current_repo, parsed_repo.as_str())?
-        };
-        loads.insert((resolved_repo, path));
+        loads.insert(resolve_load_target(
+            load.module_id,
+            current_repo,
+            package,
+            host,
+        )?);
     }
     Ok((ast, loads.into_iter().collect()))
 }
@@ -251,11 +251,20 @@ pub fn eval_bzl_module(
             .map(|(name, _)| name.as_str().to_string())
             .collect();
         let frozen = module.freeze().map_err(|err| anyhow!("{err:?}"))?;
-        Ok::<_, anyhow::Error>((frozen, all_names))
+        Ok::<_, Error>((frozen, all_names))
     })?;
     let (frozen, all_names) = frozen_and_names;
     extra.bind_frozen_callables(&frozen)?;
-    stamp_frozen_module_exports(&frozen, &all_names, repo, bzl_path);
+    stamp_exports(
+        all_names.iter().map(String::as_str),
+        repo,
+        bzl_path,
+        |name, visit| {
+            if let Ok((owned, _)) = frozen.get_any_visibility(name) {
+                visit(owned.value());
+            }
+        },
+    );
     Ok((
         frozen,
         extra.config_reads.into_inner().into_iter().collect(),
@@ -387,12 +396,10 @@ pub fn eval_dynamic_callback(
         host,
         false,
     );
-    let frozen_val = callback
+    let frozen_func = callback
         .value()
         .unpack_frozen()
         .ok_or_else(|| anyhow!("dynamic_output callback is not frozen"))?;
-    let holder = FrozenFuncHolder::default();
-    holder.bind(frozen_val, callback.owner().clone());
     Module::with_temp_heap(|module| {
         let mut eval = Evaluator::new(&module);
         eval.extra = Some(&extra);
@@ -430,10 +437,9 @@ pub fn eval_dynamic_callback(
             .iter()
             .map(|(k, v)| (k.as_str(), provider_value_to_starlark(v, heap)))
             .collect();
-        let func = holder.frozen_value.get().expect("holder bound").to_value();
-        eval.eval_function(func, &pos_args, &named)
+        eval.eval_function(frozen_func.to_value(), &pos_args, &named)
             .map_err(|err| anyhow!("dynamic_output callback failed: {err}"))?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), Error>(())
     })?;
     Ok(DynamicEvalOutput {
         actions: collector.actions.lock().clone(),
@@ -504,7 +510,6 @@ pub fn invoke_rule_decl<'v>(
             rule_id.name
         )));
     }
-    let source_files = collect_declared_sources(&raw_attrs, rule);
     let key = label.canonical();
     let mut targets = extra.targets.borrow_mut();
     if targets.contains_key(&key) {
@@ -524,7 +529,6 @@ pub fn invoke_rule_decl<'v>(
             target_compatible_with,
             exec_compatible_with,
             attrs: raw_attrs,
-            source_files,
         },
     );
     Ok(Value::new_none())
@@ -552,25 +556,48 @@ impl EvalHost for NullEvalHost {
 }
 
 pub(crate) fn stamp_module_exports(module: &Module, repo: &RepoId, bzl_path: &str) {
-    for (name, _vis) in module.names_and_visibilities() {
-        let export_name = name.as_str();
-        if let Some(val) = module.get(export_name) {
+    let names: Vec<String> = module
+        .names_and_visibilities()
+        .map(|(name, _)| name.as_str().to_string())
+        .collect();
+    stamp_exports(
+        names.iter().map(String::as_str),
+        repo,
+        bzl_path,
+        |name, visit| {
+            if let Some(val) = module.get(name) {
+                visit(val);
+            }
+        },
+    );
+}
+
+fn stamp_exports<'a>(
+    names: impl Iterator<Item = &'a str>,
+    repo: &RepoId,
+    bzl_path: &str,
+    lookup: impl Fn(&str, &mut dyn FnMut(Value<'_>)),
+) {
+    for export_name in names {
+        lookup(export_name, &mut |val| {
             stamp_binding_value(val, export_name, repo, bzl_path);
-        }
+        });
     }
 }
 
-fn stamp_frozen_module_exports(
-    frozen: &FrozenModule,
-    names: &[String],
-    repo: &RepoId,
-    bzl_path: &str,
-) {
-    for export_name in names {
-        if let Ok((owned, _)) = frozen.get_any_visibility(export_name) {
-            stamp_binding_value(owned.value(), export_name, repo, bzl_path);
-        }
-    }
+fn resolve_load_target(
+    raw: &str,
+    current_repo: &RepoId,
+    current_package: &str,
+    host: &dyn EvalHost,
+) -> Result<(RepoId, String)> {
+    let (parsed_repo, rel_path) = resolve_bzl_load(raw, current_repo, current_package)?;
+    let resolved_repo = if parsed_repo == *current_repo {
+        current_repo.clone()
+    } else {
+        host.resolve_repo_alias(current_repo, parsed_repo.as_str())?
+    };
+    Ok((resolved_repo, rel_path))
 }
 
 fn stamp_binding_value(val: Value<'_>, export_name: &str, repo: &RepoId, bzl_path: &str) {
@@ -601,16 +628,9 @@ struct ResolvedFileLoader<'a> {
 
 impl FileLoader for ResolvedFileLoader<'_> {
     fn load(&self, path: &str) -> starlark::Result<FrozenModule> {
-        let (parsed_repo, rel_path) =
-            resolve_bzl_load(path, self.current_repo, self.current_package)
+        let (resolved_repo, rel_path) =
+            resolve_load_target(path, self.current_repo, self.current_package, self.host)
                 .map_err(starlark::Error::new_other)?;
-        let resolved_repo = if parsed_repo == *self.current_repo {
-            self.current_repo.clone()
-        } else {
-            self.host
-                .resolve_repo_alias(self.current_repo, parsed_repo.as_str())
-                .map_err(starlark::Error::new_other)?
-        };
         self.modules
             .get(&(resolved_repo, rel_path.clone()))
             .cloned()
@@ -672,69 +692,5 @@ fn parse_visibility(raw: Option<RawAttrValue>, owner_repo: &RepoId) -> Result<Vi
             Ok(vis)
         }
         other => bail!("visibility must be a list of strings, got {other:?}"),
-    }
-}
-
-fn collect_declared_sources(
-    attrs: &BTreeMap<String, RawAttrValue>,
-    rule: &RuleValue,
-) -> Vec<String> {
-    let mut sources = BTreeSet::new();
-    for (attr_name, spec) in &rule.attrs {
-        if let Some(val) = attrs.get(attr_name) {
-            collect_source_strings(val, &spec.kind, &mut sources);
-        }
-    }
-    sources.into_iter().collect()
-}
-
-fn collect_source_strings(raw: &RawAttrValue, kind: &AttrKind, out: &mut BTreeSet<String>) {
-    match (raw, kind) {
-        (RawAttrValue::Str(text), AttrKind::Source { .. })
-            if !text.starts_with(':')
-                && !text.starts_with("//")
-                && !text.starts_with('@')
-                && !text.starts_with('/') =>
-        {
-            out.insert(text.clone());
-        }
-        (RawAttrValue::Str(text), AttrKind::OneOf(inners))
-            if inners.iter().any(|k| matches!(k, AttrKind::Source { .. }))
-                && !text.starts_with(':')
-                && !text.starts_with("//")
-                && !text.starts_with('@')
-                && !text.starts_with('/') =>
-        {
-            out.insert(text.clone());
-        }
-        (val, AttrKind::Option(inner)) => collect_source_strings(val, inner, out),
-        (RawAttrValue::List(items), AttrKind::List(inner) | AttrKind::NamedSet(inner)) => {
-            for item in items {
-                collect_source_strings(item, inner, out);
-            }
-        }
-        (RawAttrValue::List(items), AttrKind::OneOf(inners)) => {
-            if let Some(AttrKind::List(inner)) =
-                inners.iter().find(|k| matches!(k, AttrKind::List(_)))
-            {
-                for item in items {
-                    collect_source_strings(item, inner, out);
-                }
-            }
-        }
-        (RawAttrValue::Dict(entries), AttrKind::Dict(key_kind, val_kind)) => {
-            for (k, v) in entries {
-                if matches!(key_kind.as_ref(), AttrKind::Source { .. })
-                    && !k.starts_with(':')
-                    && !k.starts_with("//")
-                    && !k.starts_with('@')
-                    && !k.starts_with('/')
-                {
-                    out.insert(k.clone());
-                }
-                collect_source_strings(v, val_kind, out);
-            }
-        }
-        _ => {}
     }
 }

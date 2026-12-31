@@ -3,9 +3,15 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
+use serde_json::json;
+use starlark::environment::Module;
+use starlark::values::Value;
+use starlark::values::ValueLike;
+use starlark::values::structs::AllocStruct;
 use tempfile::tempdir;
 
 use super::*;
+use crate::config::ConfigId;
 use crate::model::ActionKind;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
@@ -673,4 +679,326 @@ demo = rule(impl = _impl, attrs = {"src": attrs.source()})
     assert_eq!(value["short"], "sub/data.txt");
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].canonical_rel_path(), "pkg/sub/data.txt");
+}
+
+#[test]
+fn optional_kwargs_explicit_none_succeed_without_type_error() {
+    // Arrange: a .bzl rule exercising explicit None for every optional starlark_module kwarg.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+MyInfo = provider(doc = None, fields = None)
+MyField = provider(doc = None, fields = {"x": provider_field(None, default = None, doc = None)})
+_Set = transitive_set()
+
+def _impl(ctx):
+    cfg = read_config("sec", "key", default = None)
+    rcfg = read_root_config("sec", "key", default = None)
+    cmd = cmd_args("echo", delimiter = None, format = None, hidden = None, prepend = None, relative_to = None)
+    dl = ctx.actions.declare_output("bin.tgz")
+    ctx.actions.download_file(dl, url = None, urls = ["https://example.invalid/a.tgz"], size_bytes = None)
+    ext = ctx.actions.declare_output("unpacked", dir = True)
+    ctx.actions.extract_archive(ext, dl, format = None)
+    ctx.actions.run(cmd, env = None, category = None, identifier = None, cwd = None)
+    ts = ctx.actions.tset(_Set, value = None, children = None)
+    return [DefaultInfo(default_output = dl), MyInfo(), MyField()]
+
+demo = rule(
+    impl = _impl,
+    attrs = {"s": attrs.string(default = None, doc = None), "d": attrs.dep(providers = None, default = None, doc = None)},
+    doc = None,
+    exec_compatible_with = None,
+)
+"#;
+    let (ast, _) = parse_module("pkg/defs.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "pkg/defs.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let rule = lookup_bzl_rule(&frozen, "demo").unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "pkg", "none_demo").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation passing explicit None kwargs.
+    let out = eval_rule_impl(
+        &rule,
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(AllocStruct([
+                ("s", Value::new_none()),
+                ("d", Value::new_none()),
+            ])))
+        },
+        &host,
+    );
+
+    // Assert: evaluation succeeds cleanly with all 3 actions recorded.
+    let out = out.unwrap();
+    assert_eq!(out.analysis.actions.len(), 3);
+}
+
+#[test]
+fn cmd_args_frozen_global_rejects_mutation_and_copy_is_mutable() {
+    // Arrange: a .bzl module holding a top-level frozen cmd_args global.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+BASE = cmd_args("--flag")
+
+def _mutate_add(ctx):
+    BASE.add("x")
+    return [DefaultInfo()]
+
+def _mutate_hidden(ctx):
+    BASE.hidden([])
+    return [DefaultInfo()]
+
+def _mutate_relative(ctx):
+    BASE.relative_to("dir")
+    return [DefaultInfo()]
+
+def _copy_ok(ctx):
+    c = BASE.copy()
+    c.add("ok")
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, c, allow_args = True)
+    return [DefaultInfo(default_output = out)]
+
+bad_add = rule(impl = _mutate_add, attrs = {})
+bad_hidden = rule(impl = _mutate_hidden, attrs = {})
+bad_rel = rule(impl = _mutate_relative, attrs = {})
+good_copy = rule(impl = _copy_ok, attrs = {})
+"#;
+    let (ast, _) = parse_module("pkg/defs.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "pkg/defs.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let run_rule = |name: &str| {
+        let rule = lookup_bzl_rule(&frozen, name).unwrap();
+        eval_rule_impl(
+            &rule,
+            &owner,
+            Some(frozen.clone()),
+            |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+            &host,
+        )
+    };
+
+    // Act: attempt mutating methods and mutating .copy() on the frozen cmd_args.
+    let add_err = run_rule("bad_add").err().unwrap();
+    let hidden_err = run_rule("bad_hidden").err().unwrap();
+    let rel_err = run_rule("bad_rel").err().unwrap();
+    let copy_ok = run_rule("good_copy");
+
+    // Assert: direct mutations fail with frozen error while .copy() succeeds.
+    assert!(add_err.to_string().contains("frozen"), "{add_err}");
+    assert!(hidden_err.to_string().contains("frozen"), "{hidden_err}");
+    assert!(rel_err.to_string().contains("frozen"), "{rel_err}");
+    assert!(copy_ok.is_ok(), "{:?}", copy_ok.err());
+}
+
+#[test]
+fn actions_foreign_output_and_dir_mismatch_return_error() {
+    // Arrange: rules attempting to bind another target's artifact and a dir=True artifact with write().
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _write_foreign(ctx):
+    ctx.actions.write(ctx.attrs.other, "oops")
+    return [DefaultInfo()]
+
+def _dir_mismatch(ctx):
+    d = ctx.actions.declare_output("mydir", dir = True)
+    ctx.actions.write(d, "not-a-file")
+    return [DefaultInfo()]
+
+write_foreign = rule(impl = _write_foreign, attrs = {"other": attrs.source()})
+dir_mismatch = rule(impl = _dir_mismatch, attrs = {})
+"#;
+    let (ast, _) = parse_module("pkg/defs.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "pkg/defs.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let cfg = ConfigId("cfg".to_string());
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "consumer").unwrap(),
+        config: cfg.clone(),
+    };
+    let foreign = ArtifactId::Declared {
+        owner: ConfiguredLabel {
+            target: CanonicalLabel::new(repo, "pkg", "producer").unwrap(),
+            config: cfg,
+        },
+        action_idx: 0,
+        short_path: "out.txt".to_string(),
+        is_dir: false,
+    };
+
+    // Act: evaluate both invalid rules.
+    let foreign_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "write_foreign").unwrap(),
+        &owner,
+        Some(frozen.clone()),
+        |heap| {
+            Ok(heap.alloc(AllocStruct([(
+                "other",
+                heap.alloc(StarlarkArtifact::new(foreign)),
+            )])))
+        },
+        &host,
+    )
+    .err()
+    .unwrap();
+    let mismatch_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "dir_mismatch").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: foreign ownership and dir-flag mismatch are both rejected.
+    assert!(
+        foreign_err.to_string().contains("owned by"),
+        "{foreign_err}"
+    );
+    assert!(
+        mismatch_err.to_string().contains("dir=true"),
+        "{mismatch_err}"
+    );
+}
+
+#[test]
+fn provider_label_roundtrip_and_projected_owner_preserve_metadata() {
+    // Arrange: a StarlarkLabel with sub_target and repo_display, plus a projected declared artifact.
+    let cfg = ConfigId("cfg".to_string());
+    let target = CanonicalLabel::new(RepoId::root(), "pkg", "lib").unwrap();
+    let base = ArtifactId::Declared {
+        owner: ConfiguredLabel {
+            target: target.clone(),
+            config: cfg,
+        },
+        action_idx: 1,
+        short_path: "bundle".to_string(),
+        is_dir: true,
+    };
+    let projected = ArtifactId::Projected {
+        base: Box::new(base),
+        sub_path: "bin/app".to_string(),
+    };
+    let mut observed = None;
+
+    // Act: round-trip the label through ProviderValue and inspect projected.owner.
+    Module::with_temp_heap(|module| {
+        let heap = module.heap();
+        let orig = heap.alloc(StarlarkLabel::with_root_repo_name(
+            target.clone(),
+            Some("headers".to_string()),
+            "myrepo",
+        ));
+        let pv = conv_attr::starlark_to_provider_value(orig).unwrap();
+        let back = conv_attr::provider_value_to_starlark(&pv, heap);
+        let lbl = back.downcast_ref::<StarlarkLabel>().unwrap();
+        let art = heap.alloc(StarlarkArtifact::new(projected));
+        let owner_val = art.get_attr("owner", heap).unwrap().unwrap();
+        let owner_lbl = owner_val.downcast_ref::<StarlarkLabel>().unwrap();
+        observed = Some((
+            lbl.sub_target.clone(),
+            lbl.repo_display.clone(),
+            owner_lbl.label.canonical(),
+        ));
+    });
+
+    // Assert: sub_target, repo_display, and projected artifact owner are all preserved.
+    let (sub_target, repo_display, owner_canonical) = observed.unwrap();
+    assert_eq!(sub_target.as_deref(), Some("headers"));
+    assert_eq!(repo_display, "myrepo");
+    assert_eq!(owner_canonical, "//pkg:lib");
+}
+
+#[test]
+fn write_json_tset_value_and_relative_to_cmd_args_capture_inputs_and_paths() {
+    // Arrange: a tset holding a dict with an artifact directly in node.value and a relative_to cmd_args.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+_Raw = transitive_set()
+
+def _impl(ctx):
+    src = ctx.attrs.src
+    ts = ctx.actions.tset(_Raw, value = {"file": src})
+    cmd = cmd_args(src, relative_to = "pkg/sub")
+    out = ctx.actions.declare_output("out.json")
+    ctx.actions.write_json(out, {"ts": ts, "cmd": cmd}, with_inputs = True)
+    return [DefaultInfo(default_output = out)]
+
+demo = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("pkg/defs.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) =
+        eval_bzl_module(&repo, "pkg/defs.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "demo").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: repo.clone(),
+                    path: "pkg/data.txt".to_string(),
+                    package: "pkg".to_string(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+
+    // Assert: node.value artifact is captured in inputs and relative_to rewrote the JSON cmd path.
+    let ActionKind::WriteJson { value, inputs, .. } = &out.analysis.actions[0].kind else {
+        panic!("expected WriteJson");
+    };
+    assert_eq!(value["cmd"], json!(["../data.txt"]));
+    assert!(
+        inputs
+            .iter()
+            .any(|id| id.canonical_rel_path() == "pkg/data.txt"),
+        "{inputs:?}"
+    );
+}
+
+#[test]
+fn glob_matches_double_star_across_nested_and_zero_segments() {
+    // Arrange: nested files and a subpackage boundary inside a temporary repo root.
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_text(&root.join("pkg/a.rs"), "");
+    write_text(&root.join("pkg/sub/b.rs"), "");
+    write_text(&root.join("pkg/sub/deep/c.rs"), "");
+    write_text(&root.join("pkg/skip/BUILD"), "");
+    write_text(&root.join("pkg/skip/d.rs"), "");
+
+    // Act: evaluate recursive glob via run_glob delegating to exec::builtin_ops::glob_matches.
+    let res = run_glob(
+        root,
+        "pkg",
+        &["**/*.rs".to_string()],
+        &["**/c.rs".to_string()],
+    )
+    .unwrap();
+
+    // Assert: zero-segment and nested matches are kept while excluded and subpackage files are omitted.
+    assert_eq!(res.files, vec!["a.rs", "sub/b.rs"]);
 }

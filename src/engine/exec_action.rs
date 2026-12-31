@@ -21,10 +21,12 @@ use crate::exec::compute_action_digest;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
+use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::ConfiguredLabel;
 use crate::model::Digest;
+use crate::model::DynamicSpec;
 use crate::model::Edge;
 use crate::model::FileObservation;
 use crate::model::Key;
@@ -51,43 +53,10 @@ impl Session {
             if let Some(found) = analysis.actions.iter().find(|item| item.idx == action_idx) {
                 found.clone()
             } else {
-                let dyn_spec = analysis
-                    .dynamics
-                    .iter()
-                    .find(|spec| {
-                        spec.output_action_indices
-                            .values()
-                            .any(|idx| *idx == action_idx)
-                    })
+                self.find_dynamic_action(&analysis, owner, action_idx, stack, &mut edges)?
                     .ok_or_else(|| {
                         anyhow!(
                             "action #{action_idx} not found on '{}'",
-                            owner.target.canonical()
-                        )
-                    })?;
-                let plan_rec = self.demand_node(
-                    &Key::DynamicPlan {
-                        owner: owner.clone(),
-                        dynamic_idx: dyn_spec.dynamic_idx,
-                    },
-                    stack,
-                )?;
-                edges.push(make_edge(edges.len(), &plan_rec));
-                let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
-                    bail!(
-                        "missing DynamicPlan #{} on '{}'",
-                        dyn_spec.dynamic_idx,
-                        owner.target.canonical()
-                    );
-                };
-                actions
-                    .iter()
-                    .find(|item| item.idx == action_idx)
-                    .cloned()
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "dynamic plan #{} produced no action #{action_idx} on '{}'",
-                            dyn_spec.dynamic_idx,
                             owner.target.canonical()
                         )
                     })?
@@ -262,19 +231,7 @@ impl Session {
                 })
             })
             .collect();
-        let next_idx = analysis
-            .actions
-            .iter()
-            .map(|a| a.idx)
-            .chain(
-                analysis
-                    .dynamics
-                    .iter()
-                    .flat_map(|d| d.output_action_indices.values().copied()),
-            )
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let next_idx = dynamic_next_action_idx(&analysis);
         let rule_id = RuleId {
             repo: spec.repo.clone(),
             bzl_path: spec.bzl_path.clone(),
@@ -293,7 +250,7 @@ impl Session {
             &host,
         )?;
         let mut actions = eval_out.actions;
-        remap_dynamic_action_indices(&mut actions, &spec.output_action_indices, owner)?;
+        remap_dynamic_action_indices(&mut actions, &spec.output_action_indices, next_idx, owner)?;
         for host_path in eval_out.host_files {
             let rec = self.demand_node(&Key::HostFile { path: host_path }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
@@ -468,8 +425,16 @@ impl Session {
             return Ok(());
         }
         let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
-        let Some(action) = analysis.actions.iter().find(|item| item.idx == *action_idx) else {
-            return Ok(());
+        let action = match analysis.actions.iter().find(|item| item.idx == *action_idx) {
+            Some(found) => found.clone(),
+            None => {
+                let Some(found) =
+                    self.find_dynamic_action(&analysis, owner, *action_idx, stack, edges)?
+                else {
+                    return Ok(());
+                };
+                found
+            }
         };
         let mut extra_inputs = Vec::new();
         match &action.kind {
@@ -564,11 +529,91 @@ impl Session {
         }
         Ok((resolved, host_paths))
     }
+
+    fn find_dynamic_action(
+        &self,
+        analysis: &AnalysisResult,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<Option<ActionSpec>> {
+        if let Some(dyn_spec) = analysis.dynamics.iter().find(|spec| {
+            spec.output_action_indices
+                .values()
+                .any(|idx| *idx == action_idx)
+        }) {
+            let plan_rec = self.demand_node(
+                &Key::DynamicPlan {
+                    owner: owner.clone(),
+                    dynamic_idx: dyn_spec.dynamic_idx,
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &plan_rec));
+            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref() else {
+                bail!(
+                    "missing DynamicPlan #{} on '{}'",
+                    dyn_spec.dynamic_idx,
+                    owner.target.canonical()
+                );
+            };
+            return Ok(actions
+                .iter()
+                .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
+                .cloned());
+        }
+        if action_idx < dynamic_next_action_idx(analysis) {
+            return Ok(None);
+        }
+        for dyn_spec in &analysis.dynamics {
+            let plan_rec = self.demand_node(
+                &Key::DynamicPlan {
+                    owner: owner.clone(),
+                    dynamic_idx: dyn_spec.dynamic_idx,
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &plan_rec));
+            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_ref()
+                && let Some(found) = actions
+                    .iter()
+                    .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
+            {
+                return Ok(Some(found.clone()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
+    analysis
+        .actions
+        .iter()
+        .map(|action| action.idx)
+        .chain(
+            analysis
+                .dynamics
+                .iter()
+                .flat_map(|spec| spec.output_action_indices.values().copied()),
+        )
+        .max()
+        .map_or(0, |max_idx| max_idx + 1)
+}
+
+fn dynamic_action_matches(item: &ActionSpec, dyn_spec: &DynamicSpec, action_idx: u32) -> bool {
+    item.idx == action_idx
+        || item
+            .outputs
+            .iter()
+            .any(|out| dyn_spec.output_action_indices.get(&out.short_path) == Some(&action_idx))
 }
 
 fn remap_dynamic_action_indices(
     actions: &mut [ActionSpec],
     expected_indices: &BTreeMap<String, u32>,
+    next_idx: u32,
     owner: &ConfiguredLabel,
 ) -> Result<()> {
     for action in actions {
@@ -576,6 +621,13 @@ fn remap_dynamic_action_indices(
             continue;
         };
         let Some(expected_idx) = expected_indices.get(&first_out.short_path) else {
+            let has_declared_out = action
+                .outputs
+                .iter()
+                .any(|out| expected_indices.contains_key(&out.short_path));
+            if action.idx >= next_idx && !has_declared_out {
+                continue;
+            }
             bail!(
                 "dynamic_output callback bound undeclared output '{}' on '{}'",
                 first_out.short_path,

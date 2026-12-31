@@ -25,8 +25,11 @@ use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
 use crate::exec::local::render_cmd_args;
 use crate::fs_util::remove_if_exists;
+use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
+use crate::model::CmdArgPart;
+use crate::model::CmdArgsSpec;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::Key;
@@ -192,9 +195,13 @@ impl Session {
             current_pkg,
             &stack,
         )?;
-        let Some((label, subtarget)) = expanded.into_iter().next() else {
-            bail!("target '{raw_target}' not found");
-        };
+        if expanded.len() != 1 {
+            bail!(
+                "weld run expects exactly 1 target, '{raw_target}' matched {}",
+                expanded.len()
+            );
+        }
+        let (label, subtarget) = expanded.into_iter().next().expect("checked len == 1");
         let configured = ConfiguredLabel {
             target: label.clone(),
             config: self.target_config_id(),
@@ -206,7 +213,6 @@ impl Session {
                 label.canonical()
             );
         }
-        self.enforce_validations_transitive(&configured, &stack)?;
         let providers = self.select_subtarget_providers(&label, subtarget.as_deref(), &analysis)?;
         let Some(run_info) = providers.get(&CanonicalProviderId::run_info()) else {
             bail!(
@@ -226,7 +232,8 @@ impl Session {
             built.append(&mut extra);
             Ok((built, false))
         })?;
-        let argv = render_cmd_args(cmd_spec, &self.root_repo_dir)?;
+        let resolved_cmd = self.rewrite_external_sources(cmd_spec)?.with_absolute();
+        let argv = render_cmd_args(&resolved_cmd, &self.root_repo_dir)?;
         let (program, fixed_args) = argv.split_first().ok_or_else(|| {
             anyhow!(
                 "executable '{}' expanded to empty command",
@@ -371,6 +378,48 @@ impl Session {
         Ok(out)
     }
 
+    fn rewrite_external_sources(&self, spec: &CmdArgsSpec) -> Result<CmdArgsSpec> {
+        let mut parts = Vec::with_capacity(spec.parts.len());
+        for part in &spec.parts {
+            parts.push(match part {
+                CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
+                    match self.external_source_abs_path(id)? {
+                        Some(abs) => CmdArgPart::Literal(abs),
+                        None => part.clone(),
+                    }
+                }
+                CmdArgPart::Nested(inner) => {
+                    CmdArgPart::Nested(self.rewrite_external_sources(inner)?)
+                }
+                CmdArgPart::Literal(_) => part.clone(),
+            });
+        }
+        Ok(CmdArgsSpec {
+            parts,
+            ..spec.clone()
+        })
+    }
+
+    fn external_source_abs_path(&self, id: &ArtifactId) -> Result<Option<String>> {
+        match id {
+            ArtifactId::Source { repo, path, .. } if !repo.is_root() => Ok(Some(
+                self.repo_root_of(repo)?
+                    .join(path)
+                    .to_string_lossy()
+                    .to_string(),
+            )),
+            ArtifactId::Projected { base, sub_path } => {
+                Ok(self.external_source_abs_path(base)?.map(|root| {
+                    PathBuf::from(root)
+                        .join(sub_path)
+                        .to_string_lossy()
+                        .to_string()
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn run_with_eviction_retry<T>(&self, mut action: impl FnMut() -> Result<T>) -> Result<T> {
         const MAX_RETRIES: usize = 4;
         for attempt in 0..=MAX_RETRIES {
@@ -476,10 +525,14 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
         let Some(rev) = &entry.rev else {
             continue;
         };
+        let (origin, subdir) = match entry.canonical_origin.split_once('#') {
+            Some((base, sub)) => (base.to_string(), Some(sub.to_string())),
+            None => (entry.canonical_origin.clone(), None),
+        };
         locked.push(LockedRepo {
             name: id.as_str().to_string(),
-            origin: entry.canonical_origin.clone(),
-            subdir: None,
+            origin,
+            subdir,
             rev: rev.clone(),
         });
     }

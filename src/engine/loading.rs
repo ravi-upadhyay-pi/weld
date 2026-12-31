@@ -7,6 +7,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use serde_json::json;
 use starlark::environment::FrozenModule;
 use starlark::syntax::AstModule;
 
@@ -271,7 +272,7 @@ impl Session {
             .collect();
         self.bzl_cache
             .insert((repo.clone(), path.to_string()), frozen);
-        let transitive_sha256 = sha256_bytes(&serde_json::to_vec(&serde_json::json!({
+        let transitive_sha256 = sha256_bytes(&serde_json::to_vec(&json!({
             "content": sha256,
             "deps": prepared.digests,
             "config": config_digest_entries,

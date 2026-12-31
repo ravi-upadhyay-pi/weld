@@ -68,7 +68,6 @@ pub struct TargetDecl {
     #[serde(default)]
     pub exec_compatible_with: Option<RawAttrValue>,
     pub attrs: BTreeMap<String, RawAttrValue>,
-    pub source_files: Vec<String>,
 }
 
 /// Output produced by analyzing a configured target.

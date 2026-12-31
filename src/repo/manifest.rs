@@ -253,7 +253,7 @@ fn manifest_dialect() -> Dialect {
         enable_lambda: false,
         enable_load: false,
         enable_load_reexport: false,
-        enable_top_level_stmt: true,
+        enable_top_level_stmt: false,
         enable_keyword_only_arguments: true,
         enable_f_strings: false,
         ..Dialect::Standard

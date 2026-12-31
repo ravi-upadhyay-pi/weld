@@ -16,7 +16,7 @@ use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::list::ListRef;
-use starlark::values::none::NoneType;
+use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 use starlark::values::tuple::UnpackTuple;
 
@@ -141,43 +141,43 @@ impl_simple_alloc!(AttrSpec, AttrsNamespace);
 fn attrs_methods(builder: &mut MethodsBuilder) {
     fn bool(
         #[starlark(this)] _this: Value<'_>,
-        default: Option<bool>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<bool>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        Ok(match default {
+        let doc_text = doc.into_option().unwrap_or_default();
+        Ok(match default.into_option() {
             Some(flag) => {
-                AttrSpec::with_default(AttrKind::Bool, RawAttrValue::Bool(flag), doc.to_string())
+                AttrSpec::with_default(AttrKind::Bool, RawAttrValue::Bool(flag), doc_text)
             }
-            None => AttrSpec::required(AttrKind::Bool, doc.to_string()),
+            None => AttrSpec::required(AttrKind::Bool, doc_text),
         })
     }
 
     fn string(
         #[starlark(this)] _this: Value<'_>,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         Ok(opt_string_attr(AttrKind::String, default, doc))
     }
 
     fn int(
         #[starlark(this)] _this: Value<'_>,
-        default: Option<i64>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<i64>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        Ok(match default {
-            Some(num) => {
-                AttrSpec::with_default(AttrKind::Int, RawAttrValue::Int(num), doc.to_string())
-            }
-            None => AttrSpec::required(AttrKind::Int, doc.to_string()),
+        let doc_text = doc.into_option().unwrap_or_default();
+        Ok(match default.into_option() {
+            Some(num) => AttrSpec::with_default(AttrKind::Int, RawAttrValue::Int(num), doc_text),
+            None => AttrSpec::required(AttrKind::Int, doc_text),
         })
     }
 
     fn r#enum(
         #[starlark(this)] _this: Value<'_>,
         variants: Value<'_>,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let list = ListRef::from_value(variants).ok_or_else(|| {
             starlark::Error::new_other(anyhow!("attrs.enum expects list of strings"))
@@ -195,8 +195,8 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
     fn source(
         #[starlark(this)] _this: Value<'_>,
         #[starlark(default = false)] allow_directory: bool,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         Ok(opt_string_attr(
             AttrKind::Source { allow_directory },
@@ -207,9 +207,9 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
 
     fn dep(
         #[starlark(this)] _this: Value<'_>,
-        #[starlark(default = NoneType)] providers: Value<'_>,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] providers: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let provs = unpack_provider_refs(providers).map_err(starlark::Error::new_other)?;
         Ok(opt_string_attr(
@@ -221,9 +221,9 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
 
     fn exec_dep(
         #[starlark(this)] _this: Value<'_>,
-        #[starlark(default = NoneType)] providers: Value<'_>,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] providers: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let provs = unpack_provider_refs(providers).map_err(starlark::Error::new_other)?;
         Ok(opt_string_attr(
@@ -235,9 +235,9 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
 
     fn toolchain_dep(
         #[starlark(this)] _this: Value<'_>,
-        #[starlark(default = NoneType)] providers: Value<'_>,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] providers: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let provs = unpack_provider_refs(providers).map_err(starlark::Error::new_other)?;
         Ok(opt_string_attr(
@@ -250,8 +250,8 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
     fn list(
         #[starlark(this)] _this: Value<'_>,
         inner: Value<'_>,
-        #[starlark(default = NoneType)] default: Value<'_>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let inner_spec = require_attr_spec(inner).map_err(starlark::Error::new_other)?;
         container_attr(AttrKind::List(Box::new(inner_spec.kind)), default, doc)
@@ -261,8 +261,8 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(this)] _this: Value<'_>,
         key: Value<'_>,
         value: Value<'_>,
-        #[starlark(default = NoneType)] default: Value<'_>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let key_spec = require_attr_spec(key).map_err(starlark::Error::new_other)?;
         let val_spec = require_attr_spec(value).map_err(starlark::Error::new_other)?;
@@ -276,23 +276,26 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
     fn option(
         #[starlark(this)] _this: Value<'_>,
         inner: Value<'_>,
-        #[starlark(default = NoneType)] default: Value<'_>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let inner_spec = require_attr_spec(inner).map_err(starlark::Error::new_other)?;
-        let val = starlark_to_raw_attr(default).map_err(starlark::Error::new_other)?;
+        let val = match default {
+            NoneOr::None => RawAttrValue::None,
+            NoneOr::Other(raw) => starlark_to_raw_attr(raw).map_err(starlark::Error::new_other)?,
+        };
         Ok(AttrSpec::with_default(
             AttrKind::Option(Box::new(inner_spec.kind)),
             val,
-            doc.to_string(),
+            doc.into_option().unwrap_or_default(),
         ))
     }
 
     fn one_of(
         #[starlark(this)] _this: Value<'_>,
         #[starlark(args)] inners: UnpackTuple<Value<'_>>,
-        #[starlark(default = NoneType)] default: Value<'_>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let mut kinds = Vec::with_capacity(inners.items.len());
         for inner in inners.items {
@@ -307,8 +310,8 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
 
     fn arg(
         #[starlark(this)] _this: Value<'_>,
-        default: Option<String>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         Ok(opt_string_attr(AttrKind::Arg, default, doc))
     }
@@ -316,27 +319,33 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
     fn named_set(
         #[starlark(this)] _this: Value<'_>,
         inner: Value<'_>,
-        #[starlark(default = NoneType)] default: Value<'_>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
         let inner_spec = require_attr_spec(inner).map_err(starlark::Error::new_other)?;
         container_attr(AttrKind::NamedSet(Box::new(inner_spec.kind)), default, doc)
     }
 }
 
-fn opt_string_attr(kind: AttrKind, default: Option<String>, doc: &str) -> AttrSpec {
-    match default {
-        Some(text) => AttrSpec::with_default(kind, RawAttrValue::Str(text), doc.to_string()),
-        None => AttrSpec::required(kind, doc.to_string()),
+fn opt_string_attr(kind: AttrKind, default: NoneOr<String>, doc: NoneOr<String>) -> AttrSpec {
+    let doc_text = doc.into_option().unwrap_or_default();
+    match default.into_option() {
+        Some(text) => AttrSpec::with_default(kind, RawAttrValue::Str(text), doc_text),
+        None => AttrSpec::required(kind, doc_text),
     }
 }
 
-fn container_attr(kind: AttrKind, default: Value<'_>, doc: &str) -> starlark::Result<AttrSpec> {
-    if default.is_none() {
-        return Ok(AttrSpec::required(kind, doc.to_string()));
-    }
-    let val = starlark_to_raw_attr(default).map_err(starlark::Error::new_other)?;
-    Ok(AttrSpec::with_default(kind, val, doc.to_string()))
+fn container_attr(
+    kind: AttrKind,
+    default: NoneOr<Value<'_>>,
+    doc: NoneOr<String>,
+) -> starlark::Result<AttrSpec> {
+    let doc_text = doc.into_option().unwrap_or_default();
+    let NoneOr::Other(raw) = default else {
+        return Ok(AttrSpec::required(kind, doc_text));
+    };
+    let val = starlark_to_raw_attr(raw).map_err(starlark::Error::new_other)?;
+    Ok(AttrSpec::with_default(kind, val, doc_text))
 }
 
 fn require_attr_spec(value: Value<'_>) -> Result<AttrSpec> {
@@ -346,11 +355,11 @@ fn require_attr_spec(value: Value<'_>) -> Result<AttrSpec> {
         .ok_or_else(|| anyhow!("expected attrs.* specification, got '{}'", value.get_type()))
 }
 
-fn unpack_provider_refs(value: Value<'_>) -> Result<Vec<ProviderRef>> {
-    if value.is_none() {
+fn unpack_provider_refs(value: NoneOr<Value<'_>>) -> Result<Vec<ProviderRef>> {
+    let NoneOr::Other(raw) = value else {
         return Ok(Vec::new());
-    }
-    let list = ListRef::from_value(value)
+    };
+    let list = ListRef::from_value(raw)
         .ok_or_else(|| anyhow!("providers constraint expects a list of provider types"))?;
     let mut refs = Vec::with_capacity(list.len());
     for entry in list.iter() {

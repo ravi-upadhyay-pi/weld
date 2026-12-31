@@ -752,3 +752,24 @@ fn checkout_rev_uppercase_sha_returns_error() {
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("lowercase"));
 }
+
+#[test]
+fn parse_manifest_top_level_for_and_if_are_rejected() {
+    // Arrange: manifests containing top-level control-flow statements.
+    let repo_for = "for x in [\"a\"]:\n    local_dep(x, \"../a\")\n";
+    let repo_if = "if True:\n    repo(name = \"bad\")\n";
+    let ws_if = "if True:\n    local_repo(\"a\", \"../a\")\n";
+    let valid_repo = "repo(name = \"ok\")\nlocal_dep(\"a\", \"../a\")\n";
+
+    // Act: parse the invalid and valid manifests.
+    let err_for = parse_repo_manifest(repo_for);
+    let err_if = parse_repo_manifest(repo_if);
+    let err_ws = parse_workspace_manifest(ws_if);
+    let ok = parse_repo_manifest(valid_repo);
+
+    // Assert: top-level for/if statements fail cleanly while declarative calls succeed.
+    assert!(err_for.is_err());
+    assert!(err_if.is_err());
+    assert!(err_ws.is_err());
+    assert!(ok.is_ok(), "{:?}", ok.err());
+}

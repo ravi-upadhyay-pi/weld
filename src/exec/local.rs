@@ -260,7 +260,8 @@ fn apply_path_transforms(
     apply_transforms(&adjusted, spec)
 }
 
-fn relative_path_from(target: &str, base: &str) -> String {
+/// Computes a normalized relative path from `base` to `target`.
+pub fn relative_path_from(target: &str, base: &str) -> String {
     let target_parts = normalized_components(target);
     let base_parts = normalized_components(base);
     let common = target_parts

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use anyhow::bail;
+use serde_json::json;
 use tempfile::TempDir;
 
 use crate::config::ConfigId;
@@ -221,13 +222,17 @@ impl Session {
         let exec_root = TempDir::new_in(&self.exec_tmp_root)?;
         stage_inputs(exec_root.path(), &inputs, &self.cache)?;
         let effective_cmd = if run_from_root {
-            CmdArgsSpec {
-                parts: vec![CmdArgPart::Nested(cmd_spec.clone())],
-                absolute: true,
-                ..CmdArgsSpec::default()
-            }
+            cmd_spec.with_absolute()
         } else {
             cmd_spec.clone()
+        };
+        let effective_env = if run_from_root {
+            env_specs
+                .iter()
+                .map(|(key, spec)| (key.clone(), spec.with_absolute()))
+                .collect()
+        } else {
+            env_specs
         };
         let cwd = if run_from_root {
             self.root_repo_dir.as_path()
@@ -235,7 +240,7 @@ impl Session {
             exec_root.path()
         };
         let argv = render_cmd_args(&effective_cmd, exec_root.path())?;
-        let env_map = render_env_map(&env_specs, exec_root.path())?;
+        let env_map = render_env_map(&effective_env, exec_root.path())?;
         let output = run_subprocess(exec_root.path(), &argv, &env_map, cwd)?;
         self.counters
             .map_items_executed
@@ -310,7 +315,11 @@ impl Session {
         {
             if let Some(ProviderValue::List(member_tests)) = test_info.get("suite_tests") {
                 for member in member_tests {
-                    if let ProviderValue::Label(member_label) = member {
+                    if let ProviderValue::Label {
+                        label: member_label,
+                        ..
+                    } = member
+                    {
                         self.expand_test_target_inner(
                             member_label,
                             config,
@@ -413,7 +422,7 @@ fn compute_single_test_digest(
         .iter()
         .map(|(id, val)| (id.canonical_rel_path(), val))
         .collect();
-    let payload = serde_json::json!({
+    let payload = json!({
         "cmd": cmd,
         "env": env,
         "inputs": input_summaries,

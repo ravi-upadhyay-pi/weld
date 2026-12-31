@@ -19,7 +19,7 @@ use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::TargetDecl;
 use crate::model::label::join_repo_rel;
-use crate::model::label::unwrap_location_ref;
+use crate::model::label::scan_embedded_locations;
 use crate::starlark::AttrKind;
 use crate::starlark::ProviderRef;
 use crate::starlark::RuleValue;
@@ -50,12 +50,11 @@ pub fn collect_dep_refs_for_attr(
         return Ok(());
     }
     if matches!(attr_name, "cmd" | "discover_cmd" | "run_cmd")
-        && let RawAttrValue::List(items) = raw
-        && let Some(RawAttrValue::Str(first)) = items.first()
+        && let Some(first) = leading_command_token(raw)
         && is_label_like(first)
     {
         out.insert(
-            first.clone(),
+            first.to_string(),
             (session.resolve_dep_label(owner, first)?, true),
         );
     }
@@ -89,8 +88,7 @@ pub fn build_attrs_struct<'v>(
                 root_repo_name,
             )));
         } else if matches!(attr_name.as_str(), "cmd" | "discover_cmd" | "run_cmd")
-            && let RawAttrValue::List(items) = val
-            && let Some(RawAttrValue::Str(first)) = items.first()
+            && let Some(first) = leading_command_token(val)
             && let Some((target, sub, providers)) = dep_cache.get(first)
         {
             tool_deps.push(heap.alloc(StarlarkDep::new(
@@ -140,7 +138,9 @@ fn collect_dep_refs(
         (RawAttrValue::Str(_), Some(AttrKind::Option(inner))) => {
             collect_dep_refs(session, owner, raw, Some(inner), out)?;
         }
-        (RawAttrValue::Str(text), Some(AttrKind::OneOf(inners))) if is_label_like(text) => {
+        (RawAttrValue::Str(text), Some(AttrKind::OneOf(inners)))
+            if is_label_like(text) && has_label_attr_kind(inners) =>
+        {
             let is_exec = inners
                 .iter()
                 .any(|k| matches!(k, AttrKind::ExecDep { .. } | AttrKind::ToolchainDep { .. }));
@@ -224,37 +224,13 @@ fn collect_embedded_locations(
     text: &str,
     out: &mut BTreeMap<String, (LabelRef, bool)>,
 ) -> Result<()> {
-    if let Some(inner) = unwrap_location_ref(text)
-        && is_label_like(inner)
-    {
-        out.insert(
-            inner.to_string(),
-            (session.resolve_dep_label(owner, inner)?, false),
-        );
-        return Ok(());
-    }
-    let mut rest = text;
-    while let Some(start) = rest.find("$(") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        let body = &after[..end];
-        if let Some(inner) = body
-            .strip_prefix("location ")
-            .or_else(|| body.strip_prefix("exe "))
-            .map(str::trim)
-            && is_label_like(inner)
-        {
+    for (inner, is_exec) in scan_embedded_locations(text) {
+        if is_label_like(inner) {
             out.insert(
                 inner.to_string(),
-                (
-                    session.resolve_dep_label(owner, inner)?,
-                    body.starts_with("exe "),
-                ),
+                (session.resolve_dep_label(owner, inner)?, is_exec),
             );
         }
-        rest = &after[end + 1..];
     }
     Ok(())
 }
@@ -313,27 +289,39 @@ fn hydrate_attr_value<'v>(
             )))
         }
         (RawAttrValue::Str(text), Some(AttrKind::OneOf(inners))) => {
-            if is_label_like(text)
+            if has_label_attr_kind(inners)
+                && is_label_like(text)
                 && let Some((target, sub, providers)) = dep_cache.get(text)
             {
-                let has_dep = inners.iter().any(|k| {
-                    matches!(
-                        k,
-                        AttrKind::Dep { .. }
-                            | AttrKind::ExecDep { .. }
-                            | AttrKind::ToolchainDep { .. }
-                    )
-                });
-                if !has_dep && inners.iter().any(|k| matches!(k, AttrKind::Source { .. })) {
+                let mut dep_found = false;
+                let mut last_err = None;
+                for inner in inners {
+                    let (AttrKind::Dep { providers: req }
+                    | AttrKind::ExecDep { providers: req }
+                    | AttrKind::ToolchainDep { providers: req }) = inner
+                    else {
+                        continue;
+                    };
+                    dep_found = true;
+                    match verify_required_providers(owner, target, providers, req) {
+                        Ok(()) => {
+                            return Ok(heap.alloc(StarlarkDep::new(
+                                target.clone(),
+                                sub.clone(),
+                                providers.clone(),
+                                root_repo_name,
+                            )));
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                if inners.iter().any(|k| matches!(k, AttrKind::Source { .. })) {
                     let artifact = unwrap_single_default_output(target, providers)?;
                     return Ok(heap.alloc(StarlarkArtifact::new(artifact)));
                 }
-                return Ok(heap.alloc(StarlarkDep::new(
-                    target.clone(),
-                    sub.clone(),
-                    providers.clone(),
-                    root_repo_name,
-                )));
+                if dep_found {
+                    return Err(last_err.expect("dep variant failed provider check"));
+                }
             }
             if !is_abs_host_path(text)
                 && inners.iter().any(|k| matches!(k, AttrKind::Source { .. }))
@@ -481,6 +469,29 @@ fn verify_required_providers(
         }
     }
     Ok(())
+}
+
+fn leading_command_token(raw: &RawAttrValue) -> Option<&str> {
+    match raw {
+        RawAttrValue::Str(text) => Some(text.as_str()),
+        RawAttrValue::List(items) => match items.first() {
+            Some(RawAttrValue::Str(first)) => Some(first.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn has_label_attr_kind(inners: &[AttrKind]) -> bool {
+    inners.iter().any(|kind| {
+        matches!(
+            kind,
+            AttrKind::Dep { .. }
+                | AttrKind::ExecDep { .. }
+                | AttrKind::ToolchainDep { .. }
+                | AttrKind::Source { .. }
+        )
+    })
 }
 
 fn is_label_like(raw: &str) -> bool {

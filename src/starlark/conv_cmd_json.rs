@@ -15,7 +15,9 @@ use starlark::values::structs::StructRef;
 use starlark::values::tuple::TupleRef;
 
 use crate::exec::local::is_abs_host_path;
+use crate::exec::local::relative_path_from;
 use crate::model::ArtifactId;
+use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
@@ -139,7 +141,12 @@ pub fn provider_value_to_json(value: &ProviderValue) -> Result<JsonValue> {
         ProviderValue::Int(num) => Ok(JsonValue::Number(JsonNumber::from(*num))),
         ProviderValue::Str(text) => Ok(JsonValue::String(text.clone())),
         ProviderValue::Artifact(id) => Ok(JsonValue::String(id.canonical_rel_path())),
-        ProviderValue::Label(label) => Ok(JsonValue::String(label.canonical())),
+        ProviderValue::Label {
+            label, sub_target, ..
+        } => Ok(JsonValue::String(format_provider_label(
+            label,
+            sub_target.as_deref(),
+        ))),
         ProviderValue::CmdArgs(spec) => Ok(JsonValue::Array(
             render_json_cmd_args(spec)
                 .into_iter()
@@ -412,8 +419,13 @@ fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -
             parts.push(CmdArgPart::Artifact(id.clone()));
             Ok(())
         }
-        ProviderValue::Label(label) => {
-            parts.push(CmdArgPart::Literal(label.canonical()));
+        ProviderValue::Label {
+            label, sub_target, ..
+        } => {
+            parts.push(CmdArgPart::Literal(format_provider_label(
+                label,
+                sub_target.as_deref(),
+            )));
             Ok(())
         }
         ProviderValue::CmdArgs(spec) => {
@@ -437,19 +449,36 @@ fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -
     }
 }
 
+fn format_provider_label(label: &CanonicalLabel, sub_target: Option<&str>) -> String {
+    match sub_target {
+        Some(sub) => format!("{}[{sub}]", label.canonical()),
+        None => label.canonical(),
+    }
+}
+
 fn render_json_cmd_args(spec: &CmdArgsSpec) -> Vec<String> {
+    render_json_cmd_args_with_base(spec, None)
+}
+
+fn render_json_cmd_args_with_base(
+    spec: &CmdArgsSpec,
+    inherited_relative_to: Option<&str>,
+) -> Vec<String> {
+    let relative_to = spec.relative_to.as_deref().or(inherited_relative_to);
     let mut items = Vec::new();
     for part in &spec.parts {
         match part {
             CmdArgPart::Literal(text) => items.push(apply_format(text, spec.format.as_deref())),
             CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
-                items.push(apply_format(
-                    &id.canonical_rel_path(),
-                    spec.format.as_deref(),
-                ));
+                let rel = id.canonical_rel_path();
+                let adjusted = match relative_to {
+                    Some(base) => relative_path_from(&rel, base),
+                    None => rel,
+                };
+                items.push(apply_format(&adjusted, spec.format.as_deref()));
             }
             CmdArgPart::Nested(inner) => {
-                for item in render_json_cmd_args(inner) {
+                for item in render_json_cmd_args_with_base(inner, relative_to) {
                     items.push(apply_format(&item, spec.format.as_deref()));
                 }
             }
@@ -495,6 +524,13 @@ fn collect_provider_artifacts(value: &ProviderValue, out: &mut Vec<ArtifactId>) 
     match value {
         ProviderValue::Artifact(id) => out.push(id.clone()),
         ProviderValue::CmdArgs(spec) => collect_cmd_inputs(spec, out),
+        ProviderValue::TSet(tset) => {
+            for (_, node) in tset.traverse(TraversalOrder::Preorder) {
+                if let Some(item) = &node.value {
+                    collect_provider_artifacts(item, out);
+                }
+            }
+        }
         ProviderValue::List(items) => {
             for item in items {
                 collect_provider_artifacts(item, out);

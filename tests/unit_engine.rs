@@ -1,18 +1,28 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
+use anyhow::Result;
 use clap::Parser;
 use tempfile::tempdir;
 
 use super::*;
 use crate::cli::CliArgs;
+use crate::config::Arch;
+use crate::config::ConfigContext;
+use crate::config::HostInfo;
+use crate::config::Os;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::Scheduler;
 use crate::model::CanonicalLabel;
+use crate::model::ConfiguredLabel;
 use crate::model::Key;
 use crate::model::RepoId;
 use crate::model::Value;
@@ -378,22 +388,34 @@ fn scheduler_panic_in_owner_wakes_waiter_with_error() {
     let st1 = Arc::clone(&store);
     let k1 = key.clone();
 
-    // Act: start panicking owner and concurrent waiter.
-    let owner = std::thread::spawn(move || {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (panic_tx, panic_rx) = mpsc::channel();
+
+    // Act: start panicking owner, wait until it owns the slot, then start waiter.
+    let owner = thread::spawn(move || {
         let _ = s1.demand(st1.as_ref(), &k1, &CallStack::default(), false, |_| {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            entered_tx.send(()).unwrap();
+            panic_rx.recv().unwrap();
             panic!("boom");
         });
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let waiter_res = scheduler.demand(store.as_ref(), &key, &CallStack::default(), false, |_| {
-        Ok(ComputedNode {
-            value: Value::ConfigValue {
-                value: Some("fallback".to_string()),
-            },
-            edges: Vec::new(),
+    entered_rx.recv().unwrap();
+    let s2 = Arc::clone(&scheduler);
+    let st2 = Arc::clone(&store);
+    let k2 = key;
+    let waiter = thread::spawn(move || {
+        s2.demand(st2.as_ref(), &k2, &CallStack::default(), false, |_| {
+            Ok(ComputedNode {
+                value: Value::ConfigValue {
+                    value: Some("fallback".to_string()),
+                },
+                edges: Vec::new(),
+            })
         })
     });
+    thread::sleep(Duration::from_millis(10));
+    panic_tx.send(()).unwrap();
+    let waiter_res = waiter.join().unwrap();
     let _ = owner.join();
 
     // Assert: waiter wakes with an error instead of deadlocking forever.
@@ -886,4 +908,604 @@ test_suite(name = "empty_suite", tests = [])
     );
     assert!(tested.ok, "{:?}", tested.error);
     assert!(tested.test_reports.is_empty());
+}
+
+#[test]
+fn scheduler_nested_map_parallel_with_inflight_guard_completes_without_deadlock() {
+    // Arrange: a 2-thread scheduler where outer map_parallel tasks nest map_parallel sharing a slot.
+    let dir = tempdir().unwrap();
+    let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
+    let scheduler = Arc::new(Scheduler::new(2).unwrap());
+    let shared_key = Key::ConfigValue {
+        section: "s".to_string(),
+        key: "k".to_string(),
+    };
+
+    // Act: execute nested map_parallel calls touching the same single-flight key.
+    let results = scheduler.map_parallel(vec![0usize, 1usize], |outer| {
+        let inner = scheduler.map_parallel(vec![0usize, 1usize, 2usize], |step| {
+            let rec = scheduler.demand(
+                store.as_ref(),
+                &shared_key,
+                &CallStack::default(),
+                false,
+                |_| {
+                    thread::sleep(Duration::from_millis(10));
+                    Ok(ComputedNode {
+                        value: Value::ConfigValue {
+                            value: Some("shared".to_string()),
+                        },
+                        edges: Vec::new(),
+                    })
+                },
+            )?;
+            Ok((outer, step, rec.value_rev))
+        });
+        inner.into_iter().collect::<Result<Vec<_>>>()
+    });
+
+    // Assert: both outer waves complete without self-deadlocking and observe one revision.
+    let first = results[0].as_ref().unwrap();
+    let second = results[1].as_ref().unwrap();
+    assert_eq!(first.len(), 3);
+    assert_eq!(second.len(), 3);
+    assert_eq!(first[0].2, second[2].2);
+}
+
+#[test]
+fn build_dynamic_output_multi_output_captured_artifact_intermediate_and_with_inputs() {
+    // Arrange: a dynamic_output rule binding 2 outputs in one action, an internal intermediate, and captured artifact arg.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"dyntest\")\n");
+    write_text(&repo.join("trigger.txt"), "go");
+    write_text(&repo.join("payload.txt"), "payload-data");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _cb(ctx, artifacts, outputs, extra_art):
+    tmp = ctx.actions.declare_output("tmp.txt")
+    ctx.actions.write(tmp, cmd_args(extra_art), with_inputs = True, allow_args = True)
+    outs = list(outputs.values())
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cp \"$1\" \"$2\" && cp \"$1\" \"$3\"", "_", tmp, outs[0].as_output(), outs[1].as_output()],
+        category = "dyn_multi",
+    )
+
+def _impl(ctx):
+    o1 = ctx.actions.declare_output("o1.txt")
+    o2 = ctx.actions.declare_output("o2.txt")
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.trigger],
+        outputs = [o1, o2],
+        f = _cb,
+        args = {"extra_art": ctx.attrs.payload},
+    )
+    return [DefaultInfo(default_outputs = [o1, o2])]
+
+dyn_multi = rule(impl = _impl, attrs = {"trigger": attrs.source(), "payload": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "dyn_multi")
+export_file(name = "p", src = "payload.txt")
+dyn_multi(name = "m", trigger = "trigger.txt", payload = ":p")
+"#,
+    );
+    let args = CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:m"])
+        .unwrap();
+
+    // Act: build the multi-output dynamic target.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: both declared outputs materialize with the intermediate written-input path.
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.materialized.len(), 2);
+    assert!(
+        fs::read_to_string(&out.materialized[0].path)
+            .unwrap()
+            .contains("payload.txt")
+    );
+    assert!(
+        fs::read_to_string(&out.materialized[1].path)
+            .unwrap()
+            .contains("payload.txt")
+    );
+}
+
+#[test]
+fn build_alias_does_not_prune_target_sibling_outputs() {
+    // Arrange: a producer emitting two outputs and an alias pointing only at one subtarget.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"aliasprune\")\n");
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+genrule(
+    name = "prod",
+    outs = {"a": "a.txt", "b": "b.txt"},
+    cmd = ["/bin/sh", "-c", "printf one > \"$1\" && printf two > \"$2\"", "_", "$(OUT a)", "$(OUT b)"],
+)
+alias(name = "only_a", actual = ":prod[a]")
+"#,
+    );
+    let build_prod =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:prod"])
+            .unwrap();
+    let build_alias = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//:only_a",
+    ])
+    .unwrap();
+
+    // Act: build the full producer, then build the alias referencing only subtarget [a].
+    let first = execute(&build_prod, repo).unwrap();
+    let second = execute(&build_alias, repo).unwrap();
+
+    // Assert: sibling output b.txt owned by :prod remains on disk after building :only_a.
+    assert!(first.ok, "{:?}", first.error);
+    assert!(second.ok, "{:?}", second.error);
+    let b_path = first
+        .materialized
+        .iter()
+        .find(|item| item.path.ends_with("b.txt"))
+        .unwrap();
+    assert!(Path::new(&b_path.path).exists(), "sibling output pruned");
+}
+
+#[test]
+fn uquery_kind_deps_skips_virtual_weld_and_scans_inline_location_and_exe() {
+    // Arrange: a target referencing @weld//os:linux plus inline $(location ...) and $(exe ...).
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"uq\")\n");
+    write_text(&repo.join("in.txt"), "hi");
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+export_file(name = "data", src = "in.txt")
+genrule(name = "tool", out = "t", cmd = ["/bin/sh", "-c", "printf ok > \"$1\"", "_", "$(OUT t)"])
+genrule(
+    name = "app",
+    srcs = [":data"],
+    tools = [":tool"],
+    out = "out.txt",
+    cmd = "arg=$(location :data) run=$(exe :tool)",
+    target_compatible_with = select({
+        "@weld//os:linux": ["@weld//os:linux"],
+        "@weld//os:macos": ["@weld//os:macos"],
+        "@weld//os:windows": ["@weld//os:windows"],
+    }),
+)
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "uquery",
+        "kind(genrule, deps(//:app))",
+    ])
+    .unwrap();
+
+    // Act: evaluate kind(genrule, deps(//:app)).
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: @weld virtual targets are skipped and inline $(location)/$(exe) deps are found.
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.targets, vec!["//:app", "//:tool"]);
+}
+
+#[test]
+fn build_genrule_single_string_exe_cmd_and_at_scope_env_succeed() {
+    // Arrange: a genrule with cmd = ":exe" (single string label) and env value starting with '@'.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"envscope\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r##"
+def _tool_impl(ctx):
+    out = ctx.actions.declare_output("emit")
+    ctx.actions.write(out, "#!/bin/sh\nprintf '%s' \"$PKG\" > \"$OUT_FILE\"\n", is_executable = True)
+    return [DefaultInfo(default_output = out), RunInfo(args = cmd_args(out))]
+
+emit_tool = rule(impl = _tool_impl, attrs = {})
+"##,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "emit_tool")
+emit_tool(name = "exe")
+genrule(
+    name = "gen",
+    out = "res.txt",
+    cmd = ":exe",
+    env = {"PKG": "@scope/foo", "OUT_FILE": "$(OUT res.txt)"},
+)
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:gen"])
+            .unwrap();
+
+    // Act: build the genrule.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: ':exe' resolved as command and '@scope/foo' stayed a literal env string.
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(
+        fs::read_to_string(&out.materialized[0].path).unwrap(),
+        "@scope/foo"
+    );
+}
+
+#[test]
+fn build_toolchain_priority_edit_invalidates_consumer_and_skips_self_cycle() {
+    // Arrange: two toolchains where the higher-priority one starts incompatible and the second omits its own toolchain_dep.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(
+        &repo.join("REPO.weld"),
+        "repo(name = \"tcprio\", toolchains = [\"//tc:high\", \"//tc:low\", \"//tc:fallback\"])\n",
+    );
+    write_text(
+        &repo.join("tc/defs.bzl"),
+        r#"
+TcInfo = provider(fields = ["tag"])
+
+def _tc_impl(ctx):
+    return [DefaultInfo(), TcInfo(tag = ctx.attrs.tag)]
+
+def _leaf_impl(ctx):
+    return [DefaultInfo(), TcInfo(tag = ctx.attrs.tag)]
+
+my_tc = rule(
+    impl = _tc_impl,
+    attrs = {"tag": attrs.string(), "_self_opt": attrs.toolchain_dep(providers = [TcInfo])},
+    is_toolchain = True,
+)
+leaf_tc = rule(impl = _leaf_impl, attrs = {"tag": attrs.string()}, is_toolchain = True)
+
+def _use_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs._tc[TcInfo].tag)
+    return [DefaultInfo(default_output = out)]
+
+use_tc = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers = [TcInfo])})
+"#,
+    );
+    write_text(
+        &repo.join("tc/BUILD"),
+        r#"
+load(":defs.bzl", "leaf_tc", "my_tc")
+my_tc(
+    name = "high",
+    tag = "high",
+    exec_compatible_with = ["@weld//os:windows"],
+    visibility = ["PUBLIC"],
+)
+my_tc(
+    name = "low",
+    tag = "low",
+    visibility = ["PUBLIC"],
+)
+leaf_tc(
+    name = "fallback",
+    tag = "fallback",
+    visibility = ["PUBLIC"],
+)
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\"//tc:defs.bzl\", \"use_tc\")\nuse_tc(name = \"app\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+    let first = execute(&args, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    let first_tag = fs::read_to_string(&first.materialized[0].path).unwrap();
+    write_text(
+        &repo.join("tc/BUILD"),
+        r#"
+load(":defs.bzl", "leaf_tc", "my_tc")
+my_tc(
+    name = "high",
+    tag = "high",
+    visibility = ["PUBLIC"],
+)
+my_tc(
+    name = "low",
+    tag = "low",
+    visibility = ["PUBLIC"],
+)
+leaf_tc(
+    name = "fallback",
+    tag = "fallback",
+    visibility = ["PUBLIC"],
+)
+"#,
+    );
+
+    // Act: rebuild after making the higher-priority toolchain compatible.
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: first build picked 'low' (skipping self-cycle); second build invalidated and picked 'high'.
+    assert_eq!(first_tag, "low");
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "high"
+    );
+}
+
+#[test]
+fn build_toolchain_aarch64_constraint_normalizes_to_arm64() {
+    // Arrange: a session whose exec/target platform has @weld//cpu:arm64 and a toolchain declaring @weld//cpu:aarch64.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(
+        &repo.join("REPO.weld"),
+        "repo(name = \"tcarch\", toolchains = [\"//tc:arm\"])\n",
+    );
+    write_text(
+        &repo.join("tc/defs.bzl"),
+        r#"
+ArmInfo = provider(fields = ["name"])
+
+def _tc_impl(ctx):
+    return [DefaultInfo(), ArmInfo(name = "arm64-ok")]
+
+arm_tc = rule(impl = _tc_impl, attrs = {}, is_toolchain = True)
+
+def _use_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs._tc[ArmInfo].name)
+    return [DefaultInfo(default_output = out)]
+
+use_arm = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers = [ArmInfo])})
+"#,
+    );
+    write_text(
+        &repo.join("tc/BUILD"),
+        "load(\":defs.bzl\", \"arm_tc\")\narm_tc(name = \"arm\", exec_compatible_with = [\"@weld//cpu:aarch64\"], visibility = [\"PUBLIC\"])\n",
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\"//tc:defs.bzl\", \"use_arm\")\nuse_arm(name = \"app\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+    let mut session = Session::open(repo, &args).unwrap();
+    let arm_platform = HostInfo {
+        os: Os::Linux,
+        arch: Arch::Aarch64,
+    }
+    .into_platform();
+    session.config = ConfigContext::new(arm_platform.clone(), arm_platform, Default::default());
+    let configured = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "", "app").unwrap(),
+        config: session.target_config_id(),
+    };
+
+    // Act: build the consumer target under the arm64 platform.
+    let (built, incompatible) = session
+        .build_and_materialize_target(&configured, None, &CallStack::default())
+        .unwrap();
+
+    // Assert: @weld//cpu:aarch64 normalized to @weld//cpu:arm64 and matched the toolchain.
+    assert!(!incompatible);
+    assert_eq!(fs::read_to_string(&built[0].path).unwrap(), "arm64-ok");
+}
+
+#[test]
+fn build_eviction_digest_changed_recovers_transitively_and_concurrently() {
+    // Arrange: producer reading an untracked marker file and two parallel consumers sharing it.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let marker = dir.path().join("marker.txt");
+    write_text(&marker, "v1");
+    write_text(&repo.join("REPO.weld"), "repo(name = \"evict\")\n");
+    write_text(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(name = "prod", out = "p.txt", cmd = ["/bin/sh", "-c", "cat '{marker}' > \"$1\"", "_", "$(OUT p.txt)"])
+genrule(name = "c1", deps = [":prod"], out = "c1.txt", cmd = ["/bin/cp", "$(location :prod)", "$(OUT c1.txt)"])
+genrule(name = "c2", deps = [":prod"], out = "c2.txt", cmd = ["/bin/cp", "$(location :prod)", "$(OUT c2.txt)"])
+"#,
+            marker = marker.display()
+        ),
+    );
+    let build_all = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "build",
+        "//:c1",
+        "//:c2",
+    ])
+    .unwrap();
+    let first = execute(&build_all, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    let cas_root = repo.join("weld-out/cas");
+    fn remove_cas_files(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                remove_cas_files(&path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    remove_cas_files(&cas_root);
+    write_text(&marker, "v2");
+
+    // Act: rebuild both consumers concurrently after evicting CAS and changing producer output.
+    let second = execute(&build_all, repo).unwrap();
+
+    // Assert: single-flight recovery ran once, propagated EvictionDigestChanged, and rebuilt both consumers to v2.
+    assert!(second.ok, "{:?}", second.error);
+    assert!(second.stats.cas_evictions_recovered >= 1);
+    for out in &second.materialized {
+        assert_eq!(fs::read_to_string(&out.path).unwrap(), "v2");
+    }
+}
+
+#[test]
+fn build_one_of_enforces_required_providers_and_ignores_string_labels() {
+    // Arrange: a rule with OneOf(dep(providers=[NeedInfo])) and OneOf(list(string()), string()).
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"oneof\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+NeedInfo = provider(fields = ["v"])
+
+def _bad_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, str(ctx.attrs.text))
+    return [DefaultInfo(default_output = out)]
+
+consumer = rule(
+    impl = _bad_impl,
+    attrs = {
+        "item": attrs.one_of(attrs.dep(providers = [NeedInfo])),
+        "text": attrs.one_of(attrs.list(attrs.string()), attrs.string()),
+    },
+)
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "consumer")
+filegroup(name = "plain", srcs = [])
+consumer(name = "bad", item = ":plain", text = "@scope/not-a-label")
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:bad"])
+            .unwrap();
+
+    // Act: build the target whose dep lacks NeedInfo while text is '@scope/not-a-label'.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: failure is the missing provider error rather than an unknown repo alias error.
+    assert!(!out.ok);
+    let err = out.error.unwrap();
+    assert!(err.contains("missing provider"), "{err}");
+}
+
+#[test]
+fn build_parallel_analysis_waiter_receives_real_error_message() {
+    // Arrange: two consumers concurrently analyzing a failing shared dependency.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"parerr\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _fail_impl(ctx):
+    fail("custom-root-cause")
+
+failing = rule(impl = _fail_impl, attrs = {})
+def _ok_impl(ctx):
+    return [DefaultInfo()]
+
+wrap = rule(impl = _ok_impl, attrs = {"dep": attrs.dep()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "failing", "wrap")
+failing(name = "boom")
+wrap(name = "a", dep = ":boom")
+wrap(name = "b", dep = ":boom")
+"#,
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--jobs",
+        "2",
+        "build",
+        "//:a",
+        "//:b",
+    ])
+    .unwrap();
+    let session = Arc::new(Session::open(repo, &args).unwrap());
+    let cfg = session.target_config_id();
+    let barrier = Arc::new(Barrier::new(2));
+
+    // Act: analyze //:a and //:b simultaneously on two threads.
+    let results = session.scheduler.map_parallel(vec!["a", "b"], |name| {
+        barrier.wait();
+        session.demand_target_analysis(
+            &ConfiguredLabel {
+                target: CanonicalLabel::new(RepoId::root(), "", name).unwrap(),
+                config: cfg.clone(),
+            },
+            &CallStack::default(),
+        )
+    });
+
+    // Assert: both threads observe the real failure message instead of panic/abort text.
+    for res in results {
+        let err = res.err().unwrap().to_string();
+        assert!(err.contains("custom-root-cause"), "{err}");
+        assert!(!err.contains("panicked or aborted"), "{err}");
+    }
+}
+
+#[test]
+fn test_run_from_project_root_absolutizes_env_artifacts() {
+    // Arrange: a test rule with run_from_project_root=True referencing an artifact in env.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("REPO.weld"), "repo(name = \"rootenv\")\n");
+    write_text(&repo.join("data.txt"), "hello-root");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    return [
+        DefaultInfo(),
+        TestInfo(
+            name = ctx.label.name,
+            command = ["/bin/sh", "-c", "test \"$(cat \"$DATA_FILE\")\" = \"hello-root\""],
+            env = {"DATA_FILE": ctx.attrs.src},
+            run_from_project_root = True,
+        ),
+    ]
+
+root_env_test = rule(impl = _impl, attrs = {"src": attrs.source()}, is_test = True)
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"root_env_test\")\nroot_env_test(name = \"t\", src = \"data.txt\")\n",
+    );
+    let args = CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "test", "//:t"])
+        .unwrap();
+
+    // Act: run the test from the project root.
+    let out = execute(&args, repo).unwrap();
+
+    // Assert: test passes because DATA_FILE was absolutized into the exec root.
+    assert!(out.ok, "{:?}", out.test_reports);
 }

@@ -25,6 +25,8 @@ use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::DashMap;
 use dashmap::DashSet;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use starlark::environment::FrozenModule;
 
 use crate::cache::LayeredCache;
@@ -47,6 +49,7 @@ use crate::engine::commands::should_commit;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::Scheduler;
+use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
@@ -105,6 +108,9 @@ impl fmt::Display for EvictionDigestChanged {
 
 impl Error for EvictionDigestChanged {}
 
+/// Single-flight coordination slot for CAS eviction recovery of one producer action.
+pub type RecoverySlot = Arc<(Mutex<Option<Result<Value, SlotError>>>, Condvar)>;
+
 /// Active Weld build/test/run/query session owning the scheduler, graph store, and caches.
 pub struct Session {
     pub root_repo_dir: PathBuf,
@@ -119,7 +125,7 @@ pub struct Session {
     pub change_source: Arc<dyn ChangeSource>,
     pub scheduler: Scheduler,
     pub bzl_cache: DashMap<(RepoId, String), FrozenModule>,
-    pub recovered_producers: DashSet<String>,
+    pub recovery_slots: DashMap<String, RecoverySlot>,
     pub counted_clean_targets: DashSet<String>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
@@ -236,7 +242,7 @@ impl Session {
             change_source,
             scheduler,
             bzl_cache: DashMap::new(),
-            recovered_producers: DashSet::new(),
+            recovery_slots: DashMap::new(),
             counted_clean_targets: DashSet::new(),
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
@@ -376,7 +382,9 @@ impl Session {
             Key::BzlModule { repo, path } => self.compute_bzl_module(repo, path, stack),
             Key::BuildPackage { repo, pkg } => self.compute_build_package(repo, pkg, stack),
             Key::TargetDecl { label } => self.compute_target_decl(label, stack),
-            Key::TargetAnalysis { label } => self.compute_target_analysis(label, stack),
+            Key::TargetAnalysis { .. } => {
+                bail!("TargetAnalysis must be computed via demand_target_analysis_iterative")
+            }
             Key::ActionExec { owner, action_idx } => {
                 self.compute_action_exec(owner, *action_idx, stack)
             }

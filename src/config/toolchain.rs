@@ -73,7 +73,8 @@ impl ToolchainRegistry {
     }
 }
 
-fn is_compatible(spec: &ToolchainSpec, config: &ConfigContext) -> bool {
+/// Returns true when `spec` satisfies `config`'s exec and target platform constraints.
+pub fn is_compatible(spec: &ToolchainSpec, config: &ConfigContext) -> bool {
     let exec_ok = spec
         .exec_compatible_with
         .iter()

@@ -361,6 +361,33 @@ pub fn unwrap_location_ref(raw: &str) -> Option<&str> {
     Some(inner)
 }
 
+/// Scans `text` for `$(location <ref>)` and `$(exe <ref>)` macros, returning `(ref, is_exec)` pairs.
+pub fn scan_embedded_locations(text: &str) -> Vec<(&str, bool)> {
+    let mut refs = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("$(") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(')') else {
+            break;
+        };
+        let body = &after[..end];
+        if let Some((inner, is_exec)) = body
+            .strip_prefix("exe ")
+            .map(|raw| (raw.trim(), true))
+            .or_else(|| {
+                body.strip_prefix("location ")
+                    .map(|raw| (raw.trim(), false))
+            })
+            && !inner.is_empty()
+            && !inner.chars().any(char::is_whitespace)
+        {
+            refs.push((inner, is_exec));
+        }
+        rest = &after[end + 1..];
+    }
+    refs
+}
+
 /// Returns the parent directory of a normalized repo-relative path (`""` for root files).
 pub fn parent_rel_dir(rel_path: &str) -> String {
     match rel_path.rsplit_once('/') {

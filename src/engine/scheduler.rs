@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -14,6 +15,7 @@ use rayon::ThreadPoolBuilder;
 use rayon::prelude::IntoParallelIterator;
 use rayon::prelude::ParallelIterator;
 
+use crate::engine::EvictionDigestChanged;
 use crate::model::Edge;
 use crate::model::Key;
 use crate::model::NodeRecord;
@@ -67,9 +69,34 @@ pub enum SlotAcquire<'a> {
     Wait(Arc<InFlightSlot>, Option<String>),
 }
 
+/// Structured single-flight failure preserving typed eviction recovery errors across waiters.
+#[derive(Debug, Clone)]
+pub enum SlotError {
+    EvictionDigestChanged(EvictionDigestChanged),
+    Other(String),
+}
+
+impl SlotError {
+    /// Converts an `anyhow::Error` while preserving `EvictionDigestChanged` structurally.
+    pub fn from_anyhow(err: &Error) -> Self {
+        match err.downcast_ref::<EvictionDigestChanged>() {
+            Some(changed) => Self::EvictionDigestChanged(changed.clone()),
+            None => Self::Other(format!("{err:#}")),
+        }
+    }
+
+    /// Reconstructs an `anyhow::Error` for a waiter blocked on `encoded`.
+    pub fn into_anyhow(self, encoded: &str) -> Error {
+        match self {
+            Self::EvictionDigestChanged(changed) => changed.into(),
+            Self::Other(msg) => anyhow!("upstream '{encoded}' failed: {msg}"),
+        }
+    }
+}
+
 /// Opaque handle to an active single-flight computation slot.
 pub struct InFlightSlot {
-    result: Mutex<Option<Result<NodeRecord, String>>>,
+    result: Mutex<Option<Result<NodeRecord, SlotError>>>,
     ready: Condvar,
 }
 
@@ -88,7 +115,7 @@ impl Drop for WaitEdgeGuard<'_> {
 
 impl<'a> InFlightGuard<'a> {
     /// Publishes the resolved result to all waiters and releases the slot.
-    pub fn complete(mut self, outcome: Result<NodeRecord, String>) {
+    pub fn complete(mut self, outcome: Result<NodeRecord, SlotError>) {
         self.completed = true;
         {
             let mut guard = self.slot.result.lock();
@@ -106,10 +133,13 @@ impl Drop for InFlightGuard<'_> {
         if self.completed {
             return;
         }
-        let message = format!("computation panicked or aborted for '{}'", self.key);
+        let err = SlotError::Other(format!(
+            "computation panicked or aborted for '{}'",
+            self.key
+        ));
         {
             let mut guard = self.slot.result.lock();
-            *guard = Some(Err(message));
+            *guard = Some(Err(err));
             self.slot.ready.notify_all();
         }
         self.scheduler.in_flight.remove(&self.key);
@@ -142,7 +172,7 @@ impl Scheduler {
         R: Send,
         F: Fn(T) -> Result<R> + Sync + Send,
     {
-        if items.len() <= 1 {
+        if items.len() <= 1 || self.pool.current_thread_index().is_some() {
             return items.into_iter().map(func).collect();
         }
         self.pool
@@ -214,9 +244,8 @@ impl Scheduler {
                 Ok((rec, recomputed))
             }
             Err(err) => {
-                let message = format!("{err:#}");
-                guard.complete(Err(message.clone()));
-                Err(anyhow!("{message}"))
+                guard.complete(Err(SlotError::from_anyhow(&err)));
+                Err(err)
             }
         }
     }
@@ -292,7 +321,7 @@ impl Scheduler {
         }
         match guard.as_ref().expect("slot resolved") {
             Ok(record) => Ok(record.clone()),
-            Err(msg) => bail!("upstream '{encoded}' failed: {msg}"),
+            Err(err) => Err(err.clone().into_anyhow(encoded)),
         }
     }
 

@@ -23,6 +23,7 @@ use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
+use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 
@@ -39,6 +40,7 @@ use crate::model::RuleId;
 use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
 use crate::starlark::artifact::StarlarkArtifact;
+use crate::starlark::builtins::unpack_string_list;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths;
@@ -203,11 +205,6 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = false)] allow_args: bool,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, false)
-            .map_err(starlark::Error::new_other)?;
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
         let write_content = if let Some(text) = content.unpack_str() {
             WriteContent::Text(text.to_string())
         } else if allow_args
@@ -227,22 +224,19 @@ fn actions_methods(builder: &mut MethodsBuilder) {
                 "actions.write expects str (or cmd_args with allow_args=True)"
             )));
         };
-        actions
-            .collector
-            .push_action(
-                "write".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::Write {
-                    output_idx: 0,
-                    content: write_content,
-                    executable: is_executable,
-                    with_inputs,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        push_single_output_action(
+            this,
+            output,
+            false,
+            "write",
+            ActionKind::Write {
+                output_idx: 0,
+                content: write_content,
+                executable: is_executable,
+                with_inputs,
+            },
+            heap,
+        )
     }
 
     fn write_json<'v>(
@@ -253,42 +247,34 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = false)] pretty: bool,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, false)
-            .map_err(starlark::Error::new_other)?;
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
         let mut inputs = Vec::new();
         let encoded = starlark_to_json(value, &mut inputs).map_err(starlark::Error::new_other)?;
         if !with_inputs {
             inputs.clear();
         }
-        actions
-            .collector
-            .push_action(
-                "write_json".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::WriteJson {
-                    output_idx: 0,
-                    value: encoded,
-                    inputs,
-                    pretty,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        push_single_output_action(
+            this,
+            output,
+            false,
+            "write_json",
+            ActionKind::WriteJson {
+                output_idx: 0,
+                value: encoded,
+                inputs,
+                pretty,
+            },
+            heap,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run(
         this: Value<'_>,
         cmd: Value<'_>,
-        #[starlark(default = NoneType)] env: Value<'_>,
-        #[starlark(default = "run")] category: &str,
-        #[starlark(default = "")] identifier: &str,
-        #[starlark(default = NoneType)] cwd: Value<'_>,
+        #[starlark(default = NoneOr::None)] env: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] category: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] identifier: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] cwd: NoneOr<Value<'_>>,
         #[starlark(default = false)] local_only: bool,
         #[starlark(default = true)] allow_cache_upload: bool,
     ) -> starlark::Result<NoneType> {
@@ -305,8 +291,8 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         let mut seen = BTreeSet::new();
         let mut action_idx = None;
         for out in raw_outputs {
-            let (declared, idx) =
-                declared_output_and_idx(&out).map_err(starlark::Error::new_other)?;
+            let (declared, idx) = declared_output_and_idx(&out, &actions.collector.owner)
+                .map_err(starlark::Error::new_other)?;
             if seen.insert(declared.short_path.clone()) {
                 if action_idx.is_none() {
                     action_idx = Some(idx);
@@ -314,11 +300,11 @@ fn actions_methods(builder: &mut MethodsBuilder) {
                 outputs.push(declared);
             }
         }
-        let cwd_id = if cwd.is_none() {
-            None
-        } else {
-            Some(require_artifact(cwd, "actions.run cwd").map_err(starlark::Error::new_other)?)
-        };
+        let cwd_id = cwd
+            .into_option()
+            .map(|val| require_artifact(val, "actions.run cwd"))
+            .transpose()
+            .map_err(starlark::Error::new_other)?;
         record_cmd_host_tools(&actions.collector, &cmd_spec);
         for spec in env_map.values() {
             record_cmd_host_tools(&actions.collector, spec);
@@ -326,8 +312,8 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         actions
             .collector
             .push_action(
-                category.to_string(),
-                identifier.to_string(),
+                category.into_option().unwrap_or_else(|| "run".to_string()),
+                identifier.into_option().unwrap_or_default(),
                 outputs,
                 ActionKind::Run {
                     cmd: cmd_spec,
@@ -348,26 +334,18 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         src: Value<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, false)
-            .map_err(starlark::Error::new_other)?;
         let src_id = require_artifact(src, "copy_file src").map_err(starlark::Error::new_other)?;
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
-        actions
-            .collector
-            .push_action(
-                "copy_file".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::CopyFile {
-                    src: src_id,
-                    output_idx: 0,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        push_single_output_action(
+            this,
+            output,
+            false,
+            "copy_file",
+            ActionKind::CopyFile {
+                src: src_id,
+                output_idx: 0,
+            },
+            heap,
+        )
     }
 
     fn symlinked_dir<'v>(
@@ -393,83 +371,56 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         output: Value<'v>,
         src_dir: Value<'v>,
         #[starlark(default = "")] subdir: &str,
-        #[starlark(default = NoneType)] include: Value<'v>,
-        #[starlark(default = NoneType)] exclude: Value<'v>,
+        #[starlark(default = NoneOr::None)] include: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] exclude: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, true)
-            .map_err(starlark::Error::new_other)?;
         let src_id = require_artifact(src_dir, "filtered_dir src_dir")
             .map_err(starlark::Error::new_other)?;
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
-        actions
-            .collector
-            .push_action(
-                "filtered_dir".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::FilteredDir {
-                    src_dir: src_id,
-                    subdir: subdir.to_string(),
-                    include: unpack_string_list(include).map_err(starlark::Error::new_other)?,
-                    exclude: unpack_string_list(exclude).map_err(starlark::Error::new_other)?,
-                    output_idx: 0,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        let kind = ActionKind::FilteredDir {
+            src_dir: src_id,
+            subdir: subdir.to_string(),
+            include: unpack_string_list(include, "filtered_dir include")
+                .map_err(starlark::Error::new_other)?,
+            exclude: unpack_string_list(exclude, "filtered_dir exclude")
+                .map_err(starlark::Error::new_other)?,
+            output_idx: 0,
+        };
+        push_single_output_action(this, output, true, "filtered_dir", kind, heap)
     }
 
     fn merged_dir<'v>(
         this: Value<'v>,
         output: Value<'v>,
         dirs: Value<'v>,
-        #[starlark(default = NoneType)] exclude: Value<'v>,
+        #[starlark(default = NoneOr::None)] exclude: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, true)
+        let dir_ids = unpack_artifact_list(NoneOr::Other(dirs), "merged_dir dirs")
             .map_err(starlark::Error::new_other)?;
-        let dir_ids =
-            unpack_artifact_list(dirs, "merged_dir dirs").map_err(starlark::Error::new_other)?;
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
-        actions
-            .collector
-            .push_action(
-                "merged_dir".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::MergedDir {
-                    dirs: dir_ids,
-                    exclude: unpack_string_list(exclude).map_err(starlark::Error::new_other)?,
-                    output_idx: 0,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        let kind = ActionKind::MergedDir {
+            dirs: dir_ids,
+            exclude: unpack_string_list(exclude, "merged_dir exclude")
+                .map_err(starlark::Error::new_other)?,
+            output_idx: 0,
+        };
+        push_single_output_action(this, output, true, "merged_dir", kind, heap)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn download_file<'v>(
         this: Value<'v>,
         output: Value<'v>,
-        url: Option<String>,
-        #[starlark(default = NoneType)] urls: Value<'v>,
+        #[starlark(default = NoneOr::None)] url: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] urls: NoneOr<Value<'v>>,
         #[starlark(default = "")] sha256: &str,
-        size_bytes: Option<i64>,
+        #[starlark(default = NoneOr::None)] size_bytes: NoneOr<i64>,
         #[starlark(default = false)] is_executable: bool,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, false)
-            .map_err(starlark::Error::new_other)?;
-        let mut all_urls = unpack_string_list(urls).map_err(starlark::Error::new_other)?;
-        if let Some(single) = url {
+        let mut all_urls =
+            unpack_string_list(urls, "download_file urls").map_err(starlark::Error::new_other)?;
+        if let Some(single) = url.into_option() {
             all_urls.insert(0, single);
         }
         if all_urls.is_empty() {
@@ -477,25 +428,14 @@ fn actions_methods(builder: &mut MethodsBuilder) {
                 "download_file requires at least one url"
             )));
         }
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
-        actions
-            .collector
-            .push_action(
-                "download_file".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::DownloadFile {
-                    urls: all_urls,
-                    sha256: sha256.to_string(),
-                    size_bytes: size_bytes.map(|n| n.max(0) as u64),
-                    executable: is_executable,
-                    output_idx: 0,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        let kind = ActionKind::DownloadFile {
+            urls: all_urls,
+            sha256: sha256.to_string(),
+            size_bytes: size_bytes.into_option().map(|n| n.max(0) as u64),
+            executable: is_executable,
+            output_idx: 0,
+        };
+        push_single_output_action(this, output, false, "download_file", kind, heap)
     }
 
     fn extract_archive<'v>(
@@ -503,54 +443,38 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         output: Value<'v>,
         archive: Value<'v>,
         #[starlark(default = "")] strip_prefix: &str,
-        format: Option<String>,
+        #[starlark(default = NoneOr::None)] format: NoneOr<String>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let out_id = resolve_or_declare_output(&actions.collector, output, true)
-            .map_err(starlark::Error::new_other)?;
         let archive_id = require_artifact(archive, "extract_archive archive")
             .map_err(starlark::Error::new_other)?;
-        let (declared, action_idx) =
-            declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
-        actions
-            .collector
-            .push_action(
-                "extract_archive".to_string(),
-                declared.short_path.clone(),
-                vec![declared],
-                ActionKind::ExtractArchive {
-                    archive: archive_id,
-                    strip_prefix: strip_prefix.to_string(),
-                    format,
-                    output_idx: 0,
-                },
-                Some(action_idx),
-            )
-            .map_err(starlark::Error::new_other)?;
-        Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+        let kind = ActionKind::ExtractArchive {
+            archive: archive_id,
+            strip_prefix: strip_prefix.to_string(),
+            format: format.into_option(),
+            output_idx: 0,
+        };
+        push_single_output_action(this, output, true, "extract_archive", kind, heap)
     }
 
     fn tset<'v>(
         #[starlark(this)] _this: Value<'v>,
         tset_type: Value<'v>,
-        #[starlark(default = NoneType)] value: Value<'v>,
-        #[starlark(default = NoneType)] children: Value<'v>,
+        #[starlark(default = NoneOr::None)] value: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] children: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let spec = tset_type.downcast_ref::<TSetType>().ok_or_else(|| {
             starlark::Error::new_other(anyhow!("actions.tset expects a transitive_set type"))
         })?;
-        let member_vals = if children.is_none() {
-            Vec::new()
-        } else {
-            ListRef::from_value(children)
+        let member_vals = match children {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(raw) => ListRef::from_value(raw)
                 .ok_or_else(|| starlark::Error::new_other(anyhow!("tset children must be a list")))?
                 .iter()
-                .collect()
+                .collect(),
         };
-        let opt_value = if value.is_none() { None } else { Some(value) };
-        let tset = build_tset_node(spec, opt_value, member_vals, eval)
+        let tset = build_tset_node(spec, value.into_option(), member_vals, eval)
             .map_err(starlark::Error::new_other)?;
         Ok(eval.heap().alloc(TSetValue::new(tset)))
     }
@@ -561,9 +485,9 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         name: &str,
         discover: Value<'_>,
         run: Value<'_>,
-        #[starlark(default = NoneType)] env: Value<'_>,
-        #[starlark(default = NoneType)] inputs: Value<'_>,
-        #[starlark(default = NoneType)] fingerprint_covered_inputs: Value<'_>,
+        #[starlark(default = NoneOr::None)] env: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] inputs: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] fingerprint_covered_inputs: NoneOr<Value<'_>>,
         #[starlark(default = true)] batch: bool,
         #[starlark(default = 0)] max_batch_size: i64,
         #[starlark(default = false)] is_test: bool,
@@ -600,13 +524,13 @@ fn actions_methods(builder: &mut MethodsBuilder) {
     fn dynamic_output(
         this: Value<'_>,
         #[starlark(require = named)] dynamic: Value<'_>,
-        #[starlark(require = named, default = NoneType)] inputs: Value<'_>,
-        #[starlark(require = named, default = NoneType)] outputs: Value<'_>,
+        #[starlark(require = named, default = NoneOr::None)] inputs: NoneOr<Value<'_>>,
+        #[starlark(require = named, default = NoneOr::None)] outputs: NoneOr<Value<'_>>,
         #[starlark(require = named)] f: Value<'_>,
-        #[starlark(require = named, default = NoneType)] args: Value<'_>,
+        #[starlark(require = named, default = NoneOr::None)] args: NoneOr<Value<'_>>,
     ) -> starlark::Result<NoneType> {
         let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-        let mut dyn_inputs = unpack_artifact_list(dynamic, "dynamic_output dynamic")
+        let mut dyn_inputs = unpack_artifact_list(NoneOr::Other(dynamic), "dynamic_output dynamic")
             .map_err(starlark::Error::new_other)?;
         dyn_inputs.extend(
             unpack_artifact_list(inputs, "dynamic_output inputs")
@@ -617,8 +541,8 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         let mut declared_outputs = Vec::with_capacity(out_artifacts.len());
         let mut output_action_indices = BTreeMap::new();
         for id in out_artifacts {
-            let (declared, action_idx) =
-                declared_output_and_idx(&id).map_err(starlark::Error::new_other)?;
+            let (declared, action_idx) = declared_output_and_idx(&id, &actions.collector.owner)
+                .map_err(starlark::Error::new_other)?;
             output_action_indices.insert(declared.short_path.clone(), action_idx);
             declared_outputs.push(declared);
         }
@@ -628,8 +552,8 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             .map_err(starlark::Error::new_other)?;
         let callback_id = resolve_callback_name(&actions.collector, f);
         let mut captured_args = BTreeMap::new();
-        if !args.is_none() {
-            let dict = DictRef::from_value(args).ok_or_else(|| {
+        if let NoneOr::Other(raw_args) = args {
+            let dict = DictRef::from_value(raw_args).ok_or_else(|| {
                 starlark::Error::new_other(anyhow!("dynamic_output args must be dict"))
             })?;
             for (k, v) in dict.iter() {
@@ -660,6 +584,32 @@ fn actions_methods(builder: &mut MethodsBuilder) {
     }
 }
 
+fn push_single_output_action<'v>(
+    this: Value<'v>,
+    output: Value<'v>,
+    is_dir: bool,
+    category: &str,
+    kind: ActionKind,
+    heap: Heap<'v>,
+) -> starlark::Result<Value<'v>> {
+    let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
+    let out_id = resolve_or_declare_output(&actions.collector, output, is_dir)
+        .map_err(starlark::Error::new_other)?;
+    let (declared, action_idx) = declared_output_and_idx(&out_id, &actions.collector.owner)
+        .map_err(starlark::Error::new_other)?;
+    actions
+        .collector
+        .push_action(
+            category.to_string(),
+            declared.short_path.clone(),
+            vec![declared],
+            kind,
+            Some(action_idx),
+        )
+        .map_err(starlark::Error::new_other)?;
+    Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+}
+
 fn register_dir_action<'v>(
     this: Value<'v>,
     output: Value<'v>,
@@ -667,9 +617,6 @@ fn register_dir_action<'v>(
     symlinked: bool,
     heap: Heap<'v>,
 ) -> starlark::Result<Value<'v>> {
-    let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-    let out_id = resolve_or_declare_output(&actions.collector, output, true)
-        .map_err(starlark::Error::new_other)?;
     let dict = DictRef::from_value(srcs)
         .ok_or_else(|| starlark::Error::new_other(anyhow!("dir entries must be a dict")))?;
     let mut entries = BTreeMap::new();
@@ -683,35 +630,24 @@ fn register_dir_action<'v>(
             require_artifact(v, "dir entry").map_err(starlark::Error::new_other)?,
         );
     }
-    let (declared, action_idx) =
-        declared_output_and_idx(&out_id).map_err(starlark::Error::new_other)?;
-    let kind = if symlinked {
-        ActionKind::SymlinkedDir {
-            entries,
-            output_idx: 0,
-        }
-    } else {
-        ActionKind::CopiedDir {
-            entries,
-            output_idx: 0,
-        }
-    };
-    let category = if symlinked {
-        "symlinked_dir"
-    } else {
-        "copied_dir"
-    };
-    actions
-        .collector
-        .push_action(
-            category.to_string(),
-            declared.short_path.clone(),
-            vec![declared],
-            kind,
-            Some(action_idx),
+    let (category, kind) = if symlinked {
+        (
+            "symlinked_dir",
+            ActionKind::SymlinkedDir {
+                entries,
+                output_idx: 0,
+            },
         )
-        .map_err(starlark::Error::new_other)?;
-    Ok(heap.alloc(StarlarkArtifact::new(out_id)))
+    } else {
+        (
+            "copied_dir",
+            ActionKind::CopiedDir {
+                entries,
+                output_idx: 0,
+            },
+        )
+    };
+    push_single_output_action(this, output, true, category, kind, heap)
 }
 
 fn resolve_callback_name(collector: &AnalysisCollector, func: Value<'_>) -> String {
@@ -745,12 +681,15 @@ fn spec_uses_absolute(spec: &CmdArgsSpec) -> bool {
     })
 }
 
-fn unpack_env_specs(value: Value<'_>, context: &str) -> Result<BTreeMap<String, CmdArgsSpec>> {
+fn unpack_env_specs(
+    value: NoneOr<Value<'_>>,
+    context: &str,
+) -> Result<BTreeMap<String, CmdArgsSpec>> {
     let mut env_map = BTreeMap::new();
-    if value.is_none() {
+    let NoneOr::Other(raw) = value else {
         return Ok(env_map);
-    }
-    let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("{context} must be dict"))?;
+    };
+    let dict = DictRef::from_value(raw).ok_or_else(|| anyhow!("{context} must be dict"))?;
     for (k, v) in dict.iter() {
         let key = k
             .unpack_str()
@@ -766,6 +705,28 @@ fn resolve_or_declare_output(
     is_dir: bool,
 ) -> Result<ArtifactId> {
     if let Some(art) = output.downcast_ref::<StarlarkArtifact>() {
+        if let ArtifactId::Declared {
+            owner,
+            short_path,
+            is_dir: art_is_dir,
+            ..
+        } = &art.id
+        {
+            if owner != &collector.owner {
+                bail!(
+                    "cannot bind output artifact '{}' owned by '{}' on target '{}'",
+                    short_path,
+                    owner.target.canonical(),
+                    collector.owner.target.canonical()
+                );
+            }
+            if *art_is_dir != is_dir {
+                bail!(
+                    "output artifact '{}' declared with dir={art_is_dir}, expected dir={is_dir}",
+                    short_path
+                );
+            }
+        }
         return Ok(art.id.clone());
     }
     if let Some(path) = output.unpack_str() {
@@ -777,20 +738,33 @@ fn resolve_or_declare_output(
     )
 }
 
-fn declared_output_and_idx(id: &ArtifactId) -> Result<(DeclaredOutput, u32)> {
+fn declared_output_and_idx(
+    id: &ArtifactId,
+    expected_owner: &ConfiguredLabel,
+) -> Result<(DeclaredOutput, u32)> {
     match id {
         ArtifactId::Declared {
+            owner,
             action_idx,
             short_path,
             is_dir,
-            ..
-        } => Ok((
-            DeclaredOutput {
-                short_path: short_path.clone(),
-                is_dir: *is_dir,
-            },
-            *action_idx,
-        )),
+        } => {
+            if owner != expected_owner {
+                bail!(
+                    "cannot bind output artifact '{}' owned by '{}' on target '{}'",
+                    short_path,
+                    owner.target.canonical(),
+                    expected_owner.target.canonical()
+                );
+            }
+            Ok((
+                DeclaredOutput {
+                    short_path: short_path.clone(),
+                    is_dir: *is_dir,
+                },
+                *action_idx,
+            ))
+        }
         _ => bail!(
             "expected declared output artifact, got '{}'",
             id.canonical_rel_path()
@@ -805,29 +779,14 @@ fn require_artifact(value: Value<'_>, context: &str) -> Result<ArtifactId> {
         .ok_or_else(|| anyhow!("{context} expects an artifact, got '{}'", value.get_type()))
 }
 
-fn unpack_artifact_list(value: Value<'_>, context: &str) -> Result<Vec<ArtifactId>> {
-    if value.is_none() {
+fn unpack_artifact_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<ArtifactId>> {
+    let NoneOr::Other(raw) = value else {
         return Ok(Vec::new());
-    }
-    let list = ListRef::from_value(value).ok_or_else(|| anyhow!("{context} expects a list"))?;
+    };
+    let list = ListRef::from_value(raw).ok_or_else(|| anyhow!("{context} expects a list"))?;
     list.iter()
         .map(|item| require_artifact(item, context))
         .collect()
-}
-
-fn unpack_string_list(value: Value<'_>) -> Result<Vec<String>> {
-    if value.is_none() {
-        return Ok(Vec::new());
-    }
-    let list = ListRef::from_value(value).ok_or_else(|| anyhow!("expected list of strings"))?;
-    let mut out = Vec::with_capacity(list.len());
-    for item in list.iter() {
-        let text = item
-            .unpack_str()
-            .ok_or_else(|| anyhow!("expected string entry, got '{}'", item.get_type()))?;
-        out.push(text.to_string());
-    }
-    Ok(out)
 }
 
 fn record_cmd_host_tools(collector: &AnalysisCollector, spec: &CmdArgsSpec) {

@@ -89,27 +89,8 @@ fn include_allows_dir(include: &[String], rel_dir: &str) -> bool {
 }
 
 fn matches_any(patterns: &[String], path: &str) -> bool {
-    let path_segs: Vec<&str> = path.split('/').collect();
     patterns.iter().any(|pattern| {
         let trimmed = pattern.trim_matches('/');
-        if trimmed.is_empty() {
-            return false;
-        }
-        let pat_segs: Vec<&str> = trimmed.split('/').collect();
-        match_segments(&pat_segs, &path_segs)
+        !trimmed.is_empty() && glob_matches(trimmed, path)
     })
-}
-
-fn match_segments(pattern: &[&str], path: &[&str]) -> bool {
-    match (pattern.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            match_segments(&pattern[1..], path)
-                || (!path.is_empty() && match_segments(pattern, &path[1..]))
-        }
-        (Some(pat), Some(seg)) => {
-            glob_matches(pat, seg) && match_segments(&pattern[1..], &path[1..])
-        }
-        _ => false,
-    }
 }

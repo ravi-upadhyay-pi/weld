@@ -4,17 +4,23 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use anyhow::bail;
 
+use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::config::select::ConfigSettingSpec;
 use crate::config::select::DEFAULT_SELECT_KEY;
+use crate::config::select::resolve_attr_value;
 use crate::config::toolchain::ToolchainRegistry;
 use crate::config::toolchain::ToolchainSpec;
+use crate::config::toolchain::is_compatible;
 use crate::engine::Session;
 use crate::engine::scheduler::CallStack;
+use crate::engine::scheduler::make_edge;
 use crate::model::AnalysisResult;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
+use crate::model::Edge;
+use crate::model::Key;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
@@ -37,13 +43,13 @@ pub fn virtual_weld_target(label: &CanonicalLabel) -> Option<AnalysisResult> {
         ("os", "os") => {
             providers.insert(
                 CanonicalProviderId::constraint_setting_info(),
-                BTreeMap::from([("label".to_string(), ProviderValue::Label(label.clone()))]),
+                BTreeMap::from([("label".to_string(), ProviderValue::label(label.clone()))]),
             );
         }
         ("cpu", "cpu") => {
             providers.insert(
                 CanonicalProviderId::constraint_setting_info(),
-                BTreeMap::from([("label".to_string(), ProviderValue::Label(label.clone()))]),
+                BTreeMap::from([("label".to_string(), ProviderValue::label(label.clone()))]),
             );
         }
         ("os", "linux" | "macos" | "windows") => {
@@ -55,8 +61,8 @@ pub fn virtual_weld_target(label: &CanonicalLabel) -> Option<AnalysisResult> {
             providers.insert(
                 CanonicalProviderId::constraint_value_info(),
                 BTreeMap::from([
-                    ("label".to_string(), ProviderValue::Label(label.clone())),
-                    ("setting".to_string(), ProviderValue::Label(setting)),
+                    ("label".to_string(), ProviderValue::label(label.clone())),
+                    ("setting".to_string(), ProviderValue::label(setting)),
                 ]),
             );
         }
@@ -78,8 +84,8 @@ pub fn virtual_weld_target(label: &CanonicalLabel) -> Option<AnalysisResult> {
             providers.insert(
                 CanonicalProviderId::constraint_value_info(),
                 BTreeMap::from([
-                    ("label".to_string(), ProviderValue::Label(canonical_cpu)),
-                    ("setting".to_string(), ProviderValue::Label(setting)),
+                    ("label".to_string(), ProviderValue::label(canonical_cpu)),
+                    ("setting".to_string(), ProviderValue::label(setting)),
                 ]),
             );
         }
@@ -105,8 +111,8 @@ pub fn virtual_weld_target(label: &CanonicalLabel) -> Option<AnalysisResult> {
                     (
                         "constraint_values".to_string(),
                         ProviderValue::List(vec![
-                            ProviderValue::Label(os_label),
-                            ProviderValue::Label(cpu_label),
+                            ProviderValue::label(os_label),
+                            ProviderValue::label(cpu_label),
                         ]),
                     ),
                     ("values".to_string(), ProviderValue::Dict(BTreeMap::new())),
@@ -186,10 +192,40 @@ pub fn collect_compat_labels(
     let mut labels = Vec::with_capacity(items.len());
     for item in items {
         if let RawAttrValue::Str(text) = item {
-            labels.push(session.resolve_dep_label(owner, text)?.target);
+            labels.push(normalize_constraint_label(
+                session.resolve_dep_label(owner, text)?.target,
+            ));
         }
     }
     Ok(labels)
+}
+
+/// Converts a `ConfigSettingInfo` or `ConstraintValueInfo` analysis result into a `ConfigSettingSpec`.
+pub(super) fn config_setting_from_analysis(
+    raw_cond: &str,
+    cond_label: &CanonicalLabel,
+    analysis: &AnalysisResult,
+) -> Result<ConfigSettingSpec> {
+    if let Some(fields) = analysis
+        .providers
+        .get(&CanonicalProviderId::config_setting_info())
+    {
+        return config_setting_from_fields(fields);
+    }
+    if let Some(fields) = analysis
+        .providers
+        .get(&CanonicalProviderId::constraint_value_info())
+        && let Some(ProviderValue::Label { label, .. }) = fields.get("label")
+    {
+        return Ok(ConfigSettingSpec {
+            constraint_values: BTreeSet::from([label.clone()]),
+            config_values: BTreeMap::new(),
+        });
+    }
+    bail!(
+        "select condition '{raw_cond}' ({}) does not provide ConfigSettingInfo or ConstraintValueInfo",
+        cond_label.canonical()
+    )
 }
 
 /// Converts a `ConfigSettingInfo` provider field map into a `ConfigSettingSpec`.
@@ -199,7 +235,7 @@ pub fn config_setting_from_fields(
     let mut constraint_values = BTreeSet::new();
     if let Some(ProviderValue::List(items)) = fields.get("constraint_values") {
         for item in items {
-            if let ProviderValue::Label(label) = item {
+            if let ProviderValue::Label { label, .. } = item {
                 constraint_values.insert(label.clone());
             }
         }
@@ -225,12 +261,14 @@ pub fn config_setting_from_fields(
     })
 }
 
-/// Resolves omitted `AttrKind::ToolchainDep` attributes from the session's `ToolchainRegistry`.
+/// Resolves omitted `AttrKind::ToolchainDep` attributes from the session's `ToolchainRegistry`,
+/// recording `TargetDecl` and probed `TargetAnalysis` edges for every candidate inspected.
 pub fn resolve_missing_toolchain_deps(
     session: &Session,
     decl: &TargetDecl,
     rule: &RuleValue,
     resolved_attrs: &mut BTreeMap<String, RawAttrValue>,
+    edges: &mut Vec<Edge>,
     stack: &CallStack,
 ) -> Result<()> {
     let mut missing = Vec::new();
@@ -258,13 +296,14 @@ pub fn resolve_missing_toolchain_deps(
     let exec_cfg = session.exec_config_id();
     for (attr_name, required_providers) in missing {
         let chosen = if let Some(tc_type) = &explicit_type {
-            registry.resolve_first(tc_type, &session.config).cloned()
+            find_matching_toolchain_by_type(session, registry, tc_type, edges, stack)?
         } else {
             find_matching_toolchain_by_providers(
                 session,
                 registry,
                 &required_providers,
                 &exec_cfg,
+                edges,
                 stack,
             )?
         };
@@ -279,6 +318,17 @@ pub fn resolve_missing_toolchain_deps(
     Ok(())
 }
 
+fn normalize_constraint_label(label: CanonicalLabel) -> CanonicalLabel {
+    if label.repo.as_str() == WELD_VIRTUAL_REPO && label.package == "cpu" && label.name == "aarch64"
+    {
+        return CanonicalLabel {
+            name: "arm64".to_string(),
+            ..label
+        };
+    }
+    label
+}
+
 fn ensure_toolchain_registry<'a>(
     session: &'a Session,
     stack: &CallStack,
@@ -286,17 +336,34 @@ fn ensure_toolchain_registry<'a>(
     if let Some(existing) = session.toolchain_registry.get() {
         return Ok(existing);
     }
+    let exec_config = session.config.for_exec();
     let mut registry = ToolchainRegistry::new();
     for label in &session.toolchain_candidates {
         let (decl, _) = session.demand_target_decl(label, stack)?;
+        let (rule, _, _) = session.lookup_rule(&decl.rule, stack)?;
         let toolchain_type = match decl.attrs.get("toolchain_type") {
             Some(RawAttrValue::Str(raw)) => session.resolve_dep_label(label, raw)?.target,
             _ => label.clone(),
         };
-        let exec_compatible_with =
-            collect_compat_labels(session, label, decl.exec_compatible_with.as_ref())?;
-        let target_compatible_with =
-            collect_compat_labels(session, label, decl.target_compatible_with.as_ref())?;
+        let mut exec_compatible_with = resolve_compat_labels_with_select(
+            session,
+            label,
+            decl.exec_compatible_with.as_ref(),
+            &exec_config,
+            stack,
+        )?;
+        for raw_rule_exec in &rule.exec_compatible_with {
+            exec_compatible_with.push(normalize_constraint_label(
+                session.resolve_dep_label(label, raw_rule_exec)?.target,
+            ));
+        }
+        let target_compatible_with = resolve_compat_labels_with_select(
+            session,
+            label,
+            decl.target_compatible_with.as_ref(),
+            &session.config,
+            stack,
+        )?;
         registry.register(ToolchainSpec {
             label: label.clone(),
             toolchain_type,
@@ -311,11 +378,64 @@ fn ensure_toolchain_registry<'a>(
         .expect("toolchain registry initialized"))
 }
 
+fn resolve_compat_labels_with_select(
+    session: &Session,
+    owner: &CanonicalLabel,
+    raw: Option<&RawAttrValue>,
+    config: &ConfigContext,
+    stack: &CallStack,
+) -> Result<Vec<CanonicalLabel>> {
+    let Some(expr) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut conditions = BTreeSet::new();
+    collect_select_conditions(expr, &mut conditions);
+    let mut settings = BTreeMap::new();
+    let cfg_id = config.config_id();
+    for cond in conditions {
+        if cond == DEFAULT_SELECT_KEY {
+            continue;
+        }
+        let cond_label = session.resolve_dep_label(owner, &cond)?.target;
+        let (analysis, _) = session.demand_target_analysis(
+            &ConfiguredLabel {
+                target: cond_label.clone(),
+                config: cfg_id.clone(),
+            },
+            stack,
+        )?;
+        settings.insert(
+            cond.clone(),
+            config_setting_from_analysis(&cond, &cond_label, &analysis)?,
+        );
+    }
+    let resolved = resolve_attr_value(expr, &settings, config)?;
+    collect_compat_labels(session, owner, Some(&resolved))
+}
+
+fn find_matching_toolchain_by_type(
+    session: &Session,
+    registry: &ToolchainRegistry,
+    toolchain_type: &CanonicalLabel,
+    edges: &mut Vec<Edge>,
+    stack: &CallStack,
+) -> Result<Option<CanonicalLabel>> {
+    for spec in registry.entries() {
+        let (_, decl_rec) = session.demand_target_decl(&spec.label, stack)?;
+        edges.push(make_edge(edges.len(), &decl_rec));
+        if spec.toolchain_type == *toolchain_type && is_compatible(spec, &session.config) {
+            return Ok(Some(spec.label.clone()));
+        }
+    }
+    Ok(None)
+}
+
 fn find_matching_toolchain_by_providers(
     session: &Session,
     registry: &ToolchainRegistry,
     required_providers: &[ProviderRef],
     exec_cfg: &ConfigId,
+    edges: &mut Vec<Edge>,
     stack: &CallStack,
 ) -> Result<Option<CanonicalLabel>> {
     let required_ids: Vec<CanonicalProviderId> = required_providers
@@ -323,24 +443,24 @@ fn find_matching_toolchain_by_providers(
         .map(ProviderRef::resolve)
         .collect::<Result<_>>()?;
     for spec in registry.entries() {
-        let exec_ok = spec
-            .exec_compatible_with
-            .iter()
-            .all(|c| session.config.exec_platform.constraints.contains(c));
-        let target_ok = spec
-            .target_compatible_with
-            .iter()
-            .all(|c| session.config.target_platform.constraints.contains(c));
-        if !exec_ok || !target_ok {
+        let (_, decl_rec) = session.demand_target_decl(&spec.label, stack)?;
+        edges.push(make_edge(edges.len(), &decl_rec));
+        if !is_compatible(spec, &session.config) {
             continue;
         }
-        let (analysis, _) = session.demand_target_analysis(
-            &ConfiguredLabel {
-                target: spec.label.clone(),
-                config: exec_cfg.clone(),
-            },
-            stack,
-        )?;
+        let configured = ConfiguredLabel {
+            target: spec.label.clone(),
+            config: exec_cfg.clone(),
+        };
+        let encoded = Key::TargetAnalysis {
+            label: configured.clone(),
+        }
+        .encode();
+        if stack.active.contains(&encoded) {
+            continue;
+        }
+        let (analysis, tc_rec) = session.demand_target_analysis(&configured, stack)?;
+        edges.push(make_edge(edges.len(), &tc_rec));
         if analysis.incompatible {
             continue;
         }

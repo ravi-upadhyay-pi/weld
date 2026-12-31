@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use serde_json::json;
 use tempfile::TempDir;
 
 use crate::engine::Session;
@@ -143,7 +144,7 @@ impl Session {
             let input_digest = if host_obs.is_empty() {
                 base_digest
             } else {
-                sha256_bytes(&serde_json::to_vec(&serde_json::json!({
+                sha256_bytes(&serde_json::to_vec(&json!({
                     "base": base_digest,
                     "host": host_obs,
                 }))?)

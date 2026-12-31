@@ -139,6 +139,7 @@ fn ctx_methods(builder: &mut MethodsBuilder) {
             tools,
             outs,
             ordered_outs,
+            true,
         )
         .map_err(starlark::Error::new_other)?;
         Ok(eval.heap().alloc(CmdArgsValue::from_spec(spec)))
@@ -174,6 +175,7 @@ fn ctx_methods(builder: &mut MethodsBuilder) {
                 tools,
                 outs,
                 ordered_outs,
+                false,
             )
             .map_err(starlark::Error::new_other)?;
             let hashed = eval.heap().alloc(key_str).get_hashed().expect("str hashes");

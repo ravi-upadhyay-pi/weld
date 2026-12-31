@@ -33,6 +33,7 @@ pub fn expand_command_value<'v>(
     tools: Value<'v>,
     outs: Value<'v>,
     ordered_outs: Value<'v>,
+    allow_leading_label: bool,
 ) -> Result<CmdArgsSpec> {
     let tokens = unpack_cmd_tokens(cmd)?;
     let src_list = unpack_value_list(srcs);
@@ -50,6 +51,7 @@ pub fn expand_command_value<'v>(
         tools: &tool_list,
         out_dict: out_dict.as_ref(),
         out_list: &out_list,
+        allow_leading_label,
     };
     let mut parts = Vec::new();
     for (idx, token) in tokens.into_iter().enumerate() {
@@ -71,6 +73,7 @@ struct ExpandInputs<'a, 'v> {
     tools: &'a [Value<'v>],
     out_dict: Option<&'a DictRef<'v>>,
     out_list: &'a [Value<'v>],
+    allow_leading_label: bool,
 }
 
 fn expand_single_token(
@@ -95,7 +98,7 @@ fn expand_single_token(
         }
         return Ok(());
     }
-    if idx == 0 && is_label_prefix(token) {
+    if ctx.allow_leading_label && idx == 0 && is_label_prefix(token) {
         let part = resolve_exe_or_location(ctx, token, true)?;
         out.push(part);
         return Ok(());

@@ -1,15 +1,21 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use anyhow::bail;
+use dashmap::mapref::entry::Entry;
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 
 use crate::cache::CasStore;
 use crate::engine::EvictionDigestChanged;
+use crate::engine::RecoverySlot;
 use crate::engine::Session;
 use crate::engine::scheduler::CallStack;
+use crate::engine::scheduler::SlotError;
 use crate::exec::staging::check_no_redirected_ancestors;
 use crate::exec::staging::materialize_outputs;
 use crate::exec::staging::prune_stale_outputs;
@@ -51,7 +57,7 @@ impl Session {
         let mut requested = Vec::new();
         collect_default_artifacts(&providers, &mut requested);
         let (expected_files_by_dir, expected_dirs_by_dir) =
-            collect_expected_outputs(&analysis.providers);
+            collect_expected_outputs(&analysis.providers, configured);
         let (materialized, action_groups) =
             self.resolve_and_group_artifacts(&configured.target, &requested, stack)?;
         let all_dirs: BTreeSet<String> = expected_files_by_dir
@@ -191,14 +197,8 @@ impl Session {
             action_idx,
         };
         let encoded = producer_key.encode();
-        if !self.recovered_producers.insert(encoded.clone()) {
-            bail!("CAS blob for '{short_path}' remained missing after recovery");
-        }
-        self.counters
-            .cas_evictions_recovered
-            .fetch_add(1, Ordering::Relaxed);
-        let rebuilt = self.recompute_node(&producer_key, stack)?;
-        let Some(Value::ActionExec(ActionResultValue { outputs, .. })) = rebuilt.value else {
+        let rebuilt_val = self.recover_producer_single_flight(&producer_key, &encoded, stack)?;
+        let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val else {
             bail!("recovery rebuild missing ActionExec value for '{encoded}'");
         };
         if let Some(new_val) = outputs.get(short_path) {
@@ -220,9 +220,62 @@ impl Session {
             }
         }
         if !self.artifact_blobs_exist(value)? {
-            bail!("recovery rebuild did not restore CAS blob for '{short_path}'");
+            bail!("CAS blob for '{short_path}' remained missing after recovery");
         }
         Ok(())
+    }
+
+    fn recover_producer_single_flight(
+        &self,
+        producer_key: &Key,
+        encoded: &str,
+        stack: &CallStack,
+    ) -> Result<Value> {
+        let (slot, is_owner) = match self.recovery_slots.entry(encoded.to_string()) {
+            Entry::Occupied(existing) => (existing.get().clone(), false),
+            Entry::Vacant(vacant) => {
+                let created = Arc::new((Mutex::new(None), Condvar::new()));
+                vacant.insert(created.clone());
+                (created, true)
+            }
+        };
+        if !is_owner {
+            let mut guard = slot.0.lock();
+            while guard.is_none() {
+                slot.1.wait(&mut guard);
+            }
+            return match guard.as_ref().expect("recovery slot populated") {
+                Ok(val) => Ok(val.clone()),
+                Err(err) => Err(err.clone().into_anyhow(encoded)),
+            };
+        }
+        let guard = RecoveryGuard {
+            session: self,
+            encoded: encoded.to_string(),
+            slot,
+            completed: false,
+        };
+        self.counters
+            .cas_evictions_recovered
+            .fetch_add(1, Ordering::Relaxed);
+        match self.recompute_node(producer_key, stack) {
+            Ok(rebuilt) => match rebuilt.value {
+                Some(val @ Value::ActionExec(_)) => {
+                    guard.complete(Ok(val.clone()), false);
+                    Ok(val)
+                }
+                _ => {
+                    let message =
+                        format!("recovery rebuild missing ActionExec value for '{encoded}'");
+                    guard.complete(Err(SlotError::Other(message.clone())), true);
+                    bail!("{message}")
+                }
+            },
+            Err(err) => {
+                guard.complete(Err(SlotError::from_anyhow(&err)), true);
+                Err(err)
+            }
+        }
     }
 
     fn enforce_single_validations(
@@ -356,6 +409,7 @@ pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Res
 
 fn collect_expected_outputs(
     providers: &ProviderMap,
+    configured: &ConfiguredLabel,
 ) -> (
     BTreeMap<String, BTreeSet<String>>,
     BTreeMap<String, BTreeSet<String>>,
@@ -388,22 +442,60 @@ fn collect_expected_outputs(
         }
     }
     for id in all_outputs {
-        if let ArtifactId::Declared {
-            owner,
-            short_path,
-            is_dir,
-            ..
-        } = id
+        if let Some((owner, short_path, is_dir)) = id.base_declared()
+            && owner == configured
         {
-            let dir_key = canonical_output_prefix(&owner);
+            let dir_key = canonical_output_prefix(owner);
             if is_dir {
-                dirs_by_dir.entry(dir_key).or_default().insert(short_path);
+                dirs_by_dir
+                    .entry(dir_key)
+                    .or_default()
+                    .insert(short_path.to_string());
             } else {
-                files_by_dir.entry(dir_key).or_default().insert(short_path);
+                files_by_dir
+                    .entry(dir_key)
+                    .or_default()
+                    .insert(short_path.to_string());
             }
         }
     }
     (files_by_dir, dirs_by_dir)
+}
+
+struct RecoveryGuard<'a> {
+    session: &'a Session,
+    encoded: String,
+    slot: RecoverySlot,
+    completed: bool,
+}
+
+impl RecoveryGuard<'_> {
+    fn complete(mut self, outcome: Result<Value, SlotError>, remove_slot: bool) {
+        self.completed = true;
+        {
+            let mut guard = self.slot.0.lock();
+            *guard = Some(outcome);
+            self.slot.1.notify_all();
+        }
+        if remove_slot {
+            self.session.recovery_slots.remove(&self.encoded);
+        }
+    }
+}
+
+impl Drop for RecoveryGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let message = format!("recovery panicked or aborted for '{}'", self.encoded);
+        {
+            let mut guard = self.slot.0.lock();
+            *guard = Some(Err(SlotError::Other(message)));
+            self.slot.1.notify_all();
+        }
+        self.session.recovery_slots.remove(&self.encoded);
+    }
 }
 
 fn collect_default_artifacts(providers: &ProviderMap, out: &mut Vec<ArtifactId>) {

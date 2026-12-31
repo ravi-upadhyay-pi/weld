@@ -18,7 +18,7 @@ use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::SelectExpr;
 use crate::model::TargetDecl;
-use crate::model::label::unwrap_location_ref;
+use crate::model::label::scan_embedded_locations;
 
 /// Evaluates a `weld uquery` expression over declared targets (including all `select()` branches).
 pub fn eval_uquery(
@@ -239,6 +239,9 @@ fn eval_expr(
             let mut matched = BTreeSet::new();
             for raw_label in candidates {
                 let label = CanonicalLabel::parse(&raw_label, current_repo, "")?;
+                if label.repo.as_str() == WELD_VIRTUAL_REPO {
+                    continue;
+                }
                 let (decl, _) = session.demand_target_decl(&label, stack)?;
                 if decl.rule.name.contains(pattern) || glob_matches(pattern, &decl.rule.name) {
                     matched.insert(raw_label);
@@ -393,11 +396,11 @@ fn record_if_label(
     text: &str,
     out: &mut BTreeSet<String>,
 ) {
-    if let Some(inner) = unwrap_location_ref(text) {
+    let embedded = scan_embedded_locations(text);
+    for (inner, _) in &embedded {
         if let Ok(resolved) = session.resolve_dep_label(owner, inner) {
             out.insert(resolved.target.canonical());
         }
-        return;
     }
     if (text.starts_with(':') || text.starts_with("//") || text.starts_with('@'))
         && let Ok(resolved) = session.resolve_dep_label(owner, text)

@@ -69,6 +69,20 @@ impl ArtifactId {
         }
     }
 
+    /// Returns `(owner, short_path, is_dir)` for a declared artifact or the base of a projected one.
+    pub fn base_declared(&self) -> Option<(&ConfiguredLabel, &str, bool)> {
+        match self {
+            Self::Declared {
+                owner,
+                short_path,
+                is_dir,
+                ..
+            } => Some((owner, short_path.as_str(), *is_dir)),
+            Self::Projected { base, .. } => base.base_declared(),
+            Self::Source { .. } => None,
+        }
+    }
+
     /// Returns the comparison key ignoring non-identifying `Source::package` display metadata.
     fn identity_key(&self) -> (u8, ArtifactIdentityKey<'_>) {
         match self {

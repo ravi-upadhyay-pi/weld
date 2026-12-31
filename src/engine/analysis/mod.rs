@@ -4,6 +4,7 @@ pub mod normalize;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::mem;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
@@ -11,13 +12,13 @@ use anyhow::anyhow;
 use anyhow::bail;
 use starlark::environment::FrozenModule;
 
+use crate::config::ConfigContext;
 use crate::config::ConfigId;
-use crate::config::select::ConfigSettingSpec;
 use crate::config::select::resolve_attr_value;
 use crate::engine::Session;
 use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO as VIRTUAL_REPO;
 use crate::engine::analysis::config_eval::collect_compat_labels;
-use crate::engine::analysis::config_eval::config_setting_from_fields;
+use crate::engine::analysis::config_eval::config_setting_from_analysis;
 use crate::engine::analysis::config_eval::gather_config_prereqs;
 use crate::engine::analysis::config_eval::resolve_missing_toolchain_deps;
 use crate::engine::analysis::hydrate::ResolvedDepMap;
@@ -26,9 +27,9 @@ use crate::engine::analysis::hydrate::collect_dep_refs_for_attr;
 use crate::engine::analysis::normalize::normalize_declared_action_indices;
 use crate::engine::loading::SessionEvalHost;
 use crate::engine::scheduler::CallStack;
-use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::InFlightGuard;
 use crate::engine::scheduler::SlotAcquire;
+use crate::engine::scheduler::SlotError;
 use crate::engine::scheduler::make_edge;
 use crate::model::AnalysisResult;
 use crate::model::CanonicalLabel;
@@ -62,24 +63,6 @@ impl Session {
         self.config.for_exec().config_id()
     }
 
-    /// Computes `Key::TargetAnalysis` for `configured`.
-    pub(super) fn compute_target_analysis(
-        &self,
-        configured: &ConfiguredLabel,
-        stack: &CallStack,
-    ) -> Result<ComputedNode> {
-        let (_, rec) = self.demand_target_analysis(configured, stack)?;
-        Ok(ComputedNode {
-            value: rec.value.ok_or_else(|| {
-                anyhow!(
-                    "missing TargetAnalysis value for '{}'",
-                    configured.target.canonical()
-                )
-            })?,
-            edges: Vec::new(),
-        })
-    }
-
     /// Loads `AnalysisResult` for `configured` iteratively (safe for 512+ deep dependency chains).
     pub fn demand_target_analysis(
         &self,
@@ -106,234 +89,65 @@ impl Session {
             label: root.clone(),
         }
         .encode();
-        let mut active_order: Vec<String> = outer_stack.stack.clone();
-        let mut active_set: BTreeSet<String> = outer_stack.active.iter().cloned().collect();
         let mut owned_slots: BTreeMap<String, InFlightGuard<'_>> = BTreeMap::new();
-        let mut work = vec![AnalysisFrame::inspect(root.clone())];
-        let mut last_result: Option<NodeRecord> = None;
-        while let Some(mut frame) = work.pop() {
-            match frame.phase {
+        let outcome = self.run_analysis_loop(root, &root_key, outer_stack, &mut owned_slots);
+        if let Err(err) = &outcome {
+            let slot_err = SlotError::from_anyhow(err);
+            for (_, guard) in mem::take(&mut owned_slots) {
+                guard.complete(Err(slot_err.clone()));
+            }
+        }
+        outcome
+    }
+
+    fn run_analysis_loop<'a>(
+        &'a self,
+        root: &ConfiguredLabel,
+        root_key: &str,
+        outer_stack: &CallStack,
+        owned_slots: &mut BTreeMap<String, InFlightGuard<'a>>,
+    ) -> Result<NodeRecord> {
+        let mut state = AnalysisLoopState {
+            root_key,
+            active_order: outer_stack.stack.clone(),
+            active_set: outer_stack.active.iter().cloned().collect(),
+            owned_slots,
+            work: vec![AnalysisFrame::inspect(root.clone())],
+            last_result: None,
+        };
+        while let Some(frame) = state.work.pop() {
+            let done = match frame.phase {
                 FramePhase::Inspect => {
-                    if let Some(existing) = self.store.get_node(&frame.encoded)?
-                        && existing.state == NodeState::Valid
-                        && existing.value.is_some()
-                    {
-                        self.record_clean_skip(&frame.encoded);
-                        if frame.encoded == root_key {
-                            return Ok(existing);
-                        }
-                        last_result = Some(existing);
-                        continue;
-                    }
-                    if active_set.contains(&frame.encoded) {
-                        bail!(
-                            "dependency cycle detected: {}",
-                            format_cycle(&active_order, &frame.encoded)
-                        );
-                    }
-                    match self.scheduler.acquire_slot(&frame.encoded, &active_order)? {
-                        SlotAcquire::Wait(slot, caller) => {
-                            let rec =
-                                self.scheduler
-                                    .wait_for_target(slot, &frame.encoded, caller)?;
-                            if frame.encoded == root_key {
-                                return Ok(rec);
-                            }
-                            last_result = Some(rec);
-                            continue;
-                        }
-                        SlotAcquire::Own(guard) => {
-                            owned_slots.insert(frame.encoded.clone(), guard);
-                        }
-                    }
-                    if let Some(existing) = self.store.get_node(&frame.encoded)? {
-                        if existing.state == NodeState::Valid && existing.value.is_some() {
-                            self.record_clean_skip(&frame.encoded);
-                            finish_frame(
-                                &mut owned_slots,
-                                &mut active_order,
-                                &mut active_set,
-                                &frame.encoded,
-                                existing.clone(),
-                            );
-                            if frame.encoded == root_key {
-                                return Ok(existing);
-                            }
-                            last_result = Some(existing);
-                            continue;
-                        }
-                        if existing.state == NodeState::Suspect && existing.value.is_some() {
-                            active_order.push(frame.encoded.clone());
-                            active_set.insert(frame.encoded.clone());
-                            let edges = self.store.get_forward_edges(&frame.encoded)?;
-                            frame.phase = FramePhase::VerifySuspect {
-                                existing,
-                                edges,
-                                edge_idx: 0,
-                            };
-                            work.push(frame);
-                            continue;
-                        }
-                    }
-                    active_order.push(frame.encoded.clone());
-                    active_set.insert(frame.encoded.clone());
-                    let step_stack = make_stack(&active_order, &active_set);
-                    if let Some(rec) = self.try_finish_virtual(&frame.configured, &frame.encoded)? {
-                        finish_frame(
-                            &mut owned_slots,
-                            &mut active_order,
-                            &mut active_set,
-                            &frame.encoded,
-                            rec.clone(),
-                        );
-                        last_result = Some(rec);
-                        continue;
-                    }
-                    let (next_phase, needed) =
-                        self.begin_recompute(&frame.configured, &step_stack)?;
-                    frame.phase = next_phase;
-                    work.push(frame);
-                    push_missing_targets(self, &mut work, &active_order, &active_set, needed)?;
+                    self.step_inspect(frame.configured, frame.encoded, &mut state)?
                 }
                 FramePhase::VerifySuspect {
                     existing,
                     edges,
                     edge_idx,
-                } => {
-                    if edge_idx >= edges.len() {
-                        let promoted = NodeRecord {
-                            state: NodeState::Valid,
-                            error: None,
-                            updated_run_id: self.store.run_id(),
-                            ..existing
-                        };
-                        self.store.put_node(promoted.clone(), None)?;
-                        self.record_clean_skip(&frame.encoded);
-                        finish_frame(
-                            &mut owned_slots,
-                            &mut active_order,
-                            &mut active_set,
-                            &frame.encoded,
-                            promoted.clone(),
-                        );
-                        last_result = Some(promoted);
-                        continue;
-                    }
-                    let dep_edge = edges[edge_idx].clone();
-                    let dep_key = Key::decode(&dep_edge.dep_key)?;
-                    if let Key::TargetAnalysis { label } = &dep_key
-                        && self.needs_target_work(&dep_edge.dep_key)?
-                    {
-                        let dep_encoded = dep_edge.dep_key.clone();
-                        if active_set.contains(&dep_encoded) {
-                            bail!(
-                                "dependency cycle detected: {}",
-                                format_cycle(&active_order, &dep_encoded)
-                            );
-                        }
-                        frame.phase = FramePhase::VerifySuspect {
-                            existing,
-                            edges,
-                            edge_idx,
-                        };
-                        work.push(frame);
-                        work.push(AnalysisFrame::inspect(label.clone()));
-                        continue;
-                    }
-                    let step_stack = make_stack(&active_order, &active_set);
-                    let dep_rec = match dep_key {
-                        Key::TargetAnalysis { .. } => self.store.get_node(&dep_edge.dep_key)?,
-                        other => Some(self.demand_node(&other, &step_stack)?),
-                    };
-                    if let Some(rec) = dep_rec
-                        && rec.value_rev <= dep_edge.observed_rev
-                    {
-                        frame.phase = FramePhase::VerifySuspect {
-                            existing,
-                            edges,
-                            edge_idx: edge_idx + 1,
-                        };
-                        work.push(frame);
-                        continue;
-                    }
-                    if let Some(rec) = self.try_finish_virtual(&frame.configured, &frame.encoded)? {
-                        finish_frame(
-                            &mut owned_slots,
-                            &mut active_order,
-                            &mut active_set,
-                            &frame.encoded,
-                            rec.clone(),
-                        );
-                        last_result = Some(rec);
-                        continue;
-                    }
-                    let (next_phase, needed) =
-                        self.begin_recompute(&frame.configured, &step_stack)?;
-                    frame.phase = next_phase;
-                    work.push(frame);
-                    push_missing_targets(self, &mut work, &active_order, &active_set, needed)?;
-                }
+                } => self.step_verify_suspect(
+                    frame.configured,
+                    frame.encoded,
+                    existing,
+                    edges,
+                    edge_idx,
+                    &mut state,
+                )?,
                 FramePhase::AfterSelects {
                     decl,
                     rule,
                     bzl_module,
                     select_conds,
-                    mut edges,
-                } => {
-                    let mut settings = BTreeMap::new();
-                    for (raw_cond, cond_label) in select_conds {
-                        let (analysis, rec) = self.read_ready_analysis(&ConfiguredLabel {
-                            target: cond_label.clone(),
-                            config: frame.configured.config.clone(),
-                        })?;
-                        edges.push(make_edge(edges.len(), &rec));
-                        let spec = config_setting_from_analysis(&raw_cond, &cond_label, &analysis)?;
-                        settings.insert(raw_cond, spec);
-                    }
-                    let target_compat_raw = decl
-                        .target_compatible_with
-                        .as_ref()
-                        .map(|raw| resolve_attr_value(raw, &settings, &self.config))
-                        .transpose()?;
-                    let exec_compat_raw = decl
-                        .exec_compatible_with
-                        .as_ref()
-                        .map(|raw| resolve_attr_value(raw, &settings, &self.config))
-                        .transpose()?;
-                    let target_compat_labels =
-                        collect_compat_labels(self, &decl.label, target_compat_raw.as_ref())?;
-                    let mut exec_compat_labels =
-                        collect_compat_labels(self, &decl.label, exec_compat_raw.as_ref())?;
-                    for raw_rule_exec in &rule.exec_compatible_with {
-                        exec_compat_labels
-                            .push(self.resolve_dep_label(&decl.label, raw_rule_exec)?.target);
-                    }
-                    let mut needed = Vec::new();
-                    for label in target_compat_labels.iter().chain(exec_compat_labels.iter()) {
-                        needed.push(ConfiguredLabel {
-                            target: label.clone(),
-                            config: frame.configured.config.clone(),
-                        });
-                    }
-                    let mut resolved_attrs = BTreeMap::new();
-                    for (attr_name, raw_val) in &decl.attrs {
-                        resolved_attrs.insert(
-                            attr_name.clone(),
-                            resolve_attr_value(raw_val, &settings, &self.config)?,
-                        );
-                    }
-                    frame.phase = FramePhase::CheckCompat {
-                        decl,
-                        rule,
-                        bzl_module,
-                        resolved_attrs,
-                        target_compat_labels,
-                        exec_compat_labels,
-                        edges,
-                    };
-                    work.push(frame);
-                    push_missing_targets(self, &mut work, &active_order, &active_set, needed)?;
-                }
+                    edges,
+                } => self.step_after_selects(
+                    frame.configured,
+                    frame.encoded,
+                    decl,
+                    rule,
+                    bzl_module,
+                    select_conds,
+                    edges,
+                    &mut state,
+                )?,
                 FramePhase::CheckCompat {
                     decl,
                     rule,
@@ -341,192 +155,481 @@ impl Session {
                     resolved_attrs,
                     target_compat_labels,
                     exec_compat_labels,
-                    mut edges,
-                } => {
-                    let target_ok = self.check_constraints(
-                        &target_compat_labels,
-                        &frame.configured.config,
-                        &self.config.target_platform.constraints,
-                        "target_compatible_with",
-                        &mut edges,
-                    )?;
-                    let exec_ok = self.check_constraints(
-                        &exec_compat_labels,
-                        &frame.configured.config,
-                        &self.config.exec_platform.constraints,
-                        "exec_compatible_with",
-                        &mut edges,
-                    )?;
-                    if !target_ok || !exec_ok {
-                        let rec = self.store_incompatible(&frame.encoded, edges)?;
-                        finish_frame(
-                            &mut owned_slots,
-                            &mut active_order,
-                            &mut active_set,
-                            &frame.encoded,
-                            rec.clone(),
-                        );
-                        last_result = Some(rec);
-                        continue;
-                    }
-                    let step_stack = make_stack(&active_order, &active_set);
-                    let mut resolved_attrs = resolved_attrs;
-                    resolve_missing_toolchain_deps(
-                        self,
-                        &decl,
-                        &rule,
-                        &mut resolved_attrs,
-                        &step_stack,
-                    )?;
-                    let mut dep_refs: BTreeMap<String, (LabelRef, bool)> = BTreeMap::new();
-                    for (attr_name, val) in &resolved_attrs {
-                        let attr_kind = rule.attrs.get(attr_name).map(|spec| &spec.kind);
-                        collect_dep_refs_for_attr(
-                            self,
-                            &decl.label,
-                            attr_name,
-                            val,
-                            attr_kind,
-                            &mut dep_refs,
-                        )?;
-                    }
-                    let exec_cfg = self.exec_config_id();
-                    let mut needed = Vec::new();
-                    let mut decl_checks = Vec::new();
-                    for (raw, (label_ref, is_exec)) in &dep_refs {
-                        let (dep_decl, dep_decl_rec) =
-                            self.demand_target_decl(&label_ref.target, &step_stack)?;
-                        if !dep_decl
-                            .visibility
-                            .is_visible_to(&decl.label, &label_ref.target)
-                        {
-                            bail!(
-                                "visibility error: '{}' cannot depend on '{}'",
-                                decl.label.canonical(),
-                                label_ref.target.canonical()
-                            );
-                        }
-                        let dep_cfg = if *is_exec {
-                            exec_cfg.clone()
-                        } else {
-                            frame.configured.config.clone()
-                        };
-                        decl_checks.push((
-                            raw.clone(),
-                            label_ref.clone(),
-                            dep_cfg.clone(),
-                            dep_decl_rec,
-                        ));
-                        needed.push(ConfiguredLabel {
-                            target: label_ref.target.clone(),
-                            config: dep_cfg,
-                        });
-                    }
-                    frame.phase = FramePhase::Ready {
-                        decl,
-                        rule,
-                        bzl_module,
-                        resolved_attrs,
-                        dep_checks: decl_checks,
-                        edges,
-                    };
-                    work.push(frame);
-                    push_missing_targets(self, &mut work, &active_order, &active_set, needed)?;
-                }
+                    edges,
+                } => self.step_check_compat(
+                    frame.configured,
+                    frame.encoded,
+                    decl,
+                    rule,
+                    bzl_module,
+                    resolved_attrs,
+                    target_compat_labels,
+                    exec_compat_labels,
+                    edges,
+                    &mut state,
+                )?,
                 FramePhase::Ready {
                     decl,
                     rule,
                     bzl_module,
                     resolved_attrs,
                     dep_checks,
-                    mut edges,
+                    edges,
                 } => {
-                    let mut dep_cache: ResolvedDepMap = BTreeMap::new();
-                    let mut dep_incompatible = false;
-                    let mut dep_has_validations = false;
-                    for (raw, label_ref, dep_cfg, dep_decl_rec) in dep_checks {
-                        let (dep_analysis, dep_rec) =
-                            self.read_ready_analysis(&ConfiguredLabel {
-                                target: label_ref.target.clone(),
-                                config: dep_cfg,
-                            })?;
-                        edges.push(make_edge(edges.len(), &dep_decl_rec));
-                        edges.push(make_edge(edges.len(), &dep_rec));
-                        if dep_analysis.incompatible {
-                            dep_incompatible = true;
-                            continue;
-                        }
-                        dep_has_validations |= dep_analysis.has_transitive_validations;
-                        let providers = self.select_subtarget_providers(
-                            &label_ref.target,
-                            label_ref.subtarget.as_deref(),
-                            &dep_analysis,
-                        )?;
-                        dep_cache.insert(raw, (label_ref.target, label_ref.subtarget, providers));
-                    }
-                    if dep_incompatible {
-                        let rec = self.store_incompatible(&frame.encoded, edges)?;
-                        finish_frame(
-                            &mut owned_slots,
-                            &mut active_order,
-                            &mut active_set,
-                            &frame.encoded,
-                            rec.clone(),
-                        );
-                        last_result = Some(rec);
-                        continue;
-                    }
-                    let host = SessionEvalHost { session: self };
-                    self.counters
-                        .targets_analyzed
-                        .fetch_add(1, Ordering::Relaxed);
-                    let eval_out = eval_rule_impl(
-                        &rule,
-                        &frame.configured,
+                    self.step_ready(
+                        frame.configured,
+                        frame.encoded,
+                        decl,
+                        rule,
                         bzl_module,
-                        |heap| {
-                            build_attrs_struct(
-                                &decl,
-                                &rule,
-                                &resolved_attrs,
-                                &dep_cache,
-                                self.root_repo_name(),
-                                heap,
-                            )
-                        },
-                        &host,
+                        resolved_attrs,
+                        dep_checks,
+                        edges,
+                        &mut state,
                     )?;
-                    let mut analysis = eval_out.analysis;
-                    analysis.has_transitive_validations = dep_has_validations
-                        || analysis
-                            .providers
-                            .contains(&CanonicalProviderId::validation_info());
-                    normalize_declared_action_indices(&mut analysis, &frame.configured);
-                    let step_stack = make_stack(&active_order, &active_set);
-                    for host_path in eval_out.host_files {
-                        let rec =
-                            self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
-                        edges.push(make_edge(edges.len(), &rec));
-                    }
-                    for (section, key) in eval_out.config_reads {
-                        let rec =
-                            self.demand_node(&Key::ConfigValue { section, key }, &step_stack)?;
-                        edges.push(make_edge(edges.len(), &rec));
-                    }
-                    let rec = self.store_analysis_node(&frame.encoded, analysis, edges)?;
-                    finish_frame(
-                        &mut owned_slots,
-                        &mut active_order,
-                        &mut active_set,
-                        &frame.encoded,
-                        rec.clone(),
-                    );
-                    last_result = Some(rec);
+                    None
                 }
+            };
+            if let Some(rec) = done {
+                return Ok(rec);
             }
         }
-        last_result
+        state
+            .last_result
             .ok_or_else(|| anyhow!("missing analysis result for '{}'", root.target.canonical()))
+    }
+
+    fn step_inspect<'a>(
+        &'a self,
+        configured: ConfiguredLabel,
+        encoded: String,
+        state: &mut AnalysisLoopState<'a, '_>,
+    ) -> Result<Option<NodeRecord>> {
+        if let Some(existing) = self.store.get_node(&encoded)?
+            && existing.state == NodeState::Valid
+            && existing.value.is_some()
+        {
+            self.record_clean_skip(&encoded);
+            if encoded == state.root_key {
+                return Ok(Some(existing));
+            }
+            state.last_result = Some(existing);
+            return Ok(None);
+        }
+        if state.active_set.contains(&encoded) {
+            bail!(
+                "dependency cycle detected: {}",
+                format_cycle(&state.active_order, &encoded)
+            );
+        }
+        match self.scheduler.acquire_slot(&encoded, &state.active_order)? {
+            SlotAcquire::Wait(slot, caller) => {
+                let rec = self.scheduler.wait_for_target(slot, &encoded, caller)?;
+                if encoded == state.root_key {
+                    return Ok(Some(rec));
+                }
+                state.last_result = Some(rec);
+                return Ok(None);
+            }
+            SlotAcquire::Own(guard) => {
+                state.owned_slots.insert(encoded.clone(), guard);
+            }
+        }
+        if let Some(existing) = self.store.get_node(&encoded)? {
+            if existing.state == NodeState::Valid && existing.value.is_some() {
+                self.record_clean_skip(&encoded);
+                state.finish(&encoded, existing.clone());
+                if encoded == state.root_key {
+                    return Ok(Some(existing));
+                }
+                state.last_result = Some(existing);
+                return Ok(None);
+            }
+            if existing.state == NodeState::Suspect && existing.value.is_some() {
+                state.active_order.push(encoded.clone());
+                state.active_set.insert(encoded.clone());
+                let edges = self.store.get_forward_edges(&encoded)?;
+                state.work.push(AnalysisFrame {
+                    configured,
+                    encoded,
+                    phase: FramePhase::VerifySuspect {
+                        existing,
+                        edges,
+                        edge_idx: 0,
+                    },
+                });
+                return Ok(None);
+            }
+        }
+        state.active_order.push(encoded.clone());
+        state.active_set.insert(encoded.clone());
+        self.start_or_finish_virtual(configured, encoded, state)?;
+        Ok(None)
+    }
+
+    fn step_verify_suspect<'a>(
+        &'a self,
+        configured: ConfiguredLabel,
+        encoded: String,
+        existing: NodeRecord,
+        edges: Vec<Edge>,
+        edge_idx: usize,
+        state: &mut AnalysisLoopState<'a, '_>,
+    ) -> Result<Option<NodeRecord>> {
+        if edge_idx >= edges.len() {
+            let promoted = NodeRecord {
+                state: NodeState::Valid,
+                error: None,
+                updated_run_id: self.store.run_id(),
+                ..existing
+            };
+            self.store.put_node(promoted.clone(), None)?;
+            self.record_clean_skip(&encoded);
+            state.finish(&encoded, promoted.clone());
+            state.last_result = Some(promoted);
+            return Ok(None);
+        }
+        let dep_edge = edges[edge_idx].clone();
+        let dep_key = Key::decode(&dep_edge.dep_key)?;
+        if let Key::TargetAnalysis { label } = &dep_key
+            && self.needs_target_work(&dep_edge.dep_key)?
+        {
+            if state.active_set.contains(&dep_edge.dep_key) {
+                bail!(
+                    "dependency cycle detected: {}",
+                    format_cycle(&state.active_order, &dep_edge.dep_key)
+                );
+            }
+            state.work.push(AnalysisFrame {
+                configured,
+                encoded,
+                phase: FramePhase::VerifySuspect {
+                    existing,
+                    edges,
+                    edge_idx,
+                },
+            });
+            state.work.push(AnalysisFrame::inspect(label.clone()));
+            return Ok(None);
+        }
+        let step_stack = make_stack(&state.active_order, &state.active_set);
+        let dep_rec = match dep_key {
+            Key::TargetAnalysis { .. } => self.store.get_node(&dep_edge.dep_key)?,
+            other => Some(self.demand_node(&other, &step_stack)?),
+        };
+        if let Some(rec) = dep_rec
+            && rec.value_rev <= dep_edge.observed_rev
+        {
+            state.work.push(AnalysisFrame {
+                configured,
+                encoded,
+                phase: FramePhase::VerifySuspect {
+                    existing,
+                    edges,
+                    edge_idx: edge_idx + 1,
+                },
+            });
+            return Ok(None);
+        }
+        self.start_or_finish_virtual(configured, encoded, state)?;
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_after_selects<'a>(
+        &'a self,
+        configured: ConfiguredLabel,
+        encoded: String,
+        decl: TargetDecl,
+        rule: RuleValue,
+        bzl_module: Option<FrozenModule>,
+        select_conds: Vec<(String, CanonicalLabel)>,
+        mut edges: Vec<Edge>,
+        state: &mut AnalysisLoopState<'a, '_>,
+    ) -> Result<Option<NodeRecord>> {
+        let mut settings = BTreeMap::new();
+        for (raw_cond, cond_label) in select_conds {
+            let (analysis, rec) = self.read_ready_analysis(&ConfiguredLabel {
+                target: cond_label.clone(),
+                config: configured.config.clone(),
+            })?;
+            edges.push(make_edge(edges.len(), &rec));
+            let spec = config_setting_from_analysis(&raw_cond, &cond_label, &analysis)?;
+            settings.insert(raw_cond, spec);
+        }
+        let effective_config = self.config_for(&configured.config);
+        let target_compat_raw = decl
+            .target_compatible_with
+            .as_ref()
+            .map(|raw| resolve_attr_value(raw, &settings, &effective_config))
+            .transpose()?;
+        let exec_compat_raw = decl
+            .exec_compatible_with
+            .as_ref()
+            .map(|raw| resolve_attr_value(raw, &settings, &effective_config))
+            .transpose()?;
+        let target_compat_labels =
+            collect_compat_labels(self, &decl.label, target_compat_raw.as_ref())?;
+        let mut exec_compat_labels =
+            collect_compat_labels(self, &decl.label, exec_compat_raw.as_ref())?;
+        for raw_rule_exec in &rule.exec_compatible_with {
+            exec_compat_labels.push(self.resolve_dep_label(&decl.label, raw_rule_exec)?.target);
+        }
+        let needed: Vec<ConfiguredLabel> = target_compat_labels
+            .iter()
+            .chain(exec_compat_labels.iter())
+            .map(|label| ConfiguredLabel {
+                target: label.clone(),
+                config: configured.config.clone(),
+            })
+            .collect();
+        let mut resolved_attrs = BTreeMap::new();
+        for (attr_name, raw_val) in &decl.attrs {
+            resolved_attrs.insert(
+                attr_name.clone(),
+                resolve_attr_value(raw_val, &settings, &effective_config)?,
+            );
+        }
+        state.work.push(AnalysisFrame {
+            configured,
+            encoded,
+            phase: FramePhase::CheckCompat {
+                decl,
+                rule,
+                bzl_module,
+                resolved_attrs,
+                target_compat_labels,
+                exec_compat_labels,
+                edges,
+            },
+        });
+        push_missing_targets(
+            self,
+            &mut state.work,
+            &state.active_order,
+            &state.active_set,
+            needed,
+        )?;
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_check_compat<'a>(
+        &'a self,
+        configured: ConfiguredLabel,
+        encoded: String,
+        decl: TargetDecl,
+        rule: RuleValue,
+        bzl_module: Option<FrozenModule>,
+        mut resolved_attrs: BTreeMap<String, RawAttrValue>,
+        target_compat_labels: Vec<CanonicalLabel>,
+        exec_compat_labels: Vec<CanonicalLabel>,
+        mut edges: Vec<Edge>,
+        state: &mut AnalysisLoopState<'a, '_>,
+    ) -> Result<Option<NodeRecord>> {
+        let effective_config = self.config_for(&configured.config);
+        let target_ok = self.check_constraints(
+            &target_compat_labels,
+            &configured.config,
+            &effective_config.target_platform.constraints,
+            "target_compatible_with",
+            &mut edges,
+        )?;
+        let exec_ok = self.check_constraints(
+            &exec_compat_labels,
+            &configured.config,
+            &effective_config.exec_platform.constraints,
+            "exec_compatible_with",
+            &mut edges,
+        )?;
+        if !target_ok || !exec_ok {
+            let rec = self.store_incompatible(&encoded, edges)?;
+            state.finish(&encoded, rec.clone());
+            state.last_result = Some(rec);
+            return Ok(None);
+        }
+        let step_stack = make_stack(&state.active_order, &state.active_set);
+        resolve_missing_toolchain_deps(
+            self,
+            &decl,
+            &rule,
+            &mut resolved_attrs,
+            &mut edges,
+            &step_stack,
+        )?;
+        let mut dep_refs: BTreeMap<String, (LabelRef, bool)> = BTreeMap::new();
+        for (attr_name, val) in &resolved_attrs {
+            let attr_kind = rule.attrs.get(attr_name).map(|spec| &spec.kind);
+            collect_dep_refs_for_attr(self, &decl.label, attr_name, val, attr_kind, &mut dep_refs)?;
+        }
+        let exec_cfg = self.exec_config_id();
+        let mut needed = Vec::new();
+        let mut dep_checks = Vec::new();
+        for (raw, (label_ref, is_exec)) in &dep_refs {
+            let (dep_decl, dep_decl_rec) =
+                self.demand_target_decl(&label_ref.target, &step_stack)?;
+            if !dep_decl
+                .visibility
+                .is_visible_to(&decl.label, &label_ref.target)
+            {
+                bail!(
+                    "visibility error: '{}' cannot depend on '{}'",
+                    decl.label.canonical(),
+                    label_ref.target.canonical()
+                );
+            }
+            let dep_cfg = if *is_exec {
+                exec_cfg.clone()
+            } else {
+                configured.config.clone()
+            };
+            dep_checks.push((
+                raw.clone(),
+                label_ref.clone(),
+                dep_cfg.clone(),
+                dep_decl_rec,
+            ));
+            needed.push(ConfiguredLabel {
+                target: label_ref.target.clone(),
+                config: dep_cfg,
+            });
+        }
+        state.work.push(AnalysisFrame {
+            configured,
+            encoded,
+            phase: FramePhase::Ready {
+                decl,
+                rule,
+                bzl_module,
+                resolved_attrs,
+                dep_checks,
+                edges,
+            },
+        });
+        push_missing_targets(
+            self,
+            &mut state.work,
+            &state.active_order,
+            &state.active_set,
+            needed,
+        )?;
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_ready<'a>(
+        &'a self,
+        configured: ConfiguredLabel,
+        encoded: String,
+        decl: TargetDecl,
+        rule: RuleValue,
+        bzl_module: Option<FrozenModule>,
+        resolved_attrs: BTreeMap<String, RawAttrValue>,
+        dep_checks: Vec<(String, LabelRef, ConfigId, NodeRecord)>,
+        mut edges: Vec<Edge>,
+        state: &mut AnalysisLoopState<'a, '_>,
+    ) -> Result<()> {
+        let mut dep_cache: ResolvedDepMap = BTreeMap::new();
+        let mut dep_incompatible = false;
+        let mut dep_has_validations = false;
+        for (raw, label_ref, dep_cfg, dep_decl_rec) in dep_checks {
+            let (dep_analysis, dep_rec) = self.read_ready_analysis(&ConfiguredLabel {
+                target: label_ref.target.clone(),
+                config: dep_cfg,
+            })?;
+            edges.push(make_edge(edges.len(), &dep_decl_rec));
+            edges.push(make_edge(edges.len(), &dep_rec));
+            if dep_analysis.incompatible {
+                dep_incompatible = true;
+                continue;
+            }
+            dep_has_validations |= dep_analysis.has_transitive_validations;
+            let providers = self.select_subtarget_providers(
+                &label_ref.target,
+                label_ref.subtarget.as_deref(),
+                &dep_analysis,
+            )?;
+            dep_cache.insert(raw, (label_ref.target, label_ref.subtarget, providers));
+        }
+        if dep_incompatible {
+            let rec = self.store_incompatible(&encoded, edges)?;
+            state.finish(&encoded, rec.clone());
+            state.last_result = Some(rec);
+            return Ok(());
+        }
+        let host = SessionEvalHost { session: self };
+        self.counters
+            .targets_analyzed
+            .fetch_add(1, Ordering::Relaxed);
+        let eval_out = eval_rule_impl(
+            &rule,
+            &configured,
+            bzl_module,
+            |heap| {
+                build_attrs_struct(
+                    &decl,
+                    &rule,
+                    &resolved_attrs,
+                    &dep_cache,
+                    self.root_repo_name(),
+                    heap,
+                )
+            },
+            &host,
+        )?;
+        let mut analysis = eval_out.analysis;
+        analysis.has_transitive_validations = dep_has_validations
+            || analysis
+                .providers
+                .contains(&CanonicalProviderId::validation_info());
+        normalize_declared_action_indices(&mut analysis, &configured);
+        let step_stack = make_stack(&state.active_order, &state.active_set);
+        for host_path in eval_out.host_files {
+            let rec = self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        for (section, key) in eval_out.config_reads {
+            let rec = self.demand_node(&Key::ConfigValue { section, key }, &step_stack)?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        let rec = self.store_analysis_node(&encoded, analysis, edges)?;
+        state.finish(&encoded, rec.clone());
+        state.last_result = Some(rec);
+        Ok(())
+    }
+
+    fn start_or_finish_virtual<'a>(
+        &'a self,
+        configured: ConfiguredLabel,
+        encoded: String,
+        state: &mut AnalysisLoopState<'a, '_>,
+    ) -> Result<()> {
+        if let Some(rec) = self.try_finish_virtual(&configured, &encoded)? {
+            state.finish(&encoded, rec.clone());
+            state.last_result = Some(rec);
+            return Ok(());
+        }
+        let step_stack = make_stack(&state.active_order, &state.active_set);
+        let (phase, needed) = self.begin_recompute(&configured, &step_stack)?;
+        state.work.push(AnalysisFrame {
+            configured,
+            encoded,
+            phase,
+        });
+        push_missing_targets(
+            self,
+            &mut state.work,
+            &state.active_order,
+            &state.active_set,
+            needed,
+        )
+    }
+
+    fn config_for(&self, config_id: &ConfigId) -> ConfigContext {
+        if *config_id == self.exec_config_id() {
+            return self.config.for_exec();
+        }
+        self.config.clone()
     }
 
     /// Selects providers for `label` (or a named `subtarget`) from `analysis`.
@@ -649,7 +752,7 @@ impl Session {
                     compat_label.canonical()
                 );
             };
-            if let Some(ProviderValue::Label(label)) = fields.get("label")
+            if let Some(ProviderValue::Label { label, .. }) = fields.get("label")
                 && !active_constraints.contains(label)
             {
                 compatible = false;
@@ -745,6 +848,27 @@ impl Session {
     }
 }
 
+struct AnalysisLoopState<'a, 'b> {
+    root_key: &'b str,
+    active_order: Vec<String>,
+    active_set: BTreeSet<String>,
+    owned_slots: &'b mut BTreeMap<String, InFlightGuard<'a>>,
+    work: Vec<AnalysisFrame>,
+    last_result: Option<NodeRecord>,
+}
+
+impl<'a> AnalysisLoopState<'a, '_> {
+    fn finish(&mut self, encoded: &str, record: NodeRecord) {
+        self.active_set.remove(encoded);
+        if self.active_order.last().is_some_and(|top| top == encoded) {
+            self.active_order.pop();
+        }
+        if let Some(guard) = self.owned_slots.remove(encoded) {
+            guard.complete(Ok(record));
+        }
+    }
+}
+
 struct AnalysisFrame {
     configured: ConfiguredLabel,
     encoded: String,
@@ -798,53 +922,10 @@ enum FramePhase {
     },
 }
 
-fn config_setting_from_analysis(
-    raw_cond: &str,
-    cond_label: &CanonicalLabel,
-    analysis: &AnalysisResult,
-) -> Result<ConfigSettingSpec> {
-    if let Some(fields) = analysis
-        .providers
-        .get(&CanonicalProviderId::config_setting_info())
-    {
-        return config_setting_from_fields(fields);
-    }
-    if let Some(fields) = analysis
-        .providers
-        .get(&CanonicalProviderId::constraint_value_info())
-        && let Some(ProviderValue::Label(label)) = fields.get("label")
-    {
-        return Ok(ConfigSettingSpec {
-            constraint_values: BTreeSet::from([label.clone()]),
-            config_values: BTreeMap::new(),
-        });
-    }
-    bail!(
-        "select condition '{raw_cond}' ({}) does not provide ConfigSettingInfo or ConstraintValueInfo",
-        cond_label.canonical()
-    )
-}
-
 fn make_stack(active_order: &[String], active_set: &BTreeSet<String>) -> CallStack {
     CallStack {
         stack: active_order.to_vec(),
         active: active_set.iter().cloned().collect(),
-    }
-}
-
-fn finish_frame(
-    owned_slots: &mut BTreeMap<String, InFlightGuard<'_>>,
-    active_order: &mut Vec<String>,
-    active_set: &mut BTreeSet<String>,
-    encoded: &str,
-    record: NodeRecord,
-) {
-    active_set.remove(encoded);
-    if active_order.last().is_some_and(|top| top == encoded) {
-        active_order.pop();
-    }
-    if let Some(guard) = owned_slots.remove(encoded) {
-        guard.complete(Ok(record));
     }
 }
 

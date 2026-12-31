@@ -53,7 +53,13 @@ pub enum ProviderValue {
     Dict(BTreeMap<String, ProviderValue>),
     Struct(BTreeMap<String, ProviderValue>),
     Artifact(ArtifactId),
-    Label(CanonicalLabel),
+    Label {
+        label: CanonicalLabel,
+        #[serde(default)]
+        sub_target: Option<String>,
+        #[serde(default)]
+        repo_display: String,
+    },
     CmdArgs(CmdArgsSpec),
     TSet(TSet),
     Provider {
@@ -122,6 +128,29 @@ pub enum CmdArgPart {
     Artifact(ArtifactId),
     Output(ArtifactId),
     Nested(CmdArgsSpec),
+}
+
+impl ProviderValue {
+    /// Constructs a label value with no subtarget and its canonical repository display name.
+    pub fn label(label: CanonicalLabel) -> Self {
+        let repo_display = label.repo.as_str().to_string();
+        Self::Label {
+            label,
+            sub_target: None,
+            repo_display,
+        }
+    }
+}
+
+impl CmdArgsSpec {
+    /// Wraps this spec in an outer spec forcing absolute path rendering for artifacts.
+    pub fn with_absolute(&self) -> Self {
+        Self {
+            parts: vec![CmdArgPart::Nested(self.clone())],
+            absolute: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl CanonicalProviderId {

@@ -5,6 +5,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use anyhow::Result;
 use anyhow::anyhow;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::SmallMap;
@@ -22,7 +23,7 @@ use starlark::values::ValueLike;
 use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
 use starlark::values::list::UnpackList;
-use starlark::values::none::NoneType;
+use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 use starlark::values::structs::AllocStruct;
 use starlark::values::tuple::UnpackTuple;
@@ -95,54 +96,6 @@ impl<'v> StarlarkValue<'v> for NativeNamespace {
 
 impl_simple_alloc!(NativeNamespace);
 
-#[starlark_module]
-fn native_methods(builder: &mut MethodsBuilder) {
-    fn glob(
-        #[starlark(this)] _this: Value<'_>,
-        include: UnpackList<String>,
-        #[starlark(default = UnpackList::default())] exclude: UnpackList<String>,
-        eval: &mut Evaluator<'_, '_, '_>,
-    ) -> starlark::Result<Vec<String>> {
-        require_eval_extra(eval)?
-            .run_glob(&include.items, &exclude.items)
-            .map_err(starlark::Error::new_other)
-    }
-
-    fn package_name(
-        #[starlark(this)] _this: Value<'_>,
-        eval: &mut Evaluator<'_, '_, '_>,
-    ) -> starlark::Result<String> {
-        Ok(require_eval_extra(eval)?.package().to_string())
-    }
-
-    fn repo_name(
-        #[starlark(this)] _this: Value<'_>,
-        eval: &mut Evaluator<'_, '_, '_>,
-    ) -> starlark::Result<String> {
-        Ok(require_eval_extra(eval)?.display_repo_name().to_string())
-    }
-
-    fn read_config<'v>(
-        #[starlark(this)] _this: Value<'v>,
-        section: &str,
-        key: &str,
-        #[starlark(default = NoneType)] default: Value<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        eval_read_config(section, key, default, eval)
-    }
-
-    fn read_root_config<'v>(
-        #[starlark(this)] _this: Value<'v>,
-        section: &str,
-        key: &str,
-        #[starlark(default = NoneType)] default: Value<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        eval_read_config(section, key, default, eval)
-    }
-}
-
 /// Registers Weld's built-in rule engine globals onto `builder`.
 #[starlark_module]
 pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
@@ -153,18 +106,20 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     #[allow(clippy::too_many_arguments)]
     fn rule<'v>(
         #[starlark(require = named)] r#impl: Value<'v>,
-        #[starlark(require = named, default = NoneType)] attrs: Value<'v>,
-        #[starlark(require = named, default = "")] doc: &str,
+        #[starlark(require = named, default = NoneOr::None)] attrs: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] doc: NoneOr<String>,
         #[starlark(require = named, default = false)] is_test: bool,
         #[starlark(require = named, default = false)] is_toolchain: bool,
         #[starlark(require = named, default = false)] is_toolchain_rule: bool,
-        #[starlark(require = named, default = NoneType)] exec_compatible_with: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] exec_compatible_with: NoneOr<
+            Value<'v>,
+        >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<RuleValue> {
         let mut attr_specs = BTreeMap::new();
-        if !attrs.is_none() {
+        if let NoneOr::Other(raw_attrs) = attrs {
             let map =
-                unpack_string_dict(attrs, "rule attrs").map_err(starlark::Error::new_other)?;
+                unpack_string_dict(raw_attrs, "rule attrs").map_err(starlark::Error::new_other)?;
             for (name, val) in map {
                 let spec = val.downcast_ref::<AttrSpec>().cloned().ok_or_else(|| {
                     starlark::Error::new_other(anyhow!(
@@ -174,13 +129,14 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
                 attr_specs.insert(name, spec);
             }
         }
-        let exec_compat = unpack_opt_string_list(exec_compatible_with, "exec_compatible_with")?;
+        let exec_compat = unpack_string_list(exec_compatible_with, "exec_compatible_with")
+            .map_err(starlark::Error::new_other)?;
         let frozen_impl = capture_callable(r#impl, eval).map_err(starlark::Error::new_other)?;
         Ok(RuleValue {
             id: Arc::new(OnceLock::new()),
             impl_fn: frozen_impl,
             attrs: attr_specs,
-            doc: doc.to_string(),
+            doc: doc.into_option().unwrap_or_default(),
             is_test,
             is_toolchain: is_toolchain || is_toolchain_rule,
             exec_compatible_with: exec_compat,
@@ -188,20 +144,20 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     }
 
     fn provider(
-        #[starlark(default = "")] doc: &str,
-        #[starlark(default = NoneType)] fields: Value<'_>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] fields: NoneOr<Value<'_>>,
     ) -> starlark::Result<ProviderType> {
         let mut field_names = Vec::new();
         let mut defaults = BTreeMap::new();
-        if !fields.is_none() {
-            if let Some(list) = ListRef::from_value(fields) {
+        if let NoneOr::Other(raw_fields) = fields {
+            if let Some(list) = ListRef::from_value(raw_fields) {
                 for item in list.iter() {
                     let name = item.unpack_str().ok_or_else(|| {
                         starlark::Error::new_other(anyhow!("provider field name must be string"))
                     })?;
                     field_names.push(name.to_string());
                 }
-            } else if let Some(dict) = DictRef::from_value(fields) {
+            } else if let Some(dict) = DictRef::from_value(raw_fields) {
                 for (key, spec) in dict.iter() {
                     let name = key.unpack_str().ok_or_else(|| {
                         starlark::Error::new_other(anyhow!("provider field name must be string"))
@@ -222,29 +178,31 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         }
         Ok(ProviderType {
             id: Arc::new(OnceLock::new()),
-            doc: doc.to_string(),
+            doc: doc.into_option().unwrap_or_default(),
             fields: field_names,
             defaults,
         })
     }
 
     fn provider_field(
-        #[starlark(default = NoneType)] _typ: Value<'_>,
-        #[starlark(default = NoneType)] default: Value<'_>,
-        #[starlark(default = "")] doc: &str,
+        #[starlark(default = NoneOr::None)] _typ: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<ProviderFieldSpec> {
-        if default.is_none() {
+        let doc_text = doc.into_option().unwrap_or_default();
+        let NoneOr::Other(raw_default) = default else {
             return Ok(ProviderFieldSpec {
                 default: None,
                 has_default: false,
-                doc: doc.to_string(),
+                doc: doc_text,
             });
-        }
-        let converted = starlark_to_provider_value(default).map_err(starlark::Error::new_other)?;
+        };
+        let converted =
+            starlark_to_provider_value(raw_default).map_err(starlark::Error::new_other)?;
         Ok(ProviderFieldSpec {
             default: Some(converted),
             has_default: true,
-            doc: doc.to_string(),
+            doc: doc_text,
         })
     }
 
@@ -267,39 +225,39 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     #[allow(clippy::too_many_arguments)]
     fn cmd_args(
         #[starlark(args)] items: UnpackTuple<Value<'_>>,
-        delimiter: Option<String>,
-        format: Option<String>,
-        #[starlark(default = NoneType)] hidden: Value<'_>,
-        prepend: Option<String>,
-        relative_to: Option<String>,
+        #[starlark(default = NoneOr::None)] delimiter: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] format: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] hidden: NoneOr<Value<'_>>,
+        #[starlark(default = NoneOr::None)] prepend: NoneOr<String>,
+        #[starlark(default = NoneOr::None)] relative_to: NoneOr<String>,
         #[starlark(default = false)] absolute: bool,
     ) -> starlark::Result<CmdArgsValue> {
         let mut spec = CmdArgsSpec {
-            delimiter,
-            format,
-            prepend,
-            relative_to,
+            delimiter: delimiter.into_option(),
+            format: format.into_option(),
+            prepend: prepend.into_option(),
+            relative_to: relative_to.into_option(),
             absolute,
             ..CmdArgsSpec::default()
         };
         for item in items.items {
             append_cmd_arg(item, &mut spec.parts).map_err(starlark::Error::new_other)?;
         }
-        if !hidden.is_none() {
-            collect_hidden_artifacts(hidden, &mut spec.hidden)
+        if let NoneOr::Other(raw_hidden) = hidden {
+            collect_hidden_artifacts(raw_hidden, &mut spec.hidden)
                 .map_err(starlark::Error::new_other)?;
         }
         Ok(CmdArgsValue::from_spec(spec))
     }
 
     fn transitive_set<'v>(
-        #[starlark(default = NoneType)] args_projections: Value<'v>,
-        #[starlark(default = NoneType)] json_projections: Value<'v>,
+        #[starlark(default = NoneOr::None)] args_projections: NoneOr<Value<'v>>,
+        #[starlark(default = NoneOr::None)] json_projections: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<TSetType> {
         let mut args_map = BTreeMap::new();
-        if !args_projections.is_none() {
-            for (name, func) in unpack_string_dict(args_projections, "args_projections")
+        if let NoneOr::Other(raw_args) = args_projections {
+            for (name, func) in unpack_string_dict(raw_args, "args_projections")
                 .map_err(starlark::Error::new_other)?
             {
                 args_map.insert(
@@ -309,8 +267,8 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
             }
         }
         let mut json_map = BTreeMap::new();
-        if !json_projections.is_none() {
-            for (name, func) in unpack_string_dict(json_projections, "json_projections")
+        if let NoneOr::Other(raw_json) = json_projections {
+            for (name, func) in unpack_string_dict(raw_json, "json_projections")
                 .map_err(starlark::Error::new_other)?
             {
                 json_map.insert(
@@ -332,7 +290,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     fn read_config<'v>(
         section: &str,
         key: &str,
-        #[starlark(default = NoneType)] default: Value<'v>,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         eval_read_config(section, key, default, eval)
@@ -341,7 +299,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     fn read_root_config<'v>(
         section: &str,
         key: &str,
-        #[starlark(default = NoneType)] default: Value<'v>,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         eval_read_config(section, key, default, eval)
@@ -485,32 +443,82 @@ pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
     );
 }
 
+#[starlark_module]
+fn native_methods(builder: &mut MethodsBuilder) {
+    fn glob(
+        #[starlark(this)] _this: Value<'_>,
+        include: UnpackList<String>,
+        #[starlark(default = UnpackList::default())] exclude: UnpackList<String>,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<Vec<String>> {
+        require_eval_extra(eval)?
+            .run_glob(&include.items, &exclude.items)
+            .map_err(starlark::Error::new_other)
+    }
+
+    fn package_name(
+        #[starlark(this)] _this: Value<'_>,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<String> {
+        Ok(require_eval_extra(eval)?.package().to_string())
+    }
+
+    fn repo_name(
+        #[starlark(this)] _this: Value<'_>,
+        eval: &mut Evaluator<'_, '_, '_>,
+    ) -> starlark::Result<String> {
+        Ok(require_eval_extra(eval)?.display_repo_name().to_string())
+    }
+
+    fn read_config<'v>(
+        #[starlark(this)] _this: Value<'v>,
+        section: &str,
+        key: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        eval_read_config(section, key, default, eval)
+    }
+
+    fn read_root_config<'v>(
+        #[starlark(this)] _this: Value<'v>,
+        section: &str,
+        key: &str,
+        #[starlark(default = NoneOr::None)] default: NoneOr<Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        eval_read_config(section, key, default, eval)
+    }
+}
+
+pub(crate) fn unpack_string_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<String>> {
+    let NoneOr::Other(raw) = value else {
+        return Ok(Vec::new());
+    };
+    let list =
+        ListRef::from_value(raw).ok_or_else(|| anyhow!("{context} expects a list of strings"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list.iter() {
+        let text = entry.unpack_str().ok_or_else(|| {
+            anyhow!(
+                "{context} entries must be strings, got '{}'",
+                entry.get_type()
+            )
+        })?;
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
 fn eval_read_config<'v>(
     section: &str,
     key: &str,
-    default: Value<'v>,
+    default: NoneOr<Value<'v>>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
     let extra = require_eval_extra(eval)?;
     match extra.read_config(section, key) {
         Some(val) => Ok(eval.heap().alloc(val)),
-        None => Ok(default),
+        None => Ok(default.into_option().unwrap_or_else(Value::new_none)),
     }
-}
-
-fn unpack_opt_string_list(value: Value<'_>, context: &str) -> starlark::Result<Vec<String>> {
-    if value.is_none() {
-        return Ok(Vec::new());
-    }
-    let list = ListRef::from_value(value).ok_or_else(|| {
-        starlark::Error::new_other(anyhow!("{context} expects a list of strings"))
-    })?;
-    let mut out = Vec::with_capacity(list.len());
-    for entry in list.iter() {
-        let text = entry.unpack_str().ok_or_else(|| {
-            starlark::Error::new_other(anyhow!("{context} entries must be strings"))
-        })?;
-        out.push(text.to_string());
-    }
-    Ok(out)
 }

@@ -1641,3 +1641,99 @@ local_repo("missing", "does-not-exist")
     assert_eq!(pins[0]["owner"], "app");
     assert_eq!(pins[1]["owner"], "lib");
 }
+
+#[test]
+fn lock_and_locked_build_with_git_subdir_succeed() {
+    // Arrange: a git repo hosting a Weld dep under subdir 'sub/' and a root repo pinning it via git_dep.
+    let remote = tempdir().unwrap();
+    init_git_repo(remote.path());
+    write_file(
+        &remote.path().join("sub/REPO.weld"),
+        "repo(name = \"subdep\")\n",
+    );
+    write_file(&remote.path().join("sub/msg.txt"), "from-subdir");
+    write_file(
+        &remote.path().join("sub/BUILD"),
+        "export_file(name = \"msg\", src = \"msg.txt\", visibility = [\"PUBLIC\"])\n",
+    );
+    git_commit_all(remote.path(), "init subdir dep");
+    let root = create_weld_repo();
+    write_file(
+        &root.path().join("REPO.weld"),
+        &format!(
+            "repo(name = \"app\")\ngit_dep(\"subdep\", \"file://{}\", branch = \"main\", subdir = \"sub\")\n",
+            remote.path().display()
+        ),
+    );
+    write_file(
+        &root.path().join("BUILD"),
+        "alias(name = \"msg\", actual = \"@subdep//:msg\")\n",
+    );
+
+    // Act: run `weld lock` then `weld build --locked //:msg`.
+    let (lock_out, lock_json) = run_weld(root.path(), &["lock"]);
+    let lock_text = fs::read_to_string(root.path().join("REPO.lock")).unwrap();
+    let lock_val: Value = serde_json::from_str(&lock_text).unwrap();
+    let (build_out, build_json) = run_weld(root.path(), &["build", "--locked", "//:msg"]);
+
+    // Assert: REPO.lock splits origin and subdir cleanly and locked build succeeds.
+    assert!(lock_out.status.success(), "{lock_json}");
+    let entry = &lock_val["repos"][0];
+    assert_eq!(entry["subdir"], "sub");
+    assert!(!entry["origin"].as_str().unwrap().contains('#'));
+    assert!(build_out.status.success(), "{build_json}");
+    assert_eq!(
+        fs::read_to_string(first_materialized_path(&build_json)).unwrap(),
+        "from-subdir"
+    );
+}
+
+#[test]
+fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
+    // Arrange: root repo with a subdirectory and an external local_dep exporting fixture_tool.
+    let ext = create_weld_repo();
+    let tool_rel = install_repo_fixture(ext.path());
+    write_file(
+        &ext.path().join("BUILD"),
+        &format!(
+            "export_file(name = \"tool\", src = \"{tool_rel}\", executable = True, visibility = [\"PUBLIC\"])\n"
+        ),
+    );
+    let root = create_weld_repo();
+    let sub = root.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    write_file(
+        &root.path().join("REPO.weld"),
+        &format!(
+            "repo(name = \"runner\")\nlocal_dep(\"ext\", \"{}\")\n",
+            ext.path().display()
+        ),
+    );
+    write_file(
+        &root.path().join("BUILD"),
+        "alias(name = \"tool_a\", actual = \"@ext//:tool\")\nalias(name = \"tool_b\", actual = \"@ext//:tool\")\n",
+    );
+
+    // Act: run @ext//:tool from sub/ and attempt wildcard `weld run //:all`.
+    let run_ok = Command::new(weld_bin())
+        .args(["run", "--repo"])
+        .arg(root.path())
+        .args(["--json", "@ext//:tool", "--", "exit-with", "0"])
+        .current_dir(&sub)
+        .output()
+        .unwrap();
+    let run_ok_json: Value = serde_json::from_slice(&run_ok.stdout).unwrap();
+    let (multi_out, multi_json) = run_weld(root.path(), &["run", "//:all"]);
+
+    // Assert: external tool executes cleanly from sub/ and multi-target run is rejected.
+    assert!(run_ok.status.success(), "{run_ok_json}");
+    assert_eq!(run_ok_json["run_exit_code"], 0);
+    assert!(!multi_out.status.success());
+    assert!(
+        multi_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("expects exactly 1 target"),
+        "{multi_json}"
+    );
+}

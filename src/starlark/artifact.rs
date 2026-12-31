@@ -205,11 +205,11 @@ impl<'v> StarlarkValue<'v> for StarlarkArtifact {
                 self.id,
                 ArtifactId::Source { .. }
             ))),
-            "owner" => match &self.id {
-                ArtifactId::Declared { owner, .. } => {
+            "owner" => match self.id.base_declared() {
+                Some((owner, _, _)) => {
                     Some(heap.alloc(StarlarkLabel::new(owner.target.clone(), None)))
                 }
-                _ => Some(Value::new_none()),
+                None => Some(Value::new_none()),
             },
             _ => None,
         }

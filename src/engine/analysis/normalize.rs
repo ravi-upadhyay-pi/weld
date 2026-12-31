@@ -49,6 +49,9 @@ pub fn normalize_declared_action_indices(
         for id in &mut dyn_spec.inputs {
             rewrite(id);
         }
+        for val in dyn_spec.captured_args.values_mut() {
+            rewrite_provider_artifacts(val, &rewrite);
+        }
     }
     for action in &mut analysis.actions {
         rewrite_action_artifacts(&mut action.kind, &rewrite);
