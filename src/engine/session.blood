@@ -120,9 +120,18 @@ priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, id: wel
         ensure_bytes(mut s, id)?
         let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
         let _ = weld.exec.staging.within(root, path)?
-        weld.cache.local.materialize(s.cas, value, path)?
+        if !current_output(value, path) { weld.cache.local.materialize(s.cas, value, path)? }
     }
     s.build.outputs.push(move path)
+}
+
+// Published files are user-editable. A size or timestamp match alone is insufficient.
+priv fn current_output(value: weld.model.action.ArtifactValue, path: str) -> bool needs { std.sys.Fs } {
+    let .File { digest, executable } = value else { return false }
+    let info = std.sys.Fs.stat(path) ?? return false
+    let mode: u32 = if executable { 0o755 } else { 0o644 }
+    if info.kind != .File || info.len != digest.size_bytes || (info.mode & 0o7777) != mode { return false }
+    weld.model.digest.digest_bytes(std.sys.Fs.read(path) ?? return false) == digest
 }
 
 priv struct Batch {

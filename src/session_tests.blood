@@ -43,6 +43,10 @@ test "dispatch_build_reuses_valid_outputs_and_recovers_evicted_blobs" {
         // Act: repeat the build, then remove only the content store.
         let cold = successful_report(args)?
         let warm = successful_report(args)?
+        std.sys.write_text(warm.outputs[0], "generated: oops")?
+        let repaired = successful_report(args)?
+        assert repaired.stats.actions_executed == 0
+        assert std.sys.Fs.read_text(repaired.outputs[0])? == "generated: good"
         std.sys.Fs.remove_tree("$root/weld-out/cas")?
         let recovered = successful_report(args)?
 
