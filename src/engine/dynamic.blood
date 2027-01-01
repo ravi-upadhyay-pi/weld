@@ -2,7 +2,7 @@ namespace weld.engine.dynamic
 
 /// Bind UTF-8 file contents and output short paths in declaration order. The
 /// callback runs against the same immutable module graph as the owning rule.
-pub fn expand(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, index: u32, modules: Vec<weld.lang.ast.Module>) -> weld.model.action.ActionSpec
+pub fn expand(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, index: u32, modules: Vec<weld.lang.ast.Module>) -> weld.model.provider.AnalysisResult
     needs { std.sys.Fs } fails { weld.error.WeldError } {
     let .Dynamic { inputs: declared, func_module, func_name, captures } = spec.kind else { fail weld.error.msg("expected a dynamic action") }
     let module = modules.find { m => m.file == func_module } ?? fail weld.error.msg("dynamic module '$func_module' was not loaded")
@@ -30,28 +30,27 @@ pub fn expand(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.A
     let available: Set<weld.model.action.ArtifactId> = Set.new()
     for id in declared { let _ = available.insert(id.clone()) }
     for id in captures { let _ = available.insert(id.clone()) }
-    let steps: Vec<weld.model.action.Subaction> = []
-    let local_only = spec.local_only
+    let actions: Vec<weld.model.action.ActionSpec> = []
     for i in 0..result.calls.len() {
-        let single = result.calls.len() == 1
-        let label = if single { owner.clone() } else { inner.clone() }
-        let ordinal = if single { index } else { i.to_u32() }
-        let action = weld.engine.analysis.lower(label, ordinal, result.calls[i], module, Map.new())?
-        if action.kind is .Dynamic { .. } || action.kind is .Map { .. } || action.kind is .Sequence { .. } {
+        let ordinal = i.to_u32()
+        let action = weld.engine.analysis.lower(inner, ordinal, result.calls[i], module, Map.new())?
+        if action.kind is .Dynamic { .. } || action.kind is .Map { .. } {
             fail weld.error.msg("dynamic rule '$func_name' must emit concrete actions")
         }
         if i + 1 == result.calls.len() && action.outputs != spec.outputs { fail weld.error.msg("dynamic rule '$func_name' changed declared outputs") }
-        let refs = weld.engine.plan.spec_inputs(label, ordinal, action, [])?
+        let refs = weld.engine.plan.spec_inputs(inner, ordinal, action, [])?
         for id in refs {
+            if id is .Projected { owner: producer, action_idx, short_path, .. } && available.contains(.Declared { owner: producer.clone(), action_idx, short_path: short_path.clone() }) { continue }
+            if id is .Source { repo, rel_path } && (captures.any { capture =>
+                capture is .Source { repo: base, rel_path: path } && repo == base && rel_path.starts_with("$path/")
+            }) { continue }
             if !available.contains(id) { fail weld.error.msg("undeclared dynamic input '${id.canonical_rel_path()}'") }
         }
-        local_only = local_only || action.local_only
-        if single { action.local_only = local_only; return action }
-        if action.kind is .Download { .. } || action.kind is .Extract { .. } { fail weld.error.msg("download archives outside dynamic callbacks") }
+        action.local_only = spec.local_only || action.local_only
         for output in action.outputs {
-            let _ = available.insert(.Declared { owner: label.clone(), action_idx: ordinal, short_path: output.short_path.clone() })
+            let _ = available.insert(.Declared { owner: inner.clone(), action_idx: ordinal, short_path: output.short_path.clone() })
         }
-        steps.push(weld.model.action.Subaction { spec: action, inputs: refs })
+        actions.push(move action)
     }
-    weld.model.action.ActionSpec { kind: .Sequence { owner: inner, steps }, local_only, ..spec.clone() }
+    weld.model.provider.AnalysisResult { label: inner, providers: [], actions, default_outputs: [], tsets: [] }
 }

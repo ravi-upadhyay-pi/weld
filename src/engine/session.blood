@@ -12,6 +12,7 @@ priv struct Session {
     delta: weld.changes.Delta
     offline: bool
     strict: bool
+    aliases: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactId> = Map.new()
     sources: Map<weld.model.action.ArtifactId, str> = Map.new()
     deferred: Map<weld.model.key.Key, Recipe> = Map.new()
     ready: Set<weld.model.action.ArtifactId> = Set.new()
@@ -200,7 +201,7 @@ priv struct Pending {
 }
 
 priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, step: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, target: weld.model.provider.AnalysisResult, options: weld.cli.Options, plan: weld.engine.plan.Plan, mut batch: Batch)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
     let edges: Vec<weld.model.key.Edge> = []
@@ -229,16 +230,16 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         edges.push(move edge)
         inputs.insert(id.clone(), s.values.get(id) ?? fail weld.error.msg("missing input ${id.canonical_rel_path()}"))
     }
-    if declared.kind is .Dynamic { .. } || declared.kind is .Map { .. } {
-        for id in step.inputs { ensure_bytes(mut s, id)? }
-    }
-    let spec = if declared.kind is .Dynamic { .. } {
+    if declared.kind is .Dynamic { inputs: manifest, .. } {
+        for id in manifest { ensure_bytes(mut s, id)? }
         let modules = plan.modules.get_view(step.owner) ?? fail weld.error.msg("missing dynamic module")
-        weld.engine.dynamic.expand(step.owner, declared, s.cas, inputs, step.index, modules)?
-    } else { declared.clone() }
-    // Apply after dynamic expansion and before fingerprinting, including replay jobs.
-    spec.strict = s.strict && (spec.kind is .Run { .. } || spec.kind is .Map { .. } || spec.kind is .Sequence { .. })
+        let expansion = weld.engine.dynamic.expand(step.owner, declared, s.cas, inputs, step.index, modules)?
+        return s.run_callback(mut db, roots, step, declared, expansion, options)?
+    }
+    let spec = declared.clone()
+    spec.strict = s.strict && (spec.kind is .Run { .. } || spec.kind is .Map { .. })
     if spec.kind is .Map { .. } {
+        for id in step.inputs { ensure_bytes(mut s, id)? }
         let report = mapped_test(s.cas, step.owner, spec, inputs, options)?
         s.build.tests.push(move report)
         return
@@ -365,4 +366,42 @@ priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: wel
     let scope = fingerprint(key, spec, inputs, true)
     let discovery = fingerprint(key, spec, inputs, false)
     weld.engine.mapped.run(owner, spec, root, "$cas/tests/${scope.sha256}", options, discovery.sha256)?
+}
+
+// Each emitted action has its own fingerprint, hit/recovery path and worker slot.
+// The enclosing rule sees only the final action's declared outputs.
+priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, outer: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, expansion: weld.model.provider.AnalysisResult, options: weld.cli.Options)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let captured: Set<weld.model.action.ArtifactId> = Set.new()
+    let steps: Vec<weld.engine.plan.Step> = []
+    let owner = expansion.label
+    let plan = weld.engine.plan.Plan {}
+    let upload = s.frontier.contains(.ActionExec { owner: outer.owner.clone(), action_idx: outer.index })
+    for i in 0..expansion.actions.len() {
+        let refs = weld.engine.plan.action_inputs(expansion, i)?
+        for id in refs {
+            if id is .Projected { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
+            if id is .Declared { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
+        }
+        if upload { let _ = s.frontier.insert(.ActionExec { owner: owner.clone(), action_idx: i.to_u32() }) }
+        steps.push(weld.engine.plan.Step { owner: owner.clone(), index: i.to_u32(), inputs: refs })
+    }
+    for wave in weld.engine.scheduler.waves(steps, captured)? {
+        let batch = Batch {}
+        for step in wave.view_of() {
+            s.prepare(mut db, roots, step, expansion.actions[step.index.to_u64()], expansion, options, plan, mut batch)?
+        }
+        let results = weld.engine.scheduler.run(batch.jobs, options.globals.jobs)?
+        for i in 0..results.len() { s.finish(batch.pending[i], results[i], false)? }
+    }
+    for output in declared.outputs {
+        let source = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: (steps.len() - 1).to_u32(), short_path: output.short_path.clone() }
+        let id = weld.model.action.ArtifactId.Declared { owner: outer.owner.clone(), action_idx: outer.index, short_path: output.short_path.clone() }
+        let value = s.values.get(source) ?? fail weld.error.msg("missing callback output ${output.short_path}")
+        let edge = s.revisions.get(source) ?? fail weld.error.msg("missing callback producer ${output.short_path}")
+        s.values.insert(id.clone(), value)
+        s.revisions.insert(id.clone(), edge)
+        s.aliases.insert(id, source)
+    }
 }

@@ -353,3 +353,36 @@ test "dispatch_native_prelude_resolves_groups_aliases_and_test_suites" {
         assert suite.ok && suite.tests.len() == 1
     }
 }
+
+test "dispatch_dynamic_projection_reuses_unmodified_shard_after_input_edit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-shards")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            rule generate(inputs: Vec<str>, outputs: Vec<str>, captures: Vec<Artifact>) {
+                let a = ctx.actions.copy(src: captures[0].project("a"), out: "a.obj")
+                let b = ctx.actions.copy(src: captures[0].project("b"), out: "b.obj")
+                ctx.actions.copied_dir(entries: {"a": a, "b": b}, out: outputs[0])
+            }
+            rule compile(a: File, b: File) {
+                let dir = ctx.actions.copied_dir(entries: {"a": a, "b": b}, out: "ir")
+                return ctx.actions.dynamic(inputs: [], captures: [dir], out: "bin", is_dir: true, func_name: "generate")
+            }
+            compile(name: "compile", a: "a.in", b: "b.in")
+            """)?
+        std.sys.write_text("$root/a.in", "aa")?
+        std.sys.write_text("$root/b.in", "bb")?
+        let args = session_args(root, "build", ":compile")
+        let cold = successful_report(args)?
+        std.sys.write_text("$root/a.in", "cc")?
+        let changed = successful_report(args)?
+        let warm = successful_report(args)?
+
+        assert cold.stats.actions_executed == 4
+        assert changed.stats.actions_executed == 3 && changed.stats.cache_local_hits == 1
+        assert warm.stats.actions_executed == 0 && warm.stats.cache_local_hits == 4
+        assert std.sys.Fs.read_text("${warm.outputs[0]}/a")? == "cc"
+    }
+}

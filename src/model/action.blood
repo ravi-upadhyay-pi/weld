@@ -66,7 +66,6 @@ pub enum ActionKind {
     Download { url: str, mirrors: Vec<str> = [], sha256: str, size_bytes: Option<u64> = .None }
     Extract { archive: ArtifactId, strip_prefix: str }
     Dynamic { inputs: Vec<ArtifactId>, func_module: str, func_name: str, captures: Vec<ArtifactId> = [] }
-    Sequence { owner: weld.model.label.ConfiguredLabel, steps: Vec<Subaction> }
     Map {
         discover_cmd: CmdSpec
         batch_cmd: CmdSpec
@@ -84,12 +83,6 @@ pub struct DeclaredOutput {
     pub short_path: str
     pub is_dir: bool
     pub executable: bool
-}
-
-@derive(Eq, Show, std.Json)
-pub struct Subaction {
-    pub spec: ActionSpec
-    pub inputs: Vec<ArtifactId>
 }
 
 @derive(Eq, Show, std.Json)

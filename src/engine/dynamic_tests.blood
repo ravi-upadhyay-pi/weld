@@ -41,12 +41,12 @@ test "expand_reads_declared_CAS_files_in_order_from_loaded_modules" {
 
         let action = expand(label, result.actions[1], "/cas", inputs, 1, plan.modules.get(label)?)?
 
-        assert action.kind == .Write { content: "DYN:xy", executable: false }
-        assert action.outputs == result.actions[1].outputs
+        assert action.actions[0].kind == .Write { content: "DYN:xy", executable: false }
+        assert action.actions[0].outputs == result.actions[1].outputs
     }
 }
 
-test "expand_run_keeps_output_index_and_local_only" {
+test "expand_run_namespaces_callback_indices_and_keeps_local_only" {
     provide { std.sys.MemFs } {
         let module = weld.lang.parser.parse_module("BUILD", """
             rule generate(inputs: Vec<str>, outputs: Vec<str>) {
@@ -56,8 +56,8 @@ test "expand_run_keeps_output_index_and_local_only" {
 
         let action = expand(owner(), spec([]), "/cas", Map.new(), 7, [module])?
 
-        assert action.local_only
-        assert action.kind is .Run { cmd, .. } && cmd.parts[1] == .Artifact(.Declared { owner: owner(), action_idx: 7, short_path: "out" })
+        assert action.actions[0].local_only
+        assert action.actions[0].kind is .Run { cmd, .. } && cmd.parts[1] == .Artifact(.Declared { owner: action.label.clone(), action_idx: 0, short_path: "out" })
     }
 }
 

@@ -13,6 +13,7 @@ priv struct Recipe {
 priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
+    if s.aliases.lookup(id) is .Some(producer) { return ensure_bytes(mut s, producer)? }
     if id is .Projected { owner, action_idx, short_path, .. } {
         return ensure_bytes(mut s, .Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() })?
     }
