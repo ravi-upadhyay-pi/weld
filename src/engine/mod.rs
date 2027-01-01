@@ -75,6 +75,7 @@ use crate::model::PersistencePolicy;
 use crate::model::PersistenceTrigger;
 use crate::model::RepoId;
 use crate::model::ResolvedStorageConfig;
+use crate::model::SandboxMode;
 use crate::model::Stats;
 use crate::model::Value;
 use crate::model::WatcherMode;
@@ -201,6 +202,8 @@ pub struct CommandSession<'rt> {
     pub counters: EngineCounters,
     pub baseline_mode: String,
     pub offline: bool,
+    pub sandbox_mode: SandboxMode,
+    pub workspace_roots: Vec<PathBuf>,
     pub progress: ProgressReporter,
 }
 
@@ -555,6 +558,16 @@ impl WorkspaceRuntime {
             watcher_env.as_deref(),
             root_manifest.and_then(|manifest| manifest.watcher),
         )?;
+        let sandbox_mode = args
+            .sandbox
+            .map(SandboxMode::from)
+            .or_else(|| root_manifest.and_then(|manifest| manifest.sandbox))
+            .unwrap_or(SandboxMode::Auto);
+        let workspace_roots: Vec<PathBuf> = repo_graph
+            .repos
+            .values()
+            .map(|entry| entry.root_dir.clone())
+            .collect();
         let change_source: Arc<dyn ChangeSource> = if watcher_mode == WatcherMode::Vcs {
             Arc::new(DefaultChangeSource::with_stamp_cache(Arc::clone(
                 &self.local_cache,
@@ -598,6 +611,8 @@ impl WorkspaceRuntime {
             counters: EngineCounters::default(),
             baseline_mode: "cold".to_string(),
             offline: args.offline,
+            sandbox_mode,
+            workspace_roots,
             progress,
         };
         match self.reconcile_session_inputs(&session, db_reloaded) {

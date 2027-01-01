@@ -165,6 +165,9 @@ pub struct CliArgs {
     /// Select workspace change detection backend (`auto`, `os`, or `vcs`).
     #[arg(long, global = true, value_enum)]
     pub watcher: Option<WatcherArg>,
+    /// Control whether local action execution uses OS sandboxing (`auto` or `off`).
+    #[arg(long, global = true, value_enum)]
+    pub sandbox: Option<SandboxArg>,
     /// Write incremental build counters to a separate file.
     #[arg(long, global = true, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,

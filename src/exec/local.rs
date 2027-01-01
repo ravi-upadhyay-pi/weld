@@ -27,6 +27,9 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::exec::sandbox::PreparedSandbox;
+use crate::exec::sandbox::SandboxContext;
+use crate::exec::sandbox::SandboxPolicy;
 use crate::fs_util::is_abs_host_path;
 #[cfg(not(windows))]
 use crate::fs_util::is_executable;
@@ -35,6 +38,7 @@ use crate::fs_util::relative_path_from;
 
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
+use crate::model::SandboxMode;
 use crate::model::TSet;
 use crate::model::TSetNode;
 use crate::model::label::normalize_rel_path;
@@ -134,6 +138,18 @@ pub fn run_subprocess(
     env_map: &BTreeMap<String, String>,
     cwd: &Path,
 ) -> Result<SubprocessOutput> {
+    run_subprocess_sandboxed(exec_root, tmp_dir, argv, env_map, cwd, None)
+}
+
+/// Executes `argv` like `run_subprocess`, optionally restricting filesystem access via `sandbox`.
+pub fn run_subprocess_sandboxed(
+    exec_root: &Path,
+    tmp_dir: &Path,
+    argv: &[String],
+    env_map: &BTreeMap<String, String>,
+    cwd: &Path,
+    sandbox: Option<&SandboxContext<'_>>,
+) -> Result<SubprocessOutput> {
     let (program_raw, args) = argv
         .split_first()
         .ok_or_else(|| anyhow!("command expanded to empty argv"))?;
@@ -161,8 +177,20 @@ pub fn run_subprocess(
         cmd.env(key, value);
     }
     configure_process_group(&mut cmd);
+    let prepared_sandbox = match sandbox.filter(|ctx| ctx.mode == SandboxMode::Auto) {
+        Some(ctx) => {
+            let policy =
+                SandboxPolicy::for_action(exec_root, tmp_dir, ctx, &program, args, env_map);
+            PreparedSandbox::prepare(&policy)?
+        }
+        None => None,
+    };
+    if let Some(sandbox_guard) = prepared_sandbox.as_ref() {
+        sandbox_guard.attach(&mut cmd);
+    }
     let start = Instant::now();
     let mut child = spawn_retrying_busy(&mut cmd, &program)?;
+    drop(prepared_sandbox);
     #[cfg(unix)]
     let mut pg_guard = ProcessGroupGuard::new(child.id());
     let mut stdout_pipe = child.stdout.take();

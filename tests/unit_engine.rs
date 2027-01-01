@@ -1371,7 +1371,10 @@ fn build_eviction_digest_changed_recovers_transitively_and_concurrently() {
     let repo = dir.path();
     let marker = dir.path().join("marker.txt");
     write_text(&marker, "v1");
-    write_text(&repo.join("WELD"), "repo(name = \"evict\")\n");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"evict\")\nsandbox(mode = \"off\")\n",
+    );
     write_text(
         &repo.join("BUILD"),
         &format!(
@@ -1580,7 +1583,10 @@ fn build_with_inputs_leaf_actions_execute_concurrently_in_action_dag() {
     let repo = dir.path();
     let sync_dir = dir.path().join("sync");
     fs::create_dir_all(&sync_dir).unwrap();
-    write_text(&repo.join("WELD"), "repo(name = \"dagpar\")\n");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"dagpar\")\nsandbox(mode = \"off\")\n",
+    );
     write_text(
         &repo.join("defs.bzl"),
         r#"
@@ -1663,7 +1669,10 @@ fn prefetch_actions_for_targets_executes_transitive_validation_actions() {
     let dir = tempdir().unwrap();
     let repo = dir.path();
     let marker = dir.path().join("validated.marker");
-    write_text(&repo.join("WELD"), "repo(name = \"valdag\")\n");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"valdag\")\nsandbox(mode = \"off\")\n",
+    );
     write_text(&repo.join("a.txt"), "ok");
     write_text(
         &repo.join("defs.bzl"),
@@ -1731,7 +1740,10 @@ fn prefetch_actions_for_targets_executes_intermediate_dynamic_output_actions() {
     let repo = dir.path();
     let sync_dir = dir.path().join("sync");
     fs::create_dir_all(&sync_dir).unwrap();
-    write_text(&repo.join("WELD"), "repo(name = \"dynint\")\n");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"dynint\")\nsandbox(mode = \"off\")\n",
+    );
     write_text(&repo.join("trigger.txt"), "go");
     write_text(
         &repo.join("defs.bzl"),

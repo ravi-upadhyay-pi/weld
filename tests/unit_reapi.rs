@@ -67,6 +67,7 @@ use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::RepoId;
+use crate::model::SandboxMode;
 use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
@@ -1071,6 +1072,8 @@ fn reapi_extract_archive_fetches_missing_archive_from_remote_cas() {
             cache: &cache,
             platform: &platform,
             offline: false,
+            sandbox_mode: SandboxMode::Auto,
+            workspace_roots: &[],
         })
         .unwrap();
 
@@ -1905,7 +1908,11 @@ fn evicted_remote_blob_with_changed_digest_rebuilds_downstream() {
     let repo = repo_dir.path();
     let marker = repo_dir.path().join("marker.txt");
     fs::write(&marker, "v1").unwrap();
-    fs::write(repo.join("WELD"), "repo(name = \"drift_evict\")\n").unwrap();
+    fs::write(
+        repo.join("WELD"),
+        "repo(name = \"drift_evict\")\nsandbox(mode = \"off\")\n",
+    )
+    .unwrap();
     fs::write(
         repo.join("defs.bzl"),
         r#"

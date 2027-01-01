@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::env;
 use std::fs;
 use std::fs::File;
 #[cfg(unix)]
@@ -10,7 +12,9 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
+use std::slice::from_ref;
 
 use flate2::Compression;
 use flate2::Crc;
@@ -34,6 +38,11 @@ use super::map_protocol::DiscoverManifest;
 use super::map_protocol::compute_map_item_digest;
 use super::map_protocol::validate_batch_report;
 use super::map_protocol::validate_manifest;
+use super::sandbox::SandboxContext;
+use super::sandbox::SandboxPolicy;
+use super::sandbox::expand_dir_excluding;
+#[cfg(target_os = "linux")]
+use super::sandbox::landlock_abi_version;
 use super::staging::ExecSandbox;
 use super::staging::capture_outputs;
 use super::staging::materialize_outputs;
@@ -63,6 +72,7 @@ use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::MapSpec;
 use crate::model::RepoId;
+use crate::model::SandboxMode;
 use crate::model::Stats;
 use crate::model::TestCaseSpec;
 use crate::model::TestOutcome;
@@ -236,6 +246,8 @@ fn execute_extract(
         cache,
         platform: &platform,
         offline: false,
+        sandbox_mode: SandboxMode::Auto,
+        workspace_roots: &[],
     })?;
     Ok(result.outputs)
 }
@@ -529,6 +541,8 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
             cache: &cache,
             platform: &platform,
             offline: false,
+            sandbox_mode: SandboxMode::Auto,
+            workspace_roots: &[],
         })
         .unwrap();
     inputs.insert(
@@ -559,6 +573,8 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
             cache: &cache,
             platform: &platform,
             offline: false,
+            sandbox_mode: SandboxMode::Auto,
+            workspace_roots: &[],
         })
         .unwrap();
     let escape_err = LocalExecutor.execute(&ActionContext {
@@ -570,6 +586,8 @@ fn filtered_and_merged_dir_apply_include_exclude_and_reject_escaping_symlink() {
         cache: &cache,
         platform: &platform,
         offline: false,
+        sandbox_mode: SandboxMode::Auto,
+        workspace_roots: &[],
     });
 
     // Assert: override order works and symlink escaping after subdir strip is rejected.
@@ -623,6 +641,8 @@ fn copy_file_mismatched_dir_type_returns_error() {
         cache: &cache,
         platform: &platform,
         offline: false,
+        sandbox_mode: SandboxMode::Auto,
+        workspace_roots: &[],
     });
 
     // Assert: type mismatch fails explicitly.
@@ -791,6 +811,8 @@ fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
             cache: &cache,
             platform: &platform,
             offline: false,
+            sandbox_mode: SandboxMode::Auto,
+            workspace_roots: &[],
         })
         .unwrap();
 
@@ -1603,9 +1625,408 @@ fn download_file_offline_cache_miss_returns_error() {
             cache: &cache,
             platform: &platform,
             offline: true,
+            sandbox_mode: SandboxMode::Auto,
+            workspace_roots: &[],
         })
         .unwrap_err();
 
     // Assert: execution fails fast without spawning curl.
     assert!(err.to_string().contains("--offline"), "{err}");
+}
+
+#[test]
+fn sandbox_policy_blocks_roots_and_allows_toolchain_prefix() {
+    // Arrange: build a policy with workspace root, toolchain bin, flag path, and scratch env vars.
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path().join("repo");
+    let exec_root = repo_root.join("weld-out/exec/run-1/root");
+    let tmp_dir = dir.path().join("tmp");
+    let trees_root = repo_root.join("weld-out/trees");
+    let cas_dir = repo_root.join("weld-out/cas");
+    let toolchain_bin = dir.path().join("toolchain/bin");
+    let toolchain_root = dir.path().join("toolchain");
+    let tool = toolchain_bin.join("compiler");
+    let flag_path = dir.path().join("extra/sysroot");
+    let repo_secret = repo_root.join("secret.txt");
+    let path_bin = dir.path().join("path-tool/bin");
+    let path_root = dir.path().join("path-tool");
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mut env_map = BTreeMap::new();
+    env_map.insert(
+        "TMPDIR".to_string(),
+        dir.path().join("skip-tmp").to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "WELD_SCRATCH_PATH".to_string(),
+        dir.path()
+            .join("skip-scratch")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env_map.insert("PATH".to_string(), path_bin.to_string_lossy().into_owned());
+    let args = vec![
+        format!("--sysroot={}", flag_path.display()),
+        repo_secret.to_string_lossy().into_owned(),
+    ];
+    let ctx = SandboxContext {
+        mode: SandboxMode::Auto,
+        trees_root: Some(&trees_root),
+        cas_dir: Some(&cas_dir),
+        workspace_roots: from_ref(&repo_root),
+    };
+
+    // Act: resolve the sandbox allowlist for the synthetic action.
+    let policy = SandboxPolicy::for_action(&exec_root, &tmp_dir, &ctx, &tool, &args, &env_map);
+
+    // Assert: toolchain prefixes and flag RHS are allowed while blocked roots and repo files are excluded.
+    assert!(policy.rw_dirs.contains(&exec_root));
+    assert!(policy.rw_dirs.contains(&tmp_dir));
+    assert!(policy.ro_paths.contains(&trees_root));
+    assert!(policy.ro_paths.contains(&cas_dir));
+    assert!(policy.ro_paths.contains(&toolchain_root));
+    assert!(policy.ro_paths.contains(&path_root));
+    assert!(policy.ro_paths.contains(&flag_path));
+    assert!(!policy.ro_paths.contains(&repo_root));
+    assert!(!policy.ro_paths.contains(&repo_secret));
+    assert!(!policy.ro_paths.contains(&Path::new("/").to_path_buf()));
+    assert!(!policy.ro_paths.contains(&Path::new("/tmp").to_path_buf()));
+    assert!(!policy.ro_paths.contains(&dir.path().join("skip-tmp")));
+    assert!(!policy.ro_paths.contains(&dir.path().join("skip-scratch")));
+    if let Some(home_dir) = home {
+        assert!(!policy.ro_paths.contains(&home_dir));
+    }
+}
+
+#[test]
+fn sandbox_policy_expands_system_dir_to_exclude_nested_blocked_path() {
+    // Arrange: build a synthetic system root containing a nested blocked home directory.
+    let dir = tempdir().unwrap();
+    let sys_root = dir.path().join("usr");
+    let sys_bin = sys_root.join("bin");
+    let local_bin = sys_root.join("local/bin");
+    let nested_home = sys_root.join("local/google/home/user");
+    fs::create_dir_all(&sys_bin).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&nested_home).unwrap();
+    let mut ro_paths = Vec::new();
+    let seen_rw = HashSet::new();
+    let mut seen_ro = HashSet::new();
+
+    // Act: expand the synthetic system root while excluding the nested home directory.
+    expand_dir_excluding(
+        &sys_root,
+        &[nested_home.as_path()],
+        &mut ro_paths,
+        &seen_rw,
+        &mut seen_ro,
+    );
+
+    // Assert: sibling system directories are allowed while the nested home and its ancestors are excluded.
+    assert!(ro_paths.contains(&sys_bin));
+    assert!(ro_paths.contains(&local_bin));
+    assert!(!ro_paths.contains(&sys_root));
+    assert!(!ro_paths.contains(&sys_root.join("local")));
+    assert!(!ro_paths.contains(&nested_home));
+}
+
+#[test]
+fn sandbox_policy_blocks_ancestor_containing_workspace_root_from_program_prefix() {
+    // Arrange: place a workspace root under a synthetic /usr-like prefix with a sibling bin tool.
+    let dir = tempdir().unwrap();
+    let prefix = dir.path().join("sys");
+    let tool = prefix.join("bin/runner");
+    let repo_root = prefix.join("nested/repo");
+    fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    fs::create_dir_all(&repo_root).unwrap();
+    fs::write(&tool, "").unwrap();
+    let ctx = SandboxContext {
+        mode: SandboxMode::Auto,
+        trees_root: None,
+        cas_dir: None,
+        workspace_roots: from_ref(&repo_root),
+    };
+
+    // Act: compute the sandbox policy when executing the sibling bin tool.
+    let policy = SandboxPolicy::for_action(
+        &repo_root.join("exec"),
+        &dir.path().join("tmp"),
+        &ctx,
+        &tool,
+        &[],
+        &BTreeMap::new(),
+    );
+
+    // Assert: the tool's bin directory is allowed while the ancestor prefix holding repo_root is excluded.
+    assert!(policy.ro_paths.contains(&prefix.join("bin")));
+    assert!(!policy.ro_paths.contains(&prefix));
+    assert!(!policy.ro_paths.contains(&repo_root));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_action_blocks_repo_root_and_home_reads_on_linux() {
+    // Arrange: create undeclared secrets in a repo root, graph.db, and collect $HOME when present.
+    let Some(abi) = landlock_abi_version() else {
+        return;
+    };
+    assert!(abi >= 1);
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path().join("repo");
+    let state_dir = repo_root.join("weld-out");
+    let cache = LayeredCache::local_only(LocalCache::open(&state_dir).unwrap());
+    let secret = repo_root.join("secret.txt");
+    let graph_db = state_dir.join("graph.db");
+    fs::write(&secret, "repo-secret").unwrap();
+    fs::write(&graph_db, "db-secret").unwrap();
+    let exec_root = state_dir.join("exec/run-1/root");
+    let tmp_dir = dir.path().join("tmp");
+    fs::create_dir_all(&exec_root).unwrap();
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let owner = test_owner("blocked-read");
+    let platform = test_platform();
+    let mut probes = vec![
+        ("repo", format!("cat '{}'", secret.display())),
+        ("graph-db", format!("cat '{}'", graph_db.display())),
+    ];
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_path = Path::new(&home);
+        if home_path.is_dir() && home_path != Path::new("/") && home_path != Path::new("/tmp") {
+            probes.push(("home", format!("ls '{}' >/dev/null", home_path.display())));
+        }
+    }
+    let roots = vec![repo_root];
+
+    // Act: execute each undeclared read probe separately under SandboxMode::Auto.
+    let errors: Vec<(String, String)> = probes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (label, script))| {
+            let out_id = ArtifactId::Declared {
+                owner: owner.clone(),
+                action_idx: idx as u32,
+                short_path: format!("{label}.txt"),
+                is_dir: false,
+            };
+            let action = ActionSpec {
+                idx: idx as u32,
+                category: "run".to_string(),
+                identifier: label.to_string(),
+                outputs: vec![DeclaredOutput {
+                    short_path: format!("{label}.txt"),
+                    is_dir: false,
+                }],
+                kind: ActionKind::Run {
+                    cmd: CmdArgsSpec {
+                        parts: vec![
+                            CmdArgPart::Literal("/bin/sh".to_string()),
+                            CmdArgPart::Literal("-c".to_string()),
+                            CmdArgPart::Literal(script),
+                            CmdArgPart::Literal("sh".to_string()),
+                            CmdArgPart::Output(out_id),
+                        ],
+                        ..CmdArgsSpec::default()
+                    },
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    local_only: true,
+                    allow_cache_upload: false,
+                },
+            };
+            let err = LocalExecutor
+                .execute(&ActionContext {
+                    owner: &owner,
+                    action: &action,
+                    inputs: &BTreeMap::new(),
+                    exec_root: &exec_root,
+                    tmp_dir: &tmp_dir,
+                    cache: &cache,
+                    platform: &platform,
+                    offline: false,
+                    sandbox_mode: SandboxMode::Auto,
+                    workspace_roots: &roots,
+                })
+                .unwrap_err();
+            (label.to_string(), err.to_string())
+        })
+        .collect();
+
+    // Assert: Landlock denies every undeclared path individually with Permission denied.
+    for (label, err) in errors {
+        assert!(
+            err.contains("Permission denied"),
+            "probe {label} did not fail with Permission denied: {err}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_action_allows_staged_trees_exec_root_tmp_and_declared_host_tools() {
+    // Arrange: stage a tree input symlinked into weld-out/trees and create an external bin/lib tool.
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path().join("repo");
+    let state_dir = repo_root.join("weld-out");
+    let cache = LayeredCache::local_only(LocalCache::open(&state_dir).unwrap());
+    let host_dir = tempdir().unwrap();
+    let tool_bin = host_dir.path().join("bin/helper");
+    let tool_lib = host_dir.path().join("lib/msg.txt");
+    fs::create_dir_all(tool_bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(tool_lib.parent().unwrap()).unwrap();
+    fs::write(&tool_lib, "from-lib").unwrap();
+    fs::write(
+        &tool_bin,
+        r#"#!/bin/sh
+set -eu
+script_dir=$(dirname "$0")
+echo tmp-ok > "$TMPDIR/scratch"
+mkdir -p stage_a stage_b
+echo mv-ok > stage_a/item
+mv stage_a/item stage_b/item
+echo ignored > /dev/null
+printf '%s|%s|%s|%s' "$(cat bundle/entry.txt)" "$(cat "$script_dir/../lib/msg.txt")" "$(cat "$TMPDIR/scratch")" "$(cat stage_b/item)" > "$1"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool_bin, Permissions::from_mode(0o755)).unwrap();
+    let tree_digest = cache.put_bytes(b"from-tree").unwrap();
+    let tree_id = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "bundle".to_string(),
+        package: String::new(),
+    };
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "entry.txt".to_string(),
+        digest: tree_digest,
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let inputs = BTreeMap::from([(tree_id, ArtifactValue::Directory { manifest })]);
+    let owner = test_owner("allowed-run");
+    let platform = test_platform();
+    let out_id = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 0,
+        short_path: "out.txt".to_string(),
+        is_dir: false,
+    };
+    let action = ActionSpec {
+        idx: 0,
+        category: "run".to_string(),
+        identifier: "allowed".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "out.txt".to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::Run {
+            cmd: CmdArgsSpec {
+                parts: vec![
+                    CmdArgPart::Literal(tool_bin.to_string_lossy().into_owned()),
+                    CmdArgPart::Output(out_id),
+                ],
+                ..CmdArgsSpec::default()
+            },
+            env: BTreeMap::new(),
+            cwd: None,
+            local_only: true,
+            allow_cache_upload: false,
+        },
+    };
+    let exec_root = state_dir.join("exec/run-1/root");
+    let tmp_dir = dir.path().join("tmp");
+    let roots = vec![repo_root];
+
+    // Act: execute the declared external bin/lib tool as argv[0] under SandboxMode::Auto.
+    let result = LocalExecutor
+        .execute(&ActionContext {
+            owner: &owner,
+            action: &action,
+            inputs: &inputs,
+            exec_root: &exec_root,
+            tmp_dir: &tmp_dir,
+            cache: &cache,
+            platform: &platform,
+            offline: false,
+            sandbox_mode: SandboxMode::Auto,
+            workspace_roots: &roots,
+        })
+        .unwrap();
+
+    // Assert: tree symlink, sibling ../lib read, TMPDIR, /dev/null truncation, and cross-dir rename all succeed.
+    let ArtifactValue::File { digest, .. } = result.outputs.get("out.txt").unwrap() else {
+        panic!("expected file output");
+    };
+    let text = String::from_utf8(cache.get_bytes(digest).unwrap().unwrap()).unwrap();
+    assert_eq!(text, "from-tree|from-lib|tmp-ok|mv-ok");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_off_allows_unsandboxed_action_execution() {
+    // Arrange: create an undeclared file inside the repo root.
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path().join("repo");
+    let state_dir = repo_root.join("weld-out");
+    let cache = LayeredCache::local_only(LocalCache::open(&state_dir).unwrap());
+    let secret = repo_root.join("secret.txt");
+    fs::write(&secret, "repo-secret").unwrap();
+    let owner = test_owner("unsandboxed");
+    let platform = test_platform();
+    let out_id = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 0,
+        short_path: "out.txt".to_string(),
+        is_dir: false,
+    };
+    let action = ActionSpec {
+        idx: 0,
+        category: "run".to_string(),
+        identifier: "unsandboxed".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "out.txt".to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::Run {
+            cmd: CmdArgsSpec {
+                parts: vec![
+                    CmdArgPart::Literal("/bin/sh".to_string()),
+                    CmdArgPart::Literal("-c".to_string()),
+                    CmdArgPart::Literal(format!("cat '{}' > \"$1\"", secret.display())),
+                    CmdArgPart::Literal("sh".to_string()),
+                    CmdArgPart::Output(out_id),
+                ],
+                ..CmdArgsSpec::default()
+            },
+            env: BTreeMap::new(),
+            cwd: None,
+            local_only: true,
+            allow_cache_upload: false,
+        },
+    };
+    let exec_root = state_dir.join("exec/run-1/root");
+    let tmp_dir = dir.path().join("tmp");
+    let roots = vec![repo_root];
+
+    // Act: execute the action with SandboxMode::Off.
+    let result = LocalExecutor
+        .execute(&ActionContext {
+            owner: &owner,
+            action: &action,
+            inputs: &BTreeMap::new(),
+            exec_root: &exec_root,
+            tmp_dir: &tmp_dir,
+            cache: &cache,
+            platform: &platform,
+            offline: false,
+            sandbox_mode: SandboxMode::Off,
+            workspace_roots: &roots,
+        })
+        .unwrap();
+
+    // Assert: unsandboxed execution reads the undeclared file cleanly.
+    let ArtifactValue::File { digest, .. } = result.outputs.get("out.txt").unwrap() else {
+        panic!("expected file output");
+    };
+    let text = String::from_utf8(cache.get_bytes(digest).unwrap().unwrap()).unwrap();
+    assert_eq!(text, "repo-secret");
 }

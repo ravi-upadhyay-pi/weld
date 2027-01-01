@@ -2929,3 +2929,221 @@ worker(name = "worker", worker = "worker_bin", data = "data.txt")
     );
     assert_eq!(exit_status.code(), Some(130));
 }
+
+#[cfg(target_os = "linux")]
+fn kernel_has_landlock() -> bool {
+    fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|lsm| lsm.split(',').any(|entry| entry.trim() == "landlock"))
+}
+
+#[cfg(target_os = "linux")]
+fn run_weld_with_home(repo: &Path, home: &Path, args: &[&str]) -> (Output, Value) {
+    let (subcommand, rest) = args.split_first().expect("non-empty weld args");
+    let output = Command::new(weld_bin())
+        .arg(subcommand)
+        .arg("--repo")
+        .arg(repo)
+        .arg("--json")
+        .env("HOME", home)
+        .env("WELD_CONFIG", "")
+        .env("WELD_NO_DAEMON", "1")
+        .args(rest)
+        .output()
+        .expect("spawn weld");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid json stdout ({err}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output, json)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_action_blocks_repo_root_and_home_reads_on_linux() {
+    // Arrange: create undeclared files in the repo root and an isolated fake HOME directory.
+    if !kernel_has_landlock() {
+        return;
+    }
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let fake_home = tempdir().unwrap();
+    let repo_secret = repo.join("secret.txt");
+    let home_secret = fake_home.path().join("secret.txt");
+    write_file(&repo_secret, "repo-secret");
+    write_file(&home_secret, "home-secret");
+    let repo_cmd =
+        serde_json::to_string(&format!("cat '{}' > \"$1\"", repo_secret.display())).unwrap();
+    let home_cmd =
+        serde_json::to_string(&format!("cat '{}' > \"$1\"", home_secret.display())).unwrap();
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "read_repo",
+    outs = ["repo.out"],
+    cmd = ["/bin/sh", "-c", {repo_cmd}, "--", "$(OUT repo.out)"],
+)
+genrule(
+    name = "read_home",
+    outs = ["home.out"],
+    cmd = ["/bin/sh", "-c", {home_cmd}, "--", "$(OUT home.out)"],
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "landlock-blocks");
+
+    // Act: build both targets under default --sandbox=auto with HOME pointed at fake_home.
+    let (repo_res, repo_json) =
+        run_weld_with_home(repo, fake_home.path(), &["build", "//:read_repo"]);
+    let (home_res, home_json) =
+        run_weld_with_home(repo, fake_home.path(), &["build", "//:read_home"]);
+
+    // Assert: Landlock rejects both undeclared reads with Permission denied.
+    assert!(!repo_res.status.success(), "{repo_json}");
+    assert!(
+        repo_json.to_string().contains("Permission denied"),
+        "{repo_json}"
+    );
+    assert!(!home_res.status.success(), "{home_json}");
+    assert!(
+        home_json.to_string().contains("Permission denied"),
+        "{home_json}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_action_allows_staged_trees_exec_root_tmp_and_declared_host_tools() {
+    // Arrange: build a directory output consumed via tree symlink alongside an external bin/lib tool.
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let host_dir = tempdir().unwrap();
+    let tool_bin = host_dir.path().join("bin/helper");
+    let tool_lib = host_dir.path().join("lib/msg.txt");
+    write_file(&tool_lib, "from-lib");
+    write_exec_script(
+        &tool_bin,
+        r#"#!/bin/sh
+set -eu
+script_dir=$(dirname "$0")
+echo tmp-ok > "$TMPDIR/scratch"
+mkdir -p stage_a stage_b
+echo mv-ok > stage_a/item
+mv stage_a/item stage_b/item
+echo ignored > /dev/null
+printf '%s|%s|%s|%s' "$(cat "$1/entry.txt")" "$(cat "$script_dir/../lib/msg.txt")" "$(cat "$TMPDIR/scratch")" "$(cat stage_b/item)" > "$2"
+"#,
+    );
+    let tool_str = serde_json::to_string(tool_bin.to_str().unwrap()).unwrap();
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"
+def _make_dir_impl(ctx):
+    out = ctx.actions.declare_output("bundle", dir = True)
+    ctx.actions.run(
+        ["/bin/sh", "-c", "mkdir -p \"$1\" && printf from-tree > \"$1/entry.txt\"", "--", out.as_output()],
+        category = "MakeDir",
+    )
+    return [DefaultInfo(default_output = out)]
+
+make_dir = rule(impl = _make_dir_impl, attrs = {})
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+load(":defs.bzl", "make_dir")
+make_dir(name = "bundle")
+genrule(
+    name = "consume",
+    deps = [":bundle"],
+    outs = ["out.txt"],
+    cmd = [{tool_str}, "$(location :bundle)", "$(OUT out.txt)"],
+)
+"#
+        ),
+    );
+    git_commit_all(repo, "landlock-allows");
+
+    // Act: build the downstream consumer under default --sandbox=auto.
+    let (res, json) = run_weld(repo, &["build", "//:consume"]);
+
+    // Assert: staged tree symlink, host tool sibling lib, TMPDIR, /dev/null, and rename all work.
+    assert!(res.status.success(), "{json}");
+    let out_path = json["materialized"][0]["path"].as_str().unwrap();
+    assert_eq!(
+        fs::read_to_string(out_path).unwrap(),
+        "from-tree|from-lib|tmp-ok|mv-ok"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_off_allows_unsandboxed_action_execution() {
+    // Arrange: create an undeclared file in the repo root and separate genrules so action cache never masks sandbox mode.
+    if !kernel_has_landlock() {
+        return;
+    }
+    let dir = create_git_weld_repo();
+    let repo = dir.path();
+    let repo_secret = repo.join("secret.txt");
+    write_file(&repo_secret, "repo-secret");
+    let make_rule = |name: &str, out: &str| {
+        let cmd =
+            serde_json::to_string(&format!("cat '{}' > \"$1\"", repo_secret.display())).unwrap();
+        format!(
+            r#"
+genrule(
+    name = "{name}",
+    outs = ["{out}"],
+    cmd = ["/bin/sh", "-c", {cmd}, "--", "$(OUT {out})"],
+)
+"#
+        )
+    };
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            "{}{}{}{}",
+            make_rule("cli_off", "cli_off.out"),
+            make_rule("manifest_off", "manifest_off.out"),
+            make_rule("local_off", "local_off.out"),
+            make_rule("cli_auto_override", "cli_auto.out"),
+        ),
+    );
+    git_commit_all(repo, "sandbox-off");
+
+    // Act: exercise --sandbox=off, WELD sandbox(mode = "off"), .weld.local override, and --sandbox=auto override.
+    let (cli_off_res, cli_off_json) = run_weld(repo, &["build", "--sandbox=off", "//:cli_off"]);
+    write_file(
+        &repo.join("WELD"),
+        "repo(name = \"sboff\")\nsandbox(mode = \"off\")\n",
+    );
+    let (cfg_off_res, cfg_off_json) = run_weld(repo, &["build", "//:manifest_off"]);
+    let (cli_auto_res, cli_auto_json) =
+        run_weld(repo, &["build", "--sandbox=auto", "//:cli_auto_override"]);
+    write_file(
+        &repo.join("WELD"),
+        "repo(name = \"sboff\")\nsandbox(mode = \"auto\")\n",
+    );
+    write_file(&repo.join(".weld.local"), "sandbox(mode = \"off\")\n");
+    let (local_off_res, local_off_json) = run_weld(repo, &["build", "//:local_off"]);
+
+    // Assert: CLI/WELD/.weld.local off modes allow the read while --sandbox=auto overrides manifest off.
+    assert!(cli_off_res.status.success(), "{cli_off_json}");
+    let out_path = cli_off_json["materialized"][0]["path"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(out_path).unwrap(), "repo-secret");
+    assert!(cfg_off_res.status.success(), "{cfg_off_json}");
+    assert!(local_off_res.status.success(), "{local_off_json}");
+    assert!(!cli_auto_res.status.success(), "{cli_auto_json}");
+    assert!(
+        cli_auto_json.to_string().contains("Permission denied"),
+        "{cli_auto_json}"
+    );
+}

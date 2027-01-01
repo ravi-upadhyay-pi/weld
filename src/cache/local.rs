@@ -124,6 +124,16 @@ impl LocalCache {
         self
     }
 
+    /// Returns the root directory holding immutable materialized `TreeCache` directories.
+    pub fn trees_root(&self) -> &Path {
+        &self.trees_root
+    }
+
+    /// Returns the root directory holding content-addressed blob storage.
+    pub fn cas_dir(&self) -> &Path {
+        &self.cas_dir
+    }
+
     /// Returns the canonical path of an existing verified CAS blob, if present.
     pub fn verified_blob_path(&self, sha256: &str) -> Result<Option<PathBuf>> {
         Ok(self.verified_blob_with_meta(sha256)?.map(|(path, _)| path))

@@ -2,10 +2,12 @@ mod archive;
 pub mod builtin_ops;
 pub mod local;
 pub mod map_protocol;
+pub mod sandbox;
 pub mod staging;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,7 +22,8 @@ use crate::config::PlatformSpec;
 use crate::exec::builtin_ops::execute_builtin_action_with_tsets;
 use crate::exec::local::render_cmd_args_with_tsets;
 use crate::exec::local::render_cmd_string_with_tsets;
-use crate::exec::local::run_subprocess;
+use crate::exec::local::run_subprocess_sandboxed;
+use crate::exec::sandbox::SandboxContext;
 use crate::exec::staging::capture_outputs;
 use crate::exec::staging::prepare_output_dirs;
 use crate::exec::staging::stage_inputs_with_writable_cwd;
@@ -35,6 +38,7 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Digest;
+use crate::model::SandboxMode;
 use crate::model::TSet;
 use crate::model::TSetNode;
 use crate::model::WriteContent;
@@ -50,6 +54,8 @@ pub struct ActionContext<'a> {
     pub cache: &'a LayeredCache,
     pub platform: &'a PlatformSpec,
     pub offline: bool,
+    pub sandbox_mode: SandboxMode,
+    pub workspace_roots: &'a [PathBuf],
 }
 
 /// Boundary trait executing a declared action and returning its content-addressed result.
@@ -102,8 +108,20 @@ impl LocalExecutor {
                         .join(normalize_rel_path(&id.canonical_rel_path())?),
                     None => ctx.exec_root.to_path_buf(),
                 };
-                let outcome =
-                    run_subprocess(ctx.exec_root, ctx.tmp_dir, &argv, &env_map, &run_cwd)?;
+                let sandbox = SandboxContext {
+                    mode: ctx.sandbox_mode,
+                    trees_root: Some(ctx.cache.local().trees_root()),
+                    cas_dir: Some(ctx.cache.local().cas_dir()),
+                    workspace_roots: ctx.workspace_roots,
+                };
+                let outcome = run_subprocess_sandboxed(
+                    ctx.exec_root,
+                    ctx.tmp_dir,
+                    &argv,
+                    &env_map,
+                    &run_cwd,
+                    Some(&sandbox),
+                )?;
                 if outcome.exit_code != 0 {
                     return Err(Error::new(ActionFailure {
                         target: ctx.owner.target.canonical(),

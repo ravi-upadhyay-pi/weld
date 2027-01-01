@@ -175,6 +175,8 @@ impl CommandSession<'_> {
                     cache: &self.cache,
                     platform: &self.config.exec_platform,
                     offline: self.offline,
+                    sandbox_mode: self.sandbox_mode,
+                    workspace_roots: &self.workspace_roots,
                 },
                 digest,
                 &resolve_tset,
