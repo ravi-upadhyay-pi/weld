@@ -41,15 +41,16 @@ jobs:
             bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
           fetch https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip kotlin.zip \
             eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a27
-          jvm=examples/languages/jvm/toolchain
-          mkdir -p "$jvm/jdk"
-          tar -xzf "$RUNNER_TEMP/jdk.tgz" --strip-components=1 -C "$jvm/jdk"
-          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$jvm"
       - name: Build Weld and enable the example packages
         run: |
           blood pkg fetch
           blood build --release -o "$RUNNER_TEMP/weld"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          # Blood checks source trees for symlinks. Stage the JDK only after building Weld.
+          jvm=examples/languages/jvm/toolchain
+          mkdir -p "$jvm/jdk"
+          tar -xzf "$RUNNER_TEMP/jdk.tgz" --strip-components=1 -C "$jvm/jdk"
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$jvm"
           for language in cc go haskell jvm zig; do
             package=examples/languages/$language
             cp "$package/BUILD.example" "$package/BUILD"
