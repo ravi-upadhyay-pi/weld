@@ -174,7 +174,9 @@ pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: we
         .Tree { sources, .. } => { for entry in sources { let _ = ids.insert(entry.artifact.clone()) } }
         .Copy { src, .. } => { let _ = ids.insert(src.clone()) }
         .Extract { archive, .. } => { let _ = ids.insert(archive.clone()) }
-        .Map { discover_cmd, batch_cmd, inputs } => {
+        .Map { discover_cmd, batch_cmd, inputs, covered, env, .. } => {
+            for entry in env { collect(mut ids, entry.value, sets)? }
+            for id in covered { let _ = ids.insert(id.clone()) }
             for id in inputs { let _ = ids.insert(id.clone()) }
             collect(mut ids, discover_cmd, sets)?
             collect(mut ids, batch_cmd, sets)?

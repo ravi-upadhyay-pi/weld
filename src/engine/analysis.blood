@@ -158,7 +158,7 @@ priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
         "ctx.actions.download" => "url sha256 size_bytes executable"
         "ctx.actions.extract" => "archive strip_prefix"
         "ctx.actions.dynamic" => "inputs srcs func_module func_name executable is_dir"
-        "ctx.actions.map" => "inputs srcs discover_cmd batch_cmd"
+        "ctx.actions.map" => "inputs srcs discover_cmd batch_cmd env timeout_ms fingerprint_covered_inputs batch max_batch_size"
         _ => fail unknown("action", call.name, ["ctx.actions.run", "ctx.actions.write", "ctx.actions.copy", "ctx.actions.download", "ctx.actions.extract", "ctx.actions.dynamic", "ctx.actions.map", "genrule", "test"])
     }
     let allowed = "category identifier hidden local_only out outs outputs $fields".split(" ")
@@ -216,7 +216,15 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
             }
             .Dynamic { inputs: files(owner, a, ["inputs", "srcs"], deps)?, func_module, func_name: a.required("func_name")? }
         }
-        "map" => .Map { discover_cmd: command(a.get("discover_cmd"), refs)?, batch_cmd: command(a.get("batch_cmd"), refs)?, inputs: files(owner, a, ["inputs", "srcs"], deps)? }
+        "map" => {
+            let limit = a.number("max_batch_size")? ?? 0
+            let batch = a.get("batch") is .Null || a.flag("batch")?
+            .Map {
+                discover_cmd: command(a.get("discover_cmd"), refs)?, batch_cmd: command(a.get("batch_cmd"), refs)?,
+                inputs: files(owner, a, ["inputs", "srcs"], deps)?, covered: files(owner, a, ["fingerprint_covered_inputs"], deps)?,
+                env: environment(a, refs)?, timeout_ms: a.number("timeout_ms")?, max_batch_size: if batch { limit } else { 1 }
+            }
+        }
         "run" | "genrule" | "test" => run_action(owner, a, refs, deps)?
         _ => fail weld.error.msg("unknown action '${call.name}'")
     }
@@ -232,12 +240,17 @@ priv fn files(owner: weld.model.label.ConfiguredLabel, a: Args, keys: [str], dep
     ids
 }
 
-priv fn run_action(owner: weld.model.label.ConfiguredLabel, a: Args, refs: Map<str, weld.model.action.ArtifactId>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+priv fn environment(a: Args, refs: Map<str, weld.model.action.ArtifactId>) -> Vec<weld.model.action.EnvVar> fails { weld.error.WeldError } {
     let env: Vec<weld.model.action.EnvVar> = []
     let vars = a.get("env")
     if vars is .Map(fields) {
         for pair in fields { env.push(weld.model.action.EnvVar { name: pair.0.clone(), value: command(pair.1, refs)? }) }
     } else if !(vars is .Null) { fail weld.error.msg("expected environment map") }
+    env
+}
+
+priv fn run_action(owner: weld.model.label.ConfiguredLabel, a: Args, refs: Map<str, weld.model.action.ArtifactId>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+    let env = environment(a, refs)?
     let groups: Vec<(str, Vec<str>)> = [("SRCS", ["inputs", "srcs"]), ("TOOLS", ["tools"]), ("DATA", ["data"])]
     for (variable, keys) in groups {
         let parts: Vec<weld.model.action.CmdArgPart> = []

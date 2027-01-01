@@ -301,7 +301,7 @@ priv fn frontier(plan: weld.engine.plan.Plan, d: weld.repo.Discovery, scope: str
 priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool) -> weld.model.digest.Digest {
     let fields: Vec<str> = [key.encode(), std.json.encode(spec)]
     for id in inputs.keys_view() {
-        if mapped && spec.kind is .Map { inputs: cases, .. } && cases.contains(id) { continue }
+        if mapped && spec.kind is .Map { inputs: cases, covered, .. } && (cases.contains(id) || covered.contains(id)) { continue }
         fields.push(id.canonical_rel_path())
         if inputs.get_view(id) is .Some(v) { fields.push(std.json.encode(v)) }
     }
@@ -314,6 +314,8 @@ priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: wel
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = "${tmp.path()}/root"
     weld.exec.staging.prepare(root, cas, inputs, owner, [])?
-    let scope = fingerprint(.MapDiscover { owner: owner.clone(), map_name: spec.identifier.clone() }, spec, inputs, true)
-    weld.engine.mapped.run(owner, spec, root, "$cas/tests/${scope.sha256}", options)?
+    let key = weld.model.key.Key.MapDiscover { owner: owner.clone(), map_name: spec.identifier.clone() }
+    let scope = fingerprint(key, spec, inputs, true)
+    let discovery = fingerprint(key, spec, inputs, false)
+    weld.engine.mapped.run(owner, spec, root, "$cas/tests/${scope.sha256}", options, discovery.sha256)?
 }

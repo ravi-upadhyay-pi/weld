@@ -32,16 +32,27 @@ priv struct Batch { results: Vec<Entry> }
 /// Batch selected cases, reusing passes unless rerun was requested.
 /// The caller scopes cache_dir by runner and shared
 /// inputs; discovery fingerprints identify individual case revisions.
-pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options) -> weld.model.report.TestReport
+pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, discovery: str = "") -> weld.model.report.TestReport
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
-    let .Map { discover_cmd, batch_cmd, inputs } = spec.kind else { fail weld.error.msg("expected a mapped test") }
+    let .Map { discover_cmd, batch_cmd, inputs, env, timeout_ms, covered, max_batch_size } = spec.kind else { fail weld.error.msg("expected a mapped test") }
     let temp = std.r#test.TempDir.with_prefix("weld-map") catch { e => fail weld.error.from_io("create map scratch", e) }
     defer std.r#test.TempDir.close_quiet(move temp)
     let scratch = temp.path()
     let path = "$scratch/discover/manifest.json"
-    let _ = invoke(cwd, "$scratch/discover", discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, spec.strict)?
-    let manifest = read_json<Manifest>(weld.exec.staging.within(scratch, path)?)?
+    let saved = "$cache_dir/discovery-$discovery.json"
+    let cached = !discovery.is_empty() && !options.rerun
+    let context = Runner { strict: spec.strict, env: env.clone(), timeout_ms }
+    let manifest = if cached && (try read_json<Manifest>(saved)) is .Ok(hit) { hit } else {
+        let _ = invoke(cwd, "$scratch/discover", discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, context)?
+        let fresh = read_json<Manifest>(weld.exec.staging.within(scratch, path)?)?
+        if !discovery.is_empty() {
+            std.sys.Fs.make_dir_all(cache_dir) catch { e => fail weld.error.from_io(cache_dir, e) }
+            std.sys.Fs.write_atomic(saved, std.json.encode(fresh)) catch { e => fail weld.error.from_io(saved, e) }
+        }
+        fresh
+    }
     let known: Set<str> = Set.new()
+    for input in covered { let _ = known.insert(weld.exec.staging.relative(input)?) }
     for input in inputs { let _ = known.insert(weld.exec.staging.relative(input)?) }
     let digests: Map<str, str> = Map.new()
     let scope = weld.model.digest.sha256_hex("${std.json.encode(owner)}:${spec.identifier}")
@@ -84,7 +95,15 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
                 }
             }
         }
-        fresh = execute_batch(cwd, "$scratch/batch", batch_cmd, request, spec.strict)?
+        let start: u64 = 0
+        while start < request.cases.len() {
+            let remaining = request.cases.len() - start
+            let size = if max_batch_size == 0 { remaining } else { std.num.min(remaining, max_batch_size) }
+            let part = Request { cases: request.cases.slice(start, start + size) }
+            let entries = execute_batch(cwd, "$scratch/batch-$start", batch_cmd, part, context)?
+            entries.for_each { key, entry => fresh.insert(key.clone(), entry.clone()) }
+            start += size
+        }
         std.sys.Fs.make_dir_all(cache_dir) catch { e => fail weld.error.from_io(cache_dir, e) }
     }
     let report = weld.model.report.TestReport { label: owner.target.clone(), passed: true, cases: [], duration_ms: 0 }
@@ -129,13 +148,13 @@ priv fn case_key(item: Discovered, scope: str, cwd: str, scratch: str, mut diges
     weld.model.digest.sha256_hex(std.json.encode(fields))
 }
 
-priv fn execute_batch(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, request: Request, strict: bool) -> Map<str, Entry>
+priv fn execute_batch(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, request: Request, context: Runner) -> Map<str, Entry>
     needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
     let path = "$scratch/request.json"
     let report = "$scratch/report.json"
     std.sys.write_text(path, std.json.encode(request)) catch { e => fail weld.error.from_io(path, e) }
-    let failed = invoke(cwd, scratch, cmd, [weld.model.action.EnvVar { name: "WELD_REQUEST", value: literal(path) }, weld.model.action.EnvVar { name: "WELD_REPORT", value: literal(report) }], true, strict)?
+    let failed = invoke(cwd, scratch, cmd, [weld.model.action.EnvVar { name: "WELD_REQUEST", value: literal(path) }, weld.model.action.EnvVar { name: "WELD_REPORT", value: literal(report) }], true, context)?
     let batch = read_json<Batch>(weld.exec.staging.within(scratch, report)?)?
     let results: Map<str, Entry> = Map.new()
     let any_failed = false
@@ -157,9 +176,17 @@ priv fn literal(value: str) -> weld.model.action.CmdSpec {
     weld.model.action.CmdSpec { parts: [.Literal(value.clone())] }
 }
 
-priv fn invoke(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], batch: bool, strict: bool) -> bool
+priv struct Runner {
+    strict: bool
+    env: Vec<weld.model.action.EnvVar>
+    timeout_ms: Option<u64>
+}
+
+priv fn invoke(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], batch: bool, context: Runner) -> bool
     needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
-    let command = weld.exec.sandbox.command(cwd, scratch, cmd, env, .None, .None, Map.new(), strict)?
+    let variables = context.env.clone()
+    for variable in env { variables.push(variable.clone()) }
+    let command = weld.exec.sandbox.command(cwd, scratch, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict)?
     let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
     if out.status == .Code(0) { return false }
     if batch && out.status == .Code(1) && (std.sys.Fs.exists("$scratch/report.json") ?? false) { return true }

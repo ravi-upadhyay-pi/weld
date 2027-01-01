@@ -66,7 +66,15 @@ pub enum ActionKind {
     Download { url: str, sha256: str, size_bytes: Option<u64> = .None }
     Extract { archive: ArtifactId, strip_prefix: str }
     Dynamic { inputs: Vec<ArtifactId>, func_module: str, func_name: str }
-    Map { discover_cmd: CmdSpec, batch_cmd: CmdSpec, inputs: Vec<ArtifactId> }
+    Map {
+        discover_cmd: CmdSpec
+        batch_cmd: CmdSpec
+        inputs: Vec<ArtifactId>
+        env: Vec<EnvVar> = []
+        covered: Vec<ArtifactId> = []
+        max_batch_size: u64 = 0
+        timeout_ms: Option<u64> = .None
+    }
 }
 
 /// Output declared by an action prior to execution.

@@ -196,3 +196,27 @@ test "run_rejects_discovery_symlink_outside_scratch" {
         assert result is .Err(e) && weld.error.format_error(e).contains("escapes execution root")
     }
 }
+
+test "run_limits_batch_size_and_reuses_discovery_with_environment" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-map-options")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = temp.path()
+        let discover_cmd = shell(r#"test "$FLAG" = yes && test ! -e ran || exit 2
+            touch ran
+            echo '{"cases":[{"id":"a","fingerprint":"1"},{"id":"b","fingerprint":"2"}]}' > "$WELD_MANIFEST""#)
+        let batch_cmd = shell(r#"test "$FLAG" = yes || exit 2
+            if grep -q '"a"' "$WELD_REQUEST"; then
+                echo '{"results":[{"id":"a","outcome":"pass"}]}' > "$WELD_REPORT"
+            else
+                echo '{"results":[{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT"
+            fi"#)
+        let spec = mapped_action("unused")
+        spec.kind = .Map { discover_cmd, batch_cmd, inputs: [], max_batch_size: 1, env: [weld.model.action.EnvVar { name: "FLAG", value: literal("yes") }] }
+        let cold = run(test_owner(), spec, cwd, "$cwd/cache", weld.cli.Options {}, "same")?
+        let warm = run(test_owner(), spec, cwd, "$cwd/cache", weld.cli.Options {}, "same")?
+
+        assert cold.passed && !cold.cases[1].cached
+        assert warm.passed && warm.cases[0].cached && warm.cases[1].cached
+    }
+}
