@@ -45,6 +45,7 @@ use crate::daemon::paths::current_exe_meta;
 use crate::daemon::paths::meta_path;
 use crate::daemon::paths::prepare_socket_path;
 use crate::daemon::paths::try_lock_daemon;
+use crate::daemon::paths::write_lock_pid;
 use crate::daemon::protocol::ClientRequest;
 use crate::daemon::protocol::CommandResponse;
 use crate::daemon::protocol::DaemonMeta;
@@ -116,9 +117,10 @@ impl Drop for SweepRunningGuard<'_> {
 pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     let out_dir = repo_root.join("weld-out");
     fs::create_dir_all(&out_dir)?;
-    let Some(_daemon_lock) = try_lock_daemon(repo_root)? else {
+    let Some(mut _daemon_lock) = try_lock_daemon(repo_root)? else {
         return Ok(());
     };
+    write_lock_pid(&mut _daemon_lock);
     let meta_file = meta_path(repo_root);
     let _ = fs::remove_file(&meta_file);
     SHUTDOWN_SIGNALED.store(false, Ordering::Release);

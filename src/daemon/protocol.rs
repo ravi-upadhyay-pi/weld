@@ -52,12 +52,12 @@ pub enum ClientRequest {
         cwd: String,
         stream_events: bool,
     },
-    WaitChanges {
-        debounce_ms: u64,
-    },
     Status,
     Stop,
     Flush,
+    WaitChanges {
+        debounce_ms: u64,
+    },
 }
 
 /// Streamed response frame emitted by the resident workspace daemon.

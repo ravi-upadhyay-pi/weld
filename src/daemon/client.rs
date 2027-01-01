@@ -37,6 +37,7 @@ use crate::daemon::paths::daemon_lock_held;
 use crate::daemon::paths::lock_path;
 use crate::daemon::paths::meta_matches;
 use crate::daemon::paths::meta_path;
+use crate::daemon::paths::read_lock_pid;
 use crate::daemon::paths::read_meta;
 use crate::daemon::paths::socket_path;
 use crate::daemon::protocol::ClientRequest;
@@ -399,7 +400,10 @@ fn stop_daemon_inner(repo_root: &Path) -> Result<bool> {
         return Ok(false);
     }
     let meta = read_meta(&meta_path(repo_root));
-    let stored_pid = meta.as_ref().map(|item| item.pid);
+    let stored_pid = meta
+        .as_ref()
+        .map(|item| item.pid)
+        .or_else(|| read_lock_pid(repo_root));
     let sock_path = meta
         .as_ref()
         .map(|item| PathBuf::from(&item.socket_path))
@@ -414,8 +418,11 @@ fn stop_daemon_inner(repo_root: &Path) -> Result<bool> {
             sent_stop = true;
         }
     }
-    if !sent_stop
-        && daemon_lock_held(repo_root)
+    if sent_stop && wait_for_daemon_unlock(repo_root, Duration::from_millis(500)) {
+        cleanup_stale_files(repo_root);
+        return Ok(true);
+    }
+    if daemon_lock_held(repo_root)
         && let Some(pid) = stored_pid
         && pid > 1
         && pid <= i32::MAX as u32
@@ -425,16 +432,20 @@ fn stop_daemon_inner(repo_root: &Path) -> Result<bool> {
         }
         sent_stop = true;
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if !daemon_lock_held(repo_root) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    if daemon_lock_held(repo_root) {
+    if !wait_for_daemon_unlock(repo_root, Duration::from_secs(5)) {
         bail!("timed out waiting for weld daemon to stop");
     }
     cleanup_stale_files(repo_root);
     Ok(sent_stop)
+}
+
+fn wait_for_daemon_unlock(repo_root: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !daemon_lock_held(repo_root) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    !daemon_lock_held(repo_root)
 }

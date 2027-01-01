@@ -3,6 +3,9 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::fs::TryLockError;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -38,6 +41,23 @@ pub(super) fn try_lock_daemon(repo_root: &Path) -> Result<Option<File>> {
             Err(err).with_context(|| format!("lock {}", path.display()))
         }
     }
+}
+
+/// Records the current daemon PID inside an already-locked `daemon.lock` file.
+pub(super) fn write_lock_pid(file: &mut File) {
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", process::id());
+    let _ = file.flush();
+}
+
+/// Reads the recorded daemon PID from `daemon.lock`, if present and valid.
+pub(super) fn read_lock_pid(repo_root: &Path) -> Option<u32> {
+    fs::read_to_string(lock_path(repo_root))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Computes the private per-repo Unix domain socket path without touching the filesystem.
