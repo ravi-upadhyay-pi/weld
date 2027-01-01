@@ -19,8 +19,11 @@ pub fn execute(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.mo
                         .Ok(bytes) => break bytes
                         .Err(err) => {
                             if i == mirrors.len() { fail err }
-                            if err is .Io { message, .. } && message != std.sys.IoKind.NotFound.message() { fail err }
-                            if err is .Msg { message } && (message.contains("HTTP 401") || message.contains("HTTP 403")) { fail err }
+                            match err {
+                                .Io { message, .. } => { if message != std.sys.IoKind.NotFound.message() { fail err } }
+                                .Msg { message } => { if message.contains("HTTP 401") || message.contains("HTTP 403") { fail err } }
+                                _ => fail err
+                            }
                             source = mirrors[i].clone()
                             continue(i + 1)
                         }
