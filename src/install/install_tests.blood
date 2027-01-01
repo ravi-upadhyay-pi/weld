@@ -146,3 +146,16 @@ test "windows_launcher_escapes_percent_and_rejects_command_delimiters" {
     assert (try windows_launcher(["tool.exe", "a\" & command"])).is_err()
     assert (try windows_launcher(["tool.exe", "a\ncommand"])).is_err()
 }
+
+test "runinfo_groups_format_artifacts_after_relocation_and_track_hidden_files" {
+    let data = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "some file" }
+    let hidden = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "other" }
+    let target = tool([.Str("java"), .Str("-cp"), .Map([
+        (r"$type", .Str("CmdArgs")), ("args", .List([.Artifact(data.clone()), .Str("lib")])),
+        ("format", .Str("[{}]")), ("delimiter", .Str(":")), ("hidden", .List([.Artifact(hidden.clone())]))
+    ])])
+    let plan = launch(target)?
+    assert plan.files == [data.clone(), hidden.clone()]
+    assert render(plan, "/root dir")? == ["java", "-cp", "[/root dir/some file]:[lib]"]
+    assert render(plan, "/bundle")? == ["java", "-cp", "[/bundle/some file]:[lib]"]
+}

@@ -27,8 +27,15 @@ pub fn command(root: str, target: weld.model.provider.AnalysisResult, args: Vec<
     cmd
 }
 
+// Keep groups structured until the final workspace or install location is known.
+priv enum Argument {
+    Literal(str)
+    Artifact(weld.model.action.ArtifactId)
+    Group { parts: Vec<Argument>, format: str, delimiter: Option<str> }
+}
+
 priv struct Launch {
-    parts: Vec<weld.model.action.CmdArgPart> = []
+    parts: Vec<Argument> = []
     files: Vec<weld.model.action.ArtifactId> = []
 }
 
@@ -56,17 +63,44 @@ priv fn Launch.append(mut plan: Launch, value: weld.model.provider.ProviderValue
             if !plan.files.contains(id) { plan.files.push(id.clone()) }
             if !hidden { plan.parts.push(.Artifact(id.clone())) }
         }
-        _ => fail weld.error.msg("expected strings or artifacts in RunInfo.args and artifacts in RunInfo.hidden")
+        .Map(fields) => {
+            let group = Launch {}
+            let format = "{}"
+            let delimiter: Option<str> = .None
+            for (key, item) in fields {
+                match key {
+                    "0" | "args" => group.append(item, hidden)?
+                    "hidden" => group.append(item, true)?
+                    "format" | "delimiter" => {
+                        let .Str(text) = item else { fail weld.error.msg("expected string '$key'") }
+                        if key == "format" { format = text.clone() } else { delimiter = .Some(text.clone()) }
+                    }
+                    r"$type" if item == .Str("CmdArgs") || item == .Str("RunInfo") => {}
+                    _ => fail weld.error.msg("invalid RunInfo argument field '$key'")
+                }
+            }
+            for id in group.files { if !plan.files.contains(id) { plan.files.push(id.clone()) } }
+            if !hidden && !group.parts.is_empty() { plan.parts.push(.Group { parts: group.parts, format, delimiter }) }
+        }
+        _ => fail weld.error.msg("expected arguments in RunInfo.args and artifacts in RunInfo.hidden")
     }
 }
 
 priv fn render(plan: Launch, root: str) -> Vec<str> fails { weld.error.WeldError } {
+    render_parts(plan.parts, root)?
+}
+
+priv fn render_parts(parts: Vec<Argument>, root: str) -> Vec<str> fails { weld.error.WeldError } {
     let args: Vec<str> = []
-    for part in plan.parts {
+    for part in parts {
         match part {
             .Literal(s) => args.push(s.clone())
             .Artifact(id) => args.push("$root/${weld.exec.staging.relative(id)?}")
-            .TSetRef(key) => fail weld.error.msg("unsupported RunInfo transitive set '$key'")
+            .Group { parts: nested, format, delimiter } => {
+                let words = render_parts(nested, root)?.map { arg => format.replace("{}", arg) }
+                if delimiter is .Some(separator) { args.push(std.text.join(words, separator)) }
+                else { for word in words { args.push(word.clone()) } }
+            }
         }
     }
     args
