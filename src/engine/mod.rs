@@ -30,7 +30,6 @@ use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::DashMap;
 use dashmap::DashSet;
-use parking_lot::Condvar;
 use parking_lot::Mutex;
 use starlark::environment::FrozenModule;
 use tempfile::TempDir;
@@ -62,11 +61,11 @@ use crate::engine::commands::run_clean_stale_locked;
 use crate::engine::commands::run_lock;
 use crate::engine::commands::run_update;
 use crate::engine::commands::should_commit;
+use crate::engine::materialize::RecoveryState;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::DemandStatus;
 use crate::engine::scheduler::Scheduler;
-use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
 use crate::fs_util::FileStamp;
 use crate::fs_util::canonicalize_clean;
@@ -135,6 +134,7 @@ pub struct EngineCounters {
 pub struct EvictionDigestChanged {
     pub producer_key: Vec<u8>,
     pub rel_path: String,
+    pub epoch: u64,
 }
 
 impl fmt::Display for EvictionDigestChanged {
@@ -149,9 +149,6 @@ impl fmt::Display for EvictionDigestChanged {
 }
 
 impl Error for EvictionDigestChanged {}
-
-/// Single-flight coordination slot for CAS eviction recovery of one producer action.
-pub type RecoverySlot = Arc<(Mutex<Option<Result<Arc<Value>, SlotError>>>, Condvar)>;
 
 /// Frozen `.bzl` or `.json` module paired with all top-level binding names and transitive dep digests.
 #[derive(Debug, Clone)]
@@ -211,7 +208,7 @@ pub struct CommandSession<'rt> {
     pub toolchain_candidates: Vec<CanonicalLabel>,
     pub toolchain_registry: OnceLock<ResolvedToolchainRegistry>,
     exec_toolchain_registry: OnceLock<ResolvedToolchainRegistry>,
-    pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
+    pub(crate) recovery: RecoveryState,
     pub new_source_paths: DashSet<(RepoId, String)>,
     pub rechecked_ignore_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<Vec<u8>>,
@@ -738,7 +735,7 @@ impl WorkspaceRuntime {
             toolchain_candidates,
             toolchain_registry: OnceLock::new(),
             exec_toolchain_registry: OnceLock::new(),
-            recovery_slots: DashMap::new(),
+            recovery: RecoveryState::new(),
             new_source_paths: DashSet::new(),
             rechecked_ignore_repos: DashSet::new(),
             counted_clean_targets: DashSet::new(),

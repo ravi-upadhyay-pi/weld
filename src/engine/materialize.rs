@@ -8,19 +8,20 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use anyhow::Error;
 use anyhow::Result;
-use anyhow::anyhow;
 use anyhow::bail;
+use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
-use crate::engine::RecoverySlot;
 use crate::engine::action_dag::artifact_action_node;
 use crate::engine::action_dag::collect_kind_inputs;
 use crate::engine::scheduler::CallStack;
@@ -224,69 +225,121 @@ impl CommandSession<'_> {
         if still_missing.is_empty() {
             return Ok(());
         }
-        let mut missing_items = Vec::new();
-        let mut unique_producers = Vec::new();
-        let mut seen_producers = HashSet::new();
-        for (artifact_id, value) in resolved {
-            if matches!(artifact_id, ArtifactId::Source { .. }) {
-                continue;
-            }
-            let has_missing = value
-                .try_for_each_file_digest::<()>(|digest| {
-                    if still_missing.contains(digest.sha256.as_str()) {
-                        return Err(());
-                    }
-                    Ok(())
-                })
-                .is_err();
-            if !has_missing {
-                continue;
-            }
-            let Some((owner, action_idx, short_path, sub_path)) =
-                artifact_id.base_declared_with_subpath()
-            else {
-                continue;
-            };
-            let producer_key = (owner.clone(), action_idx);
-            if seen_producers.insert(producer_key.clone()) {
-                unique_producers.push(producer_key);
-            }
-            missing_items.push((owner, action_idx, short_path, sub_path, *value));
+        let epoch = stack
+            .recovery_epoch
+            .unwrap_or_else(|| self.recovery.current_epoch());
+        if let Some(eviction) = self.recovery.aborted_eviction(epoch) {
+            return Err(eviction.into());
         }
-        let recovered_results =
-            self.scheduler
-                .map_parallel(unique_producers, |(owner, action_idx)| {
-                    if mark_frontier
-                        && self.upload_scope == CacheUploadScope::Frontier
-                        && self.repo_graph.is_immutable(&owner.target.repo)
-                    {
-                        self.mark_frontier_boundary(&owner, action_idx, stack)?;
-                    }
-                    let encoded = Key::ActionExec {
-                        owner: owner.clone(),
-                        action_idx,
-                    }
-                    .encode();
-                    let rebuilt =
-                        self.recover_producer_single_flight(&owner, action_idx, &encoded, stack)?;
-                    Ok(((owner, action_idx), rebuilt))
-                });
-        let mut recovered_producers = HashMap::with_capacity(recovered_results.len());
-        for item in recovered_results {
-            let (producer_key, rebuilt) = item?;
-            recovered_producers.insert(producer_key, rebuilt);
-        }
-        for (owner, action_idx, short_path, sub_path, value) in missing_items {
-            self.verify_recovered_artifact(
-                owner,
-                action_idx,
-                short_path,
-                &sub_path,
-                value,
-                &recovered_producers,
-            )?;
+        let producers = collect_missing_producers(resolved, &still_missing);
+        let batch_cancelled = AtomicBool::new(false);
+        let results = self.scheduler.map_parallel(producers, |batch| {
+            self.recover_missing_producer(batch, mark_frontier, epoch, &batch_cancelled, stack)
+        });
+        for item in results {
+            item?;
         }
         Ok(())
+    }
+
+    fn recover_missing_producer(
+        &self,
+        batch: MissingProducer<'_>,
+        mark_frontier: bool,
+        epoch: u64,
+        batch_cancelled: &AtomicBool,
+        stack: &CallStack,
+    ) -> Result<()> {
+        if let Some(eviction) = self.recovery.aborted_eviction(epoch) {
+            return Err(eviction.into());
+        }
+        if batch_cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if mark_frontier
+            && self.upload_scope == CacheUploadScope::Frontier
+            && self.repo_graph.is_immutable(&batch.owner.target.repo)
+        {
+            self.mark_frontier_boundary(&batch.owner, batch.action_idx, stack)?;
+        }
+        if self.all_missing_items_local(&batch.items)? {
+            return Ok(());
+        }
+        let encoded = Key::ActionExec {
+            owner: batch.owner.clone(),
+            action_idx: batch.action_idx,
+        }
+        .encode();
+        let rebuilt = match self.recover_producer_single_flight(
+            epoch,
+            &batch.owner,
+            batch.action_idx,
+            &encoded,
+            stack,
+        ) {
+            Ok(rebuilt) => rebuilt,
+            Err(err) => {
+                batch_cancelled.store(true, Ordering::Release);
+                return Err(err);
+            }
+        };
+        for (short_path, sub_path, value) in &batch.items {
+            if let Err(err) = self.verify_recovered_artifact(
+                epoch,
+                &encoded,
+                short_path,
+                sub_path,
+                value,
+                rebuilt.as_ref(),
+            ) {
+                if let Some(changed) = err.downcast_ref::<EvictionDigestChanged>() {
+                    self.recovery.record_eviction(epoch, changed.clone());
+                }
+                batch_cancelled.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn all_missing_items_local(&self, items: &[(&str, String, &ArtifactValue)]) -> Result<bool> {
+        for (_, _, value) in items {
+            if !self.artifact_blobs_local(value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn action_outputs_local(&self, value: &Value) -> Result<bool> {
+        let Value::ActionExec(ActionResultValue { outputs, .. }) = value else {
+            return Ok(false);
+        };
+        for artifact in outputs.values() {
+            if !self.artifact_blobs_local(artifact)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn resolve_cached_recovery_outcome(
+        &self,
+        epoch: u64,
+        encoded: &[u8],
+        cached: Result<Arc<Value>, SlotError>,
+    ) -> Result<Option<Result<Arc<Value>, Error>>> {
+        match cached {
+            Ok(val) => {
+                if self.action_outputs_local(val.as_ref())? {
+                    Ok(Some(Ok(val)))
+                } else {
+                    self.recovery.invalidate_outcome_if_epoch(epoch, encoded);
+                    Ok(None)
+                }
+            }
+            Err(err) => Ok(Some(Err(err.into_anyhow(encoded)))),
+        }
     }
 
     fn lock_group_dirs(
@@ -393,42 +446,29 @@ impl CommandSession<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn verify_recovered_artifact(
         &self,
-        owner: &ConfiguredLabel,
-        action_idx: u32,
+        epoch: u64,
+        encoded: &[u8],
         short_path: &str,
         sub_path: &str,
         value: &ArtifactValue,
-        recovered_producers: &HashMap<(ConfiguredLabel, u32), Arc<Value>>,
+        rebuilt_val: &Value,
     ) -> Result<()> {
         if self.artifact_blobs_local(value)? {
             return Ok(());
         }
-        let encoded = Key::ActionExec {
-            owner: owner.clone(),
-            action_idx,
-        }
-        .encode();
-        let rebuilt_val = recovered_producers
-            .get(&(owner.clone(), action_idx))
-            .ok_or_else(|| {
-                anyhow!(
-                    "recovery rebuild missing ActionExec value for '{}'",
-                    Key::display_encoded(&encoded)
-                )
-            })?;
-        let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val.as_ref() else {
+        let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val else {
             bail!(
                 "recovery rebuild missing ActionExec value for '{}'",
-                Key::display_encoded(&encoded)
+                Key::display_encoded(encoded)
             );
         };
         let Some(new_val) = outputs.get(short_path) else {
             return Err(EvictionDigestChanged {
-                producer_key: encoded,
+                producer_key: encoded.to_vec(),
                 rel_path: entry_rel_path(short_path, sub_path),
+                epoch,
             }
             .into());
         };
@@ -440,8 +480,9 @@ impl CommandSession<'_> {
         };
         if !matches {
             return Err(EvictionDigestChanged {
-                producer_key: encoded,
+                producer_key: encoded.to_vec(),
                 rel_path: entry_rel_path(short_path, sub_path),
+                epoch,
             }
             .into());
         }
@@ -453,17 +494,39 @@ impl CommandSession<'_> {
 
     fn recover_producer_single_flight(
         &self,
+        epoch: u64,
         owner: &ConfiguredLabel,
         action_idx: u32,
         encoded: &[u8],
         stack: &CallStack,
     ) -> Result<Arc<Value>> {
-        let (slot, is_owner) = match self.recovery_slots.entry(encoded.to_vec()) {
-            Entry::Occupied(existing) => (existing.get().clone(), false),
-            Entry::Vacant(vacant) => {
-                let created = Arc::new((Mutex::new(None), Condvar::new()));
-                vacant.insert(created.clone());
-                (created, true)
+        let (slot, is_owner) = loop {
+            if let Some(eviction) = self.recovery.aborted_eviction(epoch) {
+                return Err(eviction.into());
+            }
+            if let Some(cached) = self.recovery.cached_outcome(epoch, encoded)
+                && let Some(resolved) =
+                    self.resolve_cached_recovery_outcome(epoch, encoded, cached)?
+            {
+                return resolved;
+            }
+            match self.recovery.slots.entry((epoch, encoded.to_vec())) {
+                Entry::Occupied(existing) => break (existing.get().clone(), false),
+                Entry::Vacant(vacant) => {
+                    // Check in-memory outcomes under the slot shard lock, releasing it before disk I/O.
+                    if let Some(cached) = self.recovery.cached_outcome(epoch, encoded) {
+                        drop(vacant);
+                        if let Some(resolved) =
+                            self.resolve_cached_recovery_outcome(epoch, encoded, cached)?
+                        {
+                            return resolved;
+                        }
+                        continue;
+                    }
+                    let created = Arc::new((Mutex::new(None), Condvar::new()));
+                    vacant.insert(created.clone());
+                    break (created, true);
+                }
             }
         };
         if !is_owner {
@@ -478,10 +541,15 @@ impl CommandSession<'_> {
         }
         let guard = RecoveryGuard {
             session: self,
+            epoch,
             encoded: encoded.to_vec(),
             slot,
             completed: false,
         };
+        if let Some(eviction) = self.recovery.aborted_eviction(epoch) {
+            guard.complete(Err(SlotError::EvictionDigestChanged(eviction.clone())));
+            return Err(eviction.into());
+        }
         self.counters
             .cas_evictions_recovered
             .fetch_add(1, Ordering::Relaxed);
@@ -718,8 +786,269 @@ fn collect_subtarget_default_outputs(
     }
 }
 
+type RecoverySlot = Arc<(Mutex<Option<Result<Arc<Value>, SlotError>>>, Condvar)>;
+
+const MAX_RETRIES_PER_PRODUCER: usize = 2;
+
+struct EvictionBuffer {
+    pending: Vec<(u64, EvictionDigestChanged)>,
+    last: Option<EvictionDigestChanged>,
+}
+
+#[derive(Default)]
+struct RetryCoordinator {
+    marked_epoch: HashMap<Vec<u8>, u64>,
+    retries_per_producer: HashMap<Vec<u8>, usize>,
+}
+
+impl RetryCoordinator {
+    fn prune_marked(&self, pending: &mut Vec<(u64, EvictionDigestChanged)>) {
+        pending.retain(|(recorded, item)| {
+            self.marked_epoch
+                .get(&item.producer_key)
+                .copied()
+                .unwrap_or(0)
+                < *recorded
+        });
+    }
+}
+
+/// Epoch-scoped single-flight, memoization, and fail-fast abort state for CAS eviction recovery.
+pub(crate) struct RecoveryState {
+    epoch: AtomicU64,
+    evicted_epoch: AtomicU64,
+    slots: DashMap<(u64, Vec<u8>), RecoverySlot>,
+    outcomes: DashMap<Vec<u8>, (u64, Result<Arc<Value>, SlotError>)>,
+    evictions: Mutex<EvictionBuffer>,
+    retry_state: Mutex<RetryCoordinator>,
+}
+
+impl RecoveryState {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(1),
+            evicted_epoch: AtomicU64::new(0),
+            slots: DashMap::new(),
+            outcomes: DashMap::new(),
+            evictions: Mutex::new(EvictionBuffer {
+                pending: Vec::new(),
+                last: None,
+            }),
+            retry_state: Mutex::new(RetryCoordinator::default()),
+        }
+    }
+
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cached_outcome(
+        &self,
+        epoch: u64,
+        encoded: &[u8],
+    ) -> Option<Result<Arc<Value>, SlotError>> {
+        let entry = self.outcomes.get(encoded)?;
+        (entry.0 == epoch).then(|| entry.1.clone())
+    }
+
+    pub(crate) fn invalidate_outcome_if_epoch(&self, epoch: u64, encoded: &[u8]) {
+        self.outcomes
+            .remove_if(encoded, |_, (recorded, _)| *recorded == epoch);
+    }
+
+    pub(crate) fn record_outcome(
+        &self,
+        epoch: u64,
+        encoded: &[u8],
+        outcome: Result<Arc<Value>, SlotError>,
+    ) {
+        match self.outcomes.entry(encoded.to_vec()) {
+            Entry::Occupied(mut existing) => {
+                if existing.get().0 <= epoch {
+                    *existing.get_mut() = (epoch, outcome);
+                }
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert((epoch, outcome));
+            }
+        }
+    }
+
+    pub(crate) fn record_eviction(&self, epoch: u64, changed: EvictionDigestChanged) {
+        let mut evictions = self.evictions.lock();
+        evictions.last = Some(changed.clone());
+        let exists = evictions.pending.iter().any(|(recorded, item)| {
+            *recorded == epoch && item.producer_key == changed.producer_key
+        });
+        if !exists {
+            evictions.pending.push((epoch, changed));
+        }
+        self.evicted_epoch.fetch_max(epoch, Ordering::AcqRel);
+    }
+
+    pub(crate) fn aborted_eviction(&self, epoch: u64) -> Option<EvictionDigestChanged> {
+        if self.evicted_epoch.load(Ordering::Acquire) < epoch
+            && self.epoch.load(Ordering::Acquire) == epoch
+        {
+            return None;
+        }
+        let evictions = self.evictions.lock();
+        if let Some((_, changed)) = evictions
+            .pending
+            .iter()
+            .find(|(recorded, _)| *recorded >= epoch)
+        {
+            return Some(changed.clone());
+        }
+        (self.epoch.load(Ordering::Acquire) != epoch)
+            .then(|| evictions.last.clone())
+            .flatten()
+    }
+
+    pub(crate) fn try_advance_after_eviction(
+        &self,
+        attempt_epoch: u64,
+        fallback: &EvictionDigestChanged,
+        mark_suspect: impl FnOnce(&[Vec<u8>]) -> Result<()>,
+    ) -> Result<bool> {
+        let mut coordinator = self.retry_state.lock();
+        let (order, candidates) = self.collect_pending_evictions(attempt_epoch, fallback);
+        let unmarked: Vec<(Vec<u8>, u64)> = order
+            .into_iter()
+            .filter_map(|key| {
+                let recorded_epoch = candidates[&key];
+                let already_marked = coordinator.marked_epoch.get(&key).copied().unwrap_or(0);
+                (already_marked < recorded_epoch).then_some((key, recorded_epoch))
+            })
+            .collect();
+        if unmarked.is_empty() {
+            let mut evictions = self.evictions.lock();
+            coordinator.prune_marked(&mut evictions.pending);
+            return Ok(true);
+        }
+        let exhausted = unmarked.iter().any(|(key, _)| {
+            coordinator
+                .retries_per_producer
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_RETRIES_PER_PRODUCER
+        });
+        if exhausted {
+            return Ok(false);
+        }
+        let keys: Vec<Vec<u8>> = unmarked.iter().map(|(key, _)| key.clone()).collect();
+        mark_suspect(&keys)?;
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        for (key, recorded_epoch) in unmarked {
+            *coordinator
+                .retries_per_producer
+                .entry(key.clone())
+                .or_insert(0) += 1;
+            let entry = coordinator.marked_epoch.entry(key).or_insert(0);
+            *entry = (*entry).max(current_epoch.max(recorded_epoch));
+        }
+        let mut evictions = self.evictions.lock();
+        evictions.last = Some(fallback.clone());
+        coordinator.prune_marked(&mut evictions.pending);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }
+
+    fn collect_pending_evictions(
+        &self,
+        attempt_epoch: u64,
+        fallback: &EvictionDigestChanged,
+    ) -> (Vec<Vec<u8>>, HashMap<Vec<u8>, u64>) {
+        let mut order = Vec::new();
+        let mut candidates: HashMap<Vec<u8>, u64> = HashMap::new();
+        let evictions = self.evictions.lock();
+        for (recorded, item) in &evictions.pending {
+            if *recorded <= attempt_epoch {
+                record_candidate(&mut order, &mut candidates, &item.producer_key, *recorded);
+            }
+        }
+        drop(evictions);
+        record_candidate(
+            &mut order,
+            &mut candidates,
+            &fallback.producer_key,
+            fallback.epoch.max(1),
+        );
+        (order, candidates)
+    }
+}
+
+fn record_candidate(
+    order: &mut Vec<Vec<u8>>,
+    candidates: &mut HashMap<Vec<u8>, u64>,
+    key: &[u8],
+    epoch: u64,
+) {
+    match candidates.get_mut(key) {
+        Some(existing) => *existing = (*existing).max(epoch),
+        None => {
+            let owned = key.to_vec();
+            order.push(owned.clone());
+            candidates.insert(owned, epoch);
+        }
+    }
+}
+
+struct MissingProducer<'a> {
+    owner: ConfiguredLabel,
+    action_idx: u32,
+    items: Vec<(&'a str, String, &'a ArtifactValue)>,
+}
+
+fn collect_missing_producers<'a>(
+    resolved: &[(&'a ArtifactId, &'a ArtifactValue)],
+    still_missing: &BTreeSet<&str>,
+) -> Vec<MissingProducer<'a>> {
+    let mut producers: Vec<MissingProducer<'a>> = Vec::new();
+    let mut producer_idx: HashMap<(ConfiguredLabel, u32), usize> = HashMap::new();
+    for (artifact_id, value) in resolved {
+        if matches!(artifact_id, ArtifactId::Source { .. }) {
+            continue;
+        }
+        let has_missing = value
+            .try_for_each_file_digest::<()>(|digest| {
+                if still_missing.contains(digest.sha256.as_str()) {
+                    return Err(());
+                }
+                Ok(())
+            })
+            .is_err();
+        if !has_missing {
+            continue;
+        }
+        let Some((owner, action_idx, short_path, sub_path)) =
+            artifact_id.base_declared_with_subpath()
+        else {
+            continue;
+        };
+        let key = (owner.clone(), action_idx);
+        let idx = match producer_idx.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = producers.len();
+                producer_idx.insert(key, idx);
+                producers.push(MissingProducer {
+                    owner: owner.clone(),
+                    action_idx,
+                    items: Vec::new(),
+                });
+                idx
+            }
+        };
+        producers[idx].items.push((short_path, sub_path, *value));
+    }
+    producers
+}
+
 struct RecoveryGuard<'a, 'rt> {
     session: &'a CommandSession<'rt>,
+    epoch: u64,
     encoded: Vec<u8>,
     slot: RecoverySlot,
     completed: bool,
@@ -735,8 +1064,14 @@ impl RecoveryGuard<'_, '_> {
             return;
         }
         self.completed = true;
-        // Remove before notifying so woken retry callers never observe a finished slot.
-        self.session.recovery_slots.remove(&self.encoded);
+        // Record outcome before removing the slot so subsequent callers never miss completion.
+        self.session
+            .recovery
+            .record_outcome(self.epoch, &self.encoded, outcome.clone());
+        self.session
+            .recovery
+            .slots
+            .remove(&(self.epoch, self.encoded.clone()));
         let mut guard = self.slot.0.lock();
         *guard = Some(outcome);
         self.slot.1.notify_all();

@@ -170,6 +170,7 @@ impl CommandSession<'_> {
             root_key,
             active_order: outer_stack.stack.clone(),
             active_set: outer_stack.active.clone(),
+            recovery_epoch: outer_stack.recovery_epoch,
             owned_slots,
             work: vec![AnalysisFrame::inspect(root.clone())],
             last_result: None,
@@ -328,8 +329,7 @@ impl CommandSession<'_> {
             let dep_rec = match dep_key {
                 Key::TargetAnalysis { .. } => self.store.get_node(&dep_edge.dep_key)?,
                 other => {
-                    let step_stack =
-                        ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
+                    let step_stack = state.ensure_stack(&mut lazy_stack);
                     Some(self.demand_node(&other, step_stack)?)
                 }
             };
@@ -378,8 +378,7 @@ impl CommandSession<'_> {
             for (section, entries) in &spec.config_values {
                 for key in entries.keys() {
                     if seen_config_keys.insert((section.as_str(), key.as_str())) {
-                        let step_stack =
-                            ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
+                        let step_stack = state.ensure_stack(&mut lazy_stack);
                         let rec = self.demand_node(
                             &Key::ConfigValue {
                                 repo: None,
@@ -426,7 +425,7 @@ impl CommandSession<'_> {
             &mut exec_compat_labels,
         )?;
         if !alias_reads.is_empty() {
-            let step_stack = ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
+            let step_stack = state.ensure_stack(&mut lazy_stack);
             self.record_alias_edges(&alias_reads, step_stack, &mut ctx.edges)?;
         }
         let needed: Vec<ConfiguredLabel> = target_compat_labels
@@ -449,13 +448,7 @@ impl CommandSession<'_> {
                 },
             },
         });
-        push_missing_targets(
-            self,
-            &mut state.work,
-            &state.active_order,
-            &state.active_set,
-            needed,
-        )?;
+        push_missing_targets(self, state, needed)?;
         Ok(None)
     }
 
@@ -497,7 +490,7 @@ impl CommandSession<'_> {
                 resolve_attr_value(raw_val, &settings, &effective_config)?,
             );
         }
-        let step_stack = make_stack(&state.active_order, &state.active_set);
+        let step_stack = state.make_stack();
         let mut alias_reads = BTreeSet::new();
         resolve_missing_toolchain_deps(
             self,
@@ -577,13 +570,7 @@ impl CommandSession<'_> {
                 dep_checks,
             },
         });
-        push_missing_targets(
-            self,
-            &mut state.work,
-            &state.active_order,
-            &state.active_set,
-            needed,
-        )?;
+        push_missing_targets(self, state, needed)?;
         Ok(None)
     }
 
@@ -661,7 +648,7 @@ impl CommandSession<'_> {
             &alias_reads,
             eval_out.host_files,
             eval_out.config_reads,
-            || make_stack(&state.active_order, &state.active_set),
+            || state.make_stack(),
             &mut ctx.edges,
         )?;
         let rec = self.store_analysis_node(&encoded, analysis, ctx.edges)?;
@@ -679,20 +666,14 @@ impl CommandSession<'_> {
             state.finish(&encoded, rec);
             return Ok(());
         }
-        let step_stack = make_stack(&state.active_order, &state.active_set);
+        let step_stack = state.make_stack();
         let (phase, needed) = self.begin_recompute(&configured, &step_stack)?;
         state.work.push(AnalysisFrame {
             configured,
             encoded,
             phase,
         });
-        push_missing_targets(
-            self,
-            &mut state.work,
-            &state.active_order,
-            &state.active_set,
-            needed,
-        )
+        push_missing_targets(self, state, needed)
     }
 
     fn config_for(&self, config_id: &ConfigId) -> ConfigContext {
@@ -854,9 +835,24 @@ struct AnalysisLoopState<'a, 'b> {
     root_key: &'b [u8],
     active_order: Vec<Vec<u8>>,
     active_set: HashSet<Vec<u8>>,
+    recovery_epoch: Option<u64>,
     owned_slots: &'b mut BTreeMap<Vec<u8>, InFlightGuard<'a>>,
     work: Vec<AnalysisFrame>,
     last_result: Option<NodeRecord>,
+}
+
+impl AnalysisLoopState<'_, '_> {
+    fn make_stack(&self) -> CallStack {
+        CallStack {
+            stack: self.active_order.clone(),
+            active: self.active_set.clone(),
+            recovery_epoch: self.recovery_epoch,
+        }
+    }
+
+    fn ensure_stack<'s>(&self, slot: &'s mut Option<CallStack>) -> &'s CallStack {
+        slot.get_or_insert_with(|| self.make_stack())
+    }
 }
 
 impl<'a> AnalysisLoopState<'a, '_> {
@@ -948,26 +944,9 @@ fn check_cycle(
     Ok(())
 }
 
-fn ensure_stack<'a>(
-    slot: &'a mut Option<CallStack>,
-    active_order: &[Vec<u8>],
-    active_set: &HashSet<Vec<u8>>,
-) -> &'a CallStack {
-    slot.get_or_insert_with(|| make_stack(active_order, active_set))
-}
-
-fn make_stack(active_order: &[Vec<u8>], active_set: &HashSet<Vec<u8>>) -> CallStack {
-    CallStack {
-        stack: active_order.to_vec(),
-        active: active_set.clone(),
-    }
-}
-
 fn push_missing_targets(
     session: &CommandSession<'_>,
-    work: &mut Vec<AnalysisFrame>,
-    active_order: &[Vec<u8>],
-    active_set: &HashSet<Vec<u8>>,
+    state: &mut AnalysisLoopState<'_, '_>,
     needed: Vec<ConfiguredLabel>,
 ) -> Result<()> {
     let mut seen = HashSet::new();
@@ -983,11 +962,11 @@ fn push_missing_targets(
         if !session.needs_target_work(&encoded)? {
             continue;
         }
-        check_cycle(active_order, active_set, &encoded)?;
+        check_cycle(&state.active_order, &state.active_set, &encoded)?;
         missing.push(label);
     }
     if missing.len() > 1 && session.scheduler.has_idle_workers() {
-        let step_stack = make_stack(active_order, active_set);
+        let step_stack = state.make_stack();
         let outcomes = session.scheduler.map_parallel(missing, |label| {
             session.demand_target_analysis_iterative(&label, &step_stack)
         });
@@ -997,7 +976,7 @@ fn push_missing_targets(
         return Ok(());
     }
     for label in missing.into_iter().rev() {
-        work.push(AnalysisFrame::inspect(label));
+        state.work.push(AnalysisFrame::inspect(label));
     }
     Ok(())
 }

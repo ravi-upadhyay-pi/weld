@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use parking_lot::Condvar;
 use tempfile::tempdir;
 use url::Url;
 
@@ -1380,6 +1381,18 @@ use_arm = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers =
     assert_eq!(fs::read_to_string(&built[0].path).unwrap(), "arm64-ok");
 }
 
+#[cfg(unix)]
+fn remove_cas_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_cas_files(&path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn build_eviction_digest_changed_recovers_transitively_and_concurrently() {
@@ -1415,16 +1428,6 @@ genrule(name = "c2", deps = [":prod"], out = "c2.txt", cmd = ["/bin/cp", "$(loca
     let first = execute(&build_all, repo).unwrap();
     assert!(first.ok, "{:?}", first.error);
     let cas_root = repo.join("weld-out/cas");
-    fn remove_cas_files(dir: &Path) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                remove_cas_files(&path);
-            } else {
-                let _ = fs::remove_file(path);
-            }
-        }
-    }
     remove_cas_files(&cas_root);
     write_text(&marker, "v2");
 
@@ -1437,6 +1440,221 @@ genrule(name = "c2", deps = [":prod"], out = "c2.txt", cmd = ["/bin/cp", "$(loca
     for out in &second.materialized {
         assert_eq!(fs::read_to_string(&out.path).unwrap(), "v2");
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn build_eviction_digest_changed_in_deep_diamond_recovers_linearly_without_blowup() {
+    // Arrange: 10-layer diamond DAG where every node consumes all transitive ancestors and logs runs.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let marker = dir.path().join("marker.txt");
+    let runs_log = dir.path().join("runs.log");
+    write_text(&marker, "v1");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"diamond_evict\")\nsandbox(mode = \"off\")\n",
+    );
+    let mut build = format!(
+        "genrule(name = \"root\", out = \"root.txt\", cmd = [\"/bin/sh\", \"-c\", \"echo root >> '{log}'; cat '{marker}' > \\\"$1\\\"\", \"_\", \"$(OUT root.txt)\"])\n",
+        log = runs_log.display(),
+        marker = marker.display(),
+    );
+    let append_node = |build: &mut String, name: &str, deps: &[String]| {
+        let deps_list = deps.join(", ");
+        let inputs: String = deps
+            .iter()
+            .map(|dep| format!("\"$(location {})\"", dep.trim_matches('"')))
+            .collect::<Vec<_>>()
+            .join(", ");
+        build.push_str(&format!(
+            "genrule(name = \"{name}\", deps = [{deps_list}], out = \"{name}.txt\", cmd = [\"/bin/sh\", \"-c\", \"echo {name} >> '{log}'; cat \\\"$2\\\" > \\\"$1\\\"\", \"_\", \"$(OUT {name}.txt)\", {inputs}])\n",
+            log = runs_log.display(),
+        ));
+    };
+    let mut all_deps = vec!["\":root\"".to_string()];
+    for layer in 1..=10 {
+        for side in ["a", "b"] {
+            append_node(&mut build, &format!("l{layer}_{side}"), &all_deps);
+        }
+        all_deps.push(format!("\":l{layer}_a\""));
+        all_deps.push(format!("\":l{layer}_b\""));
+    }
+    append_node(&mut build, "top", &all_deps);
+    write_text(&repo.join("BUILD"), &build);
+    let cmd = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--jobs",
+        "4",
+        "build",
+        "//:top",
+    ])
+    .unwrap();
+    let first = execute(&cmd, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    remove_cas_files(&repo.join("weld-out/cas"));
+    write_text(&runs_log, "");
+    write_text(&marker, "v2");
+
+    // Act: rebuild after evicting all CAS blobs with a changed root digest.
+    let second = execute(&cmd, repo).unwrap();
+
+    // Assert: recovery fails fast on the changed root and rebuilds each of the 22 nodes linearly.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "v2"
+    );
+    let lines: Vec<String> = fs::read_to_string(&runs_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let root_runs = lines.iter().filter(|l| l.as_str() == "root").count();
+    assert!(
+        root_runs <= 2,
+        "expected <=2 root runs, got {root_runs} (total {})",
+        lines.len()
+    );
+    assert!(
+        lines.len() <= 30,
+        "expected linear recovery (<=30 runs for 22 nodes), got {} runs",
+        lines.len()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn build_eviction_digest_changed_across_many_independent_producers_recovers_all() {
+    // Arrange: 20 independent producers feeding one aggregator so retries track per-producer budgets.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let marker = dir.path().join("marker.txt");
+    write_text(&marker, "v1");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"many_evict\")\nsandbox(mode = \"off\")\n",
+    );
+    let mut build = String::new();
+    let mut deps = Vec::new();
+    let mut locs = Vec::new();
+    for idx in 0..20 {
+        let name = format!("p{idx}");
+        build.push_str(&format!(
+            "genrule(name = \"{name}\", out = \"{name}.txt\", cmd = [\"/bin/sh\", \"-c\", \"cat '{marker}' > \\\"$1\\\"\", \"_\", \"$(OUT {name}.txt)\"])\n",
+            marker = marker.display(),
+        ));
+        deps.push(format!("\":{name}\""));
+        locs.push(format!("\"$(location :{name})\""));
+    }
+    build.push_str(&format!(
+        "genrule(name = \"all\", deps = [{}], out = \"all.txt\", cmd = [\"/bin/sh\", \"-c\", \"out=\\\"$1\\\"; shift; cat \\\"$@\\\" > \\\"$out\\\"\", \"_\", \"$(OUT all.txt)\", {}])\n",
+        deps.join(", "),
+        locs.join(", "),
+    ));
+    write_text(&repo.join("BUILD"), &build);
+    let cmd = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--jobs",
+        "1",
+        "build",
+        "//:all",
+    ])
+    .unwrap();
+    let first = execute(&cmd, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    remove_cas_files(&repo.join("weld-out/cas"));
+    write_text(&marker, "v2");
+
+    // Act: rebuild sequentially so each of the 20 independent producers triggers its own retry.
+    let second = execute(&cmd, repo).unwrap();
+
+    // Assert: all 20 independent changed producers recover cleanly without tripping a fixed retry cap.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "v2".repeat(20)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn build_concurrent_targets_with_shared_and_independent_evicted_producers_recover_cleanly() {
+    // Arrange: 4 targets sharing one changed producer and 4 targets each owning an independent changed producer.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let marker = dir.path().join("marker.txt");
+    let runs_log = dir.path().join("runs.log");
+    write_text(&marker, "v1");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"concurrent_evict\")\nsandbox(mode = \"off\")\n",
+    );
+    let mut build = format!(
+        "genrule(name = \"shared\", out = \"shared.txt\", cmd = [\"/bin/sh\", \"-c\", \"echo shared >> '{log}'; cat '{marker}' > \\\"$1\\\"\", \"_\", \"$(OUT shared.txt)\"])\n",
+        log = runs_log.display(),
+        marker = marker.display(),
+    );
+    let mut targets = Vec::new();
+    for idx in 0..4 {
+        let name = format!("shared_consumer_{idx}");
+        build.push_str(&format!(
+            "genrule(name = \"{name}\", deps = [\":shared\"], out = \"{name}.txt\", cmd = [\"/bin/cp\", \"$(location :shared)\", \"$(OUT {name}.txt)\"])\n",
+        ));
+        targets.push(format!("//:{name}"));
+    }
+    for idx in 0..4 {
+        let prod = format!("indep_{idx}");
+        let cons = format!("indep_consumer_{idx}");
+        build.push_str(&format!(
+            "genrule(name = \"{prod}\", out = \"{prod}.txt\", cmd = [\"/bin/sh\", \"-c\", \"echo {prod} >> '{log}'; cat '{marker}' > \\\"$1\\\"\", \"_\", \"$(OUT {prod}.txt)\"])\n",
+            log = runs_log.display(),
+            marker = marker.display(),
+        ));
+        build.push_str(&format!(
+            "genrule(name = \"{cons}\", deps = [\":{prod}\"], out = \"{cons}.txt\", cmd = [\"/bin/cp\", \"$(location :{prod})\", \"$(OUT {cons}.txt)\"])\n",
+        ));
+        targets.push(format!("//:{cons}"));
+    }
+    write_text(&repo.join("BUILD"), &build);
+    let mut argv = vec![
+        "weld".to_string(),
+        "--repo".to_string(),
+        repo.to_str().unwrap().to_string(),
+        "--jobs".to_string(),
+        "4".to_string(),
+        "build".to_string(),
+    ];
+    argv.extend(targets);
+    let cmd = CliArgs::try_parse_from(&argv).unwrap();
+    let first = execute(&cmd, repo).unwrap();
+    assert!(first.ok, "{:?}", first.error);
+    remove_cas_files(&repo.join("weld-out/cas"));
+    write_text(&runs_log, "");
+    write_text(&marker, "v2");
+
+    // Act: rebuild all 8 targets concurrently across parallel run_with_eviction_retry sessions.
+    let second = execute(&cmd, repo).unwrap();
+
+    // Assert: every target recovers to v2 with no epoch poisoning, dropped evictions, or duplicate shared builds.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.materialized.len(), 8);
+    for out in &second.materialized {
+        assert_eq!(fs::read_to_string(&out.path).unwrap(), "v2");
+    }
+    let shared_runs = fs::read_to_string(&runs_log)
+        .unwrap()
+        .lines()
+        .filter(|line| *line == "shared")
+        .count();
+    assert_eq!(
+        shared_runs, 1,
+        "shared producer should rebuild once across concurrent targets, got {shared_runs}"
+    );
 }
 
 #[test]

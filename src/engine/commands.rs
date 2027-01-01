@@ -136,16 +136,22 @@ impl CommandSession<'_> {
             ));
             wildcards.push(is_wildcard);
         }
-        self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_targets(&prefetch_targets, &stack)
+        self.run_with_eviction_retry(&stack, |attempt_stack| {
+            self.prefetch_actions_for_targets(&prefetch_targets, attempt_stack)
         })?;
         let work_items: Vec<_> = prefetch_targets.into_iter().zip(wildcards).collect();
         let results =
             self.scheduler
                 .map_parallel(work_items, |((configured, subtarget), is_wildcard)| {
-                    let (outputs, incompatible) = self.run_with_eviction_retry(|| {
-                        self.build_target(&configured, subtarget.as_deref(), materialize, &stack)
-                    })?;
+                    let (outputs, incompatible) =
+                        self.run_with_eviction_retry(&stack, |attempt_stack| {
+                            self.build_target(
+                                &configured,
+                                subtarget.as_deref(),
+                                materialize,
+                                attempt_stack,
+                            )
+                        })?;
                     if incompatible {
                         if !is_wildcard {
                             bail!(
@@ -201,7 +207,9 @@ impl CommandSession<'_> {
         let work_items = self.expand_test_targets_with_wildcard(&candidates, &stack)?;
         let test_labels: Vec<CanonicalLabel> =
             work_items.iter().map(|(label, _)| label.clone()).collect();
-        self.run_with_eviction_retry(|| self.prefetch_actions_for_tests(&test_labels, &stack))?;
+        self.run_with_eviction_retry(&stack, |attempt_stack| {
+            self.prefetch_actions_for_tests(&test_labels, attempt_stack)
+        })?;
         self.progress.set_phase(BuildPhase::Testing);
         self.progress.add_work(work_items.len());
         let results = self
@@ -210,8 +218,9 @@ impl CommandSession<'_> {
                 let target_name = label.canonical();
                 self.progress
                     .work_item_started(&target_name, 0, "Test", &target_name);
-                let outcome = self
-                    .run_with_eviction_retry(|| self.execute_test_target(&label, options, &stack));
+                let outcome = self.run_with_eviction_retry(&stack, |attempt_stack| {
+                    self.execute_test_target(&label, options, attempt_stack)
+                });
                 let failed = outcome.as_ref().map_or(true, |(report, _)| !report.passed);
                 self.progress.work_item_finished(&target_name, 0, failed);
                 let (report, incompatible) = outcome?;
@@ -281,21 +290,21 @@ impl CommandSession<'_> {
         self.collect_transitive_validation_artifacts(&runnable.configured, &mut prefetch_roots)?;
         prefetch_roots.extend(default_ids.iter().cloned());
         let already_built: BTreeSet<ArtifactId> = default_ids.into_iter().collect();
-        self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)
+        self.run_with_eviction_retry(&stack, |attempt_stack| {
+            self.prefetch_actions_for_artifacts(&prefetch_roots, attempt_stack)
         })?;
-        let materialized = self.run_with_eviction_retry(|| {
+        let materialized = self.run_with_eviction_retry(&stack, |attempt_stack| {
             let (mut built, _) = self.build_target(
                 &runnable.configured,
                 runnable.subtarget.as_deref(),
                 true,
-                &stack,
+                attempt_stack,
             )?;
             let mut extra = self.materialize_artifact_list(
                 &runnable.label,
                 &run_inputs,
                 &already_built,
-                &stack,
+                attempt_stack,
             )?;
             built.append(&mut extra);
             Ok(built)
@@ -356,10 +365,10 @@ impl CommandSession<'_> {
         collect_default_artifacts(&runnable.providers, &mut all_ids);
         let mut prefetch_roots = all_ids.clone();
         self.collect_transitive_validation_artifacts(&runnable.configured, &mut prefetch_roots)?;
-        let resolved = self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)?;
-            self.enforce_validations_transitive(&runnable.configured, &stack)?;
-            self.collect_install_artifacts(&all_ids, &stack)
+        let resolved = self.run_with_eviction_retry(&stack, |attempt_stack| {
+            self.prefetch_actions_for_artifacts(&prefetch_roots, attempt_stack)?;
+            self.enforce_validations_transitive(&runnable.configured, attempt_stack)?;
+            self.collect_install_artifacts(&all_ids, attempt_stack)
         })?;
         let target_display = format_target_display(&runnable.label, runnable.subtarget.as_deref());
         let prepared =
@@ -734,20 +743,35 @@ impl CommandSession<'_> {
         }
     }
 
-    fn run_with_eviction_retry<T>(&self, mut action: impl FnMut() -> Result<T>) -> Result<T> {
-        const MAX_RETRIES: usize = 16;
-        for attempt in 0..=MAX_RETRIES {
-            match action() {
+    fn run_with_eviction_retry<T>(
+        &self,
+        base_stack: &CallStack,
+        mut action: impl FnMut(&CallStack) -> Result<T>,
+    ) -> Result<T> {
+        const MAX_TOTAL_RETRIES: usize = 256;
+        for attempt in 0..=MAX_TOTAL_RETRIES {
+            let attempt_epoch = self.recovery.current_epoch();
+            let attempt_stack = base_stack.with_recovery_epoch(attempt_epoch);
+            match action(&attempt_stack) {
                 Ok(val) => return Ok(val),
                 Err(err) => {
-                    if let Some(changed) = err.downcast_ref::<EvictionDigestChanged>()
-                        && attempt < MAX_RETRIES
-                    {
-                        self.store
-                            .mark_downstream_suspect(slice::from_ref(&changed.producer_key))?;
-                        continue;
+                    let Some(changed) = err.downcast_ref::<EvictionDigestChanged>() else {
+                        return Err(err);
+                    };
+                    if attempt >= MAX_TOTAL_RETRIES {
+                        return Err(err);
                     }
-                    return Err(err);
+                    let retried = self.recovery.try_advance_after_eviction(
+                        attempt_epoch,
+                        changed,
+                        |keys| {
+                            self.store.mark_downstream_suspect(keys)?;
+                            Ok(())
+                        },
+                    )?;
+                    if !retried {
+                        return Err(err);
+                    }
                 }
             }
         }

@@ -32,9 +32,17 @@ use crate::store::collect_dropped_prune_seeds;
 pub struct CallStack {
     pub stack: Vec<Vec<u8>>,
     pub active: HashSet<Vec<u8>>,
+    pub recovery_epoch: Option<u64>,
 }
 
 impl CallStack {
+    /// Returns a derived call stack pinned to `recovery_epoch` for one eviction-retry attempt.
+    pub fn with_recovery_epoch(&self, epoch: u64) -> Self {
+        let mut next = self.clone();
+        next.recovery_epoch = Some(epoch);
+        next
+    }
+
     /// Returns a derived call stack with `key` pushed onto the active path.
     pub fn push(&self, key: &[u8]) -> Self {
         let mut next = self.clone();
