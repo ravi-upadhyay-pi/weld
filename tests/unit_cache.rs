@@ -1045,7 +1045,17 @@ fn put_file_with_mode_executable_stores_only_in_exec_shard_without_duplicating()
     assert!(exists);
     assert_eq!(bytes.as_deref(), Some(&payload[..]));
     assert!(materialized);
-    assert!(local.is_materialized_from_cas(&digest, &dest, true));
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    if cfg!(target_os = "macos") {
+        // Executables copy on macOS so `dyld` `F_GETPATH` never resolves into `cas/exec/`.
+        assert!(!local.is_materialized_from_cas(&digest, &dest, true));
+    } else {
+        assert!(local.is_materialized_from_cas(&digest, &dest, true));
+    }
 }
 
 #[cfg(unix)]

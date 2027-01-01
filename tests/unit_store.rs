@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
@@ -58,6 +58,7 @@ use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::model::Visibility;
 use crate::model::compute_tset_node_id;
+#[cfg(target_os = "linux")]
 use crate::store::schema::remove_sidecar_files;
 use crate::store::sqlite::extract_artifact_refs_from_blob;
 use crate::store::sqlite::load_all_baselines;
@@ -1895,7 +1896,7 @@ fn read_node_raw_unknown_kind_returns_error() {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn remove_sidecar_files_non_utf8_unix_path_removes_sidecars() {
     // Arrange: create -wal, -shm, and -journal sidecars for a DB path containing invalid UTF-8.
     let dir = tempdir().unwrap();

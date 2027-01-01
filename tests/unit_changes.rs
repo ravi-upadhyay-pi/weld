@@ -30,7 +30,6 @@ use tempfile::tempdir;
 #[cfg(unix)]
 use tempfile::tempdir_in;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::ChangeSource;
 use super::DefaultChangeSource;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

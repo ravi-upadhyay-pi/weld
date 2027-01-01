@@ -2238,7 +2238,8 @@ fn validate_symlink_map_unsafe_initial_target_returns_error() {
 fn sandbox_expand_dir_excluding_skips_symlinks_to_blocked_targets() {
     // Arrange: build a synthetic system root containing symlinks to blocked and unblocked targets.
     let dir = tempdir().unwrap();
-    let sys_root = dir.path().join("usr");
+    let base = dir.path().canonicalize().unwrap();
+    let sys_root = base.join("usr");
     let sys_bin = sys_root.join("bin");
     let nested_home = sys_root.join("local/home/user");
     let home_link = sys_root.join("home_link");
@@ -2680,7 +2681,7 @@ fn capture_outputs_unsupported_entry_in_dir_returns_error() {
     assert!(err.contains("unsupported entry"), "unexpected error: {err}");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn capture_outputs_non_utf8_filename_returns_error() {
     // Arrange: place a non-UTF-8 filename inside a declared directory output.

@@ -38,6 +38,7 @@ use crate::fs_util::is_same_inode_and_mode;
 use crate::fs_util::is_same_windows_file;
 use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::link_or_copy_file;
+#[cfg(unix)]
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::non_empty_env_os;
 use crate::fs_util::remove_if_exists;
