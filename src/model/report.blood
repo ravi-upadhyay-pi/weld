@@ -1,12 +1,8 @@
 namespace weld.model.report
 
 /// Aggregate execution statistics for a build or test invocation.
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Stats {
-    pub baseline: str = ""
-    pub targets_built: u64 = 0
-    pub targets_clean: u64 = 0
-    pub early_cutoffs: u64 = 0
     pub actions_executed: u64 = 0
     pub cache_local_hits: u64 = 0
     pub cache_remote_hits: u64 = 0

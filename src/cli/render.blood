@@ -13,7 +13,7 @@ pub fn render(build: weld.engine.session.Build, options: Options) -> str
     let text = if options.globals.json {
         let result = JsonReport {
             command: options.command.clone(), ok, targets: options.args.clone(), outputs: build.outputs.clone(),
-            tests: build.tests.clone(), stats: build.stats.clone()
+            tests: build.tests.clone(), stats: build.stats
         }
         "${std.json.encode(result)}\n"
     } else { summary(build, options, ui_mode(options.globals.ui), ok) }

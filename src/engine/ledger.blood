@@ -26,9 +26,13 @@ pub fn Ledger.record(mut ledger: Ledger, key: weld.model.key.Key, previous: Opti
 
 pub fn Ledger.flush(move ledger: Ledger, mut db: bsqlite.Database, delta: weld.changes.Delta) needs { std.sys.Fs } fails { bsqlite.Error } {
     let updates: Vec<weld.store.graph.Entry> = []
-    for key in ledger.entries.keys_view() {
-        if ledger.entries.lookup(key) is .Some(entry) { updates.push(move entry) }
-    }
     let dirty = weld.store.graph.dirty_sources(mut db, delta)?
+    while ledger.entries.len() != 0 {
+        let key = ledger.entries.keys_view()[ledger.entries.len() - 1].clone()
+        let entry = ledger.entries.remove(key) ?? fail bsqlite.Error.Corrupt
+        if dirty.is_empty() && weld.store.graph.node(mut db, key)? == .Some(entry.node.clone()) && weld.store.graph.edges(mut db, key)? == entry.edges { continue }
+        updates.push(move entry)
+    }
+    if updates.is_empty() && dirty.is_empty() && weld.store.graph.baseline(mut db)? == delta.baseline { return }
     weld.store.graph.checkpoint(mut db, dirty, updates, delta.baseline)?
 }
