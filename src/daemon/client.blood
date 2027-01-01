@@ -26,7 +26,10 @@ pub fn control(root: str, command: str) -> str
     let operation = if command == "stop" { "stop" } else { "status" }
     let probe = Request { operation, binary: binary_id()? }
     if runtime_dir().is_empty() { fail weld.error.msg("daemon requires Unix") }
-    if exchange(root, probe)? is .Some(reply) && !reply.stale { return reply.output }
+    if exchange(root, probe)? is .Some(reply) {
+        if !reply.stale { return reply.output }
+        if command == "start" { await_retirement(socket(root)) catch { e => fail weld.error.from_io("daemon retirement", e) } }
+    }
     if command != "start" { return "daemon not running\n" }
     spawn(root) catch { e => fail weld.error.from_io("daemon start", e) }
     for _ in 0..100 {
@@ -34,6 +37,18 @@ pub fn control(root: str, command: str) -> str
         if exchange(root, probe)? is .Some(reply) && !reply.stale { return reply.output }
     }
     fail weld.error.msg("daemon did not start; try 'weld daemon serve' for details")
+}
+
+// Stale listeners reply before their deferred socket cleanup runs. Wait for
+// that listener to release the lock before starting its replacement.
+priv fn await_retirement(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    for _ in 0..100 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok() { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: path.clone() }
 }
 
 priv fn exchange(root: str, message: Request) -> Option<Response>
