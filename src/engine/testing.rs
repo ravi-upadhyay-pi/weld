@@ -176,10 +176,10 @@ impl CommandSession<'_> {
         let mut visited_written = BTreeSet::new();
         for id in needed_artifacts {
             if !inputs.contains_key(&id) {
-                let val = self.resolve_artifact_value(&id, stack, &mut edges)?;
+                let val = self.resolve_artifact_value_deferred(&id, stack, &mut edges)?;
                 inputs.insert(id.clone(), val);
             }
-            self.collect_transitive_written_inputs(
+            self.collect_transitive_written_inputs_deferred(
                 &id,
                 stack,
                 &mut visited_written,
@@ -216,6 +216,7 @@ impl CommandSession<'_> {
                 vec![case_report_from_verdict(verdict.clone(), true)],
             ));
         }
+        self.ensure_inputs_local_or_recover(&inputs, stack)?;
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
         let argv = render_cmd_args_with_tsets(cmd_spec, sandbox.root(), &resolve_tset)?;

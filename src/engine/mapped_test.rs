@@ -74,6 +74,7 @@ impl CommandSession<'_> {
             let rec = self.demand_node(&Key::HostFile { path }, stack)?;
             edges.push(make_edge(edges.len(), &rec));
         }
+        self.ensure_inputs_local_or_recover(&inputs, stack)?;
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
@@ -188,6 +189,13 @@ impl CommandSession<'_> {
                 prev,
             });
         }
+        if misses.is_empty() {
+            return Ok(target_test_report(
+                &configured.target.canonical(),
+                reports.into_values().collect(),
+            ));
+        }
+        self.ensure_inputs_local_or_recover(&inputs, stack)?;
         let chunk_size = if !spec.batch {
             1
         } else if spec.max_batch_size == 0 {
@@ -341,10 +349,10 @@ impl CommandSession<'_> {
         let mut visited_written = BTreeSet::new();
         for id in needed {
             if !resolved.contains_key(&id) {
-                let val = self.resolve_artifact_value(&id, stack, edges)?;
+                let val = self.resolve_artifact_value_deferred(&id, stack, edges)?;
                 resolved.insert(id.clone(), val);
             }
-            self.collect_transitive_written_inputs(
+            self.collect_transitive_written_inputs_deferred(
                 &id,
                 stack,
                 &mut visited_written,

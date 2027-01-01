@@ -604,7 +604,7 @@ impl CommandSession<'_> {
     }
 
     fn run_with_eviction_retry<T>(&self, mut action: impl FnMut() -> Result<T>) -> Result<T> {
-        const MAX_RETRIES: usize = 4;
+        const MAX_RETRIES: usize = 16;
         for attempt in 0..=MAX_RETRIES {
             match action() {
                 Ok(val) => return Ok(val),

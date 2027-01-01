@@ -154,7 +154,7 @@ impl CommandSession<'_> {
         let mut sink = Vec::new();
         for id in ids {
             expanded.push(id.clone());
-            self.collect_transitive_written_inputs(
+            self.collect_transitive_written_inputs_deferred(
                 id,
                 stack,
                 &mut visited_written,
@@ -217,7 +217,7 @@ impl CommandSession<'_> {
         self.collect_transitive_validation_artifacts(root, &mut artifacts)?;
         for id in artifacts {
             let mut sink = Vec::new();
-            let _ = self.resolve_artifact_value(&id, stack, &mut sink)?;
+            let _ = self.resolve_artifact_value_deferred(&id, stack, &mut sink)?;
         }
         Ok(())
     }
@@ -266,7 +266,72 @@ impl CommandSession<'_> {
         Ok(())
     }
 
-    pub(super) fn ensure_artifact_present_or_recover(
+    /// Ensures all non-`Source` artifact blobs in `inputs` are present in local CAS, rebuilding evicted producers.
+    pub(super) fn ensure_inputs_local_or_recover(
+        &self,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        stack: &CallStack,
+    ) -> Result<()> {
+        let batch: Vec<(&ArtifactId, ArtifactValue)> =
+            inputs.iter().map(|(id, val)| (id, val.clone())).collect();
+        self.ensure_batch_local_or_recover(&batch, stack)
+    }
+
+    /// Ensures all non-`Source` artifact blobs in `resolved` are present in local CAS via one batched fetch,
+    /// transparently rebuilding any producers whose blobs remain missing.
+    pub(super) fn ensure_batch_local_or_recover(
+        &self,
+        resolved: &[(&ArtifactId, ArtifactValue)],
+        stack: &CallStack,
+    ) -> Result<()> {
+        let mut missing_local = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (artifact_id, value) in resolved {
+            if matches!(artifact_id, ArtifactId::Source { .. }) {
+                continue;
+            }
+            for digest in value_file_digests(value) {
+                if seen.insert(digest.sha256.clone()) && !self.cache.contains_local(&digest)? {
+                    missing_local.push(digest);
+                }
+            }
+        }
+        if missing_local.is_empty() {
+            return Ok(());
+        }
+        self.cache.prefetch_missing_local(&missing_local)?;
+        let mut still_missing = BTreeSet::new();
+        for digest in &missing_local {
+            if !self.cache.contains_local(digest)? {
+                still_missing.insert(digest.sha256.as_str());
+            }
+        }
+        if still_missing.is_empty() {
+            return Ok(());
+        }
+        for (artifact_id, value) in resolved {
+            if matches!(artifact_id, ArtifactId::Source { .. }) {
+                continue;
+            }
+            let has_missing = value_file_digests(value)
+                .iter()
+                .any(|digest| still_missing.contains(digest.sha256.as_str()));
+            if !has_missing {
+                continue;
+            }
+            let Some((owner, action_idx, short_path, sub_path)) =
+                artifact_id.base_declared_with_subpath()
+            else {
+                continue;
+            };
+            self.ensure_artifact_local_or_recover(
+                owner, action_idx, short_path, &sub_path, value, stack,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_artifact_local_or_recover(
         &self,
         owner: &ConfiguredLabel,
         action_idx: u32,
@@ -275,7 +340,7 @@ impl CommandSession<'_> {
         value: &ArtifactValue,
         stack: &CallStack,
     ) -> Result<()> {
-        if self.artifact_blobs_exist(value)? {
+        if self.artifact_blobs_local(value)? {
             return Ok(());
         }
         let producer_key = Key::ActionExec {
@@ -308,7 +373,7 @@ impl CommandSession<'_> {
                 .into());
             }
         }
-        if !self.artifact_blobs_exist(value)? {
+        if !self.artifact_blobs_local(value)? {
             bail!("CAS blob for '{short_path}' remained missing after recovery");
         }
         Ok(())
@@ -387,7 +452,7 @@ impl CommandSession<'_> {
             let val = self.resolve_artifact_value_deferred(artifact_id, stack, &mut sink)?;
             resolved.push((artifact_id, val));
         }
-        self.ensure_batch_present_or_recover(&resolved, stack)?;
+        self.ensure_batch_local_or_recover(&resolved, stack)?;
         let mut materialized = Vec::new();
         let mut action_groups: GroupedActionOutputs = BTreeMap::new();
         for (artifact_id, val) in resolved {
@@ -438,89 +503,13 @@ impl CommandSession<'_> {
         Ok((materialized, action_groups))
     }
 
-    pub(super) fn ensure_batch_present_or_recover(
-        &self,
-        resolved: &[(&ArtifactId, ArtifactValue)],
-        stack: &CallStack,
-    ) -> Result<()> {
-        let mut missing_local = Vec::new();
-        let mut seen = BTreeSet::new();
-        for (artifact_id, value) in resolved {
-            if matches!(artifact_id, ArtifactId::Source { .. }) {
-                continue;
-            }
-            for digest in value_file_digests(value) {
-                if seen.insert(digest.sha256.clone()) && !self.cache.contains_local(&digest)? {
-                    missing_local.push(digest);
-                }
+    fn artifact_blobs_local(&self, value: &ArtifactValue) -> Result<bool> {
+        for digest in value_file_digests(value) {
+            if !self.cache.contains_local(&digest)? {
+                return Ok(false);
             }
         }
-        if missing_local.is_empty() {
-            return Ok(());
-        }
-        let missing_remote: BTreeSet<String> = self
-            .cache
-            .find_missing(&missing_local)?
-            .into_iter()
-            .map(|digest| digest.sha256)
-            .collect();
-        if missing_remote.is_empty() {
-            return Ok(());
-        }
-        for (artifact_id, value) in resolved {
-            let has_missing = value_file_digests(value)
-                .iter()
-                .any(|digest| missing_remote.contains(&digest.sha256));
-            if !has_missing {
-                continue;
-            }
-            match artifact_id {
-                ArtifactId::Declared {
-                    owner,
-                    action_idx,
-                    short_path,
-                    ..
-                } => {
-                    self.ensure_artifact_present_or_recover(
-                        owner,
-                        *action_idx,
-                        short_path,
-                        "",
-                        value,
-                        stack,
-                    )?;
-                }
-                ArtifactId::Projected { .. } => {
-                    if let Some((owner, action_idx, short_path, sub_path)) =
-                        artifact_id.base_declared_with_subpath()
-                    {
-                        self.ensure_artifact_present_or_recover(
-                            owner, action_idx, short_path, &sub_path, value, stack,
-                        )?;
-                    }
-                }
-                ArtifactId::Source { .. } => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn artifact_blobs_exist(&self, value: &ArtifactValue) -> Result<bool> {
-        match value {
-            ArtifactValue::File { digest, .. } => self.cache.contains(digest),
-            ArtifactValue::Directory { manifest } => {
-                let digests: Vec<Digest> = manifest
-                    .entries
-                    .iter()
-                    .filter(|entry| entry.symlink_target.is_none())
-                    .map(|entry| entry.digest.clone())
-                    .collect();
-                if digests.is_empty() {
-                    return Ok(true);
-                }
-                Ok(self.cache.find_missing(&digests)?.is_empty())
-            }
-        }
+        Ok(true)
     }
 }
 

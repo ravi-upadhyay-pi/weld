@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use clap::Parser;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use parking_lot::Mutex;
@@ -44,10 +45,12 @@ use crate::cache::reapi_codec::decode_reapi_tree;
 use crate::cache::reapi_codec::decode_server_capabilities;
 use crate::cache::reapi_codec::encode_action_result;
 use crate::cache::reapi_codec::encode_digest_field;
+use crate::cli::CliArgs;
 use crate::config::Arch;
 use crate::config::ConfigId;
 use crate::config::Os;
 use crate::config::PlatformSpec;
+use crate::engine::execute;
 use crate::exec::ActionContext;
 use crate::exec::ActionExecutor;
 use crate::exec::LocalExecutor;
@@ -59,6 +62,7 @@ use crate::model::ActionSpec;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::CanonicalLabel;
+use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
 use crate::model::Digest;
@@ -87,6 +91,7 @@ struct MockReapiState {
     bytestream_write_chunks: usize,
     bytestream_read_chunks: usize,
     batch_read_calls: usize,
+    fetched_blobs: Vec<String>,
     batch_update_calls: usize,
     find_missing_calls: usize,
     get_capabilities_calls: usize,
@@ -544,6 +549,7 @@ fn dispatch_rpc(
                     && let Ok(d) = decode_digest(raw)
                 {
                     let mut item_resp = Vec::new();
+                    guard.fetched_blobs.push(d.sha256.clone());
                     encode_digest_field(&mut item_resp, 1, &d);
                     if let Some(code) = err_code {
                         let mut st = Vec::new();
@@ -608,6 +614,7 @@ fn dispatch_rpc(
                     }
                 }
             }
+            guard.fetched_blobs.push(hash.clone());
             if let Some(bytes) = guard.blobs.get(&hash).cloned() {
                 for chunk in bytes.chunks(256 * 1024) {
                     guard.bytestream_read_chunks += 1;
@@ -1598,4 +1605,352 @@ gen = rule(impl = _gen_impl, attrs = {})
         "recovered-ok"
     );
     assert!(server.state.lock().blobs.contains_key(&out_sha));
+}
+
+#[cfg(unix)]
+fn run_weld_remote(repo: &Path, addr: &str, upload: bool, command_args: &[&str]) -> CommandOutput {
+    let mut args = vec![
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--remote-cache",
+        addr,
+    ];
+    if upload {
+        args.push("--remote-cache-upload");
+    }
+    args.extend_from_slice(command_args);
+    let cli = CliArgs::try_parse_from(args).unwrap();
+    execute(&cli, repo).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn bwtb_remote_ac_hit_issues_zero_find_missing_blobs_rpcs() {
+    // Arrange: three-step Run chain uploaded to remote cache, then cold local state with counters reset.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::write(repo.join("WELD"), "repo(name = \"bwtb_zero_fmb\")\n").unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        r#"
+genrule(name = "a", out = "a.txt", cmd = ["/bin/sh", "-c", "printf 'stage-a' > \"$1\"", "_", "$(OUT a.txt)"])
+genrule(name = "b", deps = [":a"], out = "b.txt", cmd = ["/bin/sh", "-c", "printf '%s-b' \"$(cat \"$1\")\" > \"$2\"", "_", "$(location :a)", "$(OUT b.txt)"])
+genrule(name = "c", deps = [":b"], out = "c.txt", cmd = ["/bin/sh", "-c", "printf '%s-c' \"$(cat \"$1\")\" > \"$2\"", "_", "$(location :b)", "$(OUT c.txt)"])
+"#,
+    )
+    .unwrap();
+    let first = run_weld_remote(repo, &server.addr, true, &["build", "//:c"]);
+    assert!(first.ok, "{:?}", first.error);
+    let c_sha = first.materialized[0].sha256.clone();
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+    {
+        let mut state = server.state.lock();
+        state.find_missing_calls = 0;
+        state.fetched_blobs.clear();
+        state.batch_read_calls = 0;
+        state.bytestream_read_chunks = 0;
+    }
+
+    // Act: build leaf target from clean local state with remote cache reads only.
+    let second = run_weld_remote(repo, &server.addr, false, &["build", "//:c"]);
+
+    // Assert: all three actions hit remote AC with zero FindMissingBlobs calls and only `c`'s blob fetched.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.action_cache_remote_hits, 3);
+    assert_eq!(second.stats.actions_executed, 0);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "stage-a-b-c"
+    );
+    let state = server.state.lock();
+    assert_eq!(state.find_missing_calls, 0);
+    assert_eq!(state.fetched_blobs, vec![c_sha]);
+}
+
+#[cfg(unix)]
+#[test]
+fn evicted_remote_blob_recovers_through_copy_file_chain() {
+    // Arrange: Run producer -> CopyFile forwarder -> Run consumer, with producer blob evicted and local CAS cleared.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::write(repo.join("WELD"), "repo(name = \"copy_evict\")\n").unwrap();
+    fs::write(
+        repo.join("defs.bzl"),
+        r#"
+def _prod_impl(ctx):
+    out = ctx.actions.declare_output("a.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf 'from-a' > \"$1\"", "--", out.as_output()],
+        category = "Prod",
+    )
+    return [DefaultInfo(default_output = out)]
+
+def _copy_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.copy_file("b.txt", src)
+    return [DefaultInfo(default_output = out)]
+
+def _cons_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("c.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cp \"$1\" \"$2\"", "--", src, out.as_output()],
+        category = "Cons",
+    )
+    return [DefaultInfo(default_output = out)]
+
+prod = rule(impl = _prod_impl, attrs = {})
+fwd = rule(impl = _copy_impl, attrs = {"src": attrs.dep()})
+cons = rule(impl = _cons_impl, attrs = {"src": attrs.dep()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "prod", "fwd", "cons")
+prod(name = "a")
+fwd(name = "b", src = ":a")
+cons(name = "c", src = ":b")
+"#,
+    )
+    .unwrap();
+    let first = run_weld_remote(repo, &server.addr, true, &["build", "//:b"]);
+    assert!(first.ok, "{:?}", first.error);
+    let a_sha = first.materialized[0].sha256.clone();
+    {
+        let mut state = server.state.lock();
+        state.blobs.remove(&a_sha);
+        state.find_missing_calls = 0;
+    }
+    fs::remove_dir_all(repo.join("weld-out/cas")).unwrap();
+
+    // Act: build consumer `//:c` without cache uploads so recovery must walk back through CopyFile `//:b` to `//:a`.
+    let second = run_weld_remote(repo, &server.addr, false, &["build", "//:c"]);
+
+    // Assert: CopyFile recovery rebuilt `//:a`, completed `//:b` and `//:c`, and issued zero FindMissingBlobs calls.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.cas_evictions_recovered, 2);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "from-a"
+    );
+    assert_eq!(server.state.lock().find_missing_calls, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn evicted_remote_blob_recovers_in_dynamic_output() {
+    // Arrange: Run producer uploaded to remote cache, then blob evicted and local weld-out wiped before dynamic_output build.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::write(repo.join("WELD"), "repo(name = \"dyn_evict\")\n").unwrap();
+    fs::write(
+        repo.join("defs.bzl"),
+        r#"
+def _dyn_cb(ctx, artifacts, outputs):
+    src = artifacts.keys()[0]
+    dst = outputs.keys()[0]
+    ctx.actions.write(dst, "dyn:" + artifacts[src].read_string())
+
+def _dyn_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("result.txt")
+    ctx.actions.dynamic_output(dynamic = [src], outputs = [out], f = _dyn_cb)
+    return [DefaultInfo(default_output = out)]
+
+dyn_rule = rule(impl = _dyn_impl, attrs = {"src": attrs.dep()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "dyn_rule")
+genrule(name = "prod", out = "in.txt", cmd = ["/bin/sh", "-c", "printf 'hello-dyn' > \"$1\"", "_", "$(OUT in.txt)"])
+dyn_rule(name = "dyn", src = ":prod")
+"#,
+    )
+    .unwrap();
+    let first = run_weld_remote(repo, &server.addr, true, &["build", "//:prod"]);
+    assert!(first.ok, "{:?}", first.error);
+    let prod_sha = first.materialized[0].sha256.clone();
+    {
+        let mut state = server.state.lock();
+        state.blobs.remove(&prod_sha);
+        state.find_missing_calls = 0;
+    }
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+
+    // Act: build dynamic_output target with read-only remote cache after producer blob eviction.
+    let second = run_weld_remote(repo, &server.addr, false, &["build", "//:dyn"]);
+
+    // Assert: producer was transparently rebuilt with zero FindMissingBlobs calls and callback read the recovered bytes.
+    assert!(second.ok, "{:?}", second.error);
+    assert_eq!(second.stats.cas_evictions_recovered, 1);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "dyn:hello-dyn"
+    );
+    assert_eq!(server.state.lock().find_missing_calls, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn evicted_remote_blob_recovers_in_single_and_mapped_tests() {
+    // Arrange: distinct Run producers for single test, mapped discover, and mapped run, all evicted from remote CAS.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    fs::write(repo.join("WELD"), "repo(name = \"test_evict\")\n").unwrap();
+    fs::write(
+        repo.join("defs.bzl"),
+        r#"
+def _single_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    return [
+        DefaultInfo(),
+        TestInfo(
+            name = ctx.label.name,
+            command = ["/bin/sh", "-c", "test \"$(cat \"$1\")\" = \"single-ok\"", "--", src],
+        ),
+    ]
+
+def _mapped_impl(ctx):
+    disc_src = ctx.attrs.disc_src[DefaultInfo].default_outputs[0]
+    run_src = ctx.attrs.run_src[DefaultInfo].default_outputs[0]
+    disc_cmd = [
+        "/bin/sh",
+        "-c",
+        "test \"$(cat \"$1\")\" = \"disc-ok\" && printf '%s' '{\"cases\":[{\"id\":\"c1\",\"fingerprint\":\"f1\"}]}' > \"$WELD_MANIFEST\"",
+        "--",
+        disc_src,
+    ]
+    run_cmd = [
+        "/bin/sh",
+        "-c",
+        "test \"$(cat \"$1\")\" = \"run-ok\" && printf '%s' '{\"results\":[{\"id\":\"c1\",\"outcome\":\"pass\"}]}' > \"$WELD_REPORT\"",
+        "--",
+        run_src,
+    ]
+    ctx.actions.map(name = "cases", discover = disc_cmd, run = run_cmd, inputs = [], is_test = True)
+    return [
+        DefaultInfo(),
+        TestInfo(name = ctx.label.name, command = run_cmd, discover = True, type = "weld_mapped"),
+    ]
+
+single_test = rule(impl = _single_impl, attrs = {"src": attrs.dep()}, is_test = True)
+mapped_test = rule(
+    impl = _mapped_impl,
+    attrs = {"disc_src": attrs.dep(), "run_src": attrs.dep()},
+    is_test = True,
+)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "single_test", "mapped_test")
+genrule(name = "prod_single", out = "s.txt", cmd = ["/bin/sh", "-c", "printf 'single-ok' > \"$1\"", "_", "$(OUT s.txt)"])
+genrule(name = "prod_disc", out = "d.txt", cmd = ["/bin/sh", "-c", "printf 'disc-ok' > \"$1\"", "_", "$(OUT d.txt)"])
+genrule(name = "prod_run", out = "r.txt", cmd = ["/bin/sh", "-c", "printf 'run-ok' > \"$1\"", "_", "$(OUT r.txt)"])
+single_test(name = "single_t", src = ":prod_single")
+mapped_test(name = "mapped_t", disc_src = ":prod_disc", run_src = ":prod_run")
+"#,
+    )
+    .unwrap();
+    let seeded = run_weld_remote(
+        repo,
+        &server.addr,
+        true,
+        &["build", "//:prod_single", "//:prod_disc", "//:prod_run"],
+    );
+    assert!(seeded.ok, "{:?}", seeded.error);
+    {
+        let mut state = server.state.lock();
+        for out in &seeded.materialized {
+            state.blobs.remove(&out.sha256);
+        }
+        state.find_missing_calls = 0;
+    }
+    fs::remove_dir_all(repo.join("weld-out")).unwrap();
+
+    // Act: run both single and mapped tests from clean local state with read-only remote cache.
+    let result = run_weld_remote(
+        repo,
+        &server.addr,
+        false,
+        &["test", "//:single_t", "//:mapped_t"],
+    );
+
+    // Assert: all three evicted producer blobs recovered with zero FindMissingBlobs calls and both tests passed.
+    assert!(result.ok, "{:?} {:?}", result.error, result.test_reports);
+    assert_eq!(result.stats.cas_evictions_recovered, 3);
+    assert_eq!(result.test_reports.len(), 2);
+    assert!(result.test_reports.iter().all(|report| report.passed));
+    assert_eq!(server.state.lock().find_missing_calls, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn evicted_remote_blob_with_changed_digest_rebuilds_downstream() {
+    // Arrange: producer reading an untracked marker file forwarded through CopyFile, evicted and marker updated to v2.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    let marker = repo_dir.path().join("marker.txt");
+    fs::write(&marker, "v1").unwrap();
+    fs::write(repo.join("WELD"), "repo(name = \"drift_evict\")\n").unwrap();
+    fs::write(
+        repo.join("defs.bzl"),
+        r#"
+def _copy_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.copy_file("mid.txt", src)
+    return [DefaultInfo(default_output = out)]
+
+fwd = rule(impl = _copy_impl, attrs = {"src": attrs.dep()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        format!(
+            r#"
+load(":defs.bzl", "fwd")
+genrule(name = "prod", out = "p.txt", cmd = ["/bin/sh", "-c", "cat '{marker}' > \"$1\"", "_", "$(OUT p.txt)"])
+fwd(name = "mid", src = ":prod")
+genrule(name = "cons", deps = [":mid"], out = "c.txt", cmd = ["/bin/cp", "$(location :mid)", "$(OUT c.txt)"])
+"#,
+            marker = marker.display()
+        ),
+    )
+    .unwrap();
+    let first = run_weld_remote(repo, &server.addr, true, &["build", "//:cons"]);
+    assert!(first.ok, "{:?}", first.error);
+    let v1_sha = first.materialized[0].sha256.clone();
+    {
+        let mut state = server.state.lock();
+        state.blobs.remove(&v1_sha);
+        state.find_missing_calls = 0;
+    }
+    fs::remove_dir_all(repo.join("weld-out/cas")).unwrap();
+    fs::write(&marker, "v2").unwrap();
+
+    // Act: rebuild consumer without upload after evicting v1 and mutating the untracked marker.
+    let second = run_weld_remote(repo, &server.addr, false, &["build", "//:cons"]);
+
+    // Assert: EvictionDigestChanged triggered retry, rebuilt mid and cons with v2, and issued zero FindMissingBlobs calls.
+    assert!(second.ok, "{:?}", second.error);
+    assert!(second.stats.cas_evictions_recovered >= 1);
+    assert_eq!(
+        fs::read_to_string(&second.materialized[0].path).unwrap(),
+        "v2"
+    );
+    assert_eq!(server.state.lock().find_missing_calls, 0);
 }

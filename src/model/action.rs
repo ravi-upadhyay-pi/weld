@@ -111,6 +111,23 @@ impl ActionKind {
             Self::Run { .. } | Self::DownloadFile { .. } | Self::ExtractArchive { .. }
         )
     }
+
+    /// Returns true when executing this action reads input file bytes directly.
+    pub fn needs_input_bytes(&self) -> bool {
+        matches!(self, Self::Run { .. } | Self::ExtractArchive { .. })
+    }
+
+    /// Returns true when this action forwards input artifact digests without reading their bytes.
+    pub fn forwards_input_blobs(&self) -> bool {
+        matches!(
+            self,
+            Self::CopyFile { .. }
+                | Self::SymlinkedDir { .. }
+                | Self::CopiedDir { .. }
+                | Self::FilteredDir { .. }
+                | Self::MergedDir { .. }
+        )
+    }
 }
 
 /// Keyed incremental map specification emitted by `ctx.actions.map`.

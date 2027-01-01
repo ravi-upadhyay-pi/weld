@@ -149,6 +149,11 @@ impl CommandSession<'_> {
             }
             hit
         } else {
+            if action.kind.needs_input_bytes()
+                || (bypass_action_cache && action.kind.forwards_input_blobs())
+            {
+                self.ensure_inputs_local_or_recover(&inputs, stack)?;
+            }
             let sandbox = if action.kind.needs_sandbox() {
                 Some(ExecSandbox::new_in(&self.runtime.exec_tmp_root)?)
             } else {
@@ -226,22 +231,32 @@ impl CommandSession<'_> {
                 spec.bzl_path
             )
         })?;
-        let mut input_handles = Vec::with_capacity(spec.inputs.len());
+        let mut resolved = BTreeMap::new();
         let mut visited = BTreeSet::new();
+        let mut direct_inputs = Vec::with_capacity(spec.inputs.len());
         for id in &spec.inputs {
-            let val = self.resolve_artifact_value(id, stack, &mut edges)?;
-            self.collect_transitive_written_inputs(
-                id,
-                stack,
-                &mut visited,
-                &mut edges,
-                &mut BTreeMap::new(),
-            )?;
-            let ArtifactValue::File { digest, .. } = val else {
+            let val = self.resolve_artifact_value_deferred(id, stack, &mut edges)?;
+            if !matches!(val, ArtifactValue::File { .. }) {
                 bail!(
                     "dynamic_output input '{}' must be a file artifact",
                     id.canonical_rel_path()
                 );
+            }
+            direct_inputs.push((id.clone(), val.clone()));
+            resolved.insert(id.clone(), val);
+            self.collect_transitive_written_inputs_deferred(
+                id,
+                stack,
+                &mut visited,
+                &mut edges,
+                &mut resolved,
+            )?;
+        }
+        self.ensure_inputs_local_or_recover(&resolved, stack)?;
+        let mut input_handles = Vec::with_capacity(direct_inputs.len());
+        for (id, val) in direct_inputs {
+            let ArtifactValue::File { digest, .. } = val else {
+                unreachable!("validated file artifact above");
             };
             let bytes = self.cache.get_bytes(&digest)?.ok_or_else(|| {
                 anyhow!(
@@ -255,7 +270,7 @@ impl CommandSession<'_> {
                     id.canonical_rel_path()
                 )
             })?;
-            input_handles.push((id.clone(), content));
+            input_handles.push((id, content));
         }
         let outputs: Vec<ArtifactId> = spec
             .outputs
@@ -349,32 +364,12 @@ impl CommandSession<'_> {
         })
     }
 
-    /// Resolves an `ArtifactId` to its `ArtifactValue`, recording graph edges as needed.
-    pub(super) fn resolve_artifact_value(
-        &self,
-        id: &ArtifactId,
-        stack: &CallStack,
-        edges: &mut Vec<Edge>,
-    ) -> Result<ArtifactValue> {
-        self.resolve_artifact_value_inner(id, stack, edges, true)
-    }
-
-    /// Resolves an `ArtifactId` without per-artifact remote blob existence probes (for batched checks).
+    /// Resolves an `ArtifactId` metadata value without probing remote blob presence.
     pub(super) fn resolve_artifact_value_deferred(
         &self,
         id: &ArtifactId,
         stack: &CallStack,
         edges: &mut Vec<Edge>,
-    ) -> Result<ArtifactValue> {
-        self.resolve_artifact_value_inner(id, stack, edges, false)
-    }
-
-    fn resolve_artifact_value_inner(
-        &self,
-        id: &ArtifactId,
-        stack: &CallStack,
-        edges: &mut Vec<Edge>,
-        check_presence: bool,
     ) -> Result<ArtifactValue> {
         match id {
             ArtifactId::Source { repo, path, .. } => {
@@ -426,16 +421,6 @@ impl CommandSession<'_> {
                 let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
                     bail!("missing ArtifactProjection for '{short_path}'");
                 };
-                if check_presence {
-                    self.ensure_artifact_present_or_recover(
-                        owner,
-                        *action_idx,
-                        short_path,
-                        "",
-                        value,
-                        stack,
-                    )?;
-                }
                 Ok(value.clone())
             }
             ArtifactId::Projected { base, sub_path } => {
@@ -455,28 +440,17 @@ impl CommandSession<'_> {
                     let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
                         bail!("missing projected artifact '{short_path}/{combined_sub_path}'");
                     };
-                    if check_presence {
-                        self.ensure_artifact_present_or_recover(
-                            owner,
-                            action_idx,
-                            short_path,
-                            &combined_sub_path,
-                            value,
-                            stack,
-                        )?;
-                    }
                     Ok(value.clone())
                 } else {
-                    let base_val =
-                        self.resolve_artifact_value_inner(base, stack, edges, check_presence)?;
+                    let base_val = self.resolve_artifact_value_deferred(base, stack, edges)?;
                     project_tree_subpath(&base_val, sub_path)
                 }
             }
         }
     }
 
-    /// Recursively collects transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)`.
-    pub(super) fn collect_transitive_written_inputs(
+    /// Recursively resolves transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)` without probing remote blob presence.
+    pub(super) fn collect_transitive_written_inputs_deferred(
         &self,
         id: &ArtifactId,
         stack: &CallStack,
@@ -526,10 +500,12 @@ impl CommandSession<'_> {
         edges.push(make_edge(edges.len(), &analysis_rec));
         for dep_id in extra_inputs {
             if !resolved.contains_key(&dep_id) {
-                let val = self.resolve_artifact_value(&dep_id, stack, edges)?;
+                let val = self.resolve_artifact_value_deferred(&dep_id, stack, edges)?;
                 resolved.insert(dep_id.clone(), val);
             }
-            self.collect_transitive_written_inputs(&dep_id, stack, visited, edges, resolved)?;
+            self.collect_transitive_written_inputs_deferred(
+                &dep_id, stack, visited, edges, resolved,
+            )?;
         }
         Ok(())
     }
@@ -582,7 +558,6 @@ impl CommandSession<'_> {
         });
         let mut resolved = BTreeMap::new();
         let mut direct_ids = Vec::new();
-        let mut batch_check = Vec::new();
         for item in parallel_results {
             let (id, val, local_edges) = item?;
             for mut edge in local_edges {
@@ -590,17 +565,11 @@ impl CommandSession<'_> {
                 edges.push(edge);
             }
             direct_ids.push(id.clone());
-            batch_check.push((id.clone(), val.clone()));
             resolved.insert(id, val);
         }
-        let batch_refs: Vec<(&ArtifactId, ArtifactValue)> = batch_check
-            .iter()
-            .map(|(id, val)| (id, val.clone()))
-            .collect();
-        self.ensure_batch_present_or_recover(&batch_refs, stack)?;
         let mut visited_written = BTreeSet::new();
         for id in direct_ids {
-            self.collect_transitive_written_inputs(
+            self.collect_transitive_written_inputs_deferred(
                 &id,
                 stack,
                 &mut visited_written,
