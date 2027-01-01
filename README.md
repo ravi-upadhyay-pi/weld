@@ -392,10 +392,20 @@ For stricter declared-input checking, use `sandbox(mode: "strict")` in
 `/usr/bin/bwrap`, and permission to create namespaces. Launch failures never
 fall back to direct execution. Run actions (including dynamic actions), map
 discovery and batch runners see the writable staged worktree and scratch,
-private `/tmp`, `/dev`, `/proc`, isolated networking and read-only system
-`/bin`, `/lib`, `/lib64`, `/usr/bin`, `/usr/lib`, `/usr/lib64`,
-`/usr/libexec`, `/usr/include`, `/usr/share`, `/usr/local/bin`, `/usr/local/lib`,
-`/etc/alternatives`, and `/etc/ld.so.cache` where present. This is not a boundary for hostile builds.
+private `/tmp`, `/dev`, `/proc`, isolated networking and read-only shared
+libraries. A staged executable does not get host command directories. A host
+program under `/bin` or `/usr/bin` gets its own executable. Shell commands
+get `/bin` and `/usr/bin` for helpers.
+
+For additional read-only system tools, declare `runtime: ["clang"]` (or
+`gcc`, `go`, `zig`, `jvm`, `ghc`, `node`, `chrome`, `shell`) on `ctx.actions.run`
+or `ctx.actions.map`. These are [fixed profiles](src/model/runtime.blood), not
+arbitrary mount paths. They do not set `PATH` or inherit host variables. For
+example, set `env: { PATH: "/usr/bin", HOME: "$(scratch)" }` to give a tool a
+private writable home. Profiles affect the action key; declare compiler
+artifacts as inputs to track the actual compiler bytes.
+
+This is not a boundary for hostile builds.
 It does not sandbox Weld itself, repository operations, downloads or the
 program started by `weld run`.
 

@@ -25,6 +25,7 @@ priv fn member(file: str, span: weld.lang.diag.Span, value: weld.model.provider.
         let basename = if (try std.text.rsplit_once(path, "/")) is .Ok(pair) { pair.after } else { path.clone() }
         match name {
             "short_path" => return .Str(path)
+            "path" => return .Str(id.canonical_rel_path())
             "basename" => return .Str(basename)
             "dirname" => return .Str(std.path.parent(path) ?? "")
             "extension" => return .Str(if (try std.text.rsplit_once(basename, ".")) is .Ok(pair) { ".${pair.after}" } else { "" })

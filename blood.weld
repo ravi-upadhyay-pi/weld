@@ -5,9 +5,10 @@ rule toolchain(compiler: File, std: File) {
 rule binary(toolchain: Dep, cwd: str, srcs: Vec<File>) {
     let blood = toolchain.BloodInfo
     let bin = ctx.actions.run(
+        runtime: ["clang"],
         cmd: [blood.compiler, "build", "--dev", "-o", "$(out)"],
         env: {
-            PATH: "/usr/local/bin:/usr/bin:/bin",
+            PATH: "/usr/bin",
             HOME: ".",
             BLOOD_PKG_CACHE: ".blood/pkg-cache",
             BLOOD_OFFLINE: "1",

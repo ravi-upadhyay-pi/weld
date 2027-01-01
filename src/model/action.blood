@@ -92,6 +92,7 @@ pub struct ActionSpec {
     pub kind: ActionKind
     pub outputs: Vec<DeclaredOutput>
     pub local_only: bool = false
+    pub runtime: Vec<str> = []
     pub strict: bool = false
     pub hidden: Vec<ArtifactId> = []
     pub validation: bool = false

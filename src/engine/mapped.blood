@@ -41,7 +41,7 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
     let path = "$scratch/discover/manifest.json"
     let saved = "$cache_dir/discovery-$discovery.json"
     let cached = !discovery.is_empty() && !options.rerun
-    let context = Runner { strict: spec.strict, env: env.clone(), timeout_ms }
+    let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
     let manifest = if cached && (try read_json<Manifest>(saved)) is .Ok(hit) { hit } else {
         let _ = invoke(cwd, "$scratch/discover", discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, context)?
         let fresh = read_json<Manifest>(weld.exec.staging.within(scratch, path)?)?
@@ -177,6 +177,7 @@ priv fn literal(value: str) -> weld.model.action.CmdSpec {
 }
 
 priv struct Runner {
+    runtime: Vec<str>
     strict: bool
     env: Vec<weld.model.action.EnvVar>
     timeout_ms: Option<u64>
@@ -186,7 +187,7 @@ priv fn invoke(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, env: [wel
     needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     let variables = context.env.clone()
     for variable in env { variables.push(variable.clone()) }
-    let command = weld.exec.sandbox.command(cwd, scratch, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict)?
+    let command = weld.exec.sandbox.command(cwd, scratch, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict, context.runtime)?
     let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
     if out.status == .Code(0) { return false }
     if batch && out.status == .Code(1) && (std.sys.Fs.exists("$scratch/report.json") ?? false) { return true }

@@ -32,7 +32,7 @@ pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Cal
         }
         let cmd = attrs.get("command")
         let fields: Vec<(str, weld.model.provider.ProviderValue)> = [("cmd", cmd), ("category", .Str(kind.clone()))]
-        for key in ["env", "timeout_ms", "hidden", "cwd", "local_only"] {
+        for key in ["env", "timeout_ms", "hidden", "cwd", "local_only", "runtime"] {
             let value = attrs.get(key)
             if !(value is .Null) { fields.push((key.clone(), value)) }
         }
@@ -188,7 +188,7 @@ priv fn unknown(kind: str, key: str, candidates: [str]) -> weld.error.WeldError 
 }
 
 priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
-    let run = "cmd env cwd timeout_ms inputs srcs tools data executable is_dir"
+    let run = "runtime cmd env cwd timeout_ms inputs srcs tools data executable is_dir"
     let fields = match call.name {
         "genrule" | "test" => "0 name deps visibility target_compatible_with exec_compatible_with toolchain_type $run"
         "ctx.actions.run" => run.clone()
@@ -200,7 +200,7 @@ priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
         "ctx.actions.download" => "url urls sha256 size_bytes executable"
         "ctx.actions.extract" => "archive strip_prefix"
         "ctx.actions.dynamic" => "inputs srcs captures func_module func_name executable is_dir"
-        "ctx.actions.map" => "inputs srcs discover_cmd batch_cmd env timeout_ms fingerprint_covered_inputs batch max_batch_size"
+        "ctx.actions.map" => "runtime inputs srcs discover_cmd batch_cmd env timeout_ms fingerprint_covered_inputs batch max_batch_size"
         _ => fail unknown("action", call.name, ["ctx.actions.run", "ctx.actions.write", "ctx.actions.copy", "ctx.actions.download", "ctx.actions.extract", "ctx.actions.dynamic", "ctx.actions.map", "genrule", "test"])
     }
     let allowed = "category identifier hidden local_only out outs outputs $fields".split(" ")
@@ -268,7 +268,9 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
         _ => fail weld.error.msg("unknown action '${call.name}'")
     }
     if !(kind is .Run { .. } || kind is .Map { .. } || kind is .Dynamic { .. }) && outputs.len() != 1 { fail weld.error.msg("$name requires one output") }
-    weld.model.action.ActionSpec { category: a.text("category", name)?, identifier: a.text("identifier", "${owner.target.name}-$index")?, kind, outputs, hidden: hidden.items(), local_only: a.flag("local_only")? }
+    let runtime = strings(a.get("runtime"))?
+    for profile in runtime { let _ = weld.model.policy.runtime_paths(profile)? }
+    weld.model.action.ActionSpec { runtime, category: a.text("category", name)?, identifier: a.text("identifier", "${owner.target.name}-$index")?, kind, outputs, hidden: hidden.items(), local_only: a.flag("local_only")? }
 }
 
 priv fn files(owner: weld.model.label.ConfiguredLabel, a: Args, keys: [str], deps: Map<str, weld.model.provider.AnalysisResult>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
