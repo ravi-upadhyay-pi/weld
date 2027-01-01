@@ -24,6 +24,7 @@ use crate::engine::analysis::config_eval::config_setting_from_analysis;
 use crate::engine::analysis::config_eval::constraint_value_label;
 use crate::engine::analysis::config_eval::gather_config_prereqs;
 use crate::engine::analysis::config_eval::resolve_missing_toolchain_deps;
+use crate::engine::analysis::config_eval::resolve_rule_exec_compat;
 use crate::engine::analysis::config_eval::virtual_weld_target;
 use crate::engine::analysis::hydrate::ResolvedDepMap;
 use crate::engine::analysis::hydrate::build_attrs_struct;
@@ -75,13 +76,8 @@ impl CommandSession<'_> {
         stack: &CallStack,
     ) -> Result<(AnalysisResult, NodeRecord)> {
         let rec = self.demand_target_analysis_iterative(configured, stack)?;
-        let Some(Value::TargetAnalysis(analysis)) = rec.value.as_deref() else {
-            bail!(
-                "missing TargetAnalysis value for '{}'",
-                configured.target.canonical()
-            );
-        };
-        Ok((analysis.clone(), rec))
+        let analysis = analysis_ref(&rec, &configured.target)?.clone();
+        Ok((analysis, rec))
     }
 
     /// Selects providers for `label` (or a named `subtarget`) from `analysis`.
@@ -146,21 +142,13 @@ impl CommandSession<'_> {
         if parsed.target.repo == owner.repo || parsed.target.repo.as_str() == WELD_VIRTUAL_REPO {
             return Ok(parsed);
         }
-        let raw_alias = parsed.target.repo.as_str();
-        let resolved_repo = match self.repo_graph.resolve_alias(&owner.repo, raw_alias) {
-            Ok(resolved) => {
-                alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
-                resolved
-            }
-            Err(err) => {
-                if self.repo_graph.get(&parsed.target.repo).is_some() {
-                    alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
-                    parsed.target.repo
-                } else {
-                    return Err(err);
-                }
-            }
+        let raw_alias = parsed.target.repo.as_str().to_string();
+        let resolved_repo = match self.repo_graph.resolve_alias(&owner.repo, &raw_alias) {
+            Ok(resolved) => resolved,
+            Err(_) if self.repo_graph.get(&parsed.target.repo).is_some() => parsed.target.repo,
+            Err(err) => return Err(err),
         };
+        alias_reads.insert((owner.repo.clone(), raw_alias));
         Ok(LabelRef {
             target: CanonicalLabel {
                 repo: resolved_repo,
@@ -252,13 +240,7 @@ impl CommandSession<'_> {
         encoded: Vec<u8>,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
-        if let Some(existing) = self.store.get_node(&encoded)?
-            && existing.state == NodeState::Valid
-            && existing.value.is_some()
-        {
-            if existing.updated_run_id < self.store.run_id() {
-                self.record_clean_skip(&encoded);
-            }
+        if let Some(existing) = self.try_reuse_valid_node(&encoded)? {
             return Ok(state.yield_node(&encoded, existing));
         }
         check_cycle(&state.active_order, &state.active_set, &encoded)?;
@@ -271,34 +253,45 @@ impl CommandSession<'_> {
                 state.owned_slots.insert(encoded.clone(), guard);
             }
         }
-        if let Some(existing) = self.store.get_node(&encoded)? {
-            if existing.state == NodeState::Valid && existing.value.is_some() {
-                if existing.updated_run_id < self.store.run_id() {
-                    self.record_clean_skip(&encoded);
-                }
-                state.finish(&encoded, existing.clone());
-                return Ok(state.yield_node(&encoded, existing));
-            }
-            if existing.state == NodeState::Suspect && existing.value.is_some() {
-                state.active_order.push(encoded.clone());
-                state.active_set.insert(encoded.clone());
-                let edges = self.store.get_forward_edges(&encoded)?;
-                state.work.push(AnalysisFrame {
-                    configured,
-                    encoded,
-                    phase: FramePhase::VerifySuspect {
-                        existing,
-                        edges,
-                        edge_idx: 0,
-                    },
-                });
-                return Ok(None);
-            }
+        if let Some(existing) = self.try_reuse_valid_node(&encoded)? {
+            state.finish(&encoded, existing.clone());
+            return Ok(state.yield_node(&encoded, existing));
+        }
+        if let Some(existing) = self.store.get_node(&encoded)?
+            && existing.state == NodeState::Suspect
+            && existing.value.is_some()
+        {
+            state.active_order.push(encoded.clone());
+            state.active_set.insert(encoded.clone());
+            let edges = self.store.get_forward_edges(&encoded)?;
+            state.work.push(AnalysisFrame {
+                configured,
+                encoded,
+                phase: FramePhase::VerifySuspect {
+                    existing,
+                    edges,
+                    edge_idx: 0,
+                },
+            });
+            return Ok(None);
         }
         state.active_order.push(encoded.clone());
         state.active_set.insert(encoded.clone());
         self.start_or_finish_virtual(configured, encoded, state)?;
         Ok(None)
+    }
+
+    fn try_reuse_valid_node(&self, encoded: &[u8]) -> Result<Option<NodeRecord>> {
+        let Some(existing) = self.store.get_node(encoded)? else {
+            return Ok(None);
+        };
+        if existing.state != NodeState::Valid || existing.value.is_none() {
+            return Ok(None);
+        }
+        if existing.updated_run_id < self.store.run_id() {
+            self.record_clean_skip(encoded);
+        }
+        Ok(Some(existing))
     }
 
     fn step_verify_suspect<'a>(
@@ -307,62 +300,54 @@ impl CommandSession<'_> {
         encoded: Vec<u8>,
         existing: NodeRecord,
         edges: Arc<[Edge]>,
-        edge_idx: usize,
+        mut edge_idx: usize,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
-        if edge_idx >= edges.len() {
-            let updated_run_id = self.store.run_id();
-            self.store.promote_node_valid(&encoded, updated_run_id)?;
-            let promoted = NodeRecord {
-                state: NodeState::Valid,
-                error: None,
-                updated_run_id,
-                ..existing
-            };
-            self.record_clean_skip(&encoded);
-            state.finish(&encoded, promoted);
-            return Ok(None);
-        }
-        let dep_edge = edges[edge_idx].clone();
-        let dep_key = Key::decode(&dep_edge.dep_key)?;
-        if let Key::TargetAnalysis { label } = &dep_key
-            && self.needs_target_work(&dep_edge.dep_key)?
-        {
-            check_cycle(&state.active_order, &state.active_set, &dep_edge.dep_key)?;
-            state.work.push(AnalysisFrame {
-                configured,
-                encoded,
-                phase: FramePhase::VerifySuspect {
-                    existing,
-                    edges,
-                    edge_idx,
-                },
-            });
-            state.work.push(AnalysisFrame::inspect(label.clone()));
-            return Ok(None);
-        }
-        let dep_rec = match dep_key {
-            Key::TargetAnalysis { .. } => self.store.get_node(&dep_edge.dep_key)?,
-            other => {
-                let step_stack = make_stack(&state.active_order, &state.active_set);
-                Some(self.demand_node(&other, &step_stack)?)
+        let mut lazy_stack = None;
+        while edge_idx < edges.len() {
+            let dep_edge = &edges[edge_idx];
+            let dep_key = Key::decode(&dep_edge.dep_key)?;
+            if let Key::TargetAnalysis { label } = &dep_key
+                && self.needs_target_work(&dep_edge.dep_key)?
+            {
+                check_cycle(&state.active_order, &state.active_set, &dep_edge.dep_key)?;
+                let inspect_label = label.clone();
+                state.work.push(AnalysisFrame {
+                    configured,
+                    encoded,
+                    phase: FramePhase::VerifySuspect {
+                        existing,
+                        edges,
+                        edge_idx,
+                    },
+                });
+                state.work.push(AnalysisFrame::inspect(inspect_label));
+                return Ok(None);
             }
-        };
-        if let Some(rec) = dep_rec
-            && rec.value_rev <= dep_edge.observed_rev
-        {
-            state.work.push(AnalysisFrame {
-                configured,
-                encoded,
-                phase: FramePhase::VerifySuspect {
-                    existing,
-                    edges,
-                    edge_idx: edge_idx + 1,
-                },
-            });
-            return Ok(None);
+            let dep_rec = match dep_key {
+                Key::TargetAnalysis { .. } => self.store.get_node(&dep_edge.dep_key)?,
+                other => {
+                    let step_stack =
+                        ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
+                    Some(self.demand_node(&other, step_stack)?)
+                }
+            };
+            if !dep_rec.is_some_and(|rec| rec.value_rev <= dep_edge.observed_rev) {
+                self.start_or_finish_virtual(configured, encoded, state)?;
+                return Ok(None);
+            }
+            edge_idx += 1;
         }
-        self.start_or_finish_virtual(configured, encoded, state)?;
+        let updated_run_id = self.store.run_id();
+        self.store.promote_node_valid(&encoded, updated_run_id)?;
+        let promoted = NodeRecord {
+            state: NodeState::Valid,
+            error: None,
+            updated_run_id,
+            ..existing
+        };
+        self.record_clean_skip(&encoded);
+        state.finish(&encoded, promoted);
         Ok(None)
     }
 
@@ -387,11 +372,11 @@ impl CommandSession<'_> {
         }
         let effective_config = self.config_for(&configured.config);
         let mut lazy_stack = None;
-        let mut seen_config_keys = BTreeSet::new();
+        let mut seen_config_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
         for spec in settings.values() {
             for (section, entries) in &spec.config_values {
                 for key in entries.keys() {
-                    if seen_config_keys.insert((section.clone(), key.clone())) {
+                    if seen_config_keys.insert((section.as_str(), key.as_str())) {
                         let step_stack =
                             ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
                         let rec = self.demand_node(
@@ -432,12 +417,13 @@ impl CommandSession<'_> {
             exec_compat_raw.as_ref(),
             &mut alias_reads,
         )?;
-        for raw_rule_exec in &ctx.rule.exec_compatible_with {
-            exec_compat_labels.push(
-                self.resolve_dep_label_tracked(&ctx.decl.label, raw_rule_exec, &mut alias_reads)?
-                    .target,
-            );
-        }
+        resolve_rule_exec_compat(
+            self,
+            &ctx.decl.label,
+            &ctx.rule.exec_compatible_with,
+            &mut alias_reads,
+            &mut exec_compat_labels,
+        )?;
         if !alias_reads.is_empty() {
             let step_stack = ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
             self.record_alias_edges(&alias_reads, step_stack, &mut ctx.edges)?;
@@ -514,6 +500,8 @@ impl CommandSession<'_> {
             self,
             &ctx.decl,
             &ctx.rule,
+            &effective_config,
+            &configured.config,
             &mut resolved_attrs,
             &mut ctx.edges,
             &mut alias_reads,
@@ -544,19 +532,13 @@ impl CommandSession<'_> {
             .iter()
             .map(|(_, label_ref, _)| label_ref.target.clone())
             .collect();
-        let resolved_decls = if decl_targets.len() > 1 && self.scheduler.has_idle_workers() {
-            self.scheduler
-                .map_parallel(decl_targets, |target| {
-                    self.demand_target_decl(&target, &step_stack)
-                })
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            decl_targets
-                .into_iter()
-                .map(|target| self.demand_target_decl(&target, &step_stack))
-                .collect::<Result<Vec<_>>>()?
-        };
+        let resolved_decls = self
+            .scheduler
+            .map_parallel(decl_targets, |target| {
+                self.demand_target_decl(&target, &step_stack)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         let mut needed = Vec::new();
         let mut dep_checks = Vec::with_capacity(dep_entries.len());
         for ((raw, label_ref, is_exec), (dep_decl, dep_decl_rec)) in
@@ -782,9 +764,8 @@ impl CommandSession<'_> {
             })?;
             let analysis = analysis_ref(&rec, compat_label)?;
             edges.push(make_edge(edges.len(), &rec));
-            if let Some(label) = constraint_value_label(analysis, compat_label, attr_name)?
-                && !active_constraints.contains(&label)
-            {
+            let label = constraint_value_label(analysis, compat_label, attr_name)?;
+            if !active_constraints.contains(&label) {
                 compatible = false;
             }
         }
@@ -823,14 +804,12 @@ impl CommandSession<'_> {
             label: configured.clone(),
         }
         .encode();
-        let rec = self.store.get_node(&encoded)?.ok_or_else(|| {
+        self.store.get_node(&encoded)?.ok_or_else(|| {
             anyhow!(
                 "missing TargetAnalysis for '{}'",
                 configured.target.canonical()
             )
-        })?;
-        let _ = analysis_ref(&rec, &configured.target)?;
-        Ok(rec)
+        })
     }
 
     fn store_analysis_node(
@@ -990,16 +969,16 @@ fn push_missing_targets(
     active_set: &HashSet<Vec<u8>>,
     needed: Vec<ConfiguredLabel>,
 ) -> Result<()> {
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     let mut missing = Vec::new();
     for label in needed {
+        if !seen.insert(label.clone()) {
+            continue;
+        }
         let encoded = Key::TargetAnalysis {
             label: label.clone(),
         }
         .encode();
-        if !seen.insert(encoded.clone()) {
-            continue;
-        }
         if !session.needs_target_work(&encoded)? {
             continue;
         }

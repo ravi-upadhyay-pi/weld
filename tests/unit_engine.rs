@@ -29,11 +29,13 @@ use crate::config::Os;
 use crate::engine::action_dag::PrioritizedAction;
 use crate::engine::action_dag::compute_critical_path_priorities;
 use crate::engine::analysis::hydrate::collect_dep_refs_for_attr;
+use crate::engine::materialize::project_tree_subpath;
 use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::Scheduler;
 use crate::engine::scheduler::SlotAcquire;
+use crate::model::ArtifactValue;
 use crate::model::CanonicalLabel;
 use crate::model::ConfiguredLabel;
 use crate::model::Key;
@@ -42,6 +44,8 @@ use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
+use crate::model::TreeEntry;
+use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::store::GraphSession;
 use std::collections::BTreeMap;
@@ -4206,4 +4210,212 @@ noop = rule(impl = _noop_impl, attrs = {})
         "{:?}",
         res.error
     );
+}
+
+#[test]
+fn test_wildcard_suite_skips_incompatible_cross_package_member() {
+    // Arrange: a wildcard-matched test_suite containing a cross-package incompatible test.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"suite_wc\")\n");
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+test_suite(name = "all_tests", tests = ["//other:blocked"])
+"#,
+    );
+    write_text(
+        &repo.join("other/BUILD"),
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "never_os", constraint_setting = ":os")
+test_rule(
+    name = "blocked",
+    cmd = ["true"],
+    target_compatible_with = [":never_os"],
+    visibility = ["PUBLIC"],
+)
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "test", "//:all"])
+            .unwrap();
+
+    // Act: run wildcard test pattern over the root package suite.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: incompatible suite member is skipped rather than failing the wildcard run.
+    assert!(res.ok, "{:?}", res.error);
+    assert!(res.targets.is_empty(), "{:?}", res.targets);
+}
+
+#[test]
+fn project_tree_subpath_symlink_entry_returns_error() {
+    // Arrange: a directory artifact manifest containing a symlink entry.
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "link".to_string(),
+        digest: Digest {
+            sha256: "0".repeat(64),
+            size_bytes: 3,
+        },
+        executable: false,
+        symlink_target: Some("dst".to_string()),
+    }])
+    .unwrap();
+    let dir_val = ArtifactValue::Directory { manifest };
+
+    // Act: project the symlink entry directly out of the directory artifact.
+    let res = project_tree_subpath(&dir_val, "link");
+
+    // Assert: projection fails explicitly instead of emitting a phantom file digest.
+    assert!(res.is_err());
+    assert!(
+        res.unwrap_err().to_string().contains("symlink"),
+        "expected symlink projection error"
+    );
+}
+
+#[test]
+fn uquery_deps_and_kind_filter_virtual_labels_and_slash_glob() {
+    // Arrange: a target referencing @weld//* in target_compatible_with and select().
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"qfix\")\n");
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+genrule(
+    name = "main",
+    out = "out.txt",
+    cmd = select({
+        "@weld//os:linux": ["echo linux > $OUT"],
+        "DEFAULT": ["echo other > $OUT"],
+    }),
+    target_compatible_with = ["@weld//os:linux"],
+)
+"#,
+    );
+    let deps_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "uquery",
+        "deps(//:main)",
+    ])
+    .unwrap();
+    let kind_args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "uquery",
+        "kind(\"/\", //:main)",
+    ])
+    .unwrap();
+
+    // Act: evaluate uquery deps() and kind("/") on //:main.
+    let deps_res = execute(&deps_args, repo).unwrap();
+    let kind_res = execute(&kind_args, repo).unwrap();
+
+    // Assert: @weld//* labels are omitted from deps and "/" does not match genrule.
+    assert!(deps_res.ok, "{:?}", deps_res.error);
+    assert_eq!(deps_res.targets, vec!["//:main".to_string()]);
+    assert!(kind_res.ok, "{:?}", kind_res.error);
+    assert!(kind_res.targets.is_empty(), "{:?}", kind_res.targets);
+}
+
+#[test]
+fn build_one_of_enum_and_source_keeps_valid_enum_as_string() {
+    // Arrange: a rule with one_of(enum(["fast", "slow"]), source()) passed valid enum value "fast".
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"enumfix\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _pick_impl(ctx):
+    out = ctx.actions.declare_output("mode.txt")
+    ctx.actions.write(out, ctx.attrs.mode)
+    return [DefaultInfo(default_output = out)]
+
+pick = rule(
+    impl = _pick_impl,
+    attrs = {"mode": attrs.one_of(attrs.enum(["fast", "slow"]), attrs.source())},
+)
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"pick\")\npick(name = \"p\", mode = \"fast\")\n",
+    );
+    let args = CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:p"])
+        .unwrap();
+
+    // Act: build the target with enum value "fast".
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: "fast" hydrates as a string rather than failing as a missing source file.
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(
+        fs::read_to_string(&res.materialized[0].path).unwrap(),
+        "fast"
+    );
+}
+
+#[test]
+fn build_explicit_toolchain_type_enforces_required_providers() {
+    // Arrange: two toolchains sharing toolchain_type where the higher-priority one lacks the required provider.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"tcfix\", toolchains = [\"//:empty_tc\", \"//:real_tc\"])\n",
+    );
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+ToolInfo = provider(fields = ["msg"])
+
+def _empty_impl(ctx):
+    return [DefaultInfo()]
+
+def _real_impl(ctx):
+    return [DefaultInfo(), ToolInfo(msg = "ok")]
+
+def _use_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs.tc[ToolInfo].msg)
+    return [DefaultInfo(default_output = out)]
+
+tc_type = rule(impl = _empty_impl, attrs = {})
+empty_tc = rule(impl = _empty_impl, attrs = {"toolchain_type": attrs.string()}, is_toolchain = True)
+real_tc = rule(impl = _real_impl, attrs = {"toolchain_type": attrs.string()}, is_toolchain = True)
+use_tc = rule(
+    impl = _use_impl,
+    attrs = {
+        "toolchain_type": attrs.string(),
+        "tc": attrs.toolchain_dep(providers = [ToolInfo]),
+    },
+)
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "tc_type", "empty_tc", "real_tc", "use_tc")
+tc_type(name = "my_type")
+empty_tc(name = "empty_tc", toolchain_type = ":my_type")
+real_tc(name = "real_tc", toolchain_type = ":my_type")
+use_tc(name = "app", toolchain_type = ":my_type")
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:app"])
+            .unwrap();
+
+    // Act: build consumer specifying explicit toolchain_type and required provider.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: selection skips empty_tc and chooses real_tc providing ToolInfo.
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(fs::read_to_string(&res.materialized[0].path).unwrap(), "ok");
 }

@@ -28,7 +28,6 @@ use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
-use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Edge;
@@ -43,6 +42,7 @@ use crate::model::TestCaseReport;
 use crate::model::TestOutcome;
 use crate::model::TestVerdict;
 use crate::model::Value;
+use crate::starlark::conv_cmd_json::provider_value_to_cmd_args_spec;
 
 /// Options controlling `weld test` execution.
 #[derive(Debug, Clone, Default)]
@@ -59,17 +59,34 @@ impl CommandSession<'_> {
         labels: &[CanonicalLabel],
         stack: &CallStack,
     ) -> Result<Vec<CanonicalLabel>> {
+        let candidates: Vec<(CanonicalLabel, bool)> =
+            labels.iter().map(|label| (label.clone(), false)).collect();
+        Ok(self
+            .expand_test_targets_with_wildcard(&candidates, stack)?
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect())
+    }
+
+    pub(super) fn expand_test_targets_with_wildcard(
+        &self,
+        candidates: &[(CanonicalLabel, bool)],
+        stack: &CallStack,
+    ) -> Result<Vec<(CanonicalLabel, bool)>> {
         let config_id = self.target_config_id();
         let mut expanded = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut expanded_idx = BTreeMap::new();
+        let mut seen = BTreeMap::new();
         let mut visiting = BTreeSet::new();
-        for label in labels {
+        for (label, is_wildcard) in candidates {
             self.expand_test_target_inner(
                 label,
+                *is_wildcard,
                 &config_id,
                 stack,
                 &mut visiting,
                 &mut seen,
+                &mut expanded_idx,
                 &mut expanded,
             )?;
         }
@@ -145,6 +162,20 @@ impl CommandSession<'_> {
         Ok(())
     }
 
+    pub(super) fn prepare_sandbox_command(
+        &self,
+        cmd: &CmdArgsSpec,
+        env: &BTreeMap<String, CmdArgsSpec>,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<(ExecSandbox, Vec<String>, BTreeMap<String, String>)> {
+        let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
+        stage_inputs(sandbox.root(), inputs, &self.cache)?;
+        let argv = render_cmd_args_with_tsets(cmd, sandbox.root(), resolve_tset)?;
+        let env_map = render_env_map(env, sandbox.root(), resolve_tset)?;
+        Ok((sandbox, argv, env_map))
+    }
+
     fn execute_single_test(
         &self,
         configured: &ConfiguredLabel,
@@ -154,28 +185,21 @@ impl CommandSession<'_> {
         stack: &CallStack,
     ) -> Result<TargetTestReport> {
         let encoded = encode_map_item_key(configured, "default", "main");
-        if !rerun
-            && let Some(prev) = self.store.get_node(&encoded)?
-            && prev.state == NodeState::Valid
-            && let Some(Value::MapItem(verdict)) = prev.value.as_deref()
-            && verdict.outcome == TestOutcome::Pass
+        let label = configured.target.canonical();
+        let prev = (!rerun)
+            .then(|| self.store.get_node(&encoded))
+            .transpose()?
+            .flatten();
+        if let Some(prev_rec) = prev.as_ref()
+            && let Some(verdict) = valid_pass_verdict(prev_rec)
         {
-            self.counters
-                .map_items_reused
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(target_test_report(
-                &configured.target.canonical(),
-                vec![case_report_from_verdict(verdict.clone(), true)],
-            ));
+            return Ok(self.reused_single_report(&label, verdict));
         }
         let Some(ProviderValue::CmdArgs(cmd_spec)) = test_info.get("command") else {
-            bail!(
-                "test target '{}' has no TestInfo.command",
-                configured.target.canonical()
-            );
+            bail!("test target '{label}' has no TestInfo.command");
         };
-        let env_specs = extract_env_specs(test_info);
-        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        let env_specs = extract_env_specs(test_info)?;
+        let resolve_tset = |id: &str| self.resolve_tset(id);
         let (inputs, host_obs, edges) = self.resolve_single_test_inputs(
             analysis_rec,
             cmd_spec,
@@ -191,26 +215,26 @@ impl CommandSession<'_> {
             &self.config.exec_platform,
             &resolve_tset,
         )?;
-        if !rerun
-            && let Some(prev) = self.store.get_node(&encoded)?
-            && let Some(verdict) = reusable_pass_verdict(Some(&prev), &input_digest)
+        if let Some(prev_rec) = prev.as_ref()
+            && let Some(verdict) = reusable_pass_verdict(prev_rec, &input_digest)
         {
-            self.counters
-                .map_items_reused
-                .fetch_add(1, Ordering::Relaxed);
-            self.promote_reused_verdict(&encoded, &prev, &edges)?;
-            return Ok(target_test_report(
-                &configured.target.canonical(),
-                vec![case_report_from_verdict(verdict.clone(), true)],
-            ));
+            self.promote_reused_verdict(&encoded, prev_rec, &edges)?;
+            return Ok(self.reused_single_report(&label, verdict));
         }
         let output =
             self.run_single_test_sandboxed(cmd_spec, &env_specs, &inputs, &resolve_tset, stack)?;
         let verdict = self.record_single_test_verdict(encoded, input_digest, output, edges)?;
         Ok(target_test_report(
-            &configured.target.canonical(),
+            &label,
             vec![case_report_from_verdict(verdict, false)],
         ))
+    }
+
+    fn reused_single_report(&self, label: &str, verdict: &TestVerdict) -> TargetTestReport {
+        self.counters
+            .map_items_reused
+            .fetch_add(1, Ordering::Relaxed);
+        target_test_report(label, vec![case_report_from_verdict(verdict.clone(), true)])
     }
 
     fn resolve_single_test_inputs(
@@ -249,10 +273,8 @@ impl CommandSession<'_> {
         stack: &CallStack,
     ) -> Result<SubprocessOutput> {
         self.ensure_inputs_local_or_recover(inputs, stack)?;
-        let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
-        stage_inputs(sandbox.root(), inputs, &self.cache)?;
-        let argv = render_cmd_args_with_tsets(cmd_spec, sandbox.root(), resolve_tset)?;
-        let env_map = render_env_map(env_specs, sandbox.root(), resolve_tset)?;
+        let (sandbox, argv, env_map) =
+            self.prepare_sandbox_command(cmd_spec, env_specs, inputs, resolve_tset)?;
         let output = run_subprocess(
             sandbox.root(),
             sandbox.tmp_dir(),
@@ -315,22 +337,29 @@ impl CommandSession<'_> {
         Ok(verdict)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expand_test_target_inner(
         &self,
         label: &CanonicalLabel,
+        is_wildcard: bool,
         config: &ConfigId,
         stack: &CallStack,
-        visiting: &mut BTreeSet<String>,
-        seen: &mut BTreeSet<String>,
-        expanded: &mut Vec<CanonicalLabel>,
+        visiting: &mut BTreeSet<CanonicalLabel>,
+        seen: &mut BTreeMap<CanonicalLabel, bool>,
+        expanded_idx: &mut BTreeMap<CanonicalLabel, usize>,
+        expanded: &mut Vec<(CanonicalLabel, bool)>,
     ) -> Result<()> {
-        let canonical = label.canonical();
-        if !visiting.insert(canonical.clone()) {
-            bail!("test_suite cycle detected involving '{canonical}'");
-        }
-        if seen.contains(&canonical) {
-            visiting.remove(&canonical);
+        if seen
+            .get(label)
+            .is_some_and(|&prev_wc| !prev_wc || is_wildcard)
+        {
             return Ok(());
+        }
+        if !visiting.insert(label.clone()) {
+            bail!(
+                "test_suite cycle detected involving '{}'",
+                label.canonical()
+            );
         }
         let (analysis, _) = self.demand_target_analysis(
             &ConfiguredLabel {
@@ -339,15 +368,13 @@ impl CommandSession<'_> {
             },
             stack,
         )?;
-        let is_suite = analysis
-            .providers
-            .get(&CanonicalProviderId::test_info())
-            .is_some_and(|info| matches!(info.get("type"), Some(ProviderValue::Str(kind)) if kind == "suite"));
+        let test_info = analysis.providers.get(&CanonicalProviderId::test_info());
+        let is_suite = test_info.is_some_and(
+            |info| matches!(info.get("type"), Some(ProviderValue::Str(kind)) if kind == "suite"),
+        );
         if is_suite
-            && let Some(ProviderValue::List(member_tests)) = analysis
-                .providers
-                .get(&CanonicalProviderId::test_info())
-                .and_then(|info| info.get("suite_tests"))
+            && let Some(ProviderValue::List(member_tests)) =
+                test_info.and_then(|info| info.get("suite_tests"))
         {
             for member in member_tests {
                 let ProviderValue::Label {
@@ -359,17 +386,26 @@ impl CommandSession<'_> {
                 };
                 self.expand_test_target_inner(
                     member_label,
+                    is_wildcard,
                     config,
                     stack,
                     visiting,
                     seen,
+                    expanded_idx,
                     expanded,
                 )?;
             }
         }
-        visiting.remove(&canonical);
-        if seen.insert(canonical) && !is_suite {
-            expanded.push(label.clone());
+        visiting.remove(label);
+        seen.insert(label.clone(), is_wildcard);
+        if !is_suite {
+            match expanded_idx.get(label) {
+                Some(&idx) => expanded[idx].1 &= is_wildcard,
+                None => {
+                    expanded_idx.insert(label.clone(), expanded.len());
+                    expanded.push((label.clone(), is_wildcard));
+                }
+            }
         }
         Ok(())
     }
@@ -390,15 +426,25 @@ pub(super) fn render_env_map(
     Ok(map)
 }
 
+pub(super) fn valid_pass_verdict(rec: &NodeRecord) -> Option<&TestVerdict> {
+    if rec.state != NodeState::Valid {
+        return None;
+    }
+    pass_verdict(rec)
+}
+
 pub(super) fn reusable_pass_verdict<'a>(
-    prev: Option<&'a NodeRecord>,
+    prev: &'a NodeRecord,
     input_digest: &str,
 ) -> Option<&'a TestVerdict> {
-    let Value::MapItem(verdict) = prev?.value.as_deref()? else {
+    pass_verdict(prev).filter(|verdict| verdict.input_digest == input_digest)
+}
+
+fn pass_verdict(rec: &NodeRecord) -> Option<&TestVerdict> {
+    let Value::MapItem(verdict) = rec.value.as_deref()? else {
         return None;
     };
-    (verdict.outcome == TestOutcome::Pass && verdict.input_digest == input_digest)
-        .then_some(verdict)
+    (verdict.outcome == TestOutcome::Pass).then_some(verdict)
 }
 
 pub(super) fn case_report_from_verdict(verdict: TestVerdict, cached: bool) -> TestCaseReport {
@@ -425,29 +471,15 @@ pub(super) fn target_test_report(label: &str, cases: Vec<TestCaseReport>) -> Tar
 
 pub(super) fn extract_env_specs(
     fields: &BTreeMap<String, ProviderValue>,
-) -> BTreeMap<String, CmdArgsSpec> {
+) -> Result<BTreeMap<String, CmdArgsSpec>> {
     let mut map = BTreeMap::new();
     let Some(ProviderValue::Dict(entries)) = fields.get("env") else {
-        return map;
+        return Ok(map);
     };
     for (key, val) in entries {
-        match val {
-            ProviderValue::CmdArgs(spec) => {
-                map.insert(key.clone(), spec.clone());
-            }
-            ProviderValue::Str(text) => {
-                map.insert(
-                    key.clone(),
-                    CmdArgsSpec {
-                        parts: vec![CmdArgPart::Literal(text.clone())],
-                        ..CmdArgsSpec::default()
-                    },
-                );
-            }
-            _ => {}
-        }
+        map.insert(key.clone(), provider_value_to_cmd_args_spec(val)?);
     }
-    map
+    Ok(map)
 }
 
 fn compute_single_test_digest(

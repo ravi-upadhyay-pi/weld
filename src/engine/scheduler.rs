@@ -131,19 +131,6 @@ pub struct InFlightSlot {
     waiters: AtomicUsize,
 }
 
-struct WaitEdgeGuard<'a> {
-    scheduler: &'a Scheduler,
-    caller: Option<Vec<u8>>,
-    target: Vec<u8>,
-}
-
-impl Drop for WaitEdgeGuard<'_> {
-    fn drop(&mut self) {
-        self.scheduler
-            .remove_wait_edge(self.caller.as_deref(), &self.target);
-    }
-}
-
 impl<'a> InFlightGuard<'a> {
     /// Releases the single-flight slot and publishes the resolved result to all waiters.
     pub fn complete(mut self, outcome: Result<NodeRecord, SlotError>) {
@@ -213,17 +200,7 @@ impl Scheduler {
             worker();
             return;
         }
-        thread::scope(|s| {
-            for _ in 0..extra {
-                let permit = reserved.take_one();
-                s.spawn(|| {
-                    let _permit = permit;
-                    let _worker_flag = WorkerFlagGuard::enter();
-                    worker();
-                });
-            }
-            worker();
-        });
+        self.run_scoped_workers(&mut reserved, extra, worker);
     }
 
     /// Evaluates independent `items` in parallel using dedicated scoped OS threads below `jobs`.
@@ -241,7 +218,27 @@ impl Scheduler {
         if extra == 0 {
             return items.into_iter().map(func).collect();
         }
-        self.run_bounded_items(items, extra, &mut reserved, func)
+        let total = items.len();
+        let slots: Vec<Mutex<Option<T>>> = items
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        let results: Vec<Mutex<Option<Result<R>>>> = (0..total).map(|_| Mutex::new(None)).collect();
+        let next_idx = AtomicUsize::new(0);
+        self.run_scoped_workers(&mut reserved, extra, || {
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    return;
+                }
+                let item = slots[idx].lock().take().expect("work item claimed once");
+                *results[idx].lock() = Some(func(item));
+            }
+        });
+        results
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("work item completed"))
+            .collect()
     }
 
     /// Demands `key` with single-flight deduplication and cycle checking (no `Suspect` verifier).
@@ -296,11 +293,11 @@ impl Scheduler {
             );
         }
         let guard = match self.acquire_slot_for(&encoded, stack, force_recompute)? {
-            OwnedOrDone::Done(rec) => return Ok((*rec, DemandStatus::Reused)),
+            OwnedOrDone::Done(rec) => return Ok((rec, DemandStatus::Reused)),
             OwnedOrDone::Owned(owned) => owned,
         };
         let next_stack = stack.push(&encoded);
-        let outcome = self.compute_with_dice(
+        let outcome = compute_with_dice(
             store,
             key,
             &encoded,
@@ -453,50 +450,23 @@ impl Scheduler {
         }
     }
 
-    fn run_bounded_items<T, R, F>(
+    fn run_scoped_workers(
         &self,
-        items: Vec<T>,
-        extra_workers: usize,
         reserved: &mut WorkerPermit<'_>,
-        func: F,
-    ) -> Vec<Result<R>>
-    where
-        T: Send,
-        R: Send,
-        F: Fn(T) -> Result<R> + Sync + Send,
-    {
-        let total = items.len();
-        let slots: Vec<Mutex<Option<T>>> = items
-            .into_iter()
-            .map(|item| Mutex::new(Some(item)))
-            .collect();
-        let results: Vec<Mutex<Option<Result<R>>>> = (0..total).map(|_| Mutex::new(None)).collect();
-        let next_idx = AtomicUsize::new(0);
-        let run_worker = || {
-            loop {
-                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                if idx >= total {
-                    return;
-                }
-                let item = slots[idx].lock().take().expect("work item claimed once");
-                *results[idx].lock() = Some(func(item));
-            }
-        };
+        extra: usize,
+        worker: impl Fn() + Sync,
+    ) {
         thread::scope(|s| {
-            for _ in 0..extra_workers {
+            for _ in 0..extra {
                 let permit = reserved.take_one();
                 s.spawn(|| {
                     let _permit = permit;
                     let _worker_flag = WorkerFlagGuard::enter();
-                    run_worker();
+                    worker();
                 });
             }
-            run_worker();
+            worker();
         });
-        results
-            .into_iter()
-            .map(|slot| slot.into_inner().expect("work item completed"))
-            .collect()
     }
 
     fn acquire_slot_for<'a>(
@@ -511,54 +481,11 @@ impl Scheduler {
                 SlotAcquire::Wait(wait) => {
                     let record = self.wait_for_slot(wait, encoded)?;
                     if !force_recompute {
-                        return Ok(OwnedOrDone::Done(Box::new(record)));
+                        return Ok(OwnedOrDone::Done(record));
                     }
                 }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compute_with_dice<V, F>(
-        &self,
-        store: &dyn GraphStore,
-        key: &Key,
-        encoded: &[u8],
-        next_stack: &CallStack,
-        force_recompute: bool,
-        verify_dep: V,
-        compute: F,
-    ) -> Result<(NodeRecord, DemandStatus)>
-    where
-        V: FnMut(&Key, &CallStack) -> Result<NodeRecord>,
-        F: FnOnce(&CallStack) -> Result<ComputedNode>,
-    {
-        let existing = store.get_node(encoded)?;
-        if !force_recompute
-            && let Some(record) = existing.as_ref()
-            && record.state == NodeState::Valid
-            && record.value.is_some()
-        {
-            return Ok((record.clone(), DemandStatus::Reused));
-        }
-        if !force_recompute
-            && let Some(record) = existing.as_ref()
-            && record.state == NodeState::Suspect
-            && record.value.is_some()
-            && let Some(promoted) = try_verify_suspect(store, record, next_stack, verify_dep)?
-        {
-            return Ok((promoted, DemandStatus::Reused));
-        }
-        let computed = compute(next_stack)?;
-        commit_computed_node(
-            store,
-            key.kind_id(),
-            encoded,
-            existing.as_ref(),
-            computed.value,
-            computed.edges,
-            || Ok(key.clone()),
-        )
     }
 
     fn release_slot(&self, key: &[u8], caller: Option<&[u8]>) {
@@ -583,15 +510,16 @@ pub(crate) fn commit_computed_node(
     edges: Vec<Edge>,
     decode_key: impl FnOnce() -> Result<Key>,
 ) -> Result<(NodeRecord, DemandStatus)> {
-    let (value_rev, status) =
-        match existing.and_then(|prev| prev.value.as_deref().map(|val| (prev.value_rev, val))) {
-            Some((prev_rev, prev_val)) if prev_val.semantic_eq(&value) => {
-                (prev_rev, DemandStatus::RecomputedCutoff)
-            }
-            _ => (store.alloc_rev(), DemandStatus::RecomputedChanged),
-        };
-    let dropped_seeds = match existing.and_then(|prev| prev.value.as_deref()) {
-        Some(old_val) => {
+    let prev_value =
+        existing.and_then(|prev| prev.value.as_deref().map(|val| (prev.value_rev, val)));
+    let (value_rev, status) = match prev_value {
+        Some((prev_rev, prev_val)) if prev_val.semantic_eq(&value) => {
+            (prev_rev, DemandStatus::RecomputedCutoff)
+        }
+        _ => (store.alloc_rev(), DemandStatus::RecomputedChanged),
+    };
+    let dropped_seeds = match prev_value {
+        Some((_, old_val)) => {
             let key = decode_key()?;
             collect_dropped_prune_seeds(&key, old_val, &value)
         }
@@ -626,6 +554,19 @@ pub fn make_edge(ordinal: usize, dep_record: &NodeRecord) -> Edge {
         dep_key: dep_record.key.clone(),
         ordinal,
         observed_rev: dep_record.value_rev,
+    }
+}
+
+struct WaitEdgeGuard<'a> {
+    scheduler: &'a Scheduler,
+    caller: Option<Vec<u8>>,
+    target: Vec<u8>,
+}
+
+impl Drop for WaitEdgeGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler
+            .remove_wait_edge(self.caller.as_deref(), &self.target);
     }
 }
 
@@ -674,7 +615,48 @@ impl Drop for WorkerPermit<'_> {
 
 enum OwnedOrDone<'a> {
     Owned(InFlightGuard<'a>),
-    Done(Box<NodeRecord>),
+    Done(NodeRecord),
+}
+
+fn compute_with_dice<V, F>(
+    store: &dyn GraphStore,
+    key: &Key,
+    encoded: &[u8],
+    next_stack: &CallStack,
+    force_recompute: bool,
+    verify_dep: V,
+    compute: F,
+) -> Result<(NodeRecord, DemandStatus)>
+where
+    V: FnMut(&Key, &CallStack) -> Result<NodeRecord>,
+    F: FnOnce(&CallStack) -> Result<ComputedNode>,
+{
+    let existing = store.get_node(encoded)?;
+    if !force_recompute
+        && let Some(record) = existing.as_ref()
+        && record.state == NodeState::Valid
+        && record.value.is_some()
+    {
+        return Ok((record.clone(), DemandStatus::Reused));
+    }
+    if !force_recompute
+        && let Some(record) = existing.as_ref()
+        && record.state == NodeState::Suspect
+        && record.value.is_some()
+        && let Some(promoted) = try_verify_suspect(store, record, next_stack, verify_dep)?
+    {
+        return Ok((promoted, DemandStatus::Reused));
+    }
+    let computed = compute(next_stack)?;
+    commit_computed_node(
+        store,
+        key.kind_id(),
+        encoded,
+        existing.as_ref(),
+        computed.value,
+        computed.edges,
+        || Ok(key.clone()),
+    )
 }
 
 fn try_verify_suspect<V>(

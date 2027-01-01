@@ -10,6 +10,7 @@ pub mod scheduler;
 pub mod testing;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -47,6 +48,7 @@ use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::daemon::PreparedRun;
 use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
+use crate::engine::commands::command_name;
 use crate::engine::commands::failed_output_from_error;
 use crate::engine::commands::parse_repo_overrides;
 use crate::engine::commands::resolve_stale_clean_days;
@@ -67,8 +69,10 @@ use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::DEFAULT_DAEMON_MAX_NODES;
+use crate::model::Digest;
 use crate::model::FileObservation;
 use crate::model::Key;
+use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::PersistenceEvent;
 use crate::model::PersistencePolicy;
@@ -77,6 +81,7 @@ use crate::model::RepoId;
 use crate::model::ResolvedStorageConfig;
 use crate::model::SandboxMode;
 use crate::model::Stats;
+use crate::model::TSetNode;
 use crate::model::Value;
 use crate::model::WatcherMode;
 use crate::model::label::infer_current_package;
@@ -195,11 +200,13 @@ pub struct CommandSession<'rt> {
     pub exec_config_id: ConfigId,
     pub toolchain_candidates: Vec<CanonicalLabel>,
     pub toolchain_registry: OnceLock<ResolvedToolchainRegistry>,
+    exec_toolchain_registry: OnceLock<ResolvedToolchainRegistry>,
     pub recovery_slots: DashMap<Vec<u8>, RecoverySlot>,
     pub new_source_paths: DashSet<(RepoId, String)>,
     pub rechecked_ignore_repos: DashSet<RepoId>,
     pub counted_clean_targets: DashSet<Vec<u8>>,
     git_ignored_checks: DashMap<(RepoId, String), bool>,
+    verified_source_blobs: DashMap<PathBuf, (String, Option<FileStamp>, Digest)>,
     pub counters: EngineCounters,
     pub baseline_mode: String,
     pub offline: bool,
@@ -210,17 +217,8 @@ pub struct CommandSession<'rt> {
 
 /// Executes a parsed CLI command against a fresh one-shot `WorkspaceRuntime` without progress UI.
 pub fn execute(args: &CliArgs, cwd: &Path) -> Result<CommandOutput> {
-    execute_with_progress(args, cwd, &ProgressReporter::disabled())
-}
-
-/// Executes a parsed CLI command against a fresh one-shot `WorkspaceRuntime`, reporting progress.
-pub fn execute_with_progress(
-    args: &CliArgs,
-    cwd: &Path,
-    progress: &ProgressReporter,
-) -> Result<CommandOutput> {
     let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
-    execute_with_progress_in_root(&repo_root, args, cwd, progress)
+    execute_with_progress_in_root(&repo_root, args, cwd, &ProgressReporter::disabled())
 }
 
 /// Executes a parsed CLI command against a fresh one-shot `WorkspaceRuntime` using a pre-resolved `repo_root`.
@@ -234,23 +232,11 @@ pub fn execute_with_progress_in_root(
     match args.command {
         Command::Clean { stale: None } => return run_clean(repo_root, start),
         Command::Clean { stale: Some(stale) } => return run_clean_stale(repo_root, stale, start),
+        Command::Lock => return run_lock(repo_root, args, start),
         _ => {}
-    }
-    if matches!(args.command, Command::Lock) {
-        return run_lock(repo_root, args, start);
     }
     let runtime = WorkspaceRuntime::open(repo_root, false, args.jobs)?;
     execute_on_runtime_with_policy(&runtime, args, cwd, progress, start, true)
-}
-
-/// Builds and materializes a `weld run` target in one-shot mode before the caller spawns the child.
-pub fn prepare_run_with_progress(
-    args: &CliArgs,
-    cwd: &Path,
-    progress: &ProgressReporter,
-) -> Result<(CommandOutput, Option<PreparedRun>)> {
-    let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
-    prepare_run_with_progress_in_root(&repo_root, args, cwd, progress)
 }
 
 /// Builds and materializes a `weld run` target in one-shot mode using a pre-resolved `repo_root`.
@@ -287,15 +273,6 @@ pub fn prepare_run_on_runtime(
     prepare_run_on_runtime_with_policy(runtime, args, cwd, progress, start, false)
 }
 
-/// Flushes ignored inputs into the overlay and persists to SQLite per `session.persistence_trigger`.
-pub fn commit_session_state(
-    session: &CommandSession<'_>,
-    command: &Command,
-    output: &CommandOutput,
-) -> Result<()> {
-    commit_session_state_with_policy(session, command, output, false)
-}
-
 fn prepare_run_on_runtime_with_policy(
     runtime: &WorkspaceRuntime,
     args: &CliArgs,
@@ -312,16 +289,19 @@ fn prepare_run_on_runtime_with_policy(
     else {
         unreachable!("prepare_run_on_runtime requires Command::Run");
     };
-    progress.set_phase(BuildPhase::Resolving);
-    let session = runtime.begin_command(args, progress.clone())?;
-    let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
-    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg, run_args) {
-        Ok((prepared, output)) => (output, Some(prepared)),
-        Err(err) => (failed_output_from_error("run", &err), None),
-    };
-    commit_session_state_with_policy(&session, &args.command, &output, force_persist)?;
-    session.finalize_stats(&mut output.stats, start);
-    Ok((output, run_exec))
+    run_session_command(
+        runtime,
+        args,
+        cwd,
+        progress,
+        start,
+        force_persist,
+        |session, current_pkg| {
+            let (prepared, output) = session.prepare_executable(target, current_pkg, run_args)?;
+            Ok((output, Some(prepared)))
+        },
+        None,
+    )
 }
 
 fn execute_on_runtime_with_policy(
@@ -332,73 +312,103 @@ fn execute_on_runtime_with_policy(
     start: Instant,
     force_persist: bool,
 ) -> Result<CommandOutput> {
-    progress.set_phase(BuildPhase::Resolving);
     if let Command::Clean { stale: Some(stale) } = &args.command {
+        progress.set_phase(BuildPhase::Resolving);
         let days = resolve_stale_clean_days(&runtime.root_repo_dir, *stale)?;
         runtime.flush_state()?;
         let _lock = lock_state(&runtime.out_dir)?;
         return run_clean_stale_locked(&runtime.out_dir, &runtime.local_cache, days, start);
     }
+    let (output, ()) = run_session_command(
+        runtime,
+        args,
+        cwd,
+        progress,
+        start,
+        force_persist,
+        |session, current_pkg| {
+            let out = match &args.command {
+                Command::Build {
+                    targets,
+                    out,
+                    show_outputs,
+                    no_materialize,
+                    materialize,
+                    ..
+                } => {
+                    let config_materialize = session
+                        .repo_graph
+                        .get(&session.repo_graph.root)
+                        .and_then(|entry| entry.manifest.build_materialize);
+                    let effective_materialize = resolve_build_materialize(
+                        *no_materialize,
+                        *materialize,
+                        out.is_some() || *show_outputs,
+                        config_materialize,
+                    );
+                    session.run_build(targets, current_pkg, effective_materialize)?
+                }
+                Command::Test {
+                    targets,
+                    case_filter,
+                    filter,
+                    rerun,
+                    ..
+                } => session.run_test(
+                    targets,
+                    current_pkg,
+                    &TestOptions {
+                        case_filter: case_filter.clone(),
+                        substring_filter: filter.clone(),
+                        rerun: *rerun,
+                    },
+                )?,
+                Command::Run {
+                    target,
+                    args: run_args,
+                    ..
+                } => session.run_executable(target, current_pkg, run_args, cwd)?,
+                Command::Uquery { expr } => session.run_uquery(expr, current_pkg)?,
+                Command::Cquery { expr } => session.run_cquery(expr, current_pkg)?,
+                Command::Aquery { expr } => session.run_aquery(expr, current_pkg)?,
+                Command::Clean { .. }
+                | Command::Lock
+                | Command::Repo(_)
+                | Command::Workspace(_)
+                | Command::State(_)
+                | Command::Daemon(_) => unreachable!(),
+            };
+            Ok((out, ()))
+        },
+        (),
+    )?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_command<T>(
+    runtime: &WorkspaceRuntime,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+    start: Instant,
+    force_persist: bool,
+    run: impl FnOnce(&CommandSession<'_>, &str) -> Result<(CommandOutput, T)>,
+    fallback: T,
+) -> Result<(CommandOutput, T)> {
+    progress.set_phase(BuildPhase::Resolving);
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
-    let outcome = match &args.command {
-        Command::Build {
-            targets,
-            out,
-            show_outputs,
-            no_materialize,
-            materialize,
-            ..
-        } => {
-            let config_materialize = session
-                .repo_graph
-                .get(&session.repo_graph.root)
-                .and_then(|entry| entry.manifest.build_materialize);
-            let effective_materialize = resolve_build_materialize(
-                *no_materialize,
-                *materialize,
-                out.is_some() || *show_outputs,
-                config_materialize,
-            );
-            session.run_build(targets, &current_pkg, effective_materialize)
-        }
-        Command::Test {
-            targets,
-            case_filter,
-            filter,
-            rerun,
-            ..
-        } => session.run_test(
-            targets,
-            &current_pkg,
-            &TestOptions {
-                case_filter: case_filter.clone(),
-                substring_filter: filter.clone(),
-                rerun: *rerun,
-            },
+    let (mut output, extra) = match run(&session, &current_pkg) {
+        Ok(pair) => pair,
+        Err(err) => (
+            failed_output_from_error(command_name(&args.command), &err),
+            fallback,
         ),
-        Command::Run {
-            target,
-            args: run_args,
-            ..
-        } => session.run_executable(target, &current_pkg, run_args, cwd),
-        Command::Uquery { expr } => session.run_uquery(expr, &current_pkg),
-        Command::Cquery { expr } => session.run_cquery(expr, &current_pkg),
-        Command::Aquery { expr } => session.run_aquery(expr, &current_pkg),
-        Command::Clean { .. }
-        | Command::Lock
-        | Command::Repo(_)
-        | Command::Workspace(_)
-        | Command::State(_)
-        | Command::Daemon(_) => unreachable!(),
-    };
-    let mut output = match outcome {
-        Ok(res) => res,
-        Err(err) => failed_output_from_error(commands::command_name(&args.command), &err),
     };
     commit_session_state_with_policy(&session, &args.command, &output, force_persist)?;
     session.finalize_stats(&mut output.stats, start);
-    Ok(output)
+    Ok((output, extra))
 }
 
 fn resolve_build_materialize(
@@ -446,7 +456,7 @@ fn commit_session_state_with_policy(
     let event = PersistenceEvent {
         command_ok: output.ok,
         force_persist,
-        command_name: commands::command_name(command),
+        command_name: command_name(command),
     };
     if session.persistence_trigger.should_flush(event) {
         session.runtime.flush_state()?;
@@ -532,14 +542,19 @@ impl WorkspaceRuntime {
             .storage_config
             .lock()
             .is_some_and(|cfg| cfg.prune_cas_on_graph_prune);
-        self.store.commit_with_prune(
+        let outcome = self.store.commit_with_prune(
             &mut || self.local_cache.flush_stamps(),
             prune_cas,
             &mut |live_refs| {
                 let _ = self.local_cache.prune_unreferenced(live_refs)?;
                 Ok(())
             },
-        )
+        );
+        if outcome.is_err() {
+            // `commit_with_prune` may reload SQLite on external edits; drop stale runtime caches.
+            self.invalidate_runtime_caches();
+        }
+        outcome
     }
 
     /// Starts a fresh per-command session reusing this runtime's hot store, caches, and watcher.
@@ -550,27 +565,86 @@ impl WorkspaceRuntime {
     ) -> Result<CommandSession<'rt>> {
         let (_, db_reloaded) = self.store.begin_run()?;
         if db_reloaded {
-            self.change_source.invalidate_watch_state();
-            self.pruned_dirs.clear();
-            *self.last_config_snapshot.lock() = None;
+            self.invalidate_runtime_caches();
         }
         let overrides = parse_repo_overrides(&args.repo_overrides)?;
         let repo_graph = self.resolve_repo_graph_cached(args.locked, args.offline, overrides)?;
         let toolchain_candidates = repo_graph.toolchain_order()?;
+        let policies = self.resolve_session_policies(&repo_graph, args)?;
+        let target_config_id = policies.config.config_id();
+        let exec_config_id = policies.config.for_exec().config_id();
+        let cache = self.layered_cache(&repo_graph, args)?;
+        let scheduler = match args.jobs {
+            Some(requested) if requested.max(1) != self.scheduler.jobs() => {
+                Arc::new(Scheduler::new(requested))
+            }
+            _ => Arc::clone(&self.scheduler),
+        };
+        let workspace_roots: Vec<PathBuf> = repo_graph
+            .repos
+            .values()
+            .map(|entry| entry.root_dir.clone())
+            .collect();
+        let session = CommandSession {
+            runtime: self,
+            store: Arc::clone(&self.store),
+            cache,
+            scheduler,
+            change_source: policies.change_source,
+            persistence_trigger: policies.persistence_trigger,
+            repo_graph,
+            config: policies.config,
+            target_config_id,
+            exec_config_id,
+            toolchain_candidates,
+            toolchain_registry: OnceLock::new(),
+            exec_toolchain_registry: OnceLock::new(),
+            recovery_slots: DashMap::new(),
+            new_source_paths: DashSet::new(),
+            rechecked_ignore_repos: DashSet::new(),
+            counted_clean_targets: DashSet::new(),
+            git_ignored_checks: DashMap::new(),
+            verified_source_blobs: DashMap::new(),
+            counters: EngineCounters::default(),
+            baseline_mode: "cold".to_string(),
+            offline: args.offline,
+            sandbox_mode: policies.sandbox_mode,
+            workspace_roots,
+            progress,
+        };
+        match self.reconcile_session_inputs(&session, db_reloaded) {
+            Ok(mode) => Ok(CommandSession {
+                baseline_mode: mode,
+                ..session
+            }),
+            Err(err) => {
+                self.invalidate_runtime_caches();
+                let _ = self.store.rollback_uncommitted();
+                Err(err)
+            }
+        }
+    }
+
+    fn invalidate_runtime_caches(&self) {
+        self.change_source.invalidate_watch_state();
+        self.pruned_dirs.clear();
+        *self.last_config_snapshot.lock() = None;
+    }
+
+    fn resolve_session_policies(
+        &self,
+        repo_graph: &RepoGraph,
+        args: &CliArgs,
+    ) -> Result<SessionPolicies> {
         let root_manifest = repo_graph
             .get(&repo_graph.root)
             .map(|entry| &entry.manifest);
         let resolved_storage = root_manifest.map(|manifest| manifest.storage.resolve());
-        if let Some(storage) = resolved_storage {
-            *self.storage_config.lock() = Some(storage);
-        }
+        *self.storage_config.lock() = resolved_storage;
         let max_nodes = resolved_storage
             .map(|storage| storage.daemon_max_nodes)
             .unwrap_or(DEFAULT_DAEMON_MAX_NODES);
         self.store.set_max_cached_nodes(max_nodes);
-        let config_values = root_manifest
-            .map(|manifest| manifest.config.clone())
-            .unwrap_or_default();
         let persistence_trigger: Arc<dyn PersistenceTrigger> = args
             .persistence
             .map(PersistencePolicy::from)
@@ -588,11 +662,6 @@ impl WorkspaceRuntime {
             .map(SandboxMode::from)
             .or_else(|| root_manifest.and_then(|manifest| manifest.sandbox))
             .unwrap_or(SandboxMode::Auto);
-        let workspace_roots: Vec<PathBuf> = repo_graph
-            .repos
-            .values()
-            .map(|entry| entry.root_dir.clone())
-            .collect();
         let change_source: Arc<dyn ChangeSource> = if watcher_mode == WatcherMode::Vcs {
             Arc::new(DefaultChangeSource::with_stamp_cache(Arc::clone(
                 &self.local_cache,
@@ -600,60 +669,21 @@ impl WorkspaceRuntime {
         } else {
             Arc::clone(&self.change_source)
         };
-        let mut cli_config_overrides = Vec::new();
+        let mut cli_config_overrides = Vec::with_capacity(args.config_overrides.len());
         for raw in &args.config_overrides {
             cli_config_overrides.push(ConfigContext::parse_override(raw)?);
         }
+        let config_values = root_manifest
+            .map(|manifest| manifest.config.clone())
+            .unwrap_or_default();
         let config = ConfigContext::from_host_and_values(config_values)
             .with_overrides(&cli_config_overrides);
-        let target_config_id = config.config_id();
-        let exec_config_id = config.for_exec().config_id();
-        let cache = self.layered_cache(&repo_graph, args)?;
-        let scheduler = match args.jobs {
-            Some(requested) if requested.max(1) != self.scheduler.jobs() => {
-                Arc::new(Scheduler::new(requested))
-            }
-            _ => Arc::clone(&self.scheduler),
-        };
-        let session = CommandSession {
-            runtime: self,
-            store: Arc::clone(&self.store),
-            cache,
-            scheduler,
-            change_source,
+        Ok(SessionPolicies {
             persistence_trigger,
-            repo_graph,
-            config,
-            target_config_id,
-            exec_config_id,
-            toolchain_candidates,
-            toolchain_registry: OnceLock::new(),
-            recovery_slots: DashMap::new(),
-            new_source_paths: DashSet::new(),
-            rechecked_ignore_repos: DashSet::new(),
-            counted_clean_targets: DashSet::new(),
-            git_ignored_checks: DashMap::new(),
-            counters: EngineCounters::default(),
-            baseline_mode: "cold".to_string(),
-            offline: args.offline,
+            change_source,
             sandbox_mode,
-            workspace_roots,
-            progress,
-        };
-        match self.reconcile_session_inputs(&session, db_reloaded) {
-            Ok(mode) => Ok(CommandSession {
-                baseline_mode: mode,
-                ..session
-            }),
-            Err(err) => {
-                self.pruned_dirs.clear();
-                *self.last_config_snapshot.lock() = None;
-                self.change_source.invalidate_watch_state();
-                session.change_source.invalidate_watch_state();
-                let _ = self.store.rollback_uncommitted();
-                Err(err)
-            }
-        }
+            config,
+        })
     }
 
     fn resolve_repo_graph_cached(
@@ -725,15 +755,17 @@ impl WorkspaceRuntime {
                         session.store.as_ref(),
                         &mut local_stats,
                     )?;
-                    Ok((repo_id, root_dir, outcome, local_stats))
+                    Ok((repo_id, outcome, local_stats))
                 });
         let mut mode = String::from("cold");
+        let mut rechecked_repos = BTreeSet::new();
         for item in reconcile_results {
-            let (repo_id, _root_dir, outcome, local_stats) = item?;
+            let (repo_id, outcome, local_stats) = item?;
             if repo_id == session.repo_graph.root {
                 mode = outcome.mode.to_string();
             }
             if outcome.mode == "rehash_fallback" {
+                rechecked_repos.insert(repo_id.clone());
                 session.rechecked_ignore_repos.insert(repo_id);
             }
             mark_suspect_if_non_empty(session.store.as_ref(), &outcome.changed_keys)?;
@@ -749,6 +781,9 @@ impl WorkspaceRuntime {
                 .counters
                 .dirty_rechecked_paths
                 .fetch_add(local_stats.dirty_rechecked_paths, Ordering::Relaxed);
+        }
+        if !rechecked_repos.is_empty() {
+            prefetch_gitignore_checks(session, &rechecked_repos)?;
         }
         let config_snapshot = Self::current_config_snapshot(session);
         let config_unchanged = !db_reloaded
@@ -812,8 +847,10 @@ impl WorkspaceRuntime {
                 false,
             ));
         };
-        let upload = args.remote_cache_upload || repo_remote.is_some_and(|cfg| cfg.upload);
-        let tls = repo_remote.is_some_and(|cfg| cfg.tls);
+        let use_manifest_remote = args.remote_cache.is_none();
+        let upload = args.remote_cache_upload
+            || (use_manifest_remote && repo_remote.is_some_and(|cfg| cfg.upload));
+        let tls = use_manifest_remote && repo_remote.is_some_and(|cfg| cfg.tls);
         let key = (addr.to_string(), tls);
         let mut slot = self.remote_cache_slot.lock();
         let client = match slot.as_ref() {
@@ -905,12 +942,8 @@ impl CommandSession<'_> {
         Ok(rec)
     }
 
-    /// Forces recomputation of `key` (used during CAS eviction recovery).
-    pub fn recompute_node(&self, key: &Key, stack: &CallStack) -> Result<NodeRecord> {
-        self.scheduler
-            .recompute(self.store.as_ref(), key, stack, |next_stack| {
-                self.compute_node(key, next_stack)
-            })
+    pub(super) fn resolve_tset(&self, id: &str) -> Option<Arc<TSetNode>> {
+        self.store.get_tset_node(id).ok().flatten()
     }
 
     /// Re-executes `Key::ActionExec` bypassing action cache lookups to repair evicted CAS outputs.
@@ -1041,6 +1074,35 @@ impl CommandSession<'_> {
             Key::MapItem { .. } => bail!("MapItem must be computed via test execution"),
         }
     }
+}
+
+struct SessionPolicies {
+    persistence_trigger: Arc<dyn PersistenceTrigger>,
+    change_source: Arc<dyn ChangeSource>,
+    sandbox_mode: SandboxMode,
+    config: ConfigContext,
+}
+
+fn prefetch_gitignore_checks(session: &CommandSession<'_>, repos: &BTreeSet<RepoId>) -> Result<()> {
+    let mut by_repo: BTreeMap<RepoId, Vec<String>> = BTreeMap::new();
+    for record in session.store.list_nodes_by_kind(KeyKind::SourceFile)? {
+        if let Ok(Key::SourceFile { repo, path }) = Key::decode(&record.key)
+            && repos.contains(&repo)
+        {
+            by_repo.entry(repo).or_default().push(path);
+        }
+    }
+    for (repo_id, paths) in by_repo {
+        let root = session.repo_root_of(&repo_id)?;
+        let ignored = session.change_source.filter_ignored_paths(&root, &paths);
+        for path in paths {
+            let is_ignored = ignored.contains(&path);
+            session
+                .git_ignored_checks
+                .insert((repo_id.clone(), path), is_ignored);
+        }
+    }
+    Ok(())
 }
 
 fn mark_suspect_if_non_empty(store: &dyn GraphStore, changed: &[Vec<u8>]) -> Result<()> {

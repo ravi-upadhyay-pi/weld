@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -79,46 +80,43 @@ impl CommandSession<'_> {
         let stack = CallStack::default();
         let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
         let config_id = self.target_config_id();
-        let prefetch_targets: Vec<(ConfiguredLabel, Option<String>)> = expanded
-            .iter()
-            .map(|(label, subtarget, _)| {
-                (
-                    ConfiguredLabel {
-                        target: label.clone(),
-                        config: config_id.clone(),
-                    },
-                    subtarget.clone(),
-                )
-            })
-            .collect();
+        let mut prefetch_targets = Vec::with_capacity(expanded.len());
+        let mut wildcards = Vec::with_capacity(expanded.len());
+        for (target, subtarget, is_wildcard) in expanded {
+            prefetch_targets.push((
+                ConfiguredLabel {
+                    target,
+                    config: config_id.clone(),
+                },
+                subtarget,
+            ));
+            wildcards.push(is_wildcard);
+        }
         self.run_with_eviction_retry(|| {
             self.prefetch_actions_for_targets(&prefetch_targets, &stack)
         })?;
-        let results = self
-            .scheduler
-            .map_parallel(expanded, |(label, subtarget, is_wildcard)| {
-                let configured = ConfiguredLabel {
-                    target: label.clone(),
-                    config: config_id.clone(),
-                };
-                let (outputs, incompatible) = self.run_with_eviction_retry(|| {
-                    self.build_target(&configured, subtarget.as_deref(), materialize, &stack)
-                })?;
-                if incompatible {
-                    if !is_wildcard {
-                        bail!(
-                            "target '{}' is incompatible with the target platform",
-                            label.canonical()
-                        );
+        let work_items: Vec<_> = prefetch_targets.into_iter().zip(wildcards).collect();
+        let results =
+            self.scheduler
+                .map_parallel(work_items, |((configured, subtarget), is_wildcard)| {
+                    let (outputs, incompatible) = self.run_with_eviction_retry(|| {
+                        self.build_target(&configured, subtarget.as_deref(), materialize, &stack)
+                    })?;
+                    if incompatible {
+                        if !is_wildcard {
+                            bail!(
+                                "target '{}' is incompatible with the target platform",
+                                configured.target.canonical()
+                            );
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
-                let display = match subtarget {
-                    Some(sub) => format!("{}[{sub}]", label.canonical()),
-                    None => label.canonical(),
-                };
-                Ok(Some((display, outputs)))
-            });
+                    let display = match subtarget {
+                        Some(sub) => format!("{}[{sub}]", configured.target.canonical()),
+                        None => configured.target.canonical(),
+                    };
+                    Ok(Some((display, outputs)))
+                });
         let mut built_targets = Vec::new();
         let mut materialized = Vec::new();
         for item in results {
@@ -142,8 +140,8 @@ impl CommandSession<'_> {
     ) -> Result<CommandOutput> {
         let stack = CallStack::default();
         let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
-        let mut candidates = Vec::new();
-        let mut wildcard_by_label = BTreeMap::new();
+        let mut candidates: Vec<(CanonicalLabel, bool)> = Vec::new();
+        let mut candidate_idx: BTreeMap<CanonicalLabel, usize> = BTreeMap::new();
         for (label, _, is_wildcard) in expanded {
             if is_wildcard {
                 let (decl, _) = self.demand_target_decl(&label, &stack)?;
@@ -151,23 +149,18 @@ impl CommandSession<'_> {
                     continue;
                 }
             }
-            match wildcard_by_label.get_mut(&label) {
-                Some(flag) => *flag &= is_wildcard,
+            match candidate_idx.get(&label) {
+                Some(&idx) => candidates[idx].1 &= is_wildcard,
                 None => {
-                    wildcard_by_label.insert(label.clone(), is_wildcard);
-                    candidates.push(label);
+                    candidate_idx.insert(label.clone(), candidates.len());
+                    candidates.push((label, is_wildcard));
                 }
             }
         }
-        let test_labels = self.expand_test_targets(&candidates, &stack)?;
+        let work_items = self.expand_test_targets_with_wildcard(&candidates, &stack)?;
+        let test_labels: Vec<CanonicalLabel> =
+            work_items.iter().map(|(label, _)| label.clone()).collect();
         self.run_with_eviction_retry(|| self.prefetch_actions_for_tests(&test_labels, &stack))?;
-        let work_items: Vec<_> = test_labels
-            .into_iter()
-            .map(|label| {
-                let is_wildcard = wildcard_by_label.get(&label).copied().unwrap_or(false);
-                (label, is_wildcard)
-            })
-            .collect();
         self.progress.set_phase(BuildPhase::Testing);
         self.progress.add_work(work_items.len());
         let results = self
@@ -279,19 +272,23 @@ impl CommandSession<'_> {
                 label.canonical()
             ),
         };
-        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        let resolve_tset = |id: &str| self.resolve_tset(id);
         let mut run_inputs = Vec::new();
         collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut run_inputs);
+        let mut default_ids = Vec::new();
+        collect_default_artifacts(&providers, &mut default_ids);
         let mut prefetch_roots = run_inputs.clone();
         self.collect_transitive_validation_artifacts(&configured, &mut prefetch_roots)?;
-        collect_default_artifacts(&providers, &mut prefetch_roots);
+        prefetch_roots.extend(default_ids.iter().cloned());
+        let already_built: BTreeSet<ArtifactId> = default_ids.into_iter().collect();
         self.run_with_eviction_retry(|| {
             self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)
         })?;
         let materialized = self.run_with_eviction_retry(|| {
             let (mut built, _) =
                 self.build_target(&configured, subtarget.as_deref(), true, &stack)?;
-            let mut extra = self.materialize_artifact_list(&label, &run_inputs, &stack)?;
+            let mut extra =
+                self.materialize_artifact_list(&label, &run_inputs, &already_built, &stack)?;
             built.append(&mut extra);
             Ok(built)
         })?;
@@ -549,9 +546,7 @@ impl CommandSession<'_> {
                         root_id: root_id.clone(),
                     };
                     let mut expanded = Vec::new();
-                    for (_, node) in
-                        tset.traverse(*order, &|id| self.store.get_tset_node(id).ok().flatten())
-                    {
+                    for (_, node) in tset.traverse(*order, &|id| self.resolve_tset(id)) {
                         if let Some(projected) = node.args_projections.get(name) {
                             expanded.push(CmdArgPart::Nested(
                                 self.rewrite_external_sources(projected, absolute_suffix)?,

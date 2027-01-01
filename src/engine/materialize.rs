@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
-use std::convert::Infallible;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::PathBuf;
@@ -65,21 +65,22 @@ impl CommandSession<'_> {
         let mut requested = Vec::new();
         collect_default_artifacts(&providers, &mut requested);
         if !materialize {
+            let mut sink = Vec::new();
             for artifact_id in &requested {
-                let mut sink = Vec::new();
+                sink.clear();
                 self.resolve_artifact_value_deferred(artifact_id, stack, &mut sink)?;
             }
             return Ok((Vec::new(), false));
         }
         let (expected_files, expected_dirs) =
             collect_expected_outputs(&analysis.providers, configured);
-        let (materialized, action_groups) =
+        let (mut out, action_groups) =
             self.resolve_and_group_artifacts(&configured.target, &requested, stack)?;
-        let target_rel_dir = canonical_output_prefix(configured);
-        let target_dir = self.runtime.root_repo_dir.join(&target_rel_dir);
-        let mut locked_dirs = self.locked_dirs_for_groups(&action_groups);
-        locked_dirs.insert(target_dir.clone());
-        let lock_arcs = self.lock_output_dirs(&locked_dirs);
+        let target_dir = self
+            .runtime
+            .root_repo_dir
+            .join(canonical_output_prefix(configured));
+        let lock_arcs = self.lock_group_dirs(&action_groups, Some(&target_dir));
         let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
         check_no_redirected_ancestors(&target_dir, &self.runtime.root_repo_dir)?;
         let expected_hash = hash_expected_outputs(&expected_files, &expected_dirs);
@@ -98,7 +99,6 @@ impl CommandSession<'_> {
         if !is_clean {
             prune_stale_outputs(&target_dir, &expected_files, &expected_dirs)?;
         }
-        let mut out = materialized;
         self.materialize_action_groups(action_groups, &mut out)?;
         if !has_nested_outputs && let Some(stamp) = FileStamp::from_path(&target_dir) {
             self.runtime
@@ -110,28 +110,25 @@ impl CommandSession<'_> {
         Ok((out, false))
     }
 
-    /// Resolves and materializes an arbitrary list of artifacts (including transitive `with_inputs`).
+    /// Resolves and materializes an arbitrary list of artifacts (including transitive `with_inputs`),
+    /// skipping direct or transitive artifacts already listed in `skip_materialized`.
     pub(super) fn materialize_artifact_list(
         &self,
         display_label: &CanonicalLabel,
         ids: &[ArtifactId],
+        skip_materialized: &BTreeSet<ArtifactId>,
         stack: &CallStack,
     ) -> Result<Vec<BuiltOutput>> {
-        let mut unique_ids = Vec::new();
-        let mut seen = BTreeSet::new();
-        for id in ids {
-            if seen.insert(id) {
-                unique_ids.push(id);
-            }
-        }
         let mut visited_written = BTreeSet::new();
         let mut resolved_map = BTreeMap::new();
         let mut sink = Vec::new();
-        for id in unique_ids {
+        for id in ids {
             if !resolved_map.contains_key(id) {
+                sink.clear();
                 let val = self.resolve_artifact_value_deferred(id, stack, &mut sink)?;
                 resolved_map.insert(id.clone(), val);
             }
+            sink.clear();
             self.collect_transitive_written_inputs_deferred(
                 id,
                 stack,
@@ -140,14 +137,10 @@ impl CommandSession<'_> {
                 &mut resolved_map,
             )?;
         }
-        let pairs: Vec<(&ArtifactId, ArtifactValue)> = resolved_map
-            .iter()
-            .map(|(id, val)| (id, val.clone()))
-            .collect();
+        resolved_map.retain(|id, _| !skip_materialized.contains(id));
         let (mut out, action_groups) =
-            self.group_resolved_artifacts(display_label, pairs, stack)?;
-        let locked_dirs = self.locked_dirs_for_groups(&action_groups);
-        let lock_arcs = self.lock_output_dirs(&locked_dirs);
+            self.group_resolved_artifacts(display_label, resolved_map, stack)?;
+        let lock_arcs = self.lock_group_dirs(&action_groups, None);
         let _guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
         self.materialize_action_groups(action_groups, &mut out)?;
         Ok(out)
@@ -161,8 +154,9 @@ impl CommandSession<'_> {
     ) -> Result<()> {
         let mut artifacts = Vec::new();
         self.collect_transitive_validation_artifacts(root, &mut artifacts)?;
+        let mut sink = Vec::new();
         for id in artifacts {
-            let mut sink = Vec::new();
+            sink.clear();
             let _ = self.resolve_artifact_value_deferred(&id, stack, &mut sink)?;
         }
         Ok(())
@@ -178,19 +172,8 @@ impl CommandSession<'_> {
             label: root.clone(),
         }
         .encode();
-        let Some(root_node) = self.store.get_node(&root_encoded)? else {
-            return Ok(());
-        };
-        let Some(Value::TargetAnalysis(root_analysis)) = root_node.value.as_deref() else {
-            return Ok(());
-        };
-        if !root_analysis.has_transitive_validations {
-            return Ok(());
-        }
-        collect_single_validation_artifacts(root_analysis, out);
         let mut visited = BTreeSet::from([root_encoded.clone()]);
-        let mut queue = VecDeque::new();
-        self.enqueue_target_analysis_edges(&root_encoded, &mut visited, &mut queue)?;
+        let mut queue = VecDeque::from([root_encoded]);
         while let Some(encoded) = queue.pop_front() {
             let Some(node) = self.store.get_node(&encoded)? else {
                 continue;
@@ -213,8 +196,7 @@ impl CommandSession<'_> {
         inputs: &BTreeMap<ArtifactId, ArtifactValue>,
         stack: &CallStack,
     ) -> Result<()> {
-        let batch: Vec<(&ArtifactId, ArtifactValue)> =
-            inputs.iter().map(|(id, val)| (id, val.clone())).collect();
+        let batch: Vec<(&ArtifactId, &ArtifactValue)> = inputs.iter().collect();
         self.ensure_batch_local_or_recover(&batch, stack)
     }
 
@@ -222,7 +204,7 @@ impl CommandSession<'_> {
     /// transparently rebuilding any producers whose blobs remain missing.
     pub(super) fn ensure_batch_local_or_recover(
         &self,
-        resolved: &[(&ArtifactId, ArtifactValue)],
+        resolved: &[(&ArtifactId, &ArtifactValue)],
         stack: &CallStack,
     ) -> Result<()> {
         let mut missing_local = Vec::new();
@@ -251,15 +233,19 @@ impl CommandSession<'_> {
         if still_missing.is_empty() {
             return Ok(());
         }
+        let mut recovered_producers: HashMap<(ConfiguredLabel, u32), Arc<Value>> = HashMap::new();
         for (artifact_id, value) in resolved {
             if matches!(artifact_id, ArtifactId::Source { .. }) {
                 continue;
             }
-            let mut has_missing = false;
-            let _ = value.try_for_each_file_digest::<Infallible>(|digest| {
-                has_missing |= still_missing.contains(digest.sha256.as_str());
-                Ok(())
-            });
+            let has_missing = value
+                .try_for_each_file_digest::<()>(|digest| {
+                    if still_missing.contains(digest.sha256.as_str()) {
+                        return Err(());
+                    }
+                    Ok(())
+                })
+                .is_err();
             if !has_missing {
                 continue;
             }
@@ -269,24 +255,34 @@ impl CommandSession<'_> {
                 continue;
             };
             self.ensure_artifact_local_or_recover(
-                owner, action_idx, short_path, &sub_path, value, stack,
+                owner,
+                action_idx,
+                short_path,
+                &sub_path,
+                value,
+                stack,
+                &mut recovered_producers,
             )?;
         }
         Ok(())
     }
 
-    fn locked_dirs_for_groups(&self, action_groups: &GroupedActionOutputs) -> BTreeSet<PathBuf> {
-        action_groups
+    fn lock_group_dirs(
+        &self,
+        action_groups: &GroupedActionOutputs,
+        extra: Option<&PathBuf>,
+    ) -> Vec<Arc<Mutex<()>>> {
+        let mut dirs: BTreeSet<PathBuf> = action_groups
             .keys()
             .map(|(owner, _)| {
                 self.runtime
                     .root_repo_dir
                     .join(canonical_output_prefix(owner))
             })
-            .collect()
-    }
-
-    fn lock_output_dirs(&self, dirs: &BTreeSet<PathBuf>) -> Vec<Arc<Mutex<()>>> {
+            .collect();
+        if let Some(extra_dir) = extra {
+            dirs.insert(extra_dir.clone());
+        }
         dirs.iter()
             .map(|dir| {
                 self.runtime
@@ -337,6 +333,7 @@ impl CommandSession<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_artifact_local_or_recover(
         &self,
         owner: &ConfiguredLabel,
@@ -345,6 +342,7 @@ impl CommandSession<'_> {
         sub_path: &str,
         value: &ArtifactValue,
         stack: &CallStack,
+        recovered_producers: &mut HashMap<(ConfiguredLabel, u32), Arc<Value>>,
     ) -> Result<()> {
         if self.artifact_blobs_local(value)? {
             return Ok(());
@@ -354,31 +352,40 @@ impl CommandSession<'_> {
             action_idx,
         }
         .encode();
-        let rebuilt_val =
-            self.recover_producer_single_flight(owner, action_idx, &encoded, stack)?;
+        let producer_key = (owner.clone(), action_idx);
+        let rebuilt_val = match recovered_producers.get(&producer_key) {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let rebuilt =
+                    self.recover_producer_single_flight(owner, action_idx, &encoded, stack)?;
+                recovered_producers.insert(producer_key, Arc::clone(&rebuilt));
+                rebuilt
+            }
+        };
         let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val.as_ref() else {
             bail!(
                 "recovery rebuild missing ActionExec value for '{}'",
                 Key::display_encoded(&encoded)
             );
         };
-        if let Some(new_val) = outputs.get(short_path) {
-            let compared = if sub_path.is_empty() {
-                new_val.clone()
-            } else {
-                project_tree_subpath(new_val, sub_path)?
-            };
-            if !compared.semantic_eq(value) {
-                return Err(EvictionDigestChanged {
-                    producer_key: encoded,
-                    rel_path: if sub_path.is_empty() {
-                        short_path.to_string()
-                    } else {
-                        format!("{short_path}/{sub_path}")
-                    },
-                }
-                .into());
+        let Some(new_val) = outputs.get(short_path) else {
+            return Err(EvictionDigestChanged {
+                producer_key: encoded,
+                rel_path: entry_rel_path(short_path, sub_path),
             }
+            .into());
+        };
+        let compared = if sub_path.is_empty() {
+            new_val.clone()
+        } else {
+            project_tree_subpath(new_val, sub_path)?
+        };
+        if !compared.semantic_eq(value) {
+            return Err(EvictionDigestChanged {
+                producer_key: encoded,
+                rel_path: entry_rel_path(short_path, sub_path),
+            }
+            .into());
         }
         if !self.artifact_blobs_local(value)? {
             bail!("CAS blob for '{short_path}' remained missing after recovery");
@@ -423,7 +430,7 @@ impl CommandSession<'_> {
         match self.recompute_action_bypassing_cache(owner, action_idx, stack) {
             Ok(rebuilt) => match rebuilt.value {
                 Some(val) if matches!(val.as_ref(), Value::ActionExec(_)) => {
-                    guard.complete(Ok(Arc::clone(&val)), false);
+                    guard.complete(Ok(Arc::clone(&val)));
                     Ok(val)
                 }
                 _ => {
@@ -431,12 +438,12 @@ impl CommandSession<'_> {
                         "recovery rebuild missing ActionExec value for '{}'",
                         Key::display_encoded(encoded)
                     );
-                    guard.complete(Err(SlotError::Other(message.clone())), true);
+                    guard.complete(Err(SlotError::Other(message.clone())));
                     bail!("{message}")
                 }
             },
             Err(err) => {
-                guard.complete(Err(SlotError::from_anyhow(&err)), true);
+                guard.complete(Err(SlotError::from_anyhow(&err)));
                 Err(err)
             }
         }
@@ -449,10 +456,11 @@ impl CommandSession<'_> {
         stack: &CallStack,
     ) -> Result<(Vec<BuiltOutput>, GroupedActionOutputs)> {
         let mut resolved = Vec::with_capacity(requested.len());
+        let mut sink = Vec::new();
         for artifact_id in requested {
-            let mut sink = Vec::new();
+            sink.clear();
             let val = self.resolve_artifact_value_deferred(artifact_id, stack, &mut sink)?;
-            resolved.push((artifact_id, val));
+            resolved.push((artifact_id.clone(), val));
         }
         self.group_resolved_artifacts(display_label, resolved, stack)
     }
@@ -460,55 +468,39 @@ impl CommandSession<'_> {
     fn group_resolved_artifacts(
         &self,
         display_label: &CanonicalLabel,
-        resolved: Vec<(&ArtifactId, ArtifactValue)>,
+        resolved: impl IntoIterator<Item = (ArtifactId, ArtifactValue)>,
         stack: &CallStack,
     ) -> Result<(Vec<BuiltOutput>, GroupedActionOutputs)> {
-        self.ensure_batch_local_or_recover(&resolved, stack)?;
+        let items: Vec<(ArtifactId, ArtifactValue)> = resolved.into_iter().collect();
+        let batch: Vec<(&ArtifactId, &ArtifactValue)> =
+            items.iter().map(|(id, val)| (id, val)).collect();
+        self.ensure_batch_local_or_recover(&batch, stack)?;
         let mut materialized = Vec::new();
         let mut action_groups: GroupedActionOutputs = BTreeMap::new();
-        for (artifact_id, val) in resolved {
-            match artifact_id {
-                ArtifactId::Declared {
-                    owner,
-                    action_idx,
-                    short_path,
-                    ..
-                } => {
-                    action_groups
-                        .entry((owner.clone(), *action_idx))
-                        .or_default()
-                        .insert(short_path.clone(), val);
-                }
-                ArtifactId::Source { repo, path, .. } => {
-                    let full = self.repo_root_of(repo)?.join(path);
-                    let (digest, executable) = match val {
-                        ArtifactValue::File { digest, executable } => (digest, executable),
-                        ArtifactValue::Directory { manifest } => (manifest.tree_digest, false),
-                    };
-                    materialized.push(BuiltOutput {
-                        label: display_label.canonical(),
-                        path: full.to_string_lossy().to_string(),
-                        sha256: digest.sha256,
-                        size_bytes: digest.size_bytes,
-                        executable,
-                        is_dir: false,
-                    });
-                }
-                ArtifactId::Projected { .. } => {
-                    if let Some((owner, action_idx, short_path, sub_path)) =
-                        artifact_id.base_declared_with_subpath()
-                    {
-                        let entry_path = if sub_path.is_empty() {
-                            short_path.to_string()
-                        } else {
-                            format!("{short_path}/{sub_path}")
-                        };
-                        action_groups
-                            .entry((owner.clone(), action_idx))
-                            .or_default()
-                            .insert(entry_path, val);
-                    }
-                }
+        for (artifact_id, val) in items {
+            if let Some((owner, action_idx, short_path, sub_path)) =
+                artifact_id.base_declared_with_subpath()
+            {
+                action_groups
+                    .entry((owner.clone(), action_idx))
+                    .or_default()
+                    .insert(entry_rel_path(short_path, &sub_path), val);
+                continue;
+            }
+            if let ArtifactId::Source { repo, path, .. } = artifact_id {
+                let full = self.repo_root_of(&repo)?.join(&path);
+                let (digest, executable, is_dir) = match val {
+                    ArtifactValue::File { digest, executable } => (digest, executable, false),
+                    ArtifactValue::Directory { manifest } => (manifest.tree_digest, false, true),
+                };
+                materialized.push(BuiltOutput {
+                    label: display_label.canonical(),
+                    path: full.to_string_lossy().to_string(),
+                    sha256: digest.sha256,
+                    size_bytes: digest.size_bytes,
+                    executable,
+                    is_dir,
+                });
             }
         }
         Ok((materialized, action_groups))
@@ -532,7 +524,14 @@ pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Res
         bail!("cannot project subpath '{sub_path}' from a non-directory artifact");
     };
     let norm = normalize_rel_path(sub_path)?;
-    if let Some(exact) = manifest.entries.iter().find(|entry| entry.rel_path == norm) {
+    if let Ok(idx) = manifest
+        .entries
+        .binary_search_by(|entry| entry.rel_path.as_str().cmp(norm.as_str()))
+    {
+        let exact = &manifest.entries[idx];
+        if exact.symlink_target.is_some() {
+            bail!("cannot project symlink entry '{norm}' from directory artifact");
+        }
         return Ok(ArtifactValue::File {
             digest: exact.digest.clone(),
             executable: exact.executable,
@@ -592,19 +591,48 @@ fn collect_expected_outputs(
     }
     collect_subtarget_default_outputs(default_info, &mut all_outputs);
     for id in all_outputs {
-        let Some((owner, short_path, is_dir)) = id.base_declared() else {
+        let Some((owner, _, short_path, sub_path)) = id.base_declared_with_subpath() else {
             continue;
         };
         if owner != configured {
             continue;
         }
-        if is_dir {
+        if !sub_path.is_empty() {
+            dirs.insert(entry_rel_path(short_path, &sub_path));
+        } else if id.base_declared().is_some_and(|(_, _, is_dir)| is_dir) {
             dirs.insert(short_path.to_string());
         } else {
             files.insert(short_path.to_string());
         }
     }
     (files, dirs)
+}
+
+fn entry_rel_path(short_path: &str, sub_path: &str) -> String {
+    if sub_path.is_empty() {
+        short_path.to_string()
+    } else {
+        format!("{short_path}/{sub_path}")
+    }
+}
+
+fn collect_default_outputs_from_fields(
+    fields: &BTreeMap<String, ProviderValue>,
+    out: &mut Vec<ArtifactId>,
+) {
+    if let Some(ProviderValue::List(items)) = fields.get("default_outputs")
+        && !items.is_empty()
+    {
+        for item in items {
+            if let ProviderValue::Artifact(id) = item {
+                out.push(id.clone());
+            }
+        }
+        return;
+    }
+    if let Some(ProviderValue::Artifact(id)) = fields.get("default_output") {
+        out.push(id.clone());
+    }
 }
 
 fn collect_subtarget_default_outputs(
@@ -636,23 +664,20 @@ struct RecoveryGuard<'a, 'rt> {
 }
 
 impl RecoveryGuard<'_, '_> {
-    fn complete(mut self, outcome: Result<Arc<Value>, SlotError>, remove_slot: bool) {
-        self.finish(outcome, remove_slot);
+    fn complete(mut self, outcome: Result<Arc<Value>, SlotError>) {
+        self.finish(outcome);
     }
 
-    fn finish(&mut self, outcome: Result<Arc<Value>, SlotError>, remove_slot: bool) {
+    fn finish(&mut self, outcome: Result<Arc<Value>, SlotError>) {
         if self.completed {
             return;
         }
         self.completed = true;
-        {
-            let mut guard = self.slot.0.lock();
-            *guard = Some(outcome);
-            self.slot.1.notify_all();
-        }
-        if remove_slot {
-            self.session.recovery_slots.remove(&self.encoded);
-        }
+        // Remove before notifying so woken retry callers never observe a finished slot.
+        self.session.recovery_slots.remove(&self.encoded);
+        let mut guard = self.slot.0.lock();
+        *guard = Some(outcome);
+        self.slot.1.notify_all();
     }
 }
 
@@ -665,26 +690,7 @@ impl Drop for RecoveryGuard<'_, '_> {
             "recovery panicked or aborted for '{}'",
             Key::display_encoded(&self.encoded)
         );
-        self.finish(Err(SlotError::Other(message)), true);
-    }
-}
-
-fn collect_default_outputs_from_fields(
-    fields: &BTreeMap<String, ProviderValue>,
-    out: &mut Vec<ArtifactId>,
-) {
-    if let Some(ProviderValue::List(items)) = fields.get("default_outputs")
-        && !items.is_empty()
-    {
-        for item in items {
-            if let ProviderValue::Artifact(id) = item {
-                out.push(id.clone());
-            }
-        }
-        return;
-    }
-    if let Some(ProviderValue::Artifact(id)) = fields.get("default_output") {
-        out.push(id.clone());
+        self.finish(Err(SlotError::Other(message)));
     }
 }
 

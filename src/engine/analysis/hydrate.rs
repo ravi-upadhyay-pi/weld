@@ -43,7 +43,7 @@ pub fn collect_dep_refs_for_attr(
     alias_reads: &mut BTreeSet<(RepoId, String)>,
     out: &mut BTreeMap<String, (LabelRef, bool)>,
 ) -> Result<()> {
-    if let Some((text, is_tool_attr)) = implicit_tool_ref(attr_name, raw)
+    if let Some((text, is_tool_attr)) = implicit_tool_ref(attr_name, raw, kind)
         && is_label_like(text)
     {
         record_dep_ref(session, owner, text, true, alias_reads, out)?;
@@ -70,7 +70,8 @@ pub fn build_attrs_struct<'v>(
         let attr_kind = rule.attrs.get(attr_name).map(|spec| &spec.kind);
         let hydrated =
             hydrate_attr_value(&decl.label, val, attr_kind, dep_cache, root_repo_name, heap)?;
-        if let Some((text, _)) = implicit_tool_ref(attr_name, val)
+        if let Some((text, _)) = implicit_tool_ref(attr_name, val, attr_kind)
+            && is_label_like(text)
             && let Some((target, sub, providers)) = dep_cache.get(text)
         {
             tool_deps.push(alloc_starlark_dep(
@@ -107,7 +108,14 @@ fn record_dep_ref(
     Ok(())
 }
 
-fn implicit_tool_ref<'a>(attr_name: &str, raw: &'a RawAttrValue) -> Option<(&'a str, bool)> {
+fn implicit_tool_ref<'a>(
+    attr_name: &str,
+    raw: &'a RawAttrValue,
+    kind: Option<&AttrKind>,
+) -> Option<(&'a str, bool)> {
+    if !is_string_or_cmd_kind(kind) {
+        return None;
+    }
     match attr_name {
         "tool" | "discover_tool" | "run_tool" => match raw {
             RawAttrValue::Str(text) => Some((text.as_str(), true)),
@@ -115,6 +123,18 @@ fn implicit_tool_ref<'a>(attr_name: &str, raw: &'a RawAttrValue) -> Option<(&'a 
         },
         "cmd" | "discover_cmd" | "run_cmd" => leading_command_token(raw).map(|tok| (tok, false)),
         _ => None,
+    }
+}
+
+fn is_string_or_cmd_kind(kind: Option<&AttrKind>) -> bool {
+    match kind {
+        None | Some(AttrKind::String) => true,
+        Some(AttrKind::Option(inner)) => is_string_or_cmd_kind(Some(inner)),
+        Some(AttrKind::List(inner)) => matches!(inner.as_ref(), AttrKind::String),
+        Some(AttrKind::OneOf(inners)) => {
+            !inners.is_empty() && inners.iter().all(|k| is_string_or_cmd_kind(Some(k)))
+        }
+        _ => false,
     }
 }
 
@@ -148,55 +168,19 @@ fn collect_dep_refs(
         (RawAttrValue::Str(text), str_kind) => {
             collect_str_dep_refs(session, owner, text, str_kind, alias_reads, out)?;
         }
-        (RawAttrValue::List(items), Some(AttrKind::List(inner) | AttrKind::NamedSet(inner))) => {
-            for item in items {
-                collect_dep_refs(session, owner, item, Some(inner), alias_reads, out)?;
-            }
-        }
-        (RawAttrValue::List(items), Some(AttrKind::OneOf(inners))) => {
-            let elem_kind = inners.iter().find_map(|k| match k {
-                AttrKind::List(elem) => Some(elem.as_ref()),
-                _ => None,
-            });
+        (RawAttrValue::List(items), list_kind) => {
+            let elem_kind = list_elem_kind(list_kind);
             for item in items {
                 collect_dep_refs(session, owner, item, elem_kind, alias_reads, out)?;
             }
         }
-        (RawAttrValue::List(items), _) => {
-            for item in items {
-                collect_dep_refs(session, owner, item, None, alias_reads, out)?;
-            }
-        }
-        (RawAttrValue::Dict(entries), Some(AttrKind::Dict(key_kind, val_kind))) => {
+        (RawAttrValue::Dict(entries), dict_kind) => {
+            let (kk, vk) = dict_entry_kinds(dict_kind);
             for (k, v) in entries {
-                collect_str_dep_refs(session, owner, k, Some(key_kind), alias_reads, out)?;
-                collect_dep_refs(session, owner, v, Some(val_kind), alias_reads, out)?;
-            }
-        }
-        (RawAttrValue::Dict(entries), Some(AttrKind::NamedSet(val_kind))) => {
-            for v in entries.values() {
-                collect_dep_refs(session, owner, v, Some(val_kind), alias_reads, out)?;
-            }
-        }
-        (RawAttrValue::Dict(entries), Some(AttrKind::OneOf(inners))) => {
-            let pair = inners.iter().find_map(|k| match k {
-                AttrKind::Dict(kk, vk) => Some((kk.as_ref(), vk.as_ref())),
-                _ => None,
-            });
-            for (k, v) in entries {
-                let (kk, vk) = match pair {
-                    Some((kk, vk)) => (Some(kk), Some(vk)),
-                    None => (None, None),
-                };
                 if kk.is_some() {
                     collect_str_dep_refs(session, owner, k, kk, alias_reads, out)?;
                 }
                 collect_dep_refs(session, owner, v, vk, alias_reads, out)?;
-            }
-        }
-        (RawAttrValue::Dict(entries), _) => {
-            for val in entries.values() {
-                collect_dep_refs(session, owner, val, None, alias_reads, out)?;
             }
         }
         _ => {}
@@ -264,42 +248,16 @@ fn hydrate_attr_value<'v>(
         (RawAttrValue::Str(text), str_kind) => {
             hydrate_str_attr(owner, text, str_kind, dep_cache, root_repo_name, heap)
         }
-        (RawAttrValue::List(items), Some(AttrKind::List(inner) | AttrKind::NamedSet(inner))) => {
-            hydrate_list(owner, items, Some(inner), dep_cache, root_repo_name, heap)
-        }
-        (RawAttrValue::List(items), Some(AttrKind::OneOf(inners))) => {
-            let elem_kind = inners.iter().find_map(|k| match k {
-                AttrKind::List(elem) => Some(elem.as_ref()),
-                _ => None,
-            });
-            hydrate_list(owner, items, elem_kind, dep_cache, root_repo_name, heap)
-        }
-        (RawAttrValue::Dict(entries), Some(AttrKind::Dict(key_kind, val_kind))) => hydrate_dict(
+        (RawAttrValue::List(items), Some(list_kind)) => hydrate_list(
             owner,
-            entries,
-            Some(key_kind),
-            Some(val_kind),
+            items,
+            list_elem_kind(Some(list_kind)),
             dep_cache,
             root_repo_name,
             heap,
         ),
-        (RawAttrValue::Dict(entries), Some(AttrKind::NamedSet(val_kind))) => hydrate_dict(
-            owner,
-            entries,
-            None,
-            Some(val_kind),
-            dep_cache,
-            root_repo_name,
-            heap,
-        ),
-        (RawAttrValue::Dict(entries), Some(AttrKind::OneOf(inners))) => {
-            let (kk, vk) = inners
-                .iter()
-                .find_map(|k| match k {
-                    AttrKind::Dict(kk, vk) => Some((Some(kk.as_ref()), Some(vk.as_ref()))),
-                    _ => None,
-                })
-                .unwrap_or((None, None));
+        (RawAttrValue::Dict(entries), Some(dict_kind)) => {
+            let (kk, vk) = dict_entry_kinds(Some(dict_kind));
             hydrate_dict(owner, entries, kk, vk, dep_cache, root_repo_name, heap)
         }
         (other, _) => Ok(raw_attr_to_starlark(other, heap)),
@@ -319,13 +277,7 @@ fn hydrate_str_attr<'v>(
             hydrate_str_attr(owner, text, Some(inner), dep_cache, root_repo_name, heap)
         }
         Some(AttrKind::Enum(variants)) => {
-            if !variants.iter().any(|allowed| allowed == text) {
-                bail!(
-                    "invalid enum value '{text}' on '{}' (allowed: {})",
-                    owner.canonical(),
-                    variants.join(", ")
-                );
-            }
+            validate_enum_value(owner, text, variants)?;
             Ok(heap.alloc(text))
         }
         Some(AttrKind::Source { .. }) => {
@@ -403,13 +355,66 @@ fn hydrate_one_of_str<'v>(
             return Err(last_err.expect("dep variant failed provider check"));
         }
     }
-    if !is_abs_host_path(text)
-        && inners.iter().any(|k| matches!(k, AttrKind::Source { .. }))
-        && !inners.iter().any(|k| matches!(k, AttrKind::String))
-    {
+    let mut enum_allowed: Vec<&str> = Vec::new();
+    for inner in inners {
+        if let AttrKind::Enum(variants) = inner {
+            if variants.iter().any(|allowed| allowed == text) {
+                return Ok(heap.alloc(text));
+            }
+            enum_allowed.extend(variants.iter().map(String::as_str));
+        }
+    }
+    let has_source = inners.iter().any(|k| matches!(k, AttrKind::Source { .. }));
+    let has_string = inners.iter().any(|k| matches!(k, AttrKind::String));
+    if !is_abs_host_path(text) && has_source && !has_string {
         return alloc_source_artifact(owner, text, heap);
     }
+    if !enum_allowed.is_empty() && !has_string && !has_source {
+        bail!(
+            "invalid enum value '{text}' on '{}' (allowed: {})",
+            owner.canonical(),
+            enum_allowed.join(", ")
+        );
+    }
     Ok(heap.alloc(text))
+}
+
+fn list_elem_kind(kind: Option<&AttrKind>) -> Option<&AttrKind> {
+    match kind {
+        Some(AttrKind::List(inner) | AttrKind::NamedSet(inner)) => Some(inner.as_ref()),
+        Some(AttrKind::OneOf(inners)) => inners.iter().find_map(|inner| match inner {
+            AttrKind::List(elem) | AttrKind::NamedSet(elem) => Some(elem.as_ref()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn dict_entry_kinds(kind: Option<&AttrKind>) -> (Option<&AttrKind>, Option<&AttrKind>) {
+    match kind {
+        Some(AttrKind::Dict(kk, vk)) => (Some(kk.as_ref()), Some(vk.as_ref())),
+        Some(AttrKind::NamedSet(vk)) => (None, Some(vk.as_ref())),
+        Some(AttrKind::OneOf(inners)) => inners
+            .iter()
+            .find_map(|inner| match inner {
+                AttrKind::Dict(kk, vk) => Some((Some(kk.as_ref()), Some(vk.as_ref()))),
+                AttrKind::NamedSet(vk) => Some((None, Some(vk.as_ref()))),
+                _ => None,
+            })
+            .unwrap_or((None, None)),
+        _ => (None, None),
+    }
+}
+
+fn validate_enum_value(owner: &CanonicalLabel, text: &str, variants: &[String]) -> Result<()> {
+    if !variants.iter().any(|allowed| allowed == text) {
+        bail!(
+            "invalid enum value '{text}' on '{}' (allowed: {})",
+            owner.canonical(),
+            variants.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn alloc_source_artifact<'v>(
