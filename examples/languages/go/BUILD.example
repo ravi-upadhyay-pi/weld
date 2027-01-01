@@ -6,18 +6,14 @@ go.toolchain(name: "go", goroot_dir: "/usr/lib/go")
 go.library(
     name: "format",
     go_mod: "go.mod",
-    pkg: "./format",
     srcs: ["format/format.go"],
-    tc: ":go",
 )
 
 go.library(
     name: "greet",
     go_mod: "go.mod",
-    pkg: "./greet",
     srcs: ["greet/greet.go"],
     deps: [":format"],
-    tc: ":go",
 )
 
 go.binary(

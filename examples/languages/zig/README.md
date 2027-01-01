@@ -14,9 +14,11 @@ The example targets Zig 0.13/0.14 (`--dep`, `-M<name>=<path>`, `--test-no-exec`,
 - `:hello` (`zig.binary`): depends on `:math`, compiles with `-O ReleaseSafe`,
   and returns `RunInfo { args: [exe] }`.
 - `:math_test` (`zig.test`): compiles a standalone test binary with
-  `--test-no-exec` and runs it via `TestInfo`.
+  `--test-no-exec` (optional `timeout_ms`) and runs it via `TestInfo`.
 
-Compilation runs offline with per-action scratch cache directories (`HOME`,
+`tc` defaults to `None` (using host `zig` via `runtime: ["zig"]`); pass
+`tc: ":<toolchain>"` to select a `zig.toolchain` target. Compilation runs
+offline with per-action scratch cache directories (`HOME`,
 `ZIG_GLOBAL_CACHE_DIR`, and `ZIG_LOCAL_CACHE_DIR` under `$(scratch)`).
 
 ## Hosted Ubuntu 24.04 CI bootstrap
@@ -54,7 +56,7 @@ and works directly as a subpackage inside a Weld repository.
 ## Explicit staged compiler
 
 To use a staged Zig toolchain instead of the host `zig` runtime, pass
-`compiler_file` and optional `lib` to `zig.toolchain` (or pass `tc: None` with
-`compiler_file` and `compiler_lib` directly on a target). When `compiler_file`
-is set, rules omit `runtime: ["zig"]` and pass `--zig-lib-dir` when a library
-directory artifact is provided.
+`compiler_file` and optional `lib` to `zig.toolchain` (and set `tc: ":<name>"`
+on targets). When `compiler_file` is set, rules omit `runtime: ["zig"]` and pass
+`--zig-lib-dir` when a library directory artifact is provided. Use `path` on
+`zig.toolchain` to override the host `PATH` (for example `/opt/homebrew/bin`).

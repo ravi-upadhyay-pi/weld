@@ -1,5 +1,24 @@
 // Shared Java and Kotlin/JVM build, launcher, and test rules.
 
+load("common.weld", common)
+
+struct JvmToolchainInfo {
+    jdk: Option<File> = None,
+    javac: str = "javac",
+    jar: str = "jar",
+    java: str = "java",
+    kotlinc: str = "kotlinc",
+    kotlinc_home: Option<File> = None,
+    kotlin_stdlib: Option<File> = None,
+    tools: Vec<File> = [],
+    path: str = "/usr/bin",
+}
+
+struct JvmInfo {
+    jar: Artifact,
+    classpath: Vec<Artifact>,
+}
+
 rule toolchain(
     jdk: Option<File> = None,
     javac: str = "javac",
@@ -24,16 +43,8 @@ rule toolchain(
     }]
 }
 
-rule java_library(
-    srcs: Vec<File>,
-    deps: Vec<Dep> = [],
-    flags: Vec<str> = [],
-    tc: Option<ExecDep> = None,
-    javac: Option<str> = None,
-    jar: Option<str> = None,
-    path: Option<str> = None,
-) {
-    let cfg = resolve_tools(tc, javac, jar, None, None, None, path)
+rule java_library(srcs: Vec<File>, deps: Vec<Dep> = [], flags: Vec<str> = [], tc: Option<ExecDep> = None) {
+    let cfg = resolve_tools(tc)
     let jar_file = compile_java_jar(ctx, srcs, deps, flags, None, cfg)
     let cp = tset(items: [jar_file], children: [d.JvmInfo.classpath for d in deps])
     return [DefaultInfo { outputs: [jar_file] }, JvmInfo { jar: jar_file, classpath: cp }]
@@ -46,20 +57,10 @@ rule java_binary(
     flags: Vec<str> = [],
     jvm_flags: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    javac: Option<str> = None,
-    jar: Option<str> = None,
-    java: Option<str> = None,
-    path: Option<str> = None,
 ) {
-    let cfg = resolve_tools(tc, javac, jar, java, None, None, path)
+    let cfg = resolve_tools(tc)
     let jar_file = compile_java_jar(ctx, srcs, deps, flags, main_class, cfg)
-    let cp = tset(items: [jar_file], children: [d.JvmInfo.classpath for d in deps])
-    let launcher = write_launcher(ctx, cfg, cp, main_class, jvm_flags)
-    return [
-        DefaultInfo { outputs: [jar_file, launcher] },
-        JvmInfo { jar: jar_file, classpath: cp },
-        RunInfo { args: [launcher], hidden: cp + cfg.tools },
-    ]
+    return finish_binary(cfg, jar_file, deps, [], main_class, jvm_flags)
 }
 
 test_rule java_test(
@@ -69,28 +70,14 @@ test_rule java_test(
     flags: Vec<str> = [],
     jvm_flags: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    javac: Option<str> = None,
-    jar: Option<str> = None,
-    java: Option<str> = None,
-    path: Option<str> = None,
 ) {
-    let cfg = resolve_tools(tc, javac, jar, java, None, None, path)
+    let cfg = resolve_tools(tc)
     let jar_file = compile_java_jar(ctx, srcs, deps, flags, main_class, cfg)
-    let cp = tset(items: [jar_file], children: [d.JvmInfo.classpath for d in deps])
-    run_jvm_test(ctx, cfg, cp, main_class, ["-ea"] + jvm_flags)
-    return [DefaultInfo { outputs: [jar_file] }, JvmInfo { jar: jar_file, classpath: cp }]
+    return finish_test(ctx, cfg, jar_file, deps, [], main_class, jvm_flags)
 }
 
-rule kotlin_library(
-    srcs: Vec<File>,
-    deps: Vec<Dep> = [],
-    flags: Vec<str> = [],
-    tc: Option<ExecDep> = None,
-    kotlinc: Option<str> = None,
-    kotlin_stdlib: Option<File> = None,
-    path: Option<str> = None,
-) {
-    let cfg = resolve_tools(tc, None, None, None, kotlinc, kotlin_stdlib, path)
+rule kotlin_library(srcs: Vec<File>, deps: Vec<Dep> = [], flags: Vec<str> = [], tc: Option<ExecDep> = None) {
+    let cfg = resolve_tools(tc)
     let built = compile_kotlin_jar(ctx, srcs, deps, flags, cfg)
     let cp = tset(items: [built.jar] + built.extra, children: [d.JvmInfo.classpath for d in deps])
     return [DefaultInfo { outputs: [built.jar] }, JvmInfo { jar: built.jar, classpath: cp }]
@@ -103,20 +90,10 @@ rule kotlin_binary(
     flags: Vec<str> = [],
     jvm_flags: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    kotlinc: Option<str> = None,
-    java: Option<str> = None,
-    kotlin_stdlib: Option<File> = None,
-    path: Option<str> = None,
 ) {
-    let cfg = resolve_tools(tc, None, None, java, kotlinc, kotlin_stdlib, path)
+    let cfg = resolve_tools(tc)
     let built = compile_kotlin_jar(ctx, srcs, deps, flags, cfg)
-    let cp = tset(items: [built.jar] + built.extra, children: [d.JvmInfo.classpath for d in deps])
-    let launcher = write_launcher(ctx, cfg, cp, main_class, jvm_flags)
-    return [
-        DefaultInfo { outputs: [built.jar, launcher] },
-        JvmInfo { jar: built.jar, classpath: cp },
-        RunInfo { args: [launcher], hidden: cp + cfg.tools },
-    ]
+    return finish_binary(cfg, built.jar, deps, built.extra, main_class, jvm_flags)
 }
 
 test_rule kotlin_test(
@@ -126,53 +103,38 @@ test_rule kotlin_test(
     flags: Vec<str> = [],
     jvm_flags: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    kotlinc: Option<str> = None,
-    java: Option<str> = None,
-    kotlin_stdlib: Option<File> = None,
-    path: Option<str> = None,
 ) {
-    let cfg = resolve_tools(tc, None, None, java, kotlinc, kotlin_stdlib, path)
+    let cfg = resolve_tools(tc)
     let built = compile_kotlin_jar(ctx, srcs, deps, flags, cfg)
-    let cp = tset(items: [built.jar] + built.extra, children: [d.JvmInfo.classpath for d in deps])
-    run_jvm_test(ctx, cfg, cp, main_class, ["-ea"] + jvm_flags)
-    return [DefaultInfo { outputs: [built.jar] }, JvmInfo { jar: built.jar, classpath: cp }]
+    return finish_test(ctx, cfg, built.jar, deps, built.extra, main_class, jvm_flags)
 }
 
-fn pick_str(explicit: Option<str>, info: Option<any>, field: str, fallback: str) {
-    if explicit != None { return explicit }
-    if info != None { return info[field] }
-    fallback
-}
-
-fn resolve_tools(
-    tc: Option<ExecDep>,
-    javac: Option<str>,
-    jar: Option<str>,
-    java: Option<str>,
-    kotlinc: Option<str>,
-    kotlin_stdlib: Option<File>,
-    path: Option<str>,
-) {
-    let info = if tc == None { None } else { tc.JvmToolchainInfo }
-    let jdk = if info == None { None } else { info.jdk }
-    let kotlinc_home = if info == None { None } else { info.kotlinc_home }
-    let staged_jdk = jdk != None
-    let staged_kotlinc = kotlinc_home != None
-    let stdlib = if kotlin_stdlib != None { kotlin_stdlib } else if info != None && info.kotlin_stdlib != None { info.kotlin_stdlib } else if staged_kotlinc { kotlinc_home.project("lib/kotlin-stdlib.jar") } else { None }
-    let base_tools = if info == None { [] } else { info.tools }
-    let tools = (if staged_jdk { [jdk] } else { [] }) + (if staged_kotlinc { [kotlinc_home] } else { [] }) + base_tools
+fn resolve_tools(tc: Option<ExecDep>) {
+    let info = if tc == None { JvmToolchainInfo {} } else { tc.JvmToolchainInfo }
+    let staged_jdk = info.jdk != None
+    let staged_kotlinc = info.kotlinc_home != None
+    let java_tools = common.opt_list(info.jdk) + info.tools
+    let java_runtime = if staged_jdk { [] } else { ["jvm"] }
+    let stdlib = if info.kotlin_stdlib != None {
+        info.kotlin_stdlib
+    } else if staged_kotlinc {
+        info.kotlinc_home.project("lib/kotlin-stdlib.jar")
+    } else {
+        None
+    }
     return {
-        "javac": if javac != None { javac } else if staged_jdk { jdk.project("bin/javac") } else { pick_str(None, info, "javac", "javac") },
-        "jar": if jar != None { jar } else if staged_jdk { jdk.project("bin/jar") } else { pick_str(None, info, "jar", "jar") },
-        "java": if java != None { java } else if staged_jdk { jdk.project("bin/java") } else { pick_str(None, info, "java", "java") },
+        "javac": if staged_jdk { info.jdk.project("bin/javac") } else { info.javac },
+        "jar": if staged_jdk { info.jdk.project("bin/jar") } else { info.jar },
+        "java": if staged_jdk { info.jdk.project("bin/java") } else { info.java },
         "staged_jdk": staged_jdk,
-        "staged_java": java == None && staged_jdk,
-        "kotlinc": pick_str(kotlinc, info, "kotlinc", "kotlinc"),
-        "kotlin_compiler": if kotlinc == None && staged_kotlinc { kotlinc_home.project("lib/kotlin-compiler.jar") } else { None },
+        "kotlinc": info.kotlinc,
+        "kotlin_compiler": if staged_kotlinc { info.kotlinc_home.project("lib/kotlin-compiler.jar") } else { None },
         "kotlin_stdlib": stdlib,
-        "tools": tools,
-        "path": pick_str(path, info, "path", "/usr/bin"),
-        "runtime": if staged_jdk && java == None && javac == None && jar == None { [] } else { ["jvm"] },
+        "java_tools": java_tools,
+        "kotlin_tools": java_tools + common.opt_list(info.kotlinc_home),
+        "java_runtime": java_runtime,
+        "kotlin_runtime": if staged_kotlinc { java_runtime } else { ["jvm", "shell"] },
+        "path": info.path,
     }
 }
 
@@ -185,67 +147,68 @@ fn compile_java_jar(ctx: any, srcs: Vec<File>, deps: Vec<Dep>, flags: Vec<str>, 
     let dep_cp = tset(items: [], children: [d.JvmInfo.classpath for d in deps])
     let cp_args = if dep_cp == [] { [] } else { ["-cp", cmd_args(args: dep_cp, delimiter: ":")] }
     let classes = ctx.actions.run(
-        runtime: cfg.runtime,
+        runtime: cfg.java_runtime,
         cmd: [cfg.javac, "-d", "$(out)"] + cp_args + flags + srcs,
         env: action_env(cfg.path),
         inputs: srcs,
-        tools: cfg.tools,
+        tools: cfg.java_tools,
         out: "${ctx.name}_classes",
         is_dir: true,
     )
-    let jar_args = if main_class == None { ["cf", "$(out)"] } else { ["cfe", "$(out)", main_class] }
+    let main_args = if main_class == None { [] } else { ["--main-class", main_class] }
     return ctx.actions.run(
-        runtime: cfg.runtime,
-        cmd: [cfg.jar] + jar_args + ["-C", classes, "."],
+        runtime: cfg.java_runtime,
+        cmd: [cfg.jar, "--create", "--file", "$(out)", "--date=2000-01-01T00:00:00Z"] + main_args + ["-C", classes, "."],
         env: action_env(cfg.path),
         inputs: [classes],
-        tools: cfg.tools,
+        tools: cfg.java_tools,
         out: "${ctx.name}.jar",
     )
 }
 
 fn compile_kotlin_jar(ctx: any, srcs: Vec<File>, deps: Vec<Dep>, flags: Vec<str>, cfg: any) {
     if srcs == [] { fail("srcs must not be empty") }
-    let extra = if cfg.kotlin_stdlib == None { [] } else { [cfg.kotlin_stdlib] }
+    let extra = common.opt_list(cfg.kotlin_stdlib)
     let dep_cp = tset(items: extra, children: [d.JvmInfo.classpath for d in deps])
     let cp_args = if dep_cp == [] { [] } else { ["-cp", cmd_args(args: dep_cp, delimiter: ":")] }
+    let runtime_args = if cfg.kotlin_compiler == None && cfg.kotlin_stdlib == None { ["-include-runtime"] } else { [] }
     let compiler = if cfg.kotlin_compiler == None { [cfg.kotlinc] } else { [cfg.java, "-jar", cfg.kotlin_compiler] }
     let jar_file = ctx.actions.run(
-        runtime: cfg.runtime,
-        cmd: compiler + ["-d", "$(out)"] + cp_args + flags + srcs,
+        runtime: cfg.kotlin_runtime,
+        cmd: compiler + ["-d", "$(out)"] + runtime_args + cp_args + flags + srcs,
         env: action_env(cfg.path),
         inputs: srcs,
-        tools: cfg.tools + extra,
+        tools: cfg.kotlin_tools + extra,
         out: "${ctx.name}.jar",
     )
     return { "jar": jar_file, "extra": extra }
 }
 
-fn write_launcher(ctx: any, cfg: any, cp: Vec<Artifact>, main_class: str, jvm_flags: Vec<str>) {
-    let header = """
-#!/bin/sh
-set -eu
-case "$0" in
-    weld-out/*) root="." ;;
-    */weld-out/*) root="${0%%/weld-out/*}" ;;
-    *) root="." ;;
-esac
-"""
-    let java_cmd = if cfg.staged_java { ["exec \"\$root/", cfg.java, "\""] } else { ["exec '", cfg.java, "'"] }
-    let flag_args = if jvm_flags == [] { [] } else { [" ", cmd_args(args: jvm_flags, format: "'{}'", delimiter: " ")] }
-    return ctx.actions.write(
-        out: ctx.name,
-        content: [header, "cp=\"", cmd_args(args: cp, format: "\$root/{}", delimiter: ":"), "\"\n"] + java_cmd + flag_args + [" -cp \"\$cp\" '", main_class, "' \"\$@\"\n"],
-        executable: true,
-        with_inputs: true,
-    )
+fn jvm_argv(cfg: any, cp: Vec<Artifact>, main_class: str, jvm_flags: Vec<str>) {
+    return [cfg.java] + jvm_flags + ["-cp", cmd_args(args: cp, delimiter: ":"), main_class]
 }
 
-fn run_jvm_test(ctx: any, cfg: any, cp: Vec<Artifact>, main_class: str, jvm_flags: Vec<str>) {
+fn finish_binary(cfg: any, jar_file: Artifact, deps: Vec<Dep>, extra: Vec<Artifact>, main_class: str, jvm_flags: Vec<str>) {
+    let cp = tset(items: [jar_file] + extra, children: [d.JvmInfo.classpath for d in deps])
+    return [
+        DefaultInfo { outputs: [jar_file] },
+        JvmInfo { jar: jar_file, classpath: cp },
+        RunInfo { args: jvm_argv(cfg, cp, main_class, jvm_flags), hidden: cfg.java_tools },
+    ]
+}
+
+fn finish_test(ctx: any, cfg: any, jar_file: Artifact, deps: Vec<Dep>, extra: Vec<Artifact>, main_class: str, jvm_flags: Vec<str>) {
+    let cp = tset(items: [jar_file] + extra, children: [d.JvmInfo.classpath for d in deps])
+    let argv = jvm_argv(cfg, cp, main_class, ["-ea"] + jvm_flags)
     ctx.actions.run(
-        runtime: cfg.runtime,
-        cmd: [cfg.java] + jvm_flags + ["-cp", cmd_args(args: cp, delimiter: ":"), main_class],
+        runtime: cfg.java_runtime,
+        cmd: argv,
         env: action_env(cfg.path),
-        tools: cfg.tools,
+        tools: cfg.java_tools,
     )
+    return [
+        DefaultInfo { outputs: [jar_file] },
+        JvmInfo { jar: jar_file, classpath: cp },
+        RunInfo { args: argv, hidden: cfg.java_tools },
+    ]
 }

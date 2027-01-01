@@ -17,6 +17,7 @@ weld run //examples/languages/haskell:app
 weld test //examples/languages/haskell:greeting_test
 ```
 
-Pass `tc: ":ghc"` (from `haskell.toolchain`) or explicit `ghc`, `ghc_pkg`, `ar`,
-`path`, and `flags` arguments. Extra GHC boot packages passed via
-`-package <name>` in `flags` are recorded in each library's package `depends`.
+Pass `tc: ":ghc"` (from `haskell.toolchain`, which configures `ghc`, `ghc_pkg`,
+`ar`, `path`, and default `flags`) or omit `tc` to use defaults. Extra GHC boot
+packages passed via `-package <name>` or `-package-id <id>` in `flags` are
+recorded in each library's package `depends`.

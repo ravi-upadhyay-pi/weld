@@ -1,11 +1,12 @@
 // Reusable Zig build rules using explicit module graphs and offline execution.
 //
-// Register a toolchain once in the root BUILD:
-//   repo(name: "app", toolchains: [":zig"])
-//   load("//rules:zig.weld", zig)
-//   zig.toolchain(name: "zig", toolchain_type: "zig")
-//
-// Pass tc: None with compiler/compiler_file/compiler_lib to bypass registration.
+// Targets:
+//   zig.toolchain(name, compiler, compiler_file, lib, path, flags)
+//   zig.library(name, root, srcs, deps, module, flags, tc)
+//   zig.binary(name, root, srcs, deps, flags, tc)
+//   zig.test(name, root, srcs, deps, flags, timeout_ms, tc)
+
+load("common.weld", common)
 
 const DEFAULT_PATH: str = "/opt/zig:/usr/local/bin:/usr/bin"
 
@@ -13,14 +14,14 @@ struct ZigModule {
     name: str
     root: File
     deps: Vec<str>
-    srcs: Vec<File>
 }
 
 struct ZigToolchainInfo {
-    compiler: str
-    compiler_file: Option<File>
-    lib: Option<File>
-    flags: Vec<str>
+    compiler: str = "zig"
+    compiler_file: Option<File> = None
+    lib: Option<File> = None
+    path: str = DEFAULT_PATH
+    flags: Vec<str> = []
 }
 
 struct ZigInfo {
@@ -30,26 +31,33 @@ struct ZigInfo {
     srcs: Vec<File>
 }
 
-fn resolve_toolchain(
-    tc: Option<Dep>,
-    compiler: Option<str>,
-    compiler_file: Option<File>,
-    compiler_lib: Option<File>,
-) -> ZigToolchainInfo {
-    if tc != None {
-        if compiler != None || compiler_file != None || compiler_lib != None {
-            fail("zig: set either 'tc' or explicit compiler arguments, not both")
+struct ZigBuild {
+    tool: any
+    runtime: Vec<str>
+    tools: Vec<File>
+    lib_args: Cmd
+    env: Map<str, str>
+    flags: Vec<str>
+    dep_names: Vec<str>
+    dep_modules: Vec<ZigModule>
+    all_modules: Vec<ZigModule>
+    all_srcs: Vec<File>
+}
+
+fn toolchain_env(info: ZigToolchainInfo) -> Map<str, str> {
+    let cache = "$(scratch)"
+    if info.compiler_file != None {
+        return {
+            HOME: cache,
+            ZIG_GLOBAL_CACHE_DIR: "$cache/global",
+            ZIG_LOCAL_CACHE_DIR: "$cache/local",
         }
-        return tc.ZigToolchainInfo
     }
-    if compiler_file != None && compiler != None {
-        fail("zig: specify either 'compiler' or 'compiler_file', not both")
-    }
-    return ZigToolchainInfo {
-        compiler: if compiler != None { compiler } else { "zig" },
-        compiler_file: compiler_file,
-        lib: compiler_lib,
-        flags: [],
+    return {
+        PATH: info.path,
+        HOME: cache,
+        ZIG_GLOBAL_CACHE_DIR: "$cache/global",
+        ZIG_LOCAL_CACHE_DIR: "$cache/local",
     }
 }
 
@@ -72,59 +80,67 @@ fn module_args(mod_name: str, root: File, dep_names: Vec<str>) -> Cmd {
     ]
 }
 
+fn prepare(
+    tc: Option<Dep>,
+    root: File,
+    srcs: Vec<File>,
+    deps: Vec<Dep>,
+    own_name: Option<str> = None,
+) -> ZigBuild {
+    let info = if tc != None { tc.ZigToolchainInfo } else { ZigToolchainInfo {} }
+    let staged = info.compiler_file != None
+    let dep_names = tset(items: [dep.ZigInfo.name for dep in deps])
+    let dep_modules = tset(children: [dep.ZigInfo.modules for dep in deps])
+    let all_modules = if own_name != None {
+        tset(
+            items: [ZigModule { name: own_name, root: root, deps: dep_names }],
+            children: [dep_modules],
+        )
+    } else {
+        dep_modules
+    }
+    validate_modules(all_modules)
+    return ZigBuild {
+        tool: if staged { info.compiler_file } else { info.compiler },
+        runtime: if staged { [] } else { ["zig"] },
+        tools: if staged { [info.compiler_file] + common.opt_list(info.lib) } else { [] },
+        lib_args: if info.lib != None { ["--zig-lib-dir", info.lib] } else { [] },
+        env: toolchain_env(info),
+        flags: info.flags,
+        dep_names: dep_names,
+        dep_modules: dep_modules,
+        all_modules: all_modules,
+        all_srcs: tset(items: [root] + srcs, children: [dep.ZigInfo.srcs for dep in deps]),
+    }
+}
+
 fn compile(
     ctx: any,
+    build: ZigBuild,
     subcommand: str,
     category: str,
     out_name: str,
     executable: bool,
     root_name: str,
     root: File,
-    all_srcs: Vec<File>,
-    dep_names: Vec<str>,
-    dep_modules: Vec<ZigModule>,
     pre_flags: Vec<str>,
     flags: Vec<str>,
-    info: ZigToolchainInfo,
 ) -> Artifact {
-    let staged = info.compiler_file != None
-    let exe = if staged { info.compiler_file } else { info.compiler }
-    let runtime = if staged { [] } else { ["zig"] }
-    let tools = if staged {
-        if info.lib != None { [info.compiler_file, info.lib] } else { [info.compiler_file] }
-    } else {
-        []
-    }
-    let lib_args = if info.lib != None { ["--zig-lib-dir", info.lib] } else { [] }
-    let env = if staged {
-        {
-            HOME: "$(scratch)",
-            ZIG_GLOBAL_CACHE_DIR: "$(scratch)/global",
-            ZIG_LOCAL_CACHE_DIR: "$(scratch)/local",
-        }
-    } else {
-        {
-            PATH: DEFAULT_PATH,
-            HOME: "$(scratch)",
-            ZIG_GLOBAL_CACHE_DIR: "$(scratch)/global",
-            ZIG_LOCAL_CACHE_DIR: "$(scratch)/local",
-        }
-    }
-    let cmd = [exe, subcommand, cmd_args(["$(out)"], format: "-femit-bin={}")] +
+    let cmd = [build.tool, subcommand, cmd_args(["$(out)"], format: "-femit-bin={}")] +
         pre_flags +
-        info.flags +
+        build.flags +
         flags +
-        lib_args +
-        module_args(root_name, root, dep_names) +
-        [module_args(m.name, m.root, m.deps) for m in dep_modules]
+        build.lib_args +
+        module_args(root_name, root, build.dep_names) +
+        [module_args(m.name, m.root, m.deps) for m in build.dep_modules]
     return ctx.actions.run(
-        runtime: runtime,
+        runtime: build.runtime,
         category: category,
         identifier: ctx.name,
         cmd: cmd,
-        env: env,
-        inputs: all_srcs,
-        tools: tools,
+        env: build.env,
+        inputs: build.all_srcs,
+        tools: build.tools,
         out: out_name,
         executable: executable,
     )
@@ -134,6 +150,7 @@ rule toolchain(
     compiler: str = "zig",
     compiler_file: Option<File> = None,
     lib: Option<File> = None,
+    path: str = DEFAULT_PATH,
     flags: Vec<str> = [],
 ) {
     if compiler_file != None && compiler != "zig" {
@@ -143,6 +160,7 @@ rule toolchain(
         compiler: compiler,
         compiler_file: compiler_file,
         lib: lib,
+        path: path,
         flags: flags,
     }]
 }
@@ -153,38 +171,14 @@ rule library(
     deps: Vec<Dep> = [],
     module: Option<str> = None,
     flags: Vec<str> = [],
-    tc: Option<ExecDep> = toolchain_dep("zig"),
-    compiler: Option<str> = None,
-    compiler_file: Option<File> = None,
-    compiler_lib: Option<File> = None,
+    tc: Option<ExecDep> = None,
 ) {
-    let info = resolve_toolchain(tc, compiler, compiler_file, compiler_lib)
     let mod_name = if module != None { module } else { ctx.name }
-    let own_srcs = tset(items: [root] + srcs)
-    let dep_names = tset(items: [dep.ZigInfo.name for dep in deps])
-    let dep_modules = tset(children: [dep.ZigInfo.modules for dep in deps])
-    let own = ZigModule { name: mod_name, root: root, deps: dep_names, srcs: own_srcs }
-    let all_modules = tset(items: [own], children: [dep.ZigInfo.modules for dep in deps])
-    validate_modules(all_modules)
-    let all_srcs = tset(items: own_srcs, children: [dep.ZigInfo.srcs for dep in deps])
-    let archive = compile(
-        ctx,
-        "build-lib",
-        "zig-lib",
-        "lib${ctx.name}.a",
-        false,
-        mod_name,
-        root,
-        all_srcs,
-        dep_names,
-        dep_modules,
-        [],
-        flags,
-        info,
-    )
+    let build = prepare(tc, root, srcs, deps, own_name: mod_name)
+    let archive = compile(ctx, build, "build-lib", "zig-lib", "lib${ctx.name}.a", false, mod_name, root, [], flags)
     return [
         DefaultInfo { outputs: [archive] },
-        ZigInfo { name: mod_name, root: root, modules: all_modules, srcs: all_srcs },
+        ZigInfo { name: mod_name, root: root, modules: build.all_modules, srcs: build.all_srcs },
     ]
 }
 
@@ -193,32 +187,11 @@ rule binary(
     srcs: Vec<File> = [],
     deps: Vec<Dep> = [],
     flags: Vec<str> = [],
-    tc: Option<ExecDep> = toolchain_dep("zig"),
-    compiler: Option<str> = None,
-    compiler_file: Option<File> = None,
-    compiler_lib: Option<File> = None,
+    tc: Option<ExecDep> = None,
 ) {
-    let info = resolve_toolchain(tc, compiler, compiler_file, compiler_lib)
-    let dep_names = tset(items: [dep.ZigInfo.name for dep in deps])
-    let dep_modules = tset(children: [dep.ZigInfo.modules for dep in deps])
-    validate_modules(dep_modules)
-    let all_srcs = tset(items: [root] + srcs, children: [dep.ZigInfo.srcs for dep in deps])
-    let exe = compile(
-        ctx,
-        "build-exe",
-        "zig-bin",
-        ctx.name,
-        true,
-        "root",
-        root,
-        all_srcs,
-        dep_names,
-        dep_modules,
-        [],
-        flags,
-        info,
-    )
-    return [DefaultInfo { outputs: [exe] }, RunInfo { args: [exe] }]
+    let build = prepare(tc, root, srcs, deps)
+    let exe = compile(ctx, build, "build-exe", "zig-bin", ctx.name, true, "root", root, [], flags)
+    return common.exe_binary_providers(exe)
 }
 
 test_rule test(
@@ -226,34 +199,10 @@ test_rule test(
     srcs: Vec<File> = [],
     deps: Vec<Dep> = [],
     flags: Vec<str> = [],
-    tc: Option<ExecDep> = toolchain_dep("zig"),
-    compiler: Option<str> = None,
-    compiler_file: Option<File> = None,
-    compiler_lib: Option<File> = None,
+    timeout_ms: Option<int> = None,
+    tc: Option<ExecDep> = None,
 ) {
-    let info = resolve_toolchain(tc, compiler, compiler_file, compiler_lib)
-    let dep_names = tset(items: [dep.ZigInfo.name for dep in deps])
-    let dep_modules = tset(children: [dep.ZigInfo.modules for dep in deps])
-    validate_modules(dep_modules)
-    let all_srcs = tset(items: [root] + srcs, children: [dep.ZigInfo.srcs for dep in deps])
-    let exe = compile(
-        ctx,
-        "test",
-        "zig-test-compile",
-        ctx.name,
-        true,
-        "root",
-        root,
-        all_srcs,
-        dep_names,
-        dep_modules,
-        ["--test-no-exec"],
-        flags,
-        info,
-    )
-    return [
-        DefaultInfo { outputs: [exe] },
-        RunInfo { args: [exe] },
-        TestInfo { command: [exe] },
-    ]
+    let build = prepare(tc, root, srcs, deps)
+    let exe = compile(ctx, build, "test", "zig-test-compile", ctx.name, true, "root", root, ["--test-no-exec"], flags)
+    return common.exe_test_providers(exe, timeout_ms: timeout_ms)
 }

@@ -1,12 +1,14 @@
 // Native Weldlang rules for offline Haskell libraries, binaries, and tests via GHC.
-// Uses local relocatable package databases (${pkgroot}) and explicit deps/srcs.
+// Uses local relocatable package databases (${pkgroot}) and explicit srcs/deps.
+
+load("common.weld", common)
 
 struct HaskellToolchain {
-    ghc: str
-    ghc_pkg: str
-    ar: str
-    path: str
-    flags: Vec<str>
+    ghc: str = "ghc"
+    ghc_pkg: str = "ghc-pkg"
+    ar: str = "ar"
+    path: str = "/usr/bin:/bin"
+    flags: Vec<str> = []
 }
 
 struct HaskellInfo {
@@ -32,28 +34,11 @@ rule library(
     flags: Vec<str> = [],
     src_dirs: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    ghc: str = "ghc",
-    ghc_pkg: str = "ghc-pkg",
-    ar: str = "ar",
-    path: str = "/usr/bin:/bin",
 ) {
-    if srcs == [] { fail("haskell.library requires non-empty srcs") }
-    let tool = resolve_toolchain(tc, ghc, ghc_pkg, ar, path, flags)
-    let direct = direct_pkg_dirs(deps)
-    let transitive = transitive_pkg_dirs(direct, deps)
-    let out = ctx.actions.run(
-        category: "HaskellLibrary",
-        runtime: ["ghc", "gcc", "shell"],
-        cmd: ["/bin/sh", "-euc", LIB_SCRIPT, "--", tool.ghc, tool.ghc_pkg, tool.ar, "$(out)", ctx.label.raw_target] +
-            direct + ["--"] +
-            transitive + ["--"] +
-            resolve_src_dirs(ctx.label.package, src_dirs) + ["--"] +
-            tool.flags + ["--"] +
-            srcs,
-        env: { PATH: tool.path, HOME: "$(scratch)" },
-        out: ctx.name,
-        is_dir: true,
-    )
+    let tool = resolve_toolchain(tc, flags)
+    let direct = [d.HaskellInfo.pkg_dir for d in deps]
+    let transitive = tset(items: direct, children: [d.HaskellInfo.deps for d in deps])
+    let out = invoke_ghc("lib", "HaskellLibrary", ctx.name, ctx.label.package, ctx.label.raw_target, srcs, direct, transitive, src_dirs, tool, true)
     return [
         DefaultInfo { outputs: [out] },
         HaskellInfo { pkg_dir: out, deps: transitive },
@@ -67,16 +52,12 @@ rule binary(
     flags: Vec<str> = [],
     src_dirs: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    ghc: str = "ghc",
-    ghc_pkg: str = "ghc-pkg",
-    ar: str = "ar",
-    path: str = "/usr/bin:/bin",
 ) {
-    let exe = compile_exe(ctx.name, ctx.label.package, srcs, deps, flags, src_dirs, tc, ghc, ghc_pkg, ar, path)
-    return [
-        DefaultInfo { outputs: [exe] },
-        RunInfo { args: [exe] },
-    ]
+    let tool = resolve_toolchain(tc, flags)
+    let direct = [d.HaskellInfo.pkg_dir for d in deps]
+    let transitive = tset(items: direct, children: [d.HaskellInfo.deps for d in deps])
+    let exe = invoke_ghc("exe", "HaskellLink", ctx.name, ctx.label.package, ctx.label.raw_target, srcs, direct, transitive, src_dirs, tool, false)
+    return common.exe_binary_providers(exe)
 }
 
 // Builds and runs a Haskell test executable under Weld's test runner.
@@ -86,34 +67,36 @@ test_rule test(
     flags: Vec<str> = [],
     src_dirs: Vec<str> = [],
     tc: Option<ExecDep> = None,
-    ghc: str = "ghc",
-    ghc_pkg: str = "ghc-pkg",
-    ar: str = "ar",
-    path: str = "/usr/bin:/bin",
     timeout_ms: Option<int> = None,
 ) {
-    let exe = compile_exe(ctx.name, ctx.label.package, srcs, deps, flags, src_dirs, tc, ghc, ghc_pkg, ar, path)
-    return [
-        DefaultInfo { outputs: [exe] },
-        TestInfo { command: [exe], timeout_ms: timeout_ms },
-    ]
+    let tool = resolve_toolchain(tc, flags)
+    let direct = [d.HaskellInfo.pkg_dir for d in deps]
+    let transitive = tset(items: direct, children: [d.HaskellInfo.deps for d in deps])
+    let exe = invoke_ghc("exe", "HaskellLink", ctx.name, ctx.label.package, ctx.label.raw_target, srcs, direct, transitive, src_dirs, tool, false)
+    return common.exe_test_providers(exe, timeout_ms: timeout_ms)
 }
 
-const LIB_SCRIPT = """
+const GHC_SCRIPT = """
 set -eu
-ghc=$1
-ghc_pkg=$2
-ar=$3
-out=$4
-label=$5
-shift 5
-unit_id=$(printf '%s' "$label" | cksum | while read -r crc len _; do printf 'weld-h%sn%s' "$crc" "$len"; done)
+mode=$1
+ghc=$2
+ghc_pkg=$3
+ar=$4
+out=$5
+label=$6
+shift 6
 obj="$TMPDIR/weld-ghc-obj"
-hi="$out/hi"
-lib="$out/lib"
-db="$out/db"
 args="$TMPDIR/weld-ghc.args"
-mkdir -p "$obj" "$hi" "$lib" "$db"
+if [ "$mode" = "lib" ]; then
+    unit_id=$(printf '%s' "$label" | cksum | while read -r crc len _; do printf 'weld-h%sn%s' "$crc" "$len"; done)
+    hi="$out/hi"
+    lib="$out/lib"
+    db="$out/db"
+    mkdir -p "$obj" "$hi" "$lib" "$db"
+else
+    hi="$TMPDIR/weld-ghc-hi"
+    mkdir -p "$obj" "$hi"
+fi
 : > "$args"
 add() {
     esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
@@ -125,50 +108,70 @@ add_dep() {
         *) depends="$depends $1" ;;
     esac
 }
-depends=$("$ghc_pkg" --no-user-package-db field base id --simple-output)
-for flag in --make -no-link -package-env - -no-user-package-db -hide-all-packages -this-unit-id "$unit_id" -package base -odir "$obj" -hidir "$hi" -i; do
+resolve_pkg_id() {
+    out_ids=$("$ghc_pkg" --no-user-package-db field "$1" id --simple-output)
+    count=$(printf '%s\n' "$out_ids" | sed '/^$/d' | wc -l)
+    if [ "$count" -ne 1 ]; then
+        printf 'expected one package id for %s, got:\n%s\n' "$1" "$out_ids" >&2
+        exit 1
+    fi
+    printf '%s' "$out_ids" | sed '/^$/d'
+}
+for flag in --make -package-env - -no-user-package-db -hide-all-packages -package base -odir "$obj" -hidir "$hi" -i; do
     add "$flag"
 done
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    id=$(cat "$1/unit-id")
-    add -package-id
-    add "$id"
-    add_dep "$id"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add -package-db
-    add "$1/db"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add "-i$1"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-want_pkg=0
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add "$1"
-    if [ "$want_pkg" -eq 1 ]; then
-        add_dep "$("$ghc_pkg" --no-user-package-db field "$1" id --simple-output)"
-        want_pkg=0
-    elif [ "$1" = "-package" ]; then
-        want_pkg=1
-    fi
-    shift
-done
-[ "$#" -gt 0 ] && shift
-if [ "$#" -eq 0 ]; then
-    printf '%s\n' "haskell.library requires at least one source file" >&2
-    exit 1
+if [ "$mode" = "lib" ]; then
+    depends=$(resolve_pkg_id base)
+    add -no-link
+    add -this-unit-id
+    add "$unit_id"
+else
+    add -o
+    add "$out"
 fi
-while [ "$#" -gt 0 ]; do
-    add "$1"
-    shift
+want=""
+for arg in "$@"; do
+    case "$arg" in
+        D:*)
+            id=$(cat "${arg#D:}/unit-id")
+            add -package-id
+            add "$id"
+            if [ "$mode" = "lib" ]; then add_dep "$id"; fi
+            ;;
+        T:*)
+            add -package-db
+            add "${arg#T:}/db"
+            ;;
+        I:*) add "-i${arg#I:}" ;;
+        F:*)
+            val=${arg#F:}
+            add "$val"
+            if [ "$mode" = "lib" ]; then
+                if [ "$want" = "pkg" ]; then
+                    add_dep "$(resolve_pkg_id "$val")"
+                    want=""
+                elif [ "$want" = "id" ]; then
+                    add_dep "$val"
+                    want=""
+                else
+                    case "$val" in
+                        -package) want="pkg" ;;
+                        -package=*) add_dep "$(resolve_pkg_id "${val#-package=}")" ;;
+                        -package-id) want="id" ;;
+                        -package-id=*) add_dep "${val#-package-id=}" ;;
+                    esac
+                fi
+            fi
+            ;;
+        S:*) add "${arg#S:}" ;;
+        *)
+            printf 'unexpected tagged argument: %s\n' "$arg" >&2
+            exit 1
+            ;;
+    esac
 done
 "$ghc" "@$args"
+if [ "$mode" = "exe" ]; then exit 0; fi
 case "$out" in
     /*) lib_path="$out/lib/libHS$unit_id.a" ;;
     *) lib_path="$(pwd)/$out/lib/libHS$unit_id.a" ;;
@@ -196,124 +199,49 @@ printf 'name: %s\nversion: 0.0.0\nid: %s\nkey: %s\nexposed: True\nexposed-module
 "$ghc_pkg" --no-user-package-db --package-db="$db" recache
 """
 
-const EXE_SCRIPT = """
-set -eu
-ghc=$1
-out=$2
-shift 2
-obj="$TMPDIR/weld-ghc-obj"
-hi="$TMPDIR/weld-ghc-hi"
-args="$TMPDIR/weld-ghc.args"
-mkdir -p "$obj" "$hi"
-: > "$args"
-add() {
-    esc=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    printf '"%s"\n' "$esc" >> "$args"
-}
-for flag in --make -package-env - -no-user-package-db -hide-all-packages -package base -odir "$obj" -hidir "$hi" -o "$out" -i; do
-    add "$flag"
-done
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add -package-id
-    add "$(cat "$1/unit-id")"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add -package-db
-    add "$1/db"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add "-i$1"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
-    add "$1"
-    shift
-done
-[ "$#" -gt 0 ] && shift
-if [ "$#" -eq 0 ]; then
-    printf '%s\n' "haskell executable requires at least one source file" >&2
-    exit 1
-fi
-while [ "$#" -gt 0 ]; do
-    add "$1"
-    shift
-done
-"$ghc" "@$args"
-"""
-
-fn compile_exe(
+fn invoke_ghc(
+    mode: str,
+    category: str,
     name: str,
     pkg: str,
+    raw_label: str,
     srcs: Vec<File>,
-    deps: Vec<Dep>,
-    flags: Vec<str>,
+    direct: Vec<Artifact>,
+    transitive: Vec<Artifact>,
     src_dirs: Vec<str>,
-    tc: Option<ExecDep>,
-    ghc: str,
-    ghc_pkg: str,
-    ar: str,
-    path: str,
+    tool: HaskellToolchain,
+    is_dir: bool,
 ) -> Artifact {
-    if srcs == [] { fail("haskell executable requires non-empty srcs") }
-    let tool = resolve_toolchain(tc, ghc, ghc_pkg, ar, path, flags)
-    let direct = direct_pkg_dirs(deps)
-    let transitive = transitive_pkg_dirs(direct, deps)
+    if srcs == [] { fail("haskell target '$name' requires non-empty srcs") }
+    let dirs = [common.join_pkg(pkg, d) for d in (if src_dirs == [] { ["."] } else { src_dirs })]
     return ctx.actions.run(
-        category: "HaskellLink",
+        category: category,
         runtime: ["ghc", "gcc", "shell"],
-        cmd: ["/bin/sh", "-euc", EXE_SCRIPT, "--", tool.ghc, "$(out)"] +
-            direct + ["--"] +
-            transitive + ["--"] +
-            resolve_src_dirs(pkg, src_dirs) + ["--"] +
-            tool.flags + ["--"] +
-            srcs,
+        cmd: ["/bin/sh", "-euc", GHC_SCRIPT, "--", mode, tool.ghc, tool.ghc_pkg, tool.ar, "$(out)", raw_label] +
+            tagged("D:", direct) +
+            tagged("T:", transitive) +
+            tagged("I:", dirs) +
+            tagged("F:", tool.flags) +
+            tagged("S:", srcs),
         env: { PATH: tool.path, HOME: "$(scratch)" },
         out: name,
-        executable: true,
+        is_dir: is_dir,
+        executable: !is_dir,
     )
 }
 
-fn resolve_toolchain(
-    tc: Option<ExecDep>,
-    ghc: str,
-    ghc_pkg: str,
-    ar: str,
-    path: str,
-    flags: Vec<str>,
-) -> HaskellToolchain {
-    if tc == None {
-        return HaskellToolchain { ghc: ghc, ghc_pkg: ghc_pkg, ar: ar, path: path, flags: flags }
-    }
-    let info = tc.HaskellToolchain
+fn resolve_toolchain(tc: Option<ExecDep>, flags: Vec<str>) -> HaskellToolchain {
+    let base = if tc == None { HaskellToolchain {} } else { tc.HaskellToolchain }
     return HaskellToolchain {
-        ghc: info.ghc,
-        ghc_pkg: info.ghc_pkg,
-        ar: info.ar,
-        path: info.path,
-        flags: info.flags + flags,
+        ghc: base.ghc,
+        ghc_pkg: base.ghc_pkg,
+        ar: base.ar,
+        path: base.path,
+        flags: base.flags + flags,
     }
 }
 
-fn direct_pkg_dirs(deps: Vec<Dep>) -> Vec<Artifact> {
-    return [d.HaskellInfo.pkg_dir for d in deps]
-}
-
-fn transitive_pkg_dirs(direct: Vec<Artifact>, deps: Vec<Dep>) -> Vec<Artifact> {
-    return tset(items: direct, children: [d.HaskellInfo.deps for d in deps])
-}
-
-fn resolve_src_dirs(pkg: str, src_dirs: Vec<str>) -> Vec<str> {
-    let dirs = if src_dirs == [] { ["."] } else { src_dirs }
-    return [join_dir(pkg, d) for d in dirs]
-}
-
-fn join_dir(pkg: str, dir: str) -> str {
-    if pkg == "" { return dir }
-    if dir == "." { return pkg }
-    return "$pkg/$dir"
+fn tagged(prefix: str, items: Vec<any>) -> Vec<any> {
+    if items == [] { return [] }
+    return [cmd_args(args: items, format: "$prefix{}")]
 }

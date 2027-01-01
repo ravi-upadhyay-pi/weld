@@ -25,33 +25,24 @@ weld aquery 'deps(//examples/languages/jvm:format_test)'
 
 ## Toolchains
 
-By default, rules in `//rules:jvm.weld` declare `runtime: ["jvm"]` and invoke
-`javac`, `jar`, `java`, and `kotlinc` from `/usr/bin` with `HOME="$(scratch)"`.
+`BUILD.example` defines a `jvm.toolchain` target pointing at
+`toolchain/jdk` and `toolchain/kotlinc`:
 
-To use a staged JDK and Kotlin compiler directory (no shell wrapper needed;
-runs `java -jar kotlinc/lib/kotlin-compiler.jar` directly and automatically
-picks up `lib/kotlin-stdlib.jar`), define a `jvm.toolchain` target and pass it
-via `tc` (or register it with `repo(toolchains: [":jdk"])` and use
-`tc: toolchain_dep("jvm")`):
+- `javac`, `jar`, and `java` run with `runtime: []` (only declared inputs and
+  shared libraries are visible under strict sandboxing). `jar` passes
+  `--date=2000-01-01T00:00:00Z` (JDK 17+) for deterministic archives.
+- `kotlinc_home` runs `java -jar kotlinc/lib/kotlin-compiler.jar` directly (no
+  shell wrapper) and auto-adds `lib/kotlin-stdlib.jar` to `JvmInfo.classpath`.
+  Pure-Java actions and `RunInfo.hidden` do not stage `kotlinc_home`.
 
-```weld
-load("//rules:jvm.weld", jvm)
+Without `tc`, rules invoke system `javac`, `jar`, `java` (`runtime: ["jvm"]`)
+and host `kotlinc` (`runtime: ["jvm", "shell"]`, passing `-include-runtime`
+when `kotlin_stdlib` is unset).
 
-jvm.toolchain(
-    name: "jdk",
-    jdk: "toolchain/jdk",
-    kotlinc_home: "toolchain/kotlinc",
-)
-
-jvm.java_library(
-    name: "greeter",
-    srcs: ["src/main/java/example/Greeter.java"],
-    tc: ":jdk",
-)
-```
-
-When `jdk` is staged, actions run with `runtime: []` (only declared inputs and
-shared libraries are visible under strict sandboxing).
+To register a toolchain globally instead of passing `tc: ":jdk"`, add it to
+`repo(toolchains: [...])` and pass `tc: toolchain_dep("jvm")`.
 
 Test targets run `java -ea` against `main_class` so Java assertions fail the
-test without external test-runner jars.
+test without external test-runner jars. Binary and test targets expose typed
+argv directly through `RunInfo` (using `cmd_args` for `-cp`) with no shell
+launcher wrapper.

@@ -1,0 +1,41 @@
+// Shared pure helpers for Weld language rules.
+
+// Joins a package path and package-relative directory into a repo-relative path.
+fn join_pkg(pkg: str, dir: str) -> str {
+    if pkg == "" {
+        return if dir == "" { "." } else { dir }
+    }
+    if dir == "" || dir == "." {
+        return pkg
+    }
+    return "$pkg/$dir"
+}
+
+// Wraps an optional value as a 0- or 1-element list.
+fn opt_list(value: Option<any>) -> Vec<any> {
+    if value == None { return [] }
+    return [value]
+}
+
+// Standard providers for a runnable native executable target.
+fn exe_binary_providers(exe: Artifact) -> Providers {
+    return [
+        DefaultInfo { outputs: [exe] },
+        RunInfo { args: [exe] },
+    ]
+}
+
+// Standard providers for a compiled test executable target.
+fn exe_test_providers(
+    exe: Artifact,
+    args: Vec<str> = [],
+    hidden: Vec<Artifact> = [],
+    timeout_ms: Option<int> = None,
+) -> Providers {
+    let cmd = [exe] + args
+    return [
+        DefaultInfo { outputs: [exe] },
+        RunInfo { args: cmd, hidden: hidden },
+        TestInfo { command: cmd, hidden: hidden, timeout_ms: timeout_ms },
+    ]
+}

@@ -11,15 +11,15 @@ Copy `BUILD.example` to `BUILD` in a checkout with `gcc`, `g++`, and `ar` on `PA
 cp examples/languages/cc/BUILD.example examples/languages/cc/BUILD
 weld build //examples/languages/cc:hello --show-outputs
 weld run //examples/languages/cc:hello
-weld test //examples/languages/cc:hello_test //examples/languages/cc:diamond_test //examples/languages/cc:gen_hdr_test
+weld test //examples/languages/cc:hello_test //examples/languages/cc:diamond_test //examples/languages/cc:gen_hdr_test //examples/languages/cc:gen_srcs_test
 ```
 
 ## Rules (`//rules:cc.weld`)
 
 - `cc.toolchain`: configures `cc`, `cxx`, `ar`, `cflags`, `cxxflags`, `ldflags`, `runtime` (defaults to `["gcc"]`; use `["clang", "gcc"]` for Clang), and `group_archives` (defaults to `true` for GNU `ld` `--start-group`/`--end-group`; set `false` on macOS `ld64`).
-- `cc.library`: compiles `srcs` into object files, archives them as `lib<name>.a`, and exports `CcInfo` (headers, include dirs, defines, archives, link flags, `needs_cxx`). Header-only libraries (`srcs: []`) skip compilation and archiving.
+- `cc.library`: compiles `srcs` into object files (keyed by canonical `src.path` so generated sources with identical basenames do not collide), archives them as `lib<name>.a`, and exports `CcInfo` (headers, include dirs, defines, archives, grouped link flag lists, `needs_cxx`). Header-only libraries (`srcs: []`) skip compilation and archiving.
 - `cc.binary`: compiles `srcs`, links transitive archives and `link_flags` (selecting `cxx` when any source or dep uses C++), and returns `DefaultInfo` and `RunInfo`.
-- `cc.test`: builds the test executable and runs it with optional `args` and `data`.
+- `cc.test`: builds the test executable and returns `DefaultInfo`, `RunInfo`, and `TestInfo` (with optional `args`, `data`, and `timeout_ms`).
 
 ## Limitations
 

@@ -89,3 +89,32 @@ cc.test(
     deps: [":gen_hdr_lib"],
     tc: ":gcc",
 )
+
+// Two generated sources sharing basename "part.c" verify object outputs use
+// canonical src.path rather than action-local short_path.
+genrule(
+    name: "gen_src_a",
+    cmd: "printf 'int part_a(void) { return 11; }\\n' > $(out)",
+    out: "part.c",
+)
+
+genrule(
+    name: "gen_src_b",
+    cmd: "printf 'int part_b(void) { return 19; }\\n' > $(out)",
+    out: "part.c",
+)
+
+// Paired repeated flags (-L) verify transitive link_flags preserve flag tokens.
+cc.library(
+    name: "gen_srcs_lib",
+    srcs: [":gen_src_a", ":gen_src_b"],
+    link_flags: ["-L", "/usr/lib", "-L", "/lib"],
+    tc: ":gcc",
+)
+
+cc.test(
+    name: "gen_srcs_test",
+    srcs: ["gen_srcs_test.c"],
+    deps: [":gen_srcs_lib"],
+    tc: ":gcc",
+)
