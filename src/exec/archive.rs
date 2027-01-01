@@ -79,26 +79,34 @@ pub(crate) fn extract_archive_to_manifest(
     format_hint: Option<&str>,
     cache: &LayeredCache,
 ) -> Result<TreeManifest> {
-    let kind = detect_archive_format(archive_path, format_hint)?;
+    let (kind, mut file) = detect_archive_format(archive_path, format_hint)?;
     let norm_strip = if strip_prefix.is_empty() {
         String::new()
     } else {
         normalize_rel_path(strip_prefix)?
     };
     match kind {
-        ArchiveFormat::Tar => unpack_tar(File::open(archive_path)?, &norm_strip, cache),
-        ArchiveFormat::TarGz => unpack_tar(
-            MultiGzDecoder::new(File::open(archive_path)?),
-            &norm_strip,
-            cache,
-        ),
-        ArchiveFormat::Zip => extract_zip(archive_path, &norm_strip, cache),
-        ArchiveFormat::TarXz => unpack_piped_tar("xz", archive_path, &norm_strip, cache),
-        ArchiveFormat::TarZst => unpack_piped_tar("zstd", archive_path, &norm_strip, cache),
+        ArchiveFormat::Tar => {
+            file.seek(SeekFrom::Start(0))?;
+            unpack_tar(file, &norm_strip, cache)
+        }
+        ArchiveFormat::TarGz => {
+            file.seek(SeekFrom::Start(0))?;
+            unpack_tar(MultiGzDecoder::new(file), &norm_strip, cache)
+        }
+        ArchiveFormat::Zip => extract_zip(&mut file, &norm_strip, cache),
+        ArchiveFormat::TarXz => {
+            drop(file);
+            unpack_piped_tar("xz", archive_path, &norm_strip, cache)
+        }
+        ArchiveFormat::TarZst => {
+            drop(file);
+            unpack_piped_tar("zstd", archive_path, &norm_strip, cache)
+        }
     }
 }
 
-fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveFormat> {
+fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<(ArchiveFormat, File)> {
     let mut header = [0u8; TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()];
     let mut file = File::open(path)?;
     let mut count = 0usize;
@@ -112,30 +120,31 @@ fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveForma
     }
     let slice = &header[..count];
     if slice.starts_with(&GZIP_MAGIC) {
-        return Ok(ArchiveFormat::TarGz);
+        return Ok((ArchiveFormat::TarGz, file));
     }
     if slice.starts_with(&ZIP_MAGIC) || slice.starts_with(&ZIP_EMPTY_MAGIC) {
-        return Ok(ArchiveFormat::Zip);
+        return Ok((ArchiveFormat::Zip, file));
     }
     if slice.starts_with(&XZ_MAGIC) {
-        return Ok(ArchiveFormat::TarXz);
+        return Ok((ArchiveFormat::TarXz, file));
     }
     if slice.starts_with(&ZSTD_MAGIC) {
-        return Ok(ArchiveFormat::TarZst);
+        return Ok((ArchiveFormat::TarZst, file));
     }
     if slice.len() >= TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()
         && slice[TAR_USTAR_OFFSET..TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()] == TAR_USTAR_MAGIC
     {
-        return Ok(ArchiveFormat::Tar);
+        return Ok((ArchiveFormat::Tar, file));
     }
-    match hint {
-        Some("tar") => Ok(ArchiveFormat::Tar),
-        Some("tar.gz" | "tgz") => Ok(ArchiveFormat::TarGz),
-        Some("zip") => Ok(ArchiveFormat::Zip),
-        Some("tar.xz" | "txz") => Ok(ArchiveFormat::TarXz),
-        Some("tar.zst" | "tzst") => Ok(ArchiveFormat::TarZst),
+    let kind = match hint {
+        Some("tar") => ArchiveFormat::Tar,
+        Some("tar.gz" | "tgz") => ArchiveFormat::TarGz,
+        Some("zip") => ArchiveFormat::Zip,
+        Some("tar.xz" | "txz") => ArchiveFormat::TarXz,
+        Some("tar.zst" | "tzst") => ArchiveFormat::TarZst,
         _ => bail!("unrecognized archive format for {}", path.display()),
-    }
+    };
+    Ok((kind, file))
 }
 
 fn unpack_piped_tar(
@@ -177,14 +186,21 @@ fn unpack_piped_tar(
     let (status, killed) = wait_result?;
     let stderr_text = String::from_utf8_lossy(&stderr_bytes);
     let stderr_trimmed = stderr_text.trim();
+    let format_failure = || {
+        if stderr_trimmed.is_empty() {
+            format!("{tool} decompression failed ({status})")
+        } else {
+            format!("{tool} decompression failed ({status}): {stderr_trimmed}")
+        }
+    };
     match unpack_result {
         Ok(manifest) if status.success() => Ok(manifest),
-        Ok(_) => bail!("{tool} decompression failed ({status}): {stderr_trimmed}"),
-        Err(err) if !status.success() && !stderr_trimmed.is_empty() => Err(err.context(format!(
-            "{tool} decompression failed ({status}): {stderr_trimmed}"
-        ))),
-        Err(err) if !killed && !status.success() && !is_sigpipe(status) => {
-            Err(err.context(format!("{tool} decompression failed ({status})")))
+        Ok(_) => bail!("{}", format_failure()),
+        Err(err)
+            if !status.success()
+                && (!stderr_trimmed.is_empty() || (!killed && !is_sigpipe(status))) =>
+        {
+            Err(err.context(format_failure()))
         }
         Err(err) => Err(err),
     }
@@ -257,13 +273,14 @@ fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<T
             tracker.record_file(&rel, digest, (mode & 0o111) != 0)?;
         }
     }
+    // Drain trailing tar padding and compressed trailers so piped decompressors exit cleanly and verify checksums.
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
     tracker.finish()
 }
 
-fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result<TreeManifest> {
-    let mut file = File::open(archive_path)?;
+fn extract_zip(file: &mut File, strip: &str, cache: &LayeredCache) -> Result<TreeManifest> {
     let len = file.metadata()?.len();
-    let (cd, total_entries) = read_zip_central_directory(&mut file, len)?;
+    let (cd, total_entries) = read_zip_central_directory(file, len)?;
     let mut tracker = ExtractTracker::new(false);
     let mut cursor = 0usize;
     for _ in 0..total_entries {
@@ -287,14 +304,14 @@ fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result
         if entry.flags & ZIP_FLAG_ENCRYPTED != 0 {
             bail!("encrypted zip entry '{rel}' is not supported");
         }
-        seek_zip_entry_data(&mut file, len, entry.local_offset, entry.comp_size)?;
+        seek_zip_entry_data(file, len, entry.local_offset, entry.comp_size)?;
         if is_unix && (unix_mode & 0o170000) == 0o120000 {
-            let payload = read_zip_symlink(&mut file, &entry)?;
+            let payload = read_zip_symlink(file, &entry)?;
             let link_target = String::from_utf8(payload).context("non-UTF-8 zip symlink target")?;
             tracker.record_symlink(&rel, &link_target)?;
             continue;
         }
-        let digest = store_zip_entry(&mut file, &entry, cache)?;
+        let digest = store_zip_entry(file, &entry, cache)?;
         tracker.record_file(&rel, digest, is_unix && (unix_mode & 0o111) != 0)?;
     }
     tracker.finish()
@@ -309,10 +326,6 @@ fn read_zip_central_directory(file: &mut File, len: u64) -> Result<(Vec<u8>, u16
     let mut tail = vec![0u8; tail_len];
     file.read_exact(&mut tail)?;
     let eocd_pos = find_eocd(&tail).ok_or_else(|| anyhow!("zip EOCD record not found"))?;
-    let eocd_comment_len = read_u16(&tail, eocd_pos + 20)? as usize;
-    if eocd_pos + 22 + eocd_comment_len != tail.len() {
-        bail!("invalid zip EOCD comment length");
-    }
     let disk_num = read_u16(&tail, eocd_pos + 4)?;
     let cd_disk = read_u16(&tail, eocd_pos + 6)?;
     let entries_on_disk = read_u16(&tail, eocd_pos + 8)?;
@@ -327,6 +340,9 @@ fn read_zip_central_directory(file: &mut File, len: u64) -> Result<(Vec<u8>, u16
         || cd_offset == u32::MAX
     {
         bail!("ZIP64 archives are not supported");
+    }
+    if disk_num != 0 || cd_disk != 0 || entries_on_disk != total_entries {
+        bail!("multi-disk ZIP archives are not supported");
     }
     let cd_end = (cd_offset as u64)
         .checked_add(cd_size as u64)
@@ -427,12 +443,16 @@ fn store_zip_entry(
     entry: &ZipCdEntry<'_>,
     cache: &LayeredCache,
 ) -> Result<Digest> {
-    with_zip_entry_reader(file, entry, entry.uncomp_size.saturating_add(1), |reader| {
-        let mut stream = reader;
-        let digest = cache.local().put_reader(&mut stream)?;
-        let size = digest.size_bytes;
-        Ok((digest, size))
-    })
+    with_zip_entry_reader(
+        file,
+        entry,
+        entry.uncomp_size.saturating_add(1),
+        |mut reader| {
+            let digest = cache.local().put_reader(&mut reader)?;
+            let size = digest.size_bytes;
+            Ok((digest, size))
+        },
+    )
 }
 
 fn read_zip_symlink(file: &mut File, entry: &ZipCdEntry<'_>) -> Result<Vec<u8>> {
@@ -455,16 +475,8 @@ fn with_zip_entry_reader<T>(
 ) -> Result<T> {
     let limited = Read::by_ref(file).take(entry.comp_size);
     let (value, actual_size, actual_crc) = match entry.method {
-        ZIP_METHOD_STORE => {
-            let mut reader = CrcReader::new(limited.take(limit));
-            let (value, size) = consume(&mut reader)?;
-            (value, size, reader.sum())
-        }
-        ZIP_METHOD_DEFLATE => {
-            let mut reader = CrcReader::new(DeflateDecoder::new(limited).take(limit));
-            let (value, size) = consume(&mut reader)?;
-            (value, size, reader.sum())
-        }
+        ZIP_METHOD_STORE => run_crc_reader(limited.take(limit), consume)?,
+        ZIP_METHOD_DEFLATE => run_crc_reader(DeflateDecoder::new(limited).take(limit), consume)?,
         other => bail!("unsupported zip compression method {other}"),
     };
     verify_zip_entry_integrity(
@@ -474,6 +486,15 @@ fn with_zip_entry_reader<T>(
         entry.expected_crc,
     )?;
     Ok(value)
+}
+
+fn run_crc_reader<T>(
+    inner: impl Read,
+    consume: impl FnOnce(&mut dyn Read) -> Result<(T, u64)>,
+) -> Result<(T, u64, u32)> {
+    let mut reader = CrcReader::new(inner);
+    let (value, size) = consume(&mut reader)?;
+    Ok((value, size, reader.sum()))
 }
 
 fn verify_zip_entry_integrity(
@@ -614,6 +635,9 @@ impl ExtractTracker {
 }
 
 fn strip_archive_path(raw: &str, strip: &str) -> Result<Option<String>> {
+    if raw.starts_with('/') {
+        bail!("absolute archive path '{raw}' is not allowed");
+    }
     let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "." {
         return Ok(None);
@@ -635,29 +659,29 @@ fn find_eocd(tail: &[u8]) -> Option<usize> {
     if tail.len() < 22 {
         return None;
     }
-    (0..=tail.len() - 22)
-        .rev()
-        .find(|&pos| read_u32(tail, pos).ok() == Some(ZIP_EOCD_SIG))
+    (0..=tail.len() - 22).rev().find(|&pos| {
+        read_u32(tail, pos).ok() == Some(ZIP_EOCD_SIG)
+            && read_u16(tail, pos + 20)
+                .ok()
+                .is_some_and(|comment_len| pos + 22 + comment_len as usize == tail.len())
+    })
+}
+
+fn read_le_bytes<const N: usize>(bytes: &[u8], offset: usize, label: &str) -> Result<[u8; N]> {
+    let end = offset
+        .checked_add(N)
+        .ok_or_else(|| anyhow!("zip {label} offset overflow"))?;
+    bytes
+        .get(offset..end)
+        .ok_or_else(|| anyhow!("truncated zip {label} field"))?
+        .try_into()
+        .map_err(Into::into)
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16> {
-    let end = offset
-        .checked_add(2)
-        .ok_or_else(|| anyhow!("zip u16 offset overflow"))?;
-    let slice: [u8; 2] = bytes
-        .get(offset..end)
-        .ok_or_else(|| anyhow!("truncated zip u16 field"))?
-        .try_into()?;
-    Ok(u16::from_le_bytes(slice))
+    Ok(u16::from_le_bytes(read_le_bytes(bytes, offset, "u16")?))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| anyhow!("zip u32 offset overflow"))?;
-    let slice: [u8; 4] = bytes
-        .get(offset..end)
-        .ok_or_else(|| anyhow!("truncated zip u32 field"))?
-        .try_into()?;
-    Ok(u32::from_le_bytes(slice))
+    Ok(u32::from_le_bytes(read_le_bytes(bytes, offset, "u32")?))
 }

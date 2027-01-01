@@ -36,6 +36,7 @@ use crate::model::Digest;
 use crate::model::Stats;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
+use crate::model::canonical_output_prefix;
 use crate::model::label::normalize_rel_path;
 use crate::model::validate_manifest_symlinks;
 
@@ -77,13 +78,11 @@ impl ExecSandbox {
 
 impl Drop for ExecSandbox {
     fn drop(&mut self) {
-        if let Some(tmp_dir) = self.tmp_dir.take() {
-            let path = tmp_dir.keep();
-            let _ = remove_if_exists(&path);
-        }
-        if let Some(dir) = self.dir.take() {
-            let path = dir.keep();
-            let _ = remove_if_exists(&path);
+        for slot in [&mut self.tmp_dir, &mut self.dir] {
+            if let Some(dir) = slot.take() {
+                let path = dir.keep();
+                let _ = remove_if_exists(&path);
+            }
         }
     }
 }
@@ -110,26 +109,19 @@ pub fn stage_inputs_with_writable_cwd(
         .map(|id| normalize_rel_path(&id.canonical_rel_path()))
         .transpose()?;
     let mut normalized = Vec::with_capacity(inputs.len());
-    let mut staged_dirs: Vec<String> = Vec::new();
+    let mut staged_dirs = BTreeSet::new();
     for (id, value) in inputs {
         let rel = normalize_rel_path(&id.canonical_rel_path())?;
         if matches!(value, ArtifactValue::Directory { .. }) {
-            staged_dirs.push(rel.clone());
+            staged_dirs.insert(rel.clone());
         }
         normalized.push((rel, value));
     }
     let mut to_stage = Vec::with_capacity(normalized.len());
     let mut missing_candidates = Vec::new();
     for (rel, value) in normalized {
-        let covered = match value {
-            ArtifactValue::Directory { .. } => {
-                staged_dirs.iter().any(|dir| is_strictly_within(&rel, dir))
-            }
-            ArtifactValue::File { .. } => {
-                staged_dirs.iter().any(|dir| is_same_or_within(&rel, dir))
-            }
-        };
-        if covered {
+        let include_self = matches!(value, ArtifactValue::File { .. });
+        if has_dir_prefix(&rel, &staged_dirs, include_self) {
             continue;
         }
         value.collect_file_digests(&mut missing_candidates);
@@ -152,10 +144,7 @@ pub fn stage_inputs_with_writable_cwd(
                 if needs_writable {
                     stage_dir_writable(&tree_dir, &dest)?;
                 } else {
-                    let parent = dest
-                        .parent()
-                        .ok_or_else(|| anyhow!("destination has no parent: {}", dest.display()))?;
-                    fs::create_dir_all(parent)?;
+                    ensure_parent_dir(&dest)?;
                     remove_if_exists(&dest)?;
                     stage_dir_link(&tree_dir, &dest)?;
                 }
@@ -165,33 +154,21 @@ pub fn stage_inputs_with_writable_cwd(
     Ok(())
 }
 
-/// Copies a directory tree into a writable staging location without hardlinking immutable storage.
-pub fn stage_dir_writable(src: &Path, dest: &Path) -> Result<()> {
-    remove_if_exists(dest)?;
-    let mut symlinks = Vec::new();
-    copy_tree_writable(src, src, dest, &mut symlinks)?;
-    for (target_path, link_target) in symlinks {
-        create_symlink(&link_target, &target_path)?;
-    }
-    Ok(())
-}
-
 /// Ensures parent directories exist inside `exec_root` for every declared action output.
 pub fn prepare_output_dirs(
     exec_root: &Path,
     owner: &ConfiguredLabel,
-    action_idx: u32,
+    _action_idx: u32,
     outputs: &[DeclaredOutput],
 ) -> Result<()> {
+    let output_root = exec_root.join(canonical_output_prefix(owner));
     for output in outputs {
-        let path = declared_output_path(exec_root, owner, action_idx, output)?;
+        let path = output_root.join(normalize_rel_path(&output.short_path)?);
         if output.is_dir {
             fs::create_dir_all(&path)?;
             continue;
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(&path)?;
     }
     Ok(())
 }
@@ -200,16 +177,17 @@ pub fn prepare_output_dirs(
 pub fn capture_outputs(
     exec_root: &Path,
     owner: &ConfiguredLabel,
-    action_idx: u32,
+    _action_idx: u32,
     outputs: &[DeclaredOutput],
     cache: &LayeredCache,
 ) -> Result<BTreeMap<String, ArtifactValue>> {
     let exec_canon = canonicalize_clean(exec_root)
         .with_context(|| format!("canonicalize exec root {}", exec_root.display()))?;
+    let output_root = exec_root.join(canonical_output_prefix(owner));
     let mut captured = BTreeMap::new();
     for output in outputs {
         let norm_short = normalize_rel_path(&output.short_path)?;
-        let out_path = declared_output_path(exec_root, owner, action_idx, output)?;
+        let out_path = output_root.join(&norm_short);
         let value = if output.is_dir {
             ArtifactValue::Directory {
                 manifest: capture_directory_within(&out_path, &exec_canon, cache)?,
@@ -227,7 +205,7 @@ pub fn capture_outputs(
 pub fn materialize_outputs(
     repo_root: &Path,
     owner: &ConfiguredLabel,
-    action_idx: u32,
+    _action_idx: u32,
     outputs: &BTreeMap<String, ArtifactValue>,
     cache: &LayeredCache,
     stats: &mut Stats,
@@ -237,49 +215,31 @@ pub fn materialize_outputs(
         value.collect_file_digests(&mut missing_candidates);
     }
     cache.prefetch_missing_local(&missing_candidates)?;
+    let output_root = repo_root.join(canonical_output_prefix(owner));
+    let label = owner.target.canonical();
     let mut built = Vec::with_capacity(outputs.len());
     for (short_path, value) in outputs {
         let norm_short = normalize_rel_path(short_path)?;
-        let is_dir = matches!(value, ArtifactValue::Directory { .. });
-        let output = DeclaredOutput {
-            short_path: norm_short,
-            is_dir,
-        };
-        let dest = declared_output_path(repo_root, owner, action_idx, &output)?;
+        let dest = output_root.join(&norm_short);
         check_no_redirected_ancestors(&dest, repo_root)?;
-        match value {
+        let (digest, executable, is_dir) = match value {
             ArtifactValue::File { digest, executable } => {
-                if !output_matches_digest(cache, digest, &dest, *executable) {
-                    if !cache.get_to_file(digest, &dest, *executable)? {
-                        bail!(
-                            "missing CAS blob '{}' for '{}'",
-                            digest.sha256,
-                            output.short_path
-                        );
-                    }
-                    stats.artifacts_materialized += 1;
-                }
-                built.push(BuiltOutput {
-                    label: owner.target.canonical(),
-                    path: dest.to_string_lossy().to_string(),
-                    sha256: digest.sha256.clone(),
-                    size_bytes: digest.size_bytes,
-                    executable: *executable,
-                    is_dir: false,
-                });
+                ensure_file_materialized(cache, digest, &dest, *executable, &norm_short, stats)?;
+                (digest, *executable, false)
             }
             ArtifactValue::Directory { manifest } => {
                 materialize_dir_output(&dest, manifest, cache, stats)?;
-                built.push(BuiltOutput {
-                    label: owner.target.canonical(),
-                    path: dest.to_string_lossy().to_string(),
-                    sha256: manifest.tree_digest.sha256.clone(),
-                    size_bytes: manifest.tree_digest.size_bytes,
-                    executable: false,
-                    is_dir: true,
-                });
+                (&manifest.tree_digest, false, true)
             }
-        }
+        };
+        built.push(BuiltOutput {
+            label: label.clone(),
+            path: dest.to_string_lossy().to_string(),
+            sha256: digest.sha256.clone(),
+            size_bytes: digest.size_bytes,
+            executable,
+            is_dir,
+        });
     }
     Ok(built)
 }
@@ -312,7 +272,7 @@ pub fn prune_stale_outputs(
             let entry = entry?;
             let path = entry.path();
             let rel = rel_slash_path(target_dir, &path)?;
-            if expected_dirs.iter().any(|dir| is_same_or_within(&rel, dir)) {
+            if has_dir_prefix(&rel, expected_dirs, true) {
                 continue;
             }
             let entry_meta = fs::symlink_metadata(&path)?;
@@ -337,17 +297,12 @@ pub fn prune_stale_outputs(
 pub fn declared_output_path(
     root: &Path,
     owner: &ConfiguredLabel,
-    action_idx: u32,
+    _action_idx: u32,
     output: &DeclaredOutput,
 ) -> Result<PathBuf> {
-    let norm_short = normalize_rel_path(&output.short_path)?;
-    let declared = ArtifactId::Declared {
-        owner: owner.clone(),
-        action_idx,
-        short_path: norm_short,
-        is_dir: output.is_dir,
-    };
-    Ok(root.join(normalize_rel_path(&declared.canonical_rel_path())?))
+    Ok(root
+        .join(canonical_output_prefix(owner))
+        .join(normalize_rel_path(&output.short_path)?))
 }
 
 /// Rejects any symlink component strictly between `target` and `stop_at`.
@@ -380,20 +335,81 @@ fn create_short_tmp_dir(fallback_parent: &Path) -> Result<(Option<TempDir>, Path
     Ok((None, path))
 }
 
-fn is_same_or_within(path: &str, dir: &str) -> bool {
-    path == dir || is_strictly_within(path, dir)
+fn stage_dir_writable(src: &Path, dest: &Path) -> Result<()> {
+    remove_if_exists(dest)?;
+    let mut symlinks = Vec::new();
+    copy_tree_writable(src, src, dest, &mut symlinks)?;
+    for (target_path, link_target) in symlinks {
+        create_symlink(&link_target, &target_path)?;
+    }
+    Ok(())
 }
 
-fn is_strictly_within(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|tail| tail.starts_with('/'))
+fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn ensure_file_materialized(
+    cache: &LayeredCache,
+    digest: &Digest,
+    dest: &Path,
+    executable: bool,
+    label: &str,
+    stats: &mut Stats,
+) -> Result<()> {
+    if output_matches_digest(cache, digest, dest, executable) {
+        return Ok(());
+    }
+    if !cache.get_to_file(digest, dest, executable)? {
+        bail!("missing CAS blob '{}' for '{label}'", digest.sha256);
+    }
+    stats.artifacts_materialized += 1;
+    Ok(())
+}
+
+fn has_dir_prefix(rel: &str, dirs: &BTreeSet<String>, include_self: bool) -> bool {
+    if include_self && dirs.contains(rel) {
+        return true;
+    }
+    let mut cursor = rel;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if dirs.contains(parent) {
+            return true;
+        }
+        cursor = parent;
+    }
+    false
+}
+
+fn is_same_or_within(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn rel_slash_path(root: &Path, path: &Path) -> Result<String> {
-    Ok(path
-        .strip_prefix(root)?
-        .to_string_lossy()
-        .replace('\\', "/"))
+    let rel = path.strip_prefix(root)?.to_str().ok_or_else(|| {
+        anyhow!(
+            "non-UTF-8 path under {}: {}",
+            root.display(),
+            path.display()
+        )
+    })?;
+    Ok(rel.replace('\\', "/"))
+}
+
+fn read_link_utf8(path: &Path) -> Result<String> {
+    let target = fs::read_link(path)?;
+    target
+        .to_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow!("non-UTF-8 symlink target at {}", path.display()))
 }
 
 fn capture_directory_within(
@@ -457,7 +473,7 @@ fn walk_capture_dir(
         let rel = rel_slash_path(root, &path)?;
         let meta = fs::symlink_metadata(&path)?;
         if is_symlink_or_reparse(&meta) {
-            let target = fs::read_link(&path)?.to_string_lossy().to_string();
+            let target = read_link_utf8(&path)?;
             validate_tree_symlink(&rel, &target)?;
             out.push(TreeEntry {
                 rel_path: rel,
@@ -483,7 +499,9 @@ fn walk_capture_dir(
                 executable: is_executable(&meta),
                 symlink_target: None,
             });
+            continue;
         }
+        bail!("unsupported entry in output directory: {}", path.display());
     }
     Ok(())
 }
@@ -516,24 +534,25 @@ fn materialize_dir_output(
             continue;
         }
         let target_path = resolve_output_entry_path(dest, &rel)?;
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if !output_matches_digest(cache, &entry.digest, &target_path, entry.executable) {
-            if !cache.get_to_file(&entry.digest, &target_path, entry.executable)? {
-                bail!(
-                    "missing CAS blob '{}' for directory entry '{rel}'",
-                    entry.digest.sha256
-                );
-            }
-            stats.artifacts_materialized += 1;
-        }
+        ensure_parent_dir(&target_path)?;
+        ensure_file_materialized(
+            cache,
+            &entry.digest,
+            &target_path,
+            entry.executable,
+            &rel,
+            stats,
+        )?;
     }
     for (rel, link_target) in symlinks {
         let target_path = resolve_output_entry_path(dest, &rel)?;
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+        let already_matches = fs::symlink_metadata(&target_path)
+            .is_ok_and(|meta| is_symlink_or_reparse(&meta))
+            && fs::read_link(&target_path).is_ok_and(|existing| existing == Path::new(link_target));
+        if already_matches {
+            continue;
         }
+        ensure_parent_dir(&target_path)?;
         remove_if_exists(&target_path)?;
         create_symlink(link_target, &target_path)?;
         stats.artifacts_materialized += 1;
@@ -572,7 +591,7 @@ fn copy_tree_writable(
         let target_path = dest.join(entry.file_name());
         if is_symlink_or_reparse(&meta) {
             let rel = rel_slash_path(root, &entry_path)?;
-            let link_target = fs::read_link(&entry_path)?.to_string_lossy().to_string();
+            let link_target = read_link_utf8(&entry_path)?;
             validate_tree_symlink(&rel, &link_target)?;
             symlinks.push((target_path, link_target));
             continue;

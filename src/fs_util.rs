@@ -19,6 +19,7 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(windows)]
 use std::iter;
+#[cfg(windows)]
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -38,6 +39,8 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::fs::symlink_dir;
 #[cfg(windows)]
 use std::os::windows::fs::symlink_file;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -112,7 +115,8 @@ pub fn user_cache_base_dir() -> Option<PathBuf> {
     if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
         return Some(PathBuf::from(local_app_data).join("weld"));
     }
-    non_empty_env_os("USERPROFILE").map(|profile| PathBuf::from(profile).join(".cache").join("weld"))
+    non_empty_env_os("USERPROFILE")
+        .map(|profile| PathBuf::from(profile).join(".cache").join("weld"))
 }
 
 /// Lightweight filesystem stamp used to validate cached manifests, ignore files, and outputs.
@@ -174,25 +178,6 @@ pub fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn verify_private_cache_dir(dir: &Path, meta: &Metadata, uid: u32) -> Result<()> {
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        bail!("temp cache dir {} is not a real directory", dir.display());
-    }
-    if meta.uid() != uid {
-        bail!(
-            "temp cache dir {} is owned by uid {}, expected {uid}",
-            dir.display(),
-            meta.uid()
-        );
-    }
-    if (meta.permissions().mode() & 0o077) != 0 {
-        fs::set_permissions(dir, Permissions::from_mode(0o700))
-            .with_context(|| format!("chmod {}", dir.display()))?;
-    }
-    Ok(())
-}
-
 /// Ensures `dir` exists on non-Unix platforms.
 #[cfg(not(unix))]
 pub fn ensure_private_cache_dir(dir: &Path) -> Result<()> {
@@ -234,7 +219,6 @@ pub fn stage_dir_link(target: &Path, dest: &Path) -> Result<()> {
     if create_ntfs_junction(target, dest).is_ok() {
         return Ok(());
     }
-    let _ = fs::remove_dir(dest);
     copy_dir_hardlinked(target, dest)
 }
 
@@ -273,129 +257,50 @@ pub fn relative_path_from(target: &str, base: &str) -> String {
     out.join("/")
 }
 
-fn normalized_components(raw: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    for component in Path::new(raw).components() {
-        match component {
-            Component::Normal(segment) => {
-                if let Some(text) = segment.to_str() {
-                    parts.push(text);
-                }
-            }
-            Component::ParentDir => {
-                parts.pop();
-            }
-            _ => {}
-        }
-    }
-    parts
-}
-
 /// Returns true when `path` matches segment-aware glob `pattern` supporting `*`, `**`, `?`, and dir prefixes.
 pub fn glob_matches(pattern: &str, path: &str) -> bool {
     let is_dir_prefix = pattern.ends_with('/');
-    let mut pat_segs: Vec<&str> = pattern
+    let trimmed_pat = pattern.trim_matches('/');
+    if is_dir_prefix && trimmed_pat.is_empty() {
+        return true;
+    }
+    let mut pat_iter = trimmed_pat
+        .split('/')
+        .filter(is_non_empty_seg as fn(&&str) -> bool)
+        .chain(is_dir_prefix.then_some("**"));
+    let mut path_iter = path
         .trim_matches('/')
         .split('/')
-        .filter(|seg| !seg.is_empty())
-        .collect();
-    if is_dir_prefix {
-        if pat_segs.is_empty() {
-            return true;
-        }
-        pat_segs.push("**");
-    }
-    let path_segs: Vec<&str> = path
-        .trim_matches('/')
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .collect();
-    let mut dp = vec![false; path_segs.len() + 1];
-    let mut next = vec![false; path_segs.len() + 1];
-    dp[0] = true;
-    for pat_seg in &pat_segs {
-        next.fill(false);
-        if *pat_seg == "**" {
-            next[0] = dp[0];
-            for j in 1..=path_segs.len() {
-                next[j] = dp[j] || next[j - 1];
+        .filter(is_non_empty_seg as fn(&&str) -> bool);
+    let mut next_pat = pat_iter.next();
+    let mut next_path = path_iter.next();
+    let mut star = None;
+    while let Some(path_seg) = next_path {
+        if let Some(pat_seg) = next_pat {
+            if pat_seg == "**" {
+                next_pat = pat_iter.next();
+                star = Some((pat_iter.clone(), next_pat, path_iter.clone()));
+                continue;
             }
-        } else {
-            for j in 1..=path_segs.len() {
-                next[j] = dp[j - 1] && match_segment(pat_seg, path_segs[j - 1]);
+            if match_segment(pat_seg, path_seg) {
+                next_pat = pat_iter.next();
+                next_path = path_iter.next();
+                continue;
             }
         }
-        mem::swap(&mut dp, &mut next);
+        let Some((saved_pat_iter, saved_next_pat, mut saved_path_iter)) = star.take() else {
+            return false;
+        };
+        next_path = saved_path_iter.next();
+        pat_iter = saved_pat_iter.clone();
+        next_pat = saved_next_pat;
+        path_iter = saved_path_iter.clone();
+        star = Some((saved_pat_iter, saved_next_pat, saved_path_iter));
     }
-    dp[path_segs.len()]
-}
-
-fn match_segment(pat: &str, text: &str) -> bool {
-    if pat.is_ascii() && text.is_ascii() {
-        return match_segment_ascii(pat.as_bytes(), text.as_bytes());
+    while next_pat == Some("**") {
+        next_pat = pat_iter.next();
     }
-    match_segment_utf8(pat, text)
-}
-
-fn match_segment_ascii(pat: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == b'?') {
-            pi += 1;
-            ti += 1;
-            continue;
-        }
-        if pi < pat.len() && pat[pi] == b'*' {
-            pi += 1;
-            star_pi = Some(pi);
-            star_ti = ti;
-            continue;
-        }
-        if let Some(saved_pi) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = saved_pi;
-            continue;
-        }
-        return false;
-    }
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
-fn match_segment_utf8(pat: &str, text: &str) -> bool {
-    let (mut pi, mut ti) = (pat, text);
-    let mut star: Option<(&str, &str)> = None;
-    while let Some(tc) = ti.chars().next() {
-        if let Some(pc) = pi.chars().next()
-            && (pc == tc || pc == '?')
-        {
-            pi = &pi[pc.len_utf8()..];
-            ti = &ti[tc.len_utf8()..];
-            continue;
-        }
-        if let Some(pc) = pi.chars().next()
-            && pc == '*'
-        {
-            pi = &pi[1..];
-            star = Some((pi, ti));
-            continue;
-        }
-        if let Some((saved_pi, saved_ti)) = star
-            && let Some(sc) = saved_ti.chars().next()
-        {
-            ti = &saved_ti[sc.len_utf8()..];
-            pi = saved_pi;
-            star = Some((saved_pi, ti));
-            continue;
-        }
-        return false;
-    }
-    pi.bytes().all(|byte| byte == b'*')
+    next_pat.is_none()
 }
 
 /// Checks whether `path` already exists as a regular file with matching SHA-256 and executable bit.
@@ -403,17 +308,15 @@ pub fn file_matches(path: &Path, expected_sha256: &str, expected_exec: bool) -> 
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
+    if !meta.is_file() {
+        return false;
+    }
     #[cfg(unix)]
-    if !meta.is_file() || is_executable(&meta) != expected_exec {
+    if is_executable(&meta) != expected_exec {
         return false;
     }
     #[cfg(not(unix))]
-    {
-        let _ = expected_exec;
-        if !meta.is_file() {
-            return false;
-        }
-    }
+    let _ = expected_exec;
     sha256_file(path).is_ok_and(|(actual, _)| actual == expected_sha256)
 }
 
@@ -451,12 +354,10 @@ pub fn validate_tree_symlink(entry_rel: &str, target: &str) -> Result<()> {
 pub fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Result<()> {
     for (entry_rel, target) in symlinks {
         validate_tree_symlink(entry_rel, target)?;
-        let mut current: Vec<String> = entry_rel
+        let mut current: Vec<&str> = entry_rel
             .rsplit_once('/')
-            .map_or(Vec::new(), |(parent, _)| {
-                parent.split('/').map(ToString::to_string).collect()
-            });
-        let mut remaining: VecDeque<String> = target.split('/').map(ToString::to_string).collect();
+            .map_or(Vec::new(), |(parent, _)| parent.split('/').collect());
+        let mut remaining: VecDeque<&str> = target.split('/').collect();
         let mut hops = 0usize;
         while let Some(segment) = remaining.pop_front() {
             if segment.is_empty() || segment == "." {
@@ -478,7 +379,7 @@ pub fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Result<()> {
                 validate_tree_symlink(&candidate, next_target)?;
                 current.pop();
                 for part in next_target.split('/').rev() {
-                    remaining.push_front(part.to_string());
+                    remaining.push_front(part);
                 }
             }
         }
@@ -529,7 +430,7 @@ pub fn remove_if_exists(path: &Path) -> Result<()> {
         return ignore_not_found(fs::remove_dir_all(path), "remove dir", path);
     }
     make_non_dir_writable(path, &meta);
-    remove_non_dir(path, &meta)
+    remove_non_dir(path)
 }
 
 /// Validates that `rel` stays under `root` and contains no symlink or reparse-point components.
@@ -538,13 +439,11 @@ pub fn check_no_symlinks(root: &Path, rel: &str) -> Result<PathBuf> {
         bail!("invalid relative path '{rel}'");
     }
     let mut current = root.to_path_buf();
-    let mut walked = false;
     for component in Path::new(rel).components() {
         let Component::Normal(segment) = component else {
             bail!("unsafe path component in '{rel}'");
         };
         current.push(segment);
-        walked = true;
         match fs::symlink_metadata(&current) {
             Ok(meta) if is_symlink_or_reparse(&meta) => {
                 bail!("symlink component rejected at '{}'", current.display());
@@ -553,9 +452,6 @@ pub fn check_no_symlinks(root: &Path, rel: &str) -> Result<PathBuf> {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err).with_context(|| format!("stat {}", current.display())),
         }
-    }
-    if !walked {
-        bail!("relative path '{rel}' resolves to empty path");
     }
     Ok(current)
 }
@@ -580,7 +476,9 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
         return Ok(());
     }
     if let Ok(dest_meta) = fs::symlink_metadata(dest)
-        && (is_same_inode_and_mode(&src_meta, &dest_meta, executable) || is_same_path(src, dest))
+        && (is_same_inode_and_mode(&src_meta, &dest_meta, executable)
+            || is_same_windows_file(src, dest, &dest_meta)
+            || is_same_path(src, dest))
     {
         return Ok(());
     }
@@ -719,11 +617,16 @@ pub fn create_symlink(target: impl AsRef<Path>, dest: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err)
             if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
-                && !target_path.is_absolute()
-                && !is_dir
-                && fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_file()) =>
+                && !target_path.is_absolute() =>
         {
-            link_or_copy_file(&resolved, dest, false)
+            if is_dir {
+                return create_ntfs_junction(&resolved, dest);
+            }
+            if fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_file()) {
+                return link_or_copy_file(&resolved, dest, false);
+            }
+            Err(err)
+                .with_context(|| format!("symlink {} -> {}", dest.display(), target_path.display()))
         }
         Err(err) => Err(err)
             .with_context(|| format!("symlink {} -> {}", dest.display(), target_path.display())),
@@ -754,6 +657,115 @@ pub(crate) fn atomic_write_from(
         .with_context(|| format!("sync temp for {}", dest.display()))?;
     remove_if_dest_dir(dest)?;
     persist_atomic(tmp, dest)
+}
+
+#[cfg(unix)]
+fn verify_private_cache_dir(dir: &Path, meta: &Metadata, uid: u32) -> Result<()> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("temp cache dir {} is not a real directory", dir.display());
+    }
+    if meta.uid() != uid {
+        bail!(
+            "temp cache dir {} is owned by uid {}, expected {uid}",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    if (meta.permissions().mode() & 0o077) != 0 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn normalized_components(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    for component in Path::new(raw).components() {
+        match component {
+            Component::Normal(segment) => {
+                if let Some(text) = segment.to_str() {
+                    parts.push(text);
+                }
+            }
+            Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+fn is_non_empty_seg(seg: &&str) -> bool {
+    !seg.is_empty()
+}
+
+fn match_segment(pat: &str, text: &str) -> bool {
+    if pat.is_ascii() && text.is_ascii() {
+        return match_segment_ascii(pat.as_bytes(), text.as_bytes());
+    }
+    match_segment_utf8(pat, text)
+}
+
+fn match_segment_ascii(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == b'?') {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if pi < pat.len() && pat[pi] == b'*' {
+            pi += 1;
+            star_pi = Some(pi);
+            star_ti = ti;
+            continue;
+        }
+        if let Some(saved_pi) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = saved_pi;
+            continue;
+        }
+        return false;
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn match_segment_utf8(pat: &str, text: &str) -> bool {
+    let (mut pi, mut ti) = (pat, text);
+    let mut star: Option<(&str, &str)> = None;
+    while let Some(tc) = ti.chars().next() {
+        if let Some(pc) = pi.chars().next()
+            && (pc == tc || pc == '?')
+        {
+            pi = &pi[pc.len_utf8()..];
+            ti = &ti[tc.len_utf8()..];
+            continue;
+        }
+        if let Some(pc) = pi.chars().next()
+            && pc == '*'
+        {
+            pi = &pi[1..];
+            star = Some((pi, ti));
+            continue;
+        }
+        if let Some((saved_pi, saved_ti)) = star
+            && let Some(sc) = saved_ti.chars().next()
+        {
+            ti = &saved_ti[sc.len_utf8()..];
+            pi = saved_pi;
+            star = Some((saved_pi, ti));
+            continue;
+        }
+        return false;
+    }
+    pi.bytes().all(|byte| byte == b'*')
 }
 
 fn try_hard_link_atomic(src: &Path, dest: &Path, parent: &Path) -> Result<bool> {
@@ -844,6 +856,38 @@ pub(crate) fn is_same_inode_and_mode(
     false
 }
 
+#[cfg(windows)]
+fn is_same_windows_file(src: &Path, dest: &Path, dest_meta: &Metadata) -> bool {
+    if !dest_meta.is_file() {
+        return false;
+    }
+    let (Ok(src_file), Ok(dest_file)) = (File::open(src), File::open(dest)) else {
+        return false;
+    };
+    let (Some(src_id), Some(dest_id)) = (windows_file_id(&src_file), windows_file_id(&dest_file))
+    else {
+        return false;
+    };
+    src_id == dest_id
+}
+
+#[cfg(not(windows))]
+fn is_same_windows_file(_src: &Path, _dest: &Path, _dest_meta: &Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> Option<(u32, u32, u32)> {
+    let mut info: ByHandleFileInformation = unsafe { mem::zeroed() };
+    // SAFETY: `file` owns a live handle for this call and `info` is valid for `ByHandleFileInformation`.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then_some((
+        info.volume_serial_number,
+        info.file_index_high,
+        info.file_index_low,
+    ))
+}
+
 fn is_same_path(src: &Path, dest: &Path) -> bool {
     if src == dest {
         return true;
@@ -911,8 +955,8 @@ fn set_open_file_mode(_file: &File, _executable: bool) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn remove_reparse_or_symlink(path: &Path, meta: &Metadata) -> Result<()> {
-    remove_non_dir(path, meta)
+fn remove_reparse_or_symlink(path: &Path, _meta: &Metadata) -> Result<()> {
+    remove_non_dir(path)
 }
 
 #[cfg(windows)]
@@ -925,16 +969,7 @@ fn remove_reparse_or_symlink(path: &Path, meta: &Metadata) -> Result<()> {
     ignore_not_found(fs::remove_file(path), "remove symlink", path)
 }
 
-#[cfg(not(windows))]
-fn remove_non_dir(path: &Path, _meta: &Metadata) -> Result<()> {
-    ignore_not_found(fs::remove_file(path), "remove file", path)
-}
-
-#[cfg(windows)]
-fn remove_non_dir(path: &Path, meta: &Metadata) -> Result<()> {
-    if is_symlink_or_reparse(meta) {
-        return remove_reparse_or_symlink(path, meta);
-    }
+fn remove_non_dir(path: &Path) -> Result<()> {
     ignore_not_found(fs::remove_file(path), "remove file", path)
 }
 
@@ -1031,6 +1066,20 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 
 #[cfg(windows)]
 fn copy_dir_hardlinked(src: &Path, dest: &Path) -> Result<()> {
+    let mut symlinks = Vec::new();
+    copy_dir_hardlinked_inner(src, dest, &mut symlinks)?;
+    for (target_path, link_target) in symlinks {
+        create_symlink(strip_windows_verbatim(link_target), &target_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_dir_hardlinked_inner(
+    src: &Path,
+    dest: &Path,
+    symlinks: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
     fs::create_dir_all(dest).with_context(|| format!("create dir {}", dest.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("read dir {}", src.display()))? {
         let entry = entry?;
@@ -1038,11 +1087,11 @@ fn copy_dir_hardlinked(src: &Path, dest: &Path) -> Result<()> {
         let meta = fs::symlink_metadata(&entry_path)?;
         let target_path = dest.join(entry.file_name());
         if is_symlink_or_reparse(&meta) {
-            create_symlink(fs::read_link(&entry_path)?, &target_path)?;
+            symlinks.push((target_path, fs::read_link(&entry_path)?));
             continue;
         }
         if meta.is_dir() {
-            copy_dir_hardlinked(&entry_path, &target_path)?;
+            copy_dir_hardlinked_inner(&entry_path, &target_path, symlinks)?;
             continue;
         }
         if meta.is_file() {
@@ -1055,6 +1104,28 @@ fn copy_dir_hardlinked(src: &Path, dest: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
 }
 
 #[cfg(windows)]
@@ -1092,6 +1163,10 @@ unsafe extern "system" {
         n_out_buffer_size: u32,
         lp_bytes_returned: *mut u32,
         lp_overlapped: *mut c_void,
+    ) -> i32;
+    fn GetFileInformationByHandle(
+        h_file: *mut c_void,
+        lp_file_information: *mut ByHandleFileInformation,
     ) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
 }

@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::env;
 #[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
@@ -279,6 +281,13 @@ fn glob_matches_segment_semantics_handles_double_star_correctly() {
         ("**/foo", "afoo", false),
         ("src/**/foo", "src/barfoo", false),
         ("*.rs", "a/b.rs", false),
+        ("a/**/b", "a/b/c/b", true),
+        ("a/**/b", "a/b", true),
+        ("a/**/**/", "a", true),
+        ("a/**/b", "a/x/y", false),
+        ("a/", "a", true),
+        ("a/", "a/b", true),
+        ("a/", "ab", false),
     ];
 
     // Act: evaluate every pattern against its candidate path.
@@ -2471,4 +2480,263 @@ fn glob_matches_utf8_and_backtracking_star_match_correctly() {
     // Assert: every match result matches the expected value.
     let expected: Vec<bool> = cases.iter().map(|(_, _, want)| *want).collect();
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn extract_archive_zip_comment_containing_eocd_sig_succeeds() {
+    // Arrange: append a ZIP comment containing the 4-byte EOCD signature bytes.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let data = b"hello";
+    let mut crc = Crc::new();
+    crc.update(data);
+    let mut bytes = make_zip_custom("hello.txt", data, 0, crc.sum(), data.len() as u32);
+    let mut comment = b"note".to_vec();
+    comment.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    comment.extend_from_slice(b"tail");
+    let len = bytes.len();
+    bytes[len - 2..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&comment);
+    let zip_path = dir.path().join("comment-sig.zip");
+    fs::write(&zip_path, &bytes).unwrap();
+
+    // Act: extract the ZIP archive whose comment mimics an EOCD signature.
+    let manifest = extract_archive_to_manifest(&zip_path, "", Some("zip"), &cache).unwrap();
+
+    // Assert: the real EOCD record is selected and the file entry is extracted.
+    assert_eq!(manifest.entries.len(), 1);
+    assert_eq!(manifest.entries[0].rel_path, "hello.txt");
+}
+
+#[test]
+fn extract_archive_zip_multidisk_returns_error() {
+    // Arrange: craft a ZIP whose EOCD declares a non-zero disk number.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let data = b"hello";
+    let mut crc = Crc::new();
+    crc.update(data);
+    let mut bytes = make_zip_custom("hello.txt", data, 0, crc.sum(), data.len() as u32);
+    let eocd = bytes.len() - 22;
+    bytes[eocd + 4..eocd + 6].copy_from_slice(&1u16.to_le_bytes());
+    let zip_path = dir.path().join("multidisk.zip");
+    fs::write(&zip_path, &bytes).unwrap();
+
+    // Act: attempt to extract the multi-disk ZIP archive.
+    let result = extract_archive_to_manifest(&zip_path, "", Some("zip"), &cache);
+
+    // Assert: extraction explicitly rejects multi-disk archives.
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("multi-disk"), "unexpected error: {err}");
+}
+
+#[test]
+fn extract_archive_tar_root_slash_path_returns_error() {
+    // Arrange: craft a raw tar archive containing a root "/" directory entry.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let mut header = TarHeader::new_ustar();
+    header.set_entry_type(EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.as_mut_bytes()[..3].copy_from_slice(b"///");
+    header.set_cksum();
+    let mut raw = header.as_bytes().to_vec();
+    raw.resize(raw.len() + 1024, 0);
+    let tar_path = dir.path().join("root-slash.tar");
+    fs::write(&tar_path, &raw).unwrap();
+
+    // Act: attempt to extract the tar containing an absolute root path.
+    let result = extract_archive_to_manifest(&tar_path, "", Some("tar"), &cache);
+
+    // Assert: absolute root archive paths are rejected instead of skipped.
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("absolute archive path"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn extract_archive_tar_gz_corrupt_trailer_returns_error() {
+    // Arrange: corrupt the trailing gzip CRC32 byte of an otherwise readable tar.gz archive.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let mut bytes = make_tar_gz(&[("ok.txt", b"payload", 0o644)]);
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    let tgz_path = dir.path().join("bad-trailer.tar.gz");
+    fs::write(&tgz_path, &bytes).unwrap();
+
+    // Act: extract the tar.gz archive with a corrupted stream trailer.
+    let result = extract_archive_to_manifest(&tgz_path, "", Some("tar.gz"), &cache);
+
+    // Assert: draining the compressed stream detects and fails on the corrupted trailer.
+    assert!(result.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_subprocess_rooted_non_host_path_returns_error() {
+    // Arrange: prepare empty execution directories and a POSIX double-slash binary path.
+    let dir = tempdir().unwrap();
+    let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
+    fs::create_dir_all(&exec_root).unwrap();
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Act: invoke run_subprocess with rooted paths rejected by is_abs_host_path.
+    let double_slash = run_subprocess(
+        &exec_root,
+        &tmp_dir,
+        &["//usr/bin/sh".to_string()],
+        &BTreeMap::new(),
+        &exec_root,
+    );
+    let colon_path = run_subprocess(
+        &exec_root,
+        &tmp_dir,
+        &["/dir:with:colon/tool".to_string()],
+        &BTreeMap::new(),
+        &exec_root,
+    );
+
+    // Assert: both fail explicitly instead of discarding exec_root via Path::join.
+    assert!(double_slash.is_err());
+    assert!(colon_path.is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_policy_blocks_system_dir_under_workspace_root() {
+    // Arrange: configure /usr as a workspace root covering /usr and symlinked system dirs.
+    let dir = tempdir().unwrap();
+    let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
+    let blocked_root = PathBuf::from("/usr");
+    let ctx = SandboxContext {
+        mode: SandboxMode::Auto,
+        trees_root: None,
+        cas_dir: None,
+        workspace_roots: from_ref(&blocked_root),
+    };
+
+    // Act: build a sandbox policy with /usr blocked.
+    let policy = SandboxPolicy::for_action(
+        &exec_root,
+        &tmp_dir,
+        &ctx,
+        Path::new("tool"),
+        &[],
+        &BTreeMap::new(),
+    );
+
+    // Assert: /usr is not added to ro_paths through SYSTEM_RO_DIRS.
+    assert!(!policy.ro_paths.contains(&blocked_root));
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_outputs_unsupported_entry_in_dir_returns_error() {
+    // Arrange: place a FIFO inside a declared directory output.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let exec_root = dir.path().join("exec");
+    let owner = test_owner("fifo-dir");
+    let outputs = [DeclaredOutput {
+        short_path: "out".to_string(),
+        is_dir: true,
+    }];
+    let out_dir = exec_root.join(
+        ArtifactId::Declared {
+            owner: owner.clone(),
+            action_idx: 0,
+            short_path: "out".to_string(),
+            is_dir: true,
+        }
+        .canonical_rel_path(),
+    );
+    fs::create_dir_all(&out_dir).unwrap();
+    let fifo = CString::new(out_dir.join("pipe").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+    // Act: attempt to capture the output directory containing the FIFO.
+    let result = capture_outputs(&exec_root, &owner, 0, &outputs, &cache);
+
+    // Assert: unsupported entry types fail loudly instead of being skipped.
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("unsupported entry"), "unexpected error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_outputs_non_utf8_filename_returns_error() {
+    // Arrange: place a non-UTF-8 filename inside a declared directory output.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let exec_root = dir.path().join("exec");
+    let owner = test_owner("bad-utf8-dir");
+    let outputs = [DeclaredOutput {
+        short_path: "out".to_string(),
+        is_dir: true,
+    }];
+    let out_dir = exec_root.join(
+        ArtifactId::Declared {
+            owner: owner.clone(),
+            action_idx: 0,
+            short_path: "out".to_string(),
+            is_dir: true,
+        }
+        .canonical_rel_path(),
+    );
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join(OsStr::from_bytes(b"\xff.txt")), b"data").unwrap();
+
+    // Act: attempt to capture the directory containing a non-UTF-8 entry name.
+    let result = capture_outputs(&exec_root, &owner, 0, &outputs, &cache);
+
+    // Assert: non-UTF-8 filenames fail loudly instead of lossily decoding.
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("non-UTF-8"), "unexpected error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn materialize_outputs_unchanged_symlink_is_not_recounted() {
+    // Arrange: build a directory manifest containing a file and a matching leaf symlink.
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let file_digest = cache.put_bytes(b"target").unwrap();
+    let link_target = "real.txt".to_string();
+    let manifest = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "real.txt".to_string(),
+            digest: file_digest,
+            executable: false,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "link.txt".to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(link_target.as_bytes()),
+                size_bytes: link_target.len() as u64,
+            },
+            executable: false,
+            symlink_target: Some(link_target),
+        },
+    ])
+    .unwrap();
+    let owner = test_owner("reuse-symlink");
+    let outputs = BTreeMap::from([("out".to_string(), ArtifactValue::Directory { manifest })]);
+    let repo_root = tmp.path().join("repo");
+    let mut first_stats = Stats::default();
+    let mut second_stats = Stats::default();
+
+    // Act: materialize the directory output twice.
+    materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut first_stats).unwrap();
+    materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut second_stats).unwrap();
+
+    // Assert: first run materializes both entries; second run skips the unchanged symlink.
+    assert_eq!(first_stats.artifacts_materialized, 2);
+    assert_eq!(second_stats.artifacts_materialized, 0);
 }

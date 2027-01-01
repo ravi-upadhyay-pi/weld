@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -10,6 +11,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use tempfile::NamedTempFile;
+use tempfile::TempPath;
 
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
@@ -49,9 +51,9 @@ pub fn execute_builtin_action_with_tsets(
         } => {
             let output = require_output(&action.outputs, *output_idx)?;
             let text = match content {
-                WriteContent::Text(raw) => raw.clone(),
+                WriteContent::Text(raw) => Cow::Borrowed(raw.as_str()),
                 WriteContent::CmdArgs(spec) => {
-                    render_cmd_string_with_tsets(spec, exec_root, resolve_tset)?
+                    Cow::Owned(render_cmd_string_with_tsets(spec, exec_root, resolve_tset)?)
                 }
             };
             let digest = cache.put_bytes(text.as_bytes())?;
@@ -225,8 +227,7 @@ fn build_dir_manifest(
             }
         }
     }
-    validate_manifest_symlinks(&out)?;
-    TreeManifest::from_entries(out)
+    finalize_dir_manifest(out)
 }
 
 fn filter_manifest(
@@ -263,8 +264,7 @@ fn filter_manifest(
             symlink_target: entry.symlink_target.clone(),
         });
     }
-    validate_manifest_symlinks(&out)?;
-    TreeManifest::from_entries(out)
+    finalize_dir_manifest(out)
 }
 
 fn merge_manifests(
@@ -282,9 +282,12 @@ fn merge_manifests(
             merged.insert(entry.rel_path.clone(), entry.clone());
         }
     }
-    let out: Vec<TreeEntry> = merged.into_values().collect();
-    validate_manifest_symlinks(&out)?;
-    TreeManifest::from_entries(out)
+    finalize_dir_manifest(merged.into_values().collect())
+}
+
+fn finalize_dir_manifest(entries: Vec<TreeEntry>) -> Result<TreeManifest> {
+    validate_manifest_symlinks(&entries)?;
+    TreeManifest::from_entries(entries)
 }
 
 fn download_verified(
@@ -307,72 +310,71 @@ fn download_verified(
     fs::create_dir_all(exec_root)?;
     let mut last_err = None;
     for url in urls {
-        let tmp = NamedTempFile::new_in(exec_root)?.into_temp_path();
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--connect-timeout",
-            "30",
-            "--max-time",
-            "600",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "2",
-            "--output",
-        ])
-        .arg(&tmp)
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        let child = {
-            let _spawn_guard = lock_exec_spawn();
-            cmd.spawn()
-        };
-        let output = match child
-            .with_context(|| format!("spawn curl for {url}"))
-            .and_then(|proc| {
-                proc.wait_with_output()
-                    .with_context(|| format!("wait curl for {url}"))
-            }) {
-            Ok(out) => out,
-            Err(err) => {
-                last_err = Some(err);
-                continue;
+        match download_url_verified(url, sha256, size_bytes, exec_root) {
+            Ok(tmp) => {
+                let digest = cache.put_file(&tmp)?;
+                cache.save_download_cache(sha256, &tmp)?;
+                return Ok(digest);
             }
-        };
-        if !output.status.success() {
-            last_err = Some(anyhow!(
-                "curl {url} failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-            continue;
+            Err(err) => last_err = Some(err),
         }
-        if let Some(expected_size) = size_bytes {
-            let actual_size = fs::metadata(&tmp)?.len();
-            if actual_size != expected_size {
-                last_err = Some(anyhow!(
-                    "size mismatch for {url}: expected {expected_size}, got {actual_size}"
-                ));
-                continue;
-            }
-        }
-        let (actual_hash, _) = sha256_file(&tmp)?;
-        if actual_hash != sha256 {
-            last_err = Some(anyhow!(
-                "sha256 mismatch for {url}: expected {sha256}, got {actual_hash}"
-            ));
-            continue;
-        }
-        let digest = cache.put_file(&tmp)?;
-        cache.save_download_cache(sha256, &tmp)?;
-        return Ok(digest);
     }
     Err(last_err.unwrap_or_else(|| anyhow!("failed to download '{sha256}'")))
+}
+
+fn download_url_verified(
+    url: &str,
+    sha256: &str,
+    size_bytes: Option<u64>,
+    exec_root: &Path,
+) -> Result<TempPath> {
+    let tmp = NamedTempFile::new_in(exec_root)?.into_temp_path();
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--connect-timeout",
+        "30",
+        "--max-time",
+        "600",
+        "--retry",
+        "3",
+        "--retry-delay",
+        "2",
+        "--output",
+    ])
+    .arg(&tmp)
+    .arg("--")
+    .arg(url)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = {
+        let _spawn_guard = lock_exec_spawn();
+        cmd.spawn()
+    }
+    .with_context(|| format!("spawn curl for {url}"))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("wait curl for {url}"))?;
+    if !output.status.success() {
+        bail!(
+            "curl {url} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if let Some(expected_size) = size_bytes {
+        let actual_size = fs::metadata(&tmp)?.len();
+        if actual_size != expected_size {
+            bail!("size mismatch for {url}: expected {expected_size}, got {actual_size}");
+        }
+    }
+    let (actual_hash, _) = sha256_file(&tmp)?;
+    if actual_hash != sha256 {
+        bail!("sha256 mismatch for {url}: expected {sha256}, got {actual_hash}");
+    }
+    Ok(tmp)
 }

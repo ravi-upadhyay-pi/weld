@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::config::PlatformSpec;
 use crate::exec::canonical_cmd_args;
+use crate::exec::canonical_cmd_env;
 use crate::exec::local::run_subprocess;
 use crate::fs_util::sha256_bytes;
 use crate::model::ArtifactId;
@@ -234,7 +235,7 @@ pub struct PreparedMapDigest<'a> {
     env: BTreeMap<&'a str, JsonValue>,
     uncovered_inputs: BTreeMap<String, JsonValue>,
     platform: &'a PlatformSpec,
-    by_path: BTreeMap<String, &'a ArtifactValue>,
+    by_path: BTreeMap<String, JsonValue>,
 }
 
 impl<'a> PreparedMapDigest<'a> {
@@ -254,24 +255,20 @@ impl<'a> PreparedMapDigest<'a> {
                 );
             }
         }
-        let uncovered_inputs: BTreeMap<String, JsonValue> = inputs
-            .iter()
-            .filter(|(id, _)| !covered.contains(id))
-            .map(|(id, val)| (id.canonical_rel_path(), val.digest_summary()))
-            .collect();
-        let by_path: BTreeMap<String, &'a ArtifactValue> = inputs
-            .iter()
-            .map(|(id, val)| (id.canonical_rel_path(), val))
-            .collect();
-        let env: BTreeMap<&'a str, JsonValue> = spec
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), canonical_cmd_args(v, resolve_tset)))
-            .collect();
+        let mut uncovered_inputs = BTreeMap::new();
+        let mut by_path = BTreeMap::new();
+        for (id, val) in inputs {
+            let rel = id.canonical_rel_path();
+            let summary = val.digest_summary();
+            if !covered.contains(id) {
+                uncovered_inputs.insert(rel.clone(), summary.clone());
+            }
+            by_path.insert(rel, summary);
+        }
         Ok(Self {
             map_name: &spec.map_name,
             run_cmd: canonical_cmd_args(&spec.run_cmd, resolve_tset),
-            env,
+            env: canonical_cmd_env(&spec.env, resolve_tset),
             uncovered_inputs,
             platform,
             by_path,
@@ -280,18 +277,18 @@ impl<'a> PreparedMapDigest<'a> {
 
     /// Computes the independent cache digest for one discovered map item.
     pub fn compute_case_digest(&self, case: &TestCaseSpec) -> Result<String> {
-        let mut sorted_case_inputs = case.inputs.clone();
-        sorted_case_inputs.sort();
+        let mut sorted_case_inputs: Vec<&str> = case.inputs.iter().map(String::as_str).collect();
+        sorted_case_inputs.sort_unstable();
         sorted_case_inputs.dedup();
         let mut case_inputs = Vec::with_capacity(sorted_case_inputs.len());
-        for rel in &sorted_case_inputs {
-            let Some(val) = self.by_path.get(rel) else {
+        for rel in sorted_case_inputs {
+            let Some(summary) = self.by_path.get(rel) else {
                 bail!(
                     "case '{}' input '{rel}' missing from staged inputs",
                     case.id
                 );
             };
-            case_inputs.push((rel.as_str(), val.digest_summary()));
+            case_inputs.push((rel, summary));
         }
         let payload = json!({
             "map_name": self.map_name,
@@ -315,16 +312,5 @@ pub fn compute_map_item_digest(
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     platform: &PlatformSpec,
 ) -> Result<String> {
-    compute_map_item_digest_with_tsets(spec, case, inputs, platform, &|_| None)
-}
-
-/// Computes the cache digest for one discovered map item, lazily expanding `TSetProjection` nodes.
-pub fn compute_map_item_digest_with_tsets(
-    spec: &MapSpec,
-    case: &TestCaseSpec,
-    inputs: &BTreeMap<ArtifactId, ArtifactValue>,
-    platform: &PlatformSpec,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) -> Result<String> {
-    PreparedMapDigest::new(spec, inputs, platform, resolve_tset)?.compute_case_digest(case)
+    PreparedMapDigest::new(spec, inputs, platform, &|_| None)?.compute_case_digest(case)
 }

@@ -13,6 +13,7 @@ use std::iter;
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -241,6 +242,11 @@ fn resolve_program(
         }
         bail!("declared absolute tool '{program_raw}' does not exist or is not executable");
     }
+    if is_rooted_or_prefixed(program_raw) {
+        bail!(
+            "tool '{program_raw}' must be a staged relative path, PATH name, or valid absolute host path"
+        );
+    }
     if let Some(found) = find_executable_candidate(&exec_root.join(program_raw), false) {
         return Ok(found);
     }
@@ -249,12 +255,24 @@ fn resolve_program(
         && let Some(explicit_path) = lookup_path_env(env_map)
     {
         for dir in env::split_paths(explicit_path) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             if let Some(found) = find_executable_candidate(&dir.join(program_raw), true) {
                 return Ok(found);
             }
         }
     }
     bail!("tool '{program_raw}' not found or not executable in staged inputs or explicit PATH")
+}
+
+fn is_rooted_or_prefixed(raw: &str) -> bool {
+    raw.starts_with("//")
+        || Path::new(raw).has_root()
+        || matches!(
+            Path::new(raw).components().next(),
+            Some(Component::Prefix(_))
+        )
 }
 
 fn lookup_path_env(env_map: &BTreeMap<String, String>) -> Option<&str> {
@@ -323,10 +341,6 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     fn new(pid: u32) -> Self {
         Self { pgid: pid as i32 }
-    }
-
-    fn disarm(&mut self) {
-        self.pgid = 0;
     }
 
     fn kill_and_disarm(&mut self) {
