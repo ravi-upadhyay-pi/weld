@@ -19,7 +19,7 @@ test "run retries failed cases without rerunning passes" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let spec = mapped_action(r#"if /bin/grep -q '"a"' "$WELD_REQUEST"; then
+        let spec = mapped_action(r#"if /usr/bin/grep -q '"a"' "$WELD_REQUEST"; then
             echo '{"results":[{"id":"b","outcome":"fail","stderr":"oops"},{"id":"a","outcome":"pass","duration_ms":5}]}' > "$WELD_REPORT"
             exit 1
         fi
@@ -68,7 +68,7 @@ test "run invalidates only cases whose fingerprint or input changed" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let batch = shell(r#"if /bin/grep -q '"a"' "$WELD_REQUEST"; then
+        let batch = shell(r#"if /usr/bin/grep -q '"a"' "$WELD_REQUEST"; then
             echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT"
         else
             echo '{"results":[{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT"
