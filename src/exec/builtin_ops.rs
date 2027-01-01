@@ -15,15 +15,13 @@ use crate::cache::CasStore;
 use crate::cache::LayeredCache;
 use crate::exec::archive::extract_archive_to_manifest;
 use crate::exec::local::render_cmd_string_with_tsets;
-pub(crate) use crate::fs_util::glob_matches;
+use crate::fs_util::glob_matches;
 use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::sha256_file;
-use crate::fs_util::validate_tree_symlink;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
-use crate::model::ConfiguredLabel;
 use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::TSetNode;
@@ -33,22 +31,8 @@ use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
 use crate::model::validate_manifest_symlinks;
 
-/// Executes any built-in in-process `ActionKind` (everything except `ActionKind::Run`).
-pub fn execute_builtin_action(
-    owner: &ConfiguredLabel,
-    action: &ActionSpec,
-    inputs: &BTreeMap<ArtifactId, ArtifactValue>,
-    exec_root: &Path,
-    cache: &LayeredCache,
-    offline: bool,
-) -> Result<BTreeMap<String, ArtifactValue>> {
-    execute_builtin_action_with_tsets(owner, action, inputs, exec_root, cache, offline, &|_| None)
-}
-
 /// Executes any built-in in-process `ActionKind`, lazily expanding `TSetProjection` nodes.
-#[allow(clippy::too_many_arguments)]
 pub fn execute_builtin_action_with_tsets(
-    _owner: &ConfiguredLabel,
     action: &ActionSpec,
     inputs: &BTreeMap<ArtifactId, ArtifactValue>,
     exec_root: &Path,
@@ -272,12 +256,11 @@ fn filter_manifest(
         if exclude.iter().any(|pat| glob_matches(pat, rel)) {
             continue;
         }
-        if let Some(target) = &entry.symlink_target {
-            validate_tree_symlink(rel, target)?;
-        }
         out.push(TreeEntry {
             rel_path: rel.to_string(),
-            ..entry.clone()
+            digest: entry.digest.clone(),
+            executable: entry.executable,
+            symlink_target: entry.symlink_target.clone(),
         });
     }
     validate_manifest_symlinks(&out)?;
@@ -371,18 +354,19 @@ fn download_verified(
             ));
             continue;
         }
-        let (actual_hash, actual_size) = sha256_file(&tmp)?;
+        if let Some(expected_size) = size_bytes {
+            let actual_size = fs::metadata(&tmp)?.len();
+            if actual_size != expected_size {
+                last_err = Some(anyhow!(
+                    "size mismatch for {url}: expected {expected_size}, got {actual_size}"
+                ));
+                continue;
+            }
+        }
+        let (actual_hash, _) = sha256_file(&tmp)?;
         if actual_hash != sha256 {
             last_err = Some(anyhow!(
                 "sha256 mismatch for {url}: expected {sha256}, got {actual_hash}"
-            ));
-            continue;
-        }
-        if let Some(expected_size) = size_bytes
-            && actual_size != expected_size
-        {
-            last_err = Some(anyhow!(
-                "size mismatch for {url}: expected {expected_size}, got {actual_size}"
             ));
             continue;
         }

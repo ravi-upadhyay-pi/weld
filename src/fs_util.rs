@@ -18,6 +18,7 @@ use std::io::Read;
 use std::io::Write;
 #[cfg(windows)]
 use std::iter;
+use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 #[cfg(unix)]
@@ -283,43 +284,49 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
         }
         pat_segs.push("**");
     }
-    let path_segs: Vec<Vec<char>> = path
+    let path_segs: Vec<&str> = path
         .trim_matches('/')
         .split('/')
         .filter(|seg| !seg.is_empty())
-        .map(|seg| seg.chars().collect())
         .collect();
     let mut dp = vec![false; path_segs.len() + 1];
+    let mut next = vec![false; path_segs.len() + 1];
     dp[0] = true;
     for pat_seg in &pat_segs {
-        let mut next = vec![false; path_segs.len() + 1];
+        next.fill(false);
         if *pat_seg == "**" {
             next[0] = dp[0];
             for j in 1..=path_segs.len() {
                 next[j] = dp[j] || next[j - 1];
             }
         } else {
-            let pat_chars: Vec<char> = pat_seg.chars().collect();
             for j in 1..=path_segs.len() {
-                next[j] = dp[j - 1] && match_segment(&pat_chars, &path_segs[j - 1]);
+                next[j] = dp[j - 1] && match_segment(pat_seg, path_segs[j - 1]);
             }
         }
-        dp = next;
+        mem::swap(&mut dp, &mut next);
     }
     dp[path_segs.len()]
 }
 
-fn match_segment(pat: &[char], text: &[char]) -> bool {
+fn match_segment(pat: &str, text: &str) -> bool {
+    if pat.is_ascii() && text.is_ascii() {
+        return match_segment_ascii(pat.as_bytes(), text.as_bytes());
+    }
+    match_segment_utf8(pat, text)
+}
+
+fn match_segment_ascii(pat: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == '?') {
+        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == b'?') {
             pi += 1;
             ti += 1;
             continue;
         }
-        if pi < pat.len() && pat[pi] == '*' {
+        if pi < pat.len() && pat[pi] == b'*' {
             pi += 1;
             star_pi = Some(pi);
             star_ti = ti;
@@ -333,10 +340,41 @@ fn match_segment(pat: &[char], text: &[char]) -> bool {
         }
         return false;
     }
-    while pi < pat.len() && pat[pi] == '*' {
+    while pi < pat.len() && pat[pi] == b'*' {
         pi += 1;
     }
     pi == pat.len()
+}
+
+fn match_segment_utf8(pat: &str, text: &str) -> bool {
+    let (mut pi, mut ti) = (pat, text);
+    let mut star: Option<(&str, &str)> = None;
+    while let Some(tc) = ti.chars().next() {
+        if let Some(pc) = pi.chars().next()
+            && (pc == tc || pc == '?')
+        {
+            pi = &pi[pc.len_utf8()..];
+            ti = &ti[tc.len_utf8()..];
+            continue;
+        }
+        if let Some(pc) = pi.chars().next()
+            && pc == '*'
+        {
+            pi = &pi[1..];
+            star = Some((pi, ti));
+            continue;
+        }
+        if let Some((saved_pi, saved_ti)) = star
+            && let Some(sc) = saved_ti.chars().next()
+        {
+            ti = &saved_ti[sc.len_utf8()..];
+            pi = saved_pi;
+            star = Some((saved_pi, ti));
+            continue;
+        }
+        return false;
+    }
+    pi.bytes().all(|byte| byte == b'*')
 }
 
 /// Checks whether `path` already exists as a regular file with matching SHA-256 and executable bit.
@@ -391,6 +429,7 @@ pub fn validate_tree_symlink(entry_rel: &str, target: &str) -> Result<()> {
 /// Validates chained symlink paths from `(entry_rel, target)` pairs without constructing `TreeEntry`s.
 pub fn validate_symlink_map(symlinks: &BTreeMap<String, String>) -> Result<()> {
     for (entry_rel, target) in symlinks {
+        validate_tree_symlink(entry_rel, target)?;
         let mut current: Vec<String> = entry_rel
             .rsplit_once('/')
             .map_or(Vec::new(), |(parent, _)| {
@@ -516,9 +555,11 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     if !src_meta.is_file() {
         bail!("source is not a regular file: {}", src.display());
     }
-    if is_same_path(src, dest)
-        || fs::symlink_metadata(dest)
-            .is_ok_and(|dest_meta| is_same_inode_and_mode(&src_meta, &dest_meta, executable))
+    if src == dest {
+        return Ok(());
+    }
+    if let Ok(dest_meta) = fs::symlink_metadata(dest)
+        && (is_same_inode_and_mode(&src_meta, &dest_meta, executable) || is_same_path(src, dest))
     {
         return Ok(());
     }
@@ -898,10 +939,8 @@ fn clear_readonly_if_file(path: &Path) {
 }
 
 #[cfg(unix)]
-fn make_dir_writable(dir: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(dir)
-        && meta.is_dir()
-    {
+fn make_dir_writable(dir: &Path, meta: &Metadata) {
+    if meta.is_dir() {
         let _ = fs::set_permissions(
             dir,
             Permissions::from_mode(meta.permissions().mode() | 0o700),
@@ -910,11 +949,8 @@ fn make_dir_writable(dir: &Path) {
 }
 
 #[cfg(not(unix))]
-fn make_dir_writable(dir: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(dir)
-        && meta.is_dir()
-        && !is_symlink_or_reparse(&meta)
-    {
+fn make_dir_writable(dir: &Path, meta: &Metadata) {
+    if meta.is_dir() && !is_symlink_or_reparse(meta) {
         let mut permissions = meta.permissions();
         permissions.set_readonly(false);
         let _ = fs::set_permissions(dir, permissions);
@@ -928,21 +964,27 @@ fn make_tree_writable(dir: &Path) {
     if is_symlink_or_reparse(&dir_meta) {
         return;
     }
-    make_dir_writable(dir);
+    make_dir_writable(dir, &dir_meta);
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if is_symlink_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                make_tree_writable(&path);
-            } else {
-                make_non_dir_writable(&path, &meta);
-            }
+        if file_type.is_dir() {
+            make_tree_writable(&path);
+            continue;
+        }
+        #[cfg(not(unix))]
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !is_symlink_or_reparse(&meta)
+        {
+            make_non_dir_writable(&path, &meta);
         }
     }
 }
@@ -1101,7 +1143,7 @@ fn set_junction_reparse_point(dest_wide: &[u16], target: &Path, dest: &Path) -> 
 #[cfg(windows)]
 fn build_mount_point_buffer(target: &Path) -> Result<Vec<u8>> {
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-    let clean = strip_windows_verbatim(canonicalize_clean(target)?);
+    let clean = canonicalize_clean(target)?;
     let print_name = clean.to_string_lossy().replace('/', "\\");
     let substitute_name = if let Some(unc) = print_name.strip_prefix(r"\\") {
         format!(r"\??\UNC\{unc}")

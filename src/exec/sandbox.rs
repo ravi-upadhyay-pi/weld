@@ -30,6 +30,8 @@ use std::os::unix::process::CommandExt;
 #[cfg(target_os = "linux")]
 use std::ptr;
 #[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
 #[cfg(target_os = "linux")]
@@ -120,13 +122,13 @@ pub struct SandboxPolicy {
     pub ro_paths: Vec<PathBuf>,
 }
 
-/// Compiled OS sandbox handle kept alive on the parent thread across `Command::spawn`.
+/// Compiled OS sandbox handle kept alive on the parent thread or via attached `Command` hooks.
 pub struct PreparedSandbox {
     #[cfg(target_os = "linux")]
-    ruleset_fd: OwnedFd,
+    ruleset_fd: Arc<OwnedFd>,
 }
 
-struct BlockedPaths {
+pub(super) struct BlockedPaths {
     exact: HashSet<PathBuf>,
     prefixes: Vec<PathBuf>,
     nested_targets: Vec<PathBuf>,
@@ -231,7 +233,9 @@ impl PreparedSandbox {
         for path in &policy.ro_paths {
             add_path_rule(raw_ruleset, path, false, handled_fs)?;
         }
-        Ok(Some(Self { ruleset_fd }))
+        Ok(Some(Self {
+            ruleset_fd: Arc::new(ruleset_fd),
+        }))
     }
 
     /// Clean no-op on platforms without Linux Landlock.
@@ -243,19 +247,17 @@ impl PreparedSandbox {
     /// Installs an async-signal-safe `pre_exec` hook restricting the spawned child to this ruleset.
     #[cfg(target_os = "linux")]
     pub fn attach(&self, cmd: &mut Command) {
-        let raw_fd = self.ruleset_fd.as_raw_fd();
-        // SAFETY: The closure runs only async-signal-safe syscalls on a `Copy` fd held alive until spawn returns.
+        let ruleset_fd = Arc::clone(&self.ruleset_fd);
+        // SAFETY: Only async-signal-safe syscalls run in `pre_exec`; `Arc<OwnedFd>` keeps the fd valid
+        // even if `PreparedSandbox` is dropped before `spawn()`, and `FD_CLOEXEC` closes it on `execve`.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, raw_fd, 0u32) != 0 {
-                    let err = io::Error::last_os_error();
-                    libc::close(raw_fd);
-                    return Err(err);
+                if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd.as_raw_fd(), 0u32) != 0 {
+                    return Err(io::Error::last_os_error());
                 }
-                libc::close(raw_fd);
                 Ok(())
             });
         }
@@ -267,27 +269,26 @@ impl PreparedSandbox {
 }
 
 impl BlockedPaths {
-    fn from_env_and_roots(workspace_roots: &[PathBuf]) -> Self {
+    pub(super) fn from_env_and_roots(workspace_roots: &[PathBuf]) -> Self {
         let mut exact = HashSet::new();
         let mut nested_targets = Vec::new();
         insert_with_canonical(&mut exact, Path::new("/"));
         insert_with_canonical(&mut exact, Path::new("/tmp"));
         if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-            let home_path = Path::new(&home);
-            insert_with_canonical(&mut exact, home_path);
-            push_if_nested_target(&mut nested_targets, home_path);
+            insert_path_with_canonical(&mut exact, &mut nested_targets, Path::new(&home));
         }
         let mut prefixes = Vec::new();
         for root in workspace_roots {
-            if !root.as_os_str().is_empty() {
-                prefixes.push(root.clone());
-                push_if_nested_target(&mut nested_targets, root);
-                if let Ok(canonical) = canonicalize_clean(root)
-                    && canonical != *root
-                {
-                    prefixes.push(canonical.clone());
-                    push_if_nested_target(&mut nested_targets, &canonical);
-                }
+            if root.as_os_str().is_empty() {
+                continue;
+            }
+            prefixes.push(root.clone());
+            push_if_nested_target(&mut nested_targets, root);
+            if let Ok(canonical) = canonicalize_clean(root)
+                && canonical != *root
+            {
+                prefixes.push(canonical.clone());
+                push_if_nested_target(&mut nested_targets, &canonical);
             }
         }
         Self {
@@ -297,32 +298,23 @@ impl BlockedPaths {
         }
     }
 
-    fn is_blocked_root(&self, path: &Path) -> bool {
-        if self.exact.contains(path) {
-            return true;
-        }
-        if self.prefixes.iter().any(|prefix| path.starts_with(prefix)) {
+    fn blocks(&self, path: &Path) -> bool {
+        if self.matches_blocked(path) {
             return true;
         }
         let Ok(canonical) = canonicalize_clean(path) else {
             return false;
         };
-        self.exact.contains(&canonical)
-            || self
-                .prefixes
-                .iter()
-                .any(|prefix| canonical.starts_with(prefix))
+        self.matches_blocked(&canonical)
     }
-    fn has_nested_target_under(&self, path: &Path) -> bool {
-        if self.nested_targets.iter().any(|t| t.starts_with(path)) {
-            return true;
-        }
-        let Ok(canonical) = canonicalize_clean(path) else {
-            return false;
-        };
-        self.nested_targets
-            .iter()
-            .any(|t| t.starts_with(&canonical))
+
+    fn matches_blocked(&self, path: &Path) -> bool {
+        self.exact.contains(path)
+            || self.prefixes.iter().any(|prefix| path.starts_with(prefix))
+            || self
+                .nested_targets
+                .iter()
+                .any(|target| target.starts_with(path))
     }
 }
 
@@ -333,17 +325,24 @@ fn insert_with_canonical(set: &mut HashSet<PathBuf>, path: &Path) {
     }
 }
 
-fn push_if_nested_target(targets: &mut Vec<PathBuf>, path: &Path) {
-    if path != Path::new("/") && path != Path::new("/tmp") && !targets.contains(&path.to_path_buf())
-    {
-        targets.push(path.to_path_buf());
+fn insert_path_with_canonical(
+    exact: &mut HashSet<PathBuf>,
+    nested_targets: &mut Vec<PathBuf>,
+    path: &Path,
+) {
+    exact.insert(path.to_path_buf());
+    push_if_nested_target(nested_targets, path);
+    if let Ok(canonical) = canonicalize_clean(path) {
+        if canonical != path {
+            push_if_nested_target(nested_targets, &canonical);
+        }
+        exact.insert(canonical);
     }
-    if let Ok(canonical) = canonicalize_clean(path)
-        && canonical != Path::new("/")
-        && canonical != Path::new("/tmp")
-        && !targets.contains(&canonical)
-    {
-        targets.push(canonical);
+}
+
+fn push_if_nested_target(targets: &mut Vec<PathBuf>, path: &Path) {
+    if path != Path::new("/") && path != Path::new("/tmp") && !targets.iter().any(|t| t == path) {
+        targets.push(path.to_path_buf());
     }
 }
 
@@ -370,13 +369,21 @@ fn add_system_ro_dir(
     if nested_blocked.iter().any(|target| *target == resolved) {
         return;
     }
-    expand_dir_excluding(&resolved, &nested_blocked, ro_paths, seen_rw, seen_ro);
+    expand_dir_excluding(
+        &resolved,
+        &nested_blocked,
+        blocked,
+        ro_paths,
+        seen_rw,
+        seen_ro,
+    );
 }
 
-/// Expands `dir` into sibling read-only entries so nested blocked paths (e.g. `$HOME` under `/usr`) stay excluded.
+/// Expands `dir` into sibling read-only entries so nested blocked paths and symlinks to them stay excluded.
 pub(super) fn expand_dir_excluding(
     dir: &Path,
     blocked_targets: &[&Path],
+    blocked: &BlockedPaths,
     ro_paths: &mut Vec<PathBuf>,
     seen_rw: &HashSet<PathBuf>,
     seen_ro: &mut HashSet<PathBuf>,
@@ -389,6 +396,16 @@ pub(super) fn expand_dir_excluding(
         if blocked_targets.iter().any(|target| *target == child) {
             continue;
         }
+        let is_symlink = entry
+            .file_type()
+            .or_else(|_| fs::symlink_metadata(&child).map(|meta| meta.file_type()))
+            .is_ok_and(|file_type| file_type.is_symlink());
+        if is_symlink {
+            if !is_blocked_symlink(&child, blocked_targets, blocked) {
+                push_unique_ro(ro_paths, seen_rw, seen_ro, child);
+            }
+            continue;
+        }
         let descendants: Vec<&Path> = blocked_targets
             .iter()
             .copied()
@@ -397,9 +414,19 @@ pub(super) fn expand_dir_excluding(
         if descendants.is_empty() {
             push_unique_ro(ro_paths, seen_rw, seen_ro, child);
         } else {
-            expand_dir_excluding(&child, &descendants, ro_paths, seen_rw, seen_ro);
+            expand_dir_excluding(&child, &descendants, blocked, ro_paths, seen_rw, seen_ro);
         }
     }
+}
+
+fn is_blocked_symlink(child: &Path, blocked_targets: &[&Path], blocked: &BlockedPaths) -> bool {
+    let Ok(resolved) = canonicalize_clean(child) else {
+        return true;
+    };
+    blocked.blocks(&resolved)
+        || blocked_targets.iter().any(|target| {
+            resolved == *target || target.starts_with(&resolved) || resolved.starts_with(target)
+        })
 }
 
 fn push_unique(target: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
@@ -425,12 +452,12 @@ fn allow_if_unblocked(
     ro_paths: &mut Vec<PathBuf>,
     seen_rw: &HashSet<PathBuf>,
     seen_ro: &mut HashSet<PathBuf>,
-) {
-    if !path.is_absolute() || blocked.is_blocked_root(path) || blocked.has_nested_target_under(path)
-    {
-        return;
+) -> bool {
+    if !path.is_absolute() || blocked.blocks(path) {
+        return false;
     }
     push_unique_ro(ro_paths, seen_rw, seen_ro, path.to_path_buf());
+    true
 }
 
 fn allow_program_paths(
@@ -441,7 +468,7 @@ fn allow_program_paths(
     seen_ro: &mut HashSet<PathBuf>,
 ) {
     allow_program_with_prefix(program, blocked, ro_paths, seen_rw, seen_ro);
-    if let Ok(canonical) = fs::canonicalize(program)
+    if let Ok(canonical) = canonicalize_clean(program)
         && canonical != program
     {
         allow_program_with_prefix(&canonical, blocked, ro_paths, seen_rw, seen_ro);
@@ -462,12 +489,9 @@ fn allow_program_with_prefix(
     if parent.file_name() != Some(OsStr::new("bin")) {
         return;
     }
-    if let Some(grandparent) = parent.parent()
-        && !blocked.is_blocked_root(grandparent)
-        && !blocked.has_nested_target_under(grandparent)
-    {
-        allow_if_unblocked(grandparent, blocked, ro_paths, seen_rw, seen_ro);
-    } else {
+    if !parent.parent().is_some_and(|grandparent| {
+        allow_if_unblocked(grandparent, blocked, ro_paths, seen_rw, seen_ro)
+    }) {
         allow_if_unblocked(parent, blocked, ro_paths, seen_rw, seen_ro);
     }
 }
@@ -567,7 +591,13 @@ fn add_path_rule(ruleset_fd: i32, path: &Path, writable: bool, handled_fs: u64) 
     let raw_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if raw_fd < 0 {
         let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::EACCES)) {
+        let ignorable = matches!(err.raw_os_error(), Some(libc::ENOENT | libc::EACCES))
+            || (!writable
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG)
+                ));
+        if ignorable {
             return Ok(());
         }
         return Err(err).with_context(|| format!("open Landlock path '{}'", path.display()));

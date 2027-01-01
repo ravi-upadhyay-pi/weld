@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -35,7 +37,6 @@ use crate::fs_util::is_abs_host_path;
 use crate::fs_util::is_executable;
 use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::relative_path_from;
-
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::SandboxMode;
@@ -69,34 +70,6 @@ pub struct SubprocessOutput {
     pub duration_ms: u64,
 }
 
-#[cfg(unix)]
-struct ProcessGroupGuard {
-    pgid: i32,
-}
-
-#[cfg(unix)]
-impl ProcessGroupGuard {
-    fn new(pid: u32) -> Self {
-        Self { pgid: pid as i32 }
-    }
-
-    fn disarm(&mut self) {
-        self.pgid = 0;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if self.pgid > 0 {
-            // SAFETY: `self.pgid` was assigned by `Command::process_group(0)` for this child.
-            unsafe {
-                libc::killpg(self.pgid, libc::SIGKILL);
-            }
-        }
-    }
-}
-
 /// Evaluates a `CmdArgsSpec` into an argument list using canonical paths relative to `exec_root`.
 pub fn render_cmd_args(spec: &CmdArgsSpec, exec_root: &Path) -> Result<Vec<String>> {
     render_cmd_args_with_tsets(spec, exec_root, &|_| None)
@@ -109,11 +82,6 @@ pub fn render_cmd_args_with_tsets(
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<Vec<String>> {
     render_cmd_args_with_base(spec, exec_root, false, None, None, resolve_tset)
-}
-
-/// Renders a `CmdArgsSpec` into a single string suitable for environment variables or text files.
-pub fn render_cmd_string(spec: &CmdArgsSpec, exec_root: &Path) -> Result<String> {
-    render_cmd_string_with_tsets(spec, exec_root, &|_| None)
 }
 
 /// Renders a `CmdArgsSpec` into a single string, lazily expanding `TSetProjection` nodes.
@@ -155,79 +123,22 @@ pub fn run_subprocess_sandboxed(
         .ok_or_else(|| anyhow!("command expanded to empty argv"))?;
     let program = resolve_program(exec_root, program_raw, env_map)?;
     fs::create_dir_all(tmp_dir)?;
-    let mut cmd = Command::new(&program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .env("TMPDIR", tmp_dir)
-        .env("WELD_SCRATCH_PATH", tmp_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        cmd.env("TEMP", tmp_dir).env("TMP", tmp_dir);
-        for name in WINDOWS_SYSTEM_ENV_VARS {
-            if let Some(value) = env::var_os(name) {
-                cmd.env(name, value);
-            }
-        }
-    }
-    for (key, value) in env_map {
-        cmd.env(key, value);
-    }
-    configure_process_group(&mut cmd);
-    let prepared_sandbox = match sandbox.filter(|ctx| ctx.mode == SandboxMode::Auto) {
-        Some(ctx) => {
-            let policy =
-                SandboxPolicy::for_action(exec_root, tmp_dir, ctx, &program, args, env_map);
-            PreparedSandbox::prepare(&policy)?
-        }
-        None => None,
-    };
+    let mut cmd = build_subprocess_command(&program, args, tmp_dir, env_map, cwd);
+    let prepared_sandbox = prepare_sandbox(exec_root, tmp_dir, sandbox, &program, args, env_map)?;
     if let Some(sandbox_guard) = prepared_sandbox.as_ref() {
         sandbox_guard.attach(&mut cmd);
     }
     let start = Instant::now();
     let mut child = spawn_retrying_busy(&mut cmd, &program)?;
     drop(prepared_sandbox);
-    #[cfg(unix)]
-    let mut pg_guard = ProcessGroupGuard::new(child.id());
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let (stdout_bytes, stderr_bytes) = thread::scope(|scope| {
-        let out_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = stdout_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = stderr_pipe.as_mut() {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        (
-            out_handle.join().unwrap_or_default(),
-            err_handle.join().unwrap_or_default(),
-        )
-    });
-    #[cfg(unix)]
-    let status = wait_and_reap_group(&mut child, &mut pg_guard, &program)?;
-    #[cfg(not(unix))]
-    let status = child
-        .wait()
-        .with_context(|| format!("wait '{}'", program.display()))?;
-    let exit_code = status
+    let (wait_result, stdout_bytes, stderr_bytes) = collect_subprocess_io(&mut child, &program);
+    let exit_code = wait_result?
         .code()
         .ok_or_else(|| anyhow!("process '{}' terminated by signal", program.display()))?;
     Ok(SubprocessOutput {
         exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).to_string(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).to_string(),
+        stdout: bytes_to_lossy_string(stdout_bytes),
+        stderr: bytes_to_lossy_string(stderr_bytes),
         duration_ms: start.elapsed().as_millis() as u64,
     })
 }
@@ -249,7 +160,7 @@ fn render_cmd_args_with_base(
     let mut rendered = Vec::new();
     for part in &spec.parts {
         match part {
-            CmdArgPart::Literal(text) => rendered.push(apply_transforms(text, spec)?),
+            CmdArgPart::Literal(text) => rendered.push(apply_transforms(text, spec)),
             CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
                 let rel = normalize_rel_path(&id.canonical_rel_path())?;
                 rendered.push(apply_path_transforms(
@@ -259,20 +170,18 @@ fn render_cmd_args_with_base(
                     absolute,
                     relative_to,
                     absolute_suffix,
-                )?);
+                ));
             }
-            CmdArgPart::Nested(inner) => {
-                for item in render_cmd_args_with_base(
-                    inner,
-                    exec_root,
-                    absolute,
-                    relative_to,
-                    absolute_suffix,
-                    resolve_tset,
-                )? {
-                    rendered.push(apply_transforms(&item, spec)?);
-                }
-            }
+            CmdArgPart::Nested(inner) => push_formatted_items(
+                &mut rendered,
+                inner,
+                spec,
+                exec_root,
+                absolute,
+                relative_to,
+                absolute_suffix,
+                resolve_tset,
+            )?,
             CmdArgPart::TSetProjection {
                 root_id,
                 name,
@@ -283,16 +192,16 @@ fn render_cmd_args_with_base(
                 };
                 for (_, node) in tset.traverse(*order, resolve_tset) {
                     if let Some(projected) = node.args_projections.get(name) {
-                        for item in render_cmd_args_with_base(
+                        push_formatted_items(
+                            &mut rendered,
                             projected,
+                            spec,
                             exec_root,
                             absolute,
                             relative_to,
                             absolute_suffix,
                             resolve_tset,
-                        )? {
-                            rendered.push(apply_transforms(&item, spec)?);
-                        }
+                        )?;
                     }
                 }
             }
@@ -312,6 +221,149 @@ fn render_cmd_args_with_base(
         out.push(item);
     }
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_formatted_items(
+    out: &mut Vec<String>,
+    inner: &CmdArgsSpec,
+    outer: &CmdArgsSpec,
+    exec_root: &Path,
+    absolute: bool,
+    relative_to: Option<&str>,
+    absolute_suffix: Option<&str>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<()> {
+    for item in render_cmd_args_with_base(
+        inner,
+        exec_root,
+        absolute,
+        relative_to,
+        absolute_suffix,
+        resolve_tset,
+    )? {
+        out.push(apply_transforms(&item, outer));
+    }
+    Ok(())
+}
+
+fn apply_transforms(value: &str, spec: &CmdArgsSpec) -> String {
+    match &spec.format {
+        Some(template) => template.replace("{}", value),
+        None => value.to_string(),
+    }
+}
+
+fn apply_path_transforms(
+    rel: &str,
+    spec: &CmdArgsSpec,
+    exec_root: &Path,
+    absolute: bool,
+    relative_to: Option<&str>,
+    absolute_suffix: Option<&str>,
+) -> String {
+    let mut adjusted = if absolute {
+        exec_root.join(rel).to_string_lossy().to_string()
+    } else if let Some(base) = relative_to {
+        relative_path_from(rel, base)
+    } else {
+        rel.to_string()
+    };
+    if let Some(suffix) = absolute_suffix {
+        adjusted.push_str(suffix);
+    }
+    apply_transforms(&adjusted, spec)
+}
+
+fn build_subprocess_command(
+    program: &Path,
+    args: &[String],
+    tmp_dir: &Path,
+    env_map: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("TMPDIR", tmp_dir)
+        .env("WELD_SCRATCH_PATH", tmp_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.env("TEMP", tmp_dir).env("TMP", tmp_dir);
+        for name in WINDOWS_SYSTEM_ENV_VARS {
+            if let Some(value) = env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+    }
+    for (key, value) in env_map {
+        cmd.env(key, value);
+    }
+    configure_process_group(&mut cmd);
+    cmd
+}
+
+fn prepare_sandbox(
+    exec_root: &Path,
+    tmp_dir: &Path,
+    sandbox: Option<&SandboxContext<'_>>,
+    program: &Path,
+    args: &[String],
+    env_map: &BTreeMap<String, String>,
+) -> Result<Option<PreparedSandbox>> {
+    let Some(ctx) = sandbox.filter(|ctx| ctx.mode == SandboxMode::Auto) else {
+        return Ok(None);
+    };
+    let policy = SandboxPolicy::for_action(exec_root, tmp_dir, ctx, program, args, env_map);
+    PreparedSandbox::prepare(&policy)
+}
+
+fn collect_subprocess_io(
+    child: &mut Child,
+    program: &Path,
+) -> (Result<ExitStatus>, Vec<u8>, Vec<u8>) {
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    thread::scope(|scope| {
+        let out_handle = scope.spawn(move || read_optional_pipe(stdout_pipe));
+        let err_handle = scope.spawn(move || read_optional_pipe(stderr_pipe));
+        #[cfg(unix)]
+        let waited = {
+            let res = wait_and_reap_group(child, &mut pg_guard, program);
+            if res.is_err() {
+                pg_guard.kill_and_disarm();
+            }
+            res
+        };
+        #[cfg(not(unix))]
+        let waited = child
+            .wait()
+            .with_context(|| format!("wait '{}'", program.display()));
+        (
+            waited,
+            out_handle.join().unwrap_or_default(),
+            err_handle.join().unwrap_or_default(),
+        )
+    })
+}
+
+fn read_optional_pipe(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut reader) = pipe {
+        let _ = reader.read_to_end(&mut buf);
+    }
+    buf
+}
+
+fn bytes_to_lossy_string(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 fn resolve_program(
@@ -353,23 +405,38 @@ fn lookup_path_env(env_map: &BTreeMap<String, String>) -> Option<&str> {
     env_map.get("PATH").map(String::as_str)
 }
 
+#[cfg(windows)]
 fn find_executable_candidate(base: &Path, prefer_exts: bool) -> Option<PathBuf> {
-    #[cfg(windows)]
-    if base.extension().is_none() {
-        let raw = base.to_string_lossy();
-        let exts = WINDOWS_EXEC_EXTS
-            .iter()
-            .map(|ext| PathBuf::from(format!("{raw}{ext}")));
-        let candidates: Vec<PathBuf> = if prefer_exts {
-            exts.chain(iter::once(base.to_path_buf())).collect()
-        } else {
-            iter::once(base.to_path_buf()).chain(exts).collect()
-        };
-        return candidates
+    if has_windows_exec_ext(base) {
+        return is_executable_file(base).then(|| base.to_path_buf());
+    }
+    let with_ext = WINDOWS_EXEC_EXTS.iter().map(|ext| {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(ext);
+        PathBuf::from(os)
+    });
+    if prefer_exts {
+        return with_ext
             .into_iter()
             .find(|candidate| is_executable_file(candidate));
     }
-    let _ = prefer_exts;
+    iter::once(base.to_path_buf())
+        .chain(with_ext)
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(windows)]
+fn has_windows_exec_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    WINDOWS_EXEC_EXTS
+        .iter()
+        .any(|known| known[1..].eq_ignore_ascii_case(ext))
+}
+
+#[cfg(not(windows))]
+fn find_executable_candidate(base: &Path, _prefer_exts: bool) -> Option<PathBuf> {
     is_executable_file(base).then(|| base.to_path_buf())
 }
 
@@ -383,33 +450,37 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && is_executable(&meta))
 }
 
-fn apply_transforms(value: &str, spec: &CmdArgsSpec) -> Result<String> {
-    let formatted = match &spec.format {
-        Some(template) => template.replace("{}", value),
-        None => value.to_string(),
-    };
-    Ok(formatted)
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: i32,
 }
 
-fn apply_path_transforms(
-    rel: &str,
-    spec: &CmdArgsSpec,
-    exec_root: &Path,
-    absolute: bool,
-    relative_to: Option<&str>,
-    absolute_suffix: Option<&str>,
-) -> Result<String> {
-    let mut adjusted = if absolute {
-        exec_root.join(rel).to_string_lossy().to_string()
-    } else if let Some(base) = relative_to {
-        relative_path_from(rel, base)
-    } else {
-        rel.to_string()
-    };
-    if let Some(suffix) = absolute_suffix {
-        adjusted.push_str(suffix);
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: u32) -> Self {
+        Self { pgid: pid as i32 }
     }
-    apply_transforms(&adjusted, spec)
+
+    fn disarm(&mut self) {
+        self.pgid = 0;
+    }
+
+    fn kill_and_disarm(&mut self) {
+        if self.pgid > 0 {
+            // SAFETY: `self.pgid` was assigned by `Command::process_group(0)` for this child.
+            unsafe {
+                libc::killpg(self.pgid, libc::SIGKILL);
+            }
+            self.pgid = 0;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_and_disarm();
+    }
 }
 
 #[cfg(unix)]
@@ -433,10 +504,7 @@ fn wait_and_reap_group(
         }
         return Err(err).with_context(|| format!("waitid '{}'", program.display()));
     }
-    unsafe {
-        libc::killpg(pg_guard.pgid, libc::SIGKILL);
-    }
-    pg_guard.disarm();
+    pg_guard.kill_and_disarm();
     process
         .wait()
         .with_context(|| format!("wait '{}'", program.display()))

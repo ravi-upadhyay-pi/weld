@@ -16,7 +16,6 @@ use anyhow::Result;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 
-use crate::cache::ActionCache;
 use crate::cache::LayeredCache;
 use crate::config::PlatformSpec;
 use crate::exec::builtin_ops::execute_builtin_action_with_tsets;
@@ -41,7 +40,9 @@ use crate::model::Digest;
 use crate::model::SandboxMode;
 use crate::model::TSet;
 use crate::model::TSetNode;
+use crate::model::TraversalOrder;
 use crate::model::WriteContent;
+use crate::model::canonical_output_prefix;
 use crate::model::label::normalize_rel_path;
 
 /// Inputs and context needed to execute one declared action.
@@ -87,63 +88,9 @@ impl LocalExecutor {
         let start = Instant::now();
         let outputs = match &ctx.action.kind {
             ActionKind::Run { cmd, env, cwd, .. } => {
-                stage_inputs_with_writable_cwd(ctx.exec_root, ctx.inputs, ctx.cache, cwd.as_ref())?;
-                prepare_output_dirs(
-                    ctx.exec_root,
-                    ctx.owner,
-                    ctx.action.idx,
-                    &ctx.action.outputs,
-                )?;
-                let argv = render_cmd_args_with_tsets(cmd, ctx.exec_root, resolve_tset)?;
-                let mut env_map = BTreeMap::new();
-                for (key, spec) in env {
-                    env_map.insert(
-                        key.clone(),
-                        render_cmd_string_with_tsets(spec, ctx.exec_root, resolve_tset)?,
-                    );
-                }
-                let run_cwd = match cwd {
-                    Some(id) => ctx
-                        .exec_root
-                        .join(normalize_rel_path(&id.canonical_rel_path())?),
-                    None => ctx.exec_root.to_path_buf(),
-                };
-                let sandbox = SandboxContext {
-                    mode: ctx.sandbox_mode,
-                    trees_root: Some(ctx.cache.local().trees_root()),
-                    cas_dir: Some(ctx.cache.local().cas_dir()),
-                    workspace_roots: ctx.workspace_roots,
-                };
-                let outcome = run_subprocess_sandboxed(
-                    ctx.exec_root,
-                    ctx.tmp_dir,
-                    &argv,
-                    &env_map,
-                    &run_cwd,
-                    Some(&sandbox),
-                )?;
-                if outcome.exit_code != 0 {
-                    return Err(Error::new(ActionFailure {
-                        target: ctx.owner.target.canonical(),
-                        category: ctx.action.category.clone(),
-                        identifier: ctx.action.identifier.clone(),
-                        command: argv,
-                        exit_code: outcome.exit_code,
-                        stdout: outcome.stdout,
-                        stderr: outcome.stderr,
-                        duration_ms: outcome.duration_ms,
-                    }));
-                }
-                capture_outputs(
-                    ctx.exec_root,
-                    ctx.owner,
-                    ctx.action.idx,
-                    &ctx.action.outputs,
-                    ctx.cache,
-                )?
+                execute_run_action(ctx, cmd, env, cwd.as_ref(), resolve_tset)?
             }
             _ => execute_builtin_action_with_tsets(
-                ctx.owner,
                 ctx.action,
                 ctx.inputs,
                 ctx.exec_root,
@@ -161,6 +108,8 @@ impl LocalExecutor {
 }
 
 impl ActionExecutor for LocalExecutor {
+    /// Executes an action through the canonical action cache without resolving `TSetProjection` nodes.
+    /// Callers with transitive sets must use `compute_action_digest_with_tsets` and `execute_uncached_with_tsets`.
     fn execute(&self, ctx: &ActionContext<'_>) -> Result<ActionResultValue> {
         let action_digest = compute_action_digest(ctx.action, ctx.inputs, ctx.platform)?;
         let (local_only, allow_cache_upload) = match &ctx.action.kind {
@@ -172,26 +121,96 @@ impl ActionExecutor for LocalExecutor {
             _ => (false, true),
         };
         let uses_cache = ctx.action.kind.uses_action_cache() && !local_only;
+        let digest_obj = Digest {
+            sha256: action_digest.clone(),
+            size_bytes: 0,
+        };
+        let owner_prefix = canonical_output_prefix(ctx.owner);
+        let expected_short_paths: Vec<String> = ctx
+            .action
+            .outputs
+            .iter()
+            .map(|out| out.short_path.clone())
+            .collect();
         if uses_cache
-            && let Some(cached) = ctx.cache.get_action_result(&Digest {
-                sha256: action_digest.clone(),
-                size_bytes: 0,
-            })?
+            && let Some((cached, _source)) = ctx.cache.get_action_result_canonical(
+                &digest_obj,
+                &owner_prefix,
+                &expected_short_paths,
+            )?
         {
             return Ok(cached);
         }
-        let result = self.execute_uncached(ctx, action_digest.clone())?;
+        let result = self.execute_uncached(ctx, action_digest)?;
         if uses_cache && allow_cache_upload {
-            ctx.cache.put_action_result(
-                &Digest {
-                    sha256: action_digest,
-                    size_bytes: 0,
-                },
-                &result,
-            )?;
+            ctx.cache
+                .put_action_result_canonical(&digest_obj, &owner_prefix, &result)?;
         }
         Ok(result)
     }
+}
+
+fn execute_run_action(
+    ctx: &ActionContext<'_>,
+    cmd: &CmdArgsSpec,
+    env: &BTreeMap<String, CmdArgsSpec>,
+    cwd: Option<&ArtifactId>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<BTreeMap<String, ArtifactValue>> {
+    stage_inputs_with_writable_cwd(ctx.exec_root, ctx.inputs, ctx.cache, cwd)?;
+    prepare_output_dirs(
+        ctx.exec_root,
+        ctx.owner,
+        ctx.action.idx,
+        &ctx.action.outputs,
+    )?;
+    let argv = render_cmd_args_with_tsets(cmd, ctx.exec_root, resolve_tset)?;
+    let mut env_map = BTreeMap::new();
+    for (key, spec) in env {
+        env_map.insert(
+            key.clone(),
+            render_cmd_string_with_tsets(spec, ctx.exec_root, resolve_tset)?,
+        );
+    }
+    let run_cwd = match cwd {
+        Some(id) => ctx
+            .exec_root
+            .join(normalize_rel_path(&id.canonical_rel_path())?),
+        None => ctx.exec_root.to_path_buf(),
+    };
+    let sandbox = SandboxContext {
+        mode: ctx.sandbox_mode,
+        trees_root: Some(ctx.cache.local().trees_root()),
+        cas_dir: Some(ctx.cache.local().cas_dir()),
+        workspace_roots: ctx.workspace_roots,
+    };
+    let outcome = run_subprocess_sandboxed(
+        ctx.exec_root,
+        ctx.tmp_dir,
+        &argv,
+        &env_map,
+        &run_cwd,
+        Some(&sandbox),
+    )?;
+    if outcome.exit_code != 0 {
+        return Err(Error::new(ActionFailure {
+            target: ctx.owner.target.canonical(),
+            category: ctx.action.category.clone(),
+            identifier: ctx.action.identifier.clone(),
+            command: argv,
+            exit_code: outcome.exit_code,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            duration_ms: outcome.duration_ms,
+        }));
+    }
+    capture_outputs(
+        ctx.exec_root,
+        ctx.owner,
+        ctx.action.idx,
+        &ctx.action.outputs,
+        ctx.cache,
+    )
 }
 
 /// Computes a deterministic, host-path-free action digest covering canonicalized kind, outputs,
@@ -375,41 +394,13 @@ pub(crate) fn canonical_cmd_args(
                 root_id,
                 name,
                 order,
-            } => {
-                let tset = TSet {
-                    root_id: root_id.clone(),
-                };
-                let expanded: Vec<JsonValue> = tset
-                    .traverse(*order, resolve_tset)
-                    .into_iter()
-                    .filter_map(|(_, node)| {
-                        node.args_projections
-                            .get(name)
-                            .map(|proj| canonical_cmd_args(proj, resolve_tset))
-                    })
-                    .collect();
-                json!({ "kind": "tset_projection", "val": expanded })
-            }
+            } => canonical_tset_projection(root_id, name, *order, resolve_tset),
         })
         .collect();
     let hidden_projections: Vec<JsonValue> = spec
         .hidden_projections
         .iter()
-        .map(|proj| {
-            let tset = TSet {
-                root_id: proj.root_id.clone(),
-            };
-            let expanded: Vec<JsonValue> = tset
-                .traverse(proj.order, resolve_tset)
-                .into_iter()
-                .filter_map(|(_, node)| {
-                    node.args_projections
-                        .get(&proj.name)
-                        .map(|inner| canonical_cmd_args(inner, resolve_tset))
-                })
-                .collect();
-            json!({ "kind": "tset_projection", "val": expanded })
-        })
+        .map(|proj| canonical_tset_projection(&proj.root_id, &proj.name, proj.order, resolve_tset))
         .collect();
     let mut payload = json!({
         "parts": parts,
@@ -425,6 +416,27 @@ pub(crate) fn canonical_cmd_args(
         payload["hidden_projections"] = JsonValue::Array(hidden_projections);
     }
     payload
+}
+
+fn canonical_tset_projection(
+    root_id: &str,
+    name: &str,
+    order: TraversalOrder,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> JsonValue {
+    let tset = TSet {
+        root_id: root_id.to_string(),
+    };
+    let expanded: Vec<JsonValue> = tset
+        .traverse(order, resolve_tset)
+        .into_iter()
+        .filter_map(|(_, node)| {
+            node.args_projections
+                .get(name)
+                .map(|proj| canonical_cmd_args(proj, resolve_tset))
+        })
+        .collect();
+    json!({ "kind": "tset_projection", "val": expanded })
 }
 
 #[cfg(test)]

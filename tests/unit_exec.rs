@@ -2,11 +2,15 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -15,6 +19,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::slice::from_ref;
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use flate2::Compression;
 use flate2::Crc;
@@ -35,9 +43,13 @@ use super::local::run_subprocess;
 use super::map_protocol::BatchReport;
 use super::map_protocol::BatchReportEntry;
 use super::map_protocol::DiscoverManifest;
+use super::map_protocol::PreparedMapDigest;
 use super::map_protocol::compute_map_item_digest;
 use super::map_protocol::validate_batch_report;
 use super::map_protocol::validate_manifest;
+use super::sandbox::BlockedPaths;
+#[cfg(target_os = "linux")]
+use super::sandbox::PreparedSandbox;
 use super::sandbox::SandboxContext;
 use super::sandbox::SandboxPolicy;
 use super::sandbox::expand_dir_excluding;
@@ -46,6 +58,7 @@ use super::sandbox::landlock_abi_version;
 use super::staging::ExecSandbox;
 use super::staging::capture_outputs;
 use super::staging::materialize_outputs;
+use super::staging::prune_stale_outputs;
 use super::staging::stage_inputs;
 use super::staging::stage_inputs_with_writable_cwd;
 use crate::cache::CasStore;
@@ -60,6 +73,7 @@ use crate::fs_util::is_abs_host_path;
 #[cfg(unix)]
 use crate::fs_util::is_executable;
 use crate::fs_util::sha256_bytes;
+use crate::fs_util::validate_symlink_map;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
 use crate::model::ArtifactId;
@@ -1713,9 +1727,11 @@ fn sandbox_policy_expands_system_dir_to_exclude_nested_blocked_path() {
     let mut seen_ro = HashSet::new();
 
     // Act: expand the synthetic system root while excluding the nested home directory.
+    let blocked = BlockedPaths::from_env_and_roots(&[]);
     expand_dir_excluding(
         &sys_root,
         &[nested_home.as_path()],
+        &blocked,
         &mut ro_paths,
         &seen_rw,
         &mut seen_ro,
@@ -2029,4 +2045,427 @@ fn sandbox_off_allows_unsandboxed_action_execution() {
     };
     let text = String::from_utf8(cache.get_bytes(digest).unwrap().unwrap()).unwrap();
     assert_eq!(text, "repo-secret");
+}
+
+#[test]
+fn extract_archive_corrupt_xz_surfaces_xz_stderr_context() {
+    // Arrange: write XZ magic followed by invalid payload bytes.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let mut corrupt = vec![0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00];
+    corrupt.extend_from_slice(b"not-valid-xz-stream");
+
+    // Act: attempt to extract the corrupt .tar.xz stream.
+    let err = execute_extract(dir.path(), &cache, &corrupt, "", "xz").unwrap_err();
+
+    // Assert: error surfaces xz failure context rather than only a tar EOF message.
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("xz decompression failed"),
+        "unexpected error: {message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_archive_tar_non_utf8_path_returns_error() {
+    // Arrange: build a tar archive whose entry path contains invalid UTF-8 bytes.
+    let dir = tempdir().unwrap();
+    let tar_path = dir.path().join("bad-utf8.tar");
+    {
+        let file = File::create(&tar_path).unwrap();
+        let mut builder = TarBuilder::new(file);
+        let data = b"payload";
+        let mut header = TarHeader::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        let bad_path = Path::new(OsStr::from_bytes(b"dir/\xff.txt"));
+        builder
+            .append_data(&mut header, bad_path, &data[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+
+    // Act: extract the tar archive containing a non-UTF-8 path.
+    let result = extract_archive_to_manifest(&tar_path, "", Some("tar"), &cache);
+
+    // Assert: extraction fails loudly on non-UTF-8 paths.
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("non-UTF-8"), "unexpected error: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_subprocess_background_grandchild_returns_without_hanging() {
+    // Arrange: spawn a shell that starts a long-lived grandchild inheriting stdout/stderr.
+    let dir = tempdir().unwrap();
+    let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
+    fs::create_dir_all(&exec_root).unwrap();
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "sleep 30 & echo done".to_string(),
+    ];
+    let start = Instant::now();
+
+    // Act: execute the subprocess and measure elapsed wall time.
+    let output = run_subprocess(&exec_root, &tmp_dir, &argv, &BTreeMap::new(), &exec_root).unwrap();
+
+    // Assert: parent exit kills the grandchild and unblocks pipe readers promptly.
+    assert_eq!(output.exit_code, 0);
+    assert_eq!(output.stdout.trim(), "done");
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn compute_map_item_digest_extra_staged_input_changes_digest() {
+    // Arrange: build a MapSpec whose staged inputs include an extra runner artifact outside spec.inputs.
+    let platform = test_platform();
+    let listed = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "case.txt".to_string(),
+        package: String::new(),
+    };
+    let runner = ArtifactId::Source {
+        repo: RepoId::root(),
+        path: "runner.bin".to_string(),
+        package: String::new(),
+    };
+    let spec = MapSpec {
+        map_name: "tests".to_string(),
+        discover_cmd: CmdArgsSpec::default(),
+        run_cmd: CmdArgsSpec {
+            parts: vec![CmdArgPart::Artifact(runner.clone())],
+            ..CmdArgsSpec::default()
+        },
+        env: BTreeMap::new(),
+        inputs: vec![listed.clone()],
+        fingerprint_covered_inputs: vec![],
+        batch: false,
+        max_batch_size: 1,
+        is_test: true,
+    };
+    let case = TestCaseSpec {
+        id: "c1".to_string(),
+        fingerprint: "fp".to_string(),
+        inputs: vec!["case.txt".to_string()],
+    };
+    let make_inputs = |runner_bytes: &[u8]| {
+        BTreeMap::from([
+            (
+                listed.clone(),
+                ArtifactValue::File {
+                    digest: Digest {
+                        sha256: sha256_bytes(b"case"),
+                        size_bytes: 4,
+                    },
+                    executable: false,
+                },
+            ),
+            (
+                runner.clone(),
+                ArtifactValue::File {
+                    digest: Digest {
+                        sha256: sha256_bytes(runner_bytes),
+                        size_bytes: runner_bytes.len() as u64,
+                    },
+                    executable: true,
+                },
+            ),
+        ])
+    };
+    let inputs_v1 = make_inputs(b"runner-v1");
+    let inputs_v2 = make_inputs(b"runner-v2");
+    let resolve_tset = |_: &str| None;
+
+    // Act: compute digests with two different runner contents and via PreparedMapDigest.
+    let d1 = compute_map_item_digest(&spec, &case, &inputs_v1, &platform).unwrap();
+    let d2 = compute_map_item_digest(&spec, &case, &inputs_v2, &platform).unwrap();
+    let prepared = PreparedMapDigest::new(&spec, &inputs_v1, &platform, &resolve_tset).unwrap();
+    let d1_prepared = prepared.compute_case_digest(&case).unwrap();
+
+    // Assert: extra staged input changes digest and prepared helper matches direct computation.
+    assert_ne!(d1, d2);
+    assert_eq!(d1, d1_prepared);
+}
+
+#[test]
+fn validate_symlink_map_unsafe_initial_target_returns_error() {
+    // Arrange: construct maps whose initial symlink targets are unsafe.
+    let cases = [
+        BTreeMap::from([("link".to_string(), "/etc/passwd".to_string())]),
+        BTreeMap::from([("link".to_string(), "..\\escape".to_string())]),
+        BTreeMap::from([("link".to_string(), String::new())]),
+        BTreeMap::from([("link".to_string(), "a\0b".to_string())]),
+    ];
+
+    // Act: validate each symlink map directly.
+    let results: Vec<_> = cases.iter().map(validate_symlink_map).collect();
+
+    // Assert: every unsafe initial target is rejected.
+    for (idx, result) in results.iter().enumerate() {
+        assert!(result.is_err(), "case {idx} should fail: {:?}", cases[idx]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_expand_dir_excluding_skips_symlinks_to_blocked_targets() {
+    // Arrange: build a synthetic system root containing symlinks to blocked and unblocked targets.
+    let dir = tempdir().unwrap();
+    let sys_root = dir.path().join("usr");
+    let sys_bin = sys_root.join("bin");
+    let nested_home = sys_root.join("local/home/user");
+    let home_link = sys_root.join("home_link");
+    let ancestor_link = sys_root.join("ancestor_link");
+    let tmp_link = sys_root.join("tmp_link");
+    let safe_link = sys_root.join("bin_link");
+    fs::create_dir_all(&sys_bin).unwrap();
+    fs::create_dir_all(&nested_home).unwrap();
+    symlink(&nested_home, &home_link).unwrap();
+    symlink(sys_root.join("local"), &ancestor_link).unwrap();
+    symlink("/tmp", &tmp_link).unwrap();
+    symlink(&sys_bin, &safe_link).unwrap();
+    let blocked = BlockedPaths::from_env_and_roots(&[]);
+    let mut ro_paths = Vec::new();
+    let seen_rw = HashSet::new();
+    let mut seen_ro = HashSet::new();
+
+    // Act: expand the system root while excluding nested_home.
+    expand_dir_excluding(
+        &sys_root,
+        &[nested_home.as_path()],
+        &blocked,
+        &mut ro_paths,
+        &seen_rw,
+        &mut seen_ro,
+    );
+
+    // Assert: symlinks to blocked targets or ancestors are excluded while safe sibling symlinks remain.
+    assert!(ro_paths.contains(&sys_bin));
+    assert!(ro_paths.contains(&safe_link));
+    assert!(!ro_paths.contains(&home_link));
+    assert!(!ro_paths.contains(&ancestor_link));
+    assert!(!ro_paths.contains(&tmp_link));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_prepare_heuristic_invalid_ro_paths_succeeds() {
+    // Arrange: build a SandboxPolicy with an argv path that triggers ENOTDIR when opened.
+    if landlock_abi_version().is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
+    fs::create_dir_all(&exec_root).unwrap();
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let ctx = SandboxContext {
+        mode: SandboxMode::Auto,
+        trees_root: None,
+        cas_dir: None,
+        workspace_roots: &[],
+    };
+    let args = vec![
+        "/bin/sh/not-a-dir".to_string(),
+        "--opt=/bin/sh/also-not-a-dir".to_string(),
+    ];
+    let policy = SandboxPolicy::for_action(
+        &exec_root,
+        &tmp_dir,
+        &ctx,
+        Path::new("/bin/sh"),
+        &args,
+        &BTreeMap::new(),
+    );
+
+    // Act: prepare the Landlock ruleset for the policy.
+    let prepared = PreparedSandbox::prepare(&policy);
+
+    // Assert: heuristic ENOTDIR read-only candidates do not abort sandbox preparation.
+    assert!(prepared.is_ok(), "unexpected error: {:?}", prepared.err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_attach_dropped_sandbox_still_restricts_child() {
+    // Arrange: prepare a sandbox blocking a secret file outside exec_root/tmp_dir, attach it, then drop it.
+    if landlock_abi_version().is_none() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path().join("repo");
+    let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
+    let secret = repo_root.join("secret.txt");
+    fs::create_dir_all(&repo_root).unwrap();
+    fs::create_dir_all(&exec_root).unwrap();
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::write(&secret, "hidden").unwrap();
+    let roots = vec![repo_root];
+    let ctx = SandboxContext {
+        mode: SandboxMode::Auto,
+        trees_root: None,
+        cas_dir: None,
+        workspace_roots: &roots,
+    };
+    let policy = SandboxPolicy::for_action(
+        &exec_root,
+        &tmp_dir,
+        &ctx,
+        Path::new("/bin/cat"),
+        &[],
+        &BTreeMap::new(),
+    );
+    let mut cmd = Command::new("/bin/cat");
+    cmd.arg(&secret);
+    let prepared = PreparedSandbox::prepare(&policy).unwrap().unwrap();
+    prepared.attach(&mut cmd);
+    drop(prepared);
+
+    // Act: spawn the command after PreparedSandbox has been dropped.
+    let output = cmd.output().unwrap();
+
+    // Assert: the Arc-held ruleset fd stayed valid and blocked access to the secret file.
+    assert!(!output.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_inputs_nested_file_before_parent_dir_keeps_dir_contents() {
+    // Arrange: create a Declared file at dir/extra.txt (action_idx 0) iterating before Declared dir (action_idx 1).
+    let tmp = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(tmp.path()).unwrap());
+    let dir_digest = cache.put_bytes(b"from-dir").unwrap();
+    let extra_digest = cache.put_bytes(b"stale-extra").unwrap();
+    let owner = test_owner("nested");
+    let nested_file = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 0,
+        short_path: "dir/extra.txt".to_string(),
+        is_dir: false,
+    };
+    let parent_dir = ArtifactId::Declared {
+        owner,
+        action_idx: 1,
+        short_path: "dir".to_string(),
+        is_dir: true,
+    };
+    assert!(nested_file < parent_dir);
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "inside.txt".to_string(),
+        digest: dir_digest,
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let inputs = BTreeMap::from([
+        (
+            nested_file,
+            ArtifactValue::File {
+                digest: extra_digest,
+                executable: false,
+            },
+        ),
+        (parent_dir.clone(), ArtifactValue::Directory { manifest }),
+    ]);
+    let exec_root = tmp.path().join("exec");
+
+    // Act: stage both inputs into exec_root.
+    stage_inputs(&exec_root, &inputs, &cache).unwrap();
+
+    // Assert: enclosing directory is staged intact and the superseded nested file is absent.
+    let staged_dir = exec_root.join(parent_dir.canonical_rel_path());
+    assert_eq!(
+        fs::read_to_string(staged_dir.join("inside.txt")).unwrap(),
+        "from-dir"
+    );
+    assert!(!staged_dir.join("extra.txt").exists());
+}
+
+#[test]
+fn materialize_outputs_unnormalized_entry_normalizes_before_pruning() {
+    // Arrange: build a manifest with an unnormalized rel_path and a pre-existing file at the normalized path.
+    let dir = tempdir().unwrap();
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let digest = cache.put_bytes(b"kept").unwrap();
+    let owner = test_owner("norm-dir");
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "./file.txt".to_string(),
+        digest,
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let output_dir = dir.path().join(
+        ArtifactId::Declared {
+            owner: owner.clone(),
+            action_idx: 0,
+            short_path: "out".to_string(),
+            is_dir: true,
+        }
+        .canonical_rel_path(),
+    );
+    fs::create_dir_all(&output_dir).unwrap();
+    fs::write(output_dir.join("file.txt"), b"kept").unwrap();
+    fs::write(output_dir.join("stale.txt"), b"old").unwrap();
+    let outputs = BTreeMap::from([("out".to_string(), ArtifactValue::Directory { manifest })]);
+    let mut stats = Stats::default();
+
+    // Act: materialize the output directory.
+    materialize_outputs(dir.path(), &owner, 0, &outputs, &cache, &mut stats).unwrap();
+
+    // Assert: matching normalized file is preserved without re-materializing and stale file is pruned.
+    assert_eq!(stats.artifacts_materialized, 0);
+    assert_eq!(
+        fs::read_to_string(output_dir.join("file.txt")).unwrap(),
+        "kept"
+    );
+    assert!(!output_dir.join("stale.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_stale_outputs_non_notfound_error_propagates() {
+    // Arrange: create a regular file so statting a child path beneath it yields ENOTDIR.
+    let dir = tempdir().unwrap();
+    let blocking_file = dir.path().join("not-a-dir");
+    fs::write(&blocking_file, b"file").unwrap();
+
+    // Act: attempt to prune stale outputs beneath the regular file.
+    let prune_err = prune_stale_outputs(
+        &blocking_file.join("child"),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    );
+
+    // Assert: non-NotFound errors propagate instead of returning Ok(()).
+    assert!(prune_err.is_err());
+}
+
+#[test]
+fn glob_matches_utf8_and_backtracking_star_match_correctly() {
+    // Arrange: define ASCII backtracking and UTF-8 wildcard pattern pairs.
+    let cases = [
+        ("a*b*c", "axbybzc", true),
+        ("a*b*c", "axbybz", false),
+        ("*.rs", "main.rs", true),
+        ("*é?.txt", "café1.txt", true),
+        ("*é?.txt", "café12.txt", false),
+        ("a**", "a", true),
+    ];
+
+    // Act: evaluate each pattern against its path.
+    let actual: Vec<bool> = cases
+        .iter()
+        .map(|(pat, path, _)| glob_matches(pat, path))
+        .collect();
+
+    // Assert: every match result matches the expected value.
+    let expected: Vec<bool> = cases.iter().map(|(_, _, want)| *want).collect();
+    assert_eq!(actual, expected);
 }

@@ -2,11 +2,16 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
+use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+use std::process::Child;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::process::Stdio;
 use std::str;
 use std::thread;
@@ -55,84 +60,16 @@ enum ArchiveFormat {
     TarZst,
 }
 
-#[derive(Default)]
-struct ExtractTracker {
-    dirs: BTreeSet<String>,
-    entries: BTreeSet<String>,
-    symlinks: BTreeMap<String, String>,
-    regular_files: BTreeMap<String, (Digest, bool)>,
-    tree_entries: Vec<TreeEntry>,
-}
-
-impl ExtractTracker {
-    fn record_dir(&mut self, rel: &str) -> Result<()> {
-        if self.entries.contains(rel) {
-            bail!("archive directory '{rel}' conflicts with existing file or symlink");
-        }
-        self.record_ancestors(rel, "archive directory")?;
-        self.dirs.insert(rel.to_string());
-        Ok(())
-    }
-
-    fn record_entry(&mut self, rel: &str) -> Result<()> {
-        if self.dirs.contains(rel) || !self.entries.insert(rel.to_string()) {
-            bail!("duplicate or conflicting archive entry '{rel}'");
-        }
-        self.record_ancestors(rel, "archive entry")
-    }
-
-    fn record_ancestors(&mut self, rel: &str, kind: &str) -> Result<()> {
-        let mut cursor = rel;
-        while let Some((parent, _)) = cursor.rsplit_once('/') {
-            if self.entries.contains(parent) {
-                bail!("{kind} '{rel}' traverses existing file or symlink '{parent}'");
-            }
-            self.dirs.insert(parent.to_string());
-            cursor = parent;
-        }
-        Ok(())
-    }
-
-    fn record_file(&mut self, rel: &str, digest: Digest, executable: bool) -> Result<()> {
-        self.record_entry(rel)?;
-        self.regular_files
-            .insert(rel.to_string(), (digest.clone(), executable));
-        self.tree_entries.push(TreeEntry {
-            rel_path: rel.to_string(),
-            digest,
-            executable,
-            symlink_target: None,
-        });
-        Ok(())
-    }
-
-    fn record_hardlink(&mut self, rel: &str, src_rel: &str) -> Result<()> {
-        let Some((digest, executable)) = self.regular_files.get(src_rel).cloned() else {
-            bail!("tar hardlink '{rel}' target '{src_rel}' is not an extracted regular file");
-        };
-        self.record_file(rel, digest, executable)
-    }
-
-    fn record_symlink(&mut self, rel: &str, target: &str) -> Result<()> {
-        self.record_entry(rel)?;
-        validate_tree_symlink(rel, target)?;
-        self.symlinks.insert(rel.to_string(), target.to_string());
-        self.tree_entries.push(TreeEntry {
-            rel_path: rel.to_string(),
-            digest: Digest {
-                sha256: sha256_bytes(target.as_bytes()),
-                size_bytes: target.len() as u64,
-            },
-            executable: false,
-            symlink_target: Some(target.to_string()),
-        });
-        Ok(())
-    }
-
-    fn finish(self) -> Result<TreeManifest> {
-        validate_symlink_map(&self.symlinks)?;
-        TreeManifest::from_entries(self.tree_entries)
-    }
+struct ZipCdEntry<'a> {
+    raw_name: &'a str,
+    version_made_by: u16,
+    flags: u16,
+    method: u16,
+    expected_crc: u32,
+    comp_size: u64,
+    uncomp_size: u64,
+    ext_attr: u32,
+    local_offset: u64,
 }
 
 /// Streams archive entries directly into local CAS without extracting into a temporary directory.
@@ -164,7 +101,15 @@ pub(crate) fn extract_archive_to_manifest(
 fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<ArchiveFormat> {
     let mut header = [0u8; TAR_USTAR_OFFSET + TAR_USTAR_MAGIC.len()];
     let mut file = File::open(path)?;
-    let count = file.read(&mut header)?;
+    let mut count = 0usize;
+    while count < header.len() {
+        match file.read(&mut header[count..]) {
+            Ok(0) => break,
+            Ok(read) => count += read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
     let slice = &header[..count];
     if slice.starts_with(&GZIP_MAGIC) {
         return Ok(ArchiveFormat::TarGz);
@@ -218,34 +163,62 @@ fn unpack_piped_tar(
         .stderr
         .take()
         .ok_or_else(|| anyhow!("{tool} missing stderr pipe"))?;
-    let (unpack_result, stderr_bytes) = thread::scope(|scope| {
+    let (unpack_result, wait_result, stderr_bytes) = thread::scope(|scope| {
         let stderr_handle = scope.spawn(move || {
             let mut buf = Vec::new();
             let _ = stderr.read_to_end(&mut buf);
             buf
         });
         let unpacked = unpack_tar(stdout, strip, cache);
+        let waited = wait_or_kill_child(&mut child, unpacked.is_err());
         let collected = stderr_handle.join().unwrap_or_default();
-        (unpacked, collected)
+        (unpacked, waited, collected)
     });
-    let status = child.wait()?;
-    let manifest = unpack_result?;
-    if !status.success() {
-        bail!(
-            "{tool} decompression failed ({}): {}",
-            status,
-            String::from_utf8_lossy(&stderr_bytes).trim()
-        );
+    let (status, killed) = wait_result?;
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    let stderr_trimmed = stderr_text.trim();
+    match unpack_result {
+        Ok(manifest) if status.success() => Ok(manifest),
+        Ok(_) => bail!("{tool} decompression failed ({status}): {stderr_trimmed}"),
+        Err(err) if !status.success() && !stderr_trimmed.is_empty() => Err(err.context(format!(
+            "{tool} decompression failed ({status}): {stderr_trimmed}"
+        ))),
+        Err(err) if !killed && !status.success() && !is_sigpipe(status) => {
+            Err(err.context(format!("{tool} decompression failed ({status})")))
+        }
+        Err(err) => Err(err),
     }
-    Ok(manifest)
+}
+
+fn wait_or_kill_child(child: &mut Child, should_kill: bool) -> Result<(ExitStatus, bool)> {
+    let mut killed = false;
+    if should_kill && child.try_wait()?.is_none() {
+        let _ = child.kill();
+        killed = true;
+    }
+    Ok((child.wait()?, killed))
+}
+
+#[cfg(unix)]
+fn is_sigpipe(status: ExitStatus) -> bool {
+    status.signal() == Some(libc::SIGPIPE)
+}
+
+#[cfg(not(unix))]
+fn is_sigpipe(_status: ExitStatus) -> bool {
+    false
 }
 
 fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<TreeManifest> {
     let mut archive = Archive::new(reader);
-    let mut tracker = ExtractTracker::default();
+    let mut tracker = ExtractTracker::new(true);
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let raw_path = entry.path()?.to_string_lossy().replace('\\', "/");
+        let raw_path = entry
+            .path()?
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 tar entry path"))?
+            .replace('\\', "/");
         let Some(rel) = strip_archive_path(&raw_path, strip)? else {
             continue;
         };
@@ -259,14 +232,20 @@ fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<T
             let link_name = entry
                 .link_name()?
                 .ok_or_else(|| anyhow!("tar symlink '{rel}' missing target"))?;
-            tracker.record_symlink(&rel, &link_name.to_string_lossy())?;
+            let target = link_name
+                .to_str()
+                .ok_or_else(|| anyhow!("non-UTF-8 tar symlink target at '{rel}'"))?;
+            tracker.record_symlink(&rel, target)?;
             continue;
         }
         if entry_type == EntryType::Link {
             let link_name = entry
                 .link_name()?
                 .ok_or_else(|| anyhow!("tar hardlink '{rel}' missing target"))?;
-            let link_raw = link_name.to_string_lossy().replace('\\', "/");
+            let link_raw = link_name
+                .to_str()
+                .ok_or_else(|| anyhow!("non-UTF-8 tar hardlink target at '{rel}'"))?
+                .replace('\\', "/");
             let Some(src_rel) = strip_archive_path(&link_raw, strip)? else {
                 bail!("tar hardlink '{rel}' points outside strip_prefix");
             };
@@ -284,6 +263,44 @@ fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<T
 fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result<TreeManifest> {
     let mut file = File::open(archive_path)?;
     let len = file.metadata()?.len();
+    let (cd, total_entries) = read_zip_central_directory(&mut file, len)?;
+    let mut tracker = ExtractTracker::new(false);
+    let mut cursor = 0usize;
+    for _ in 0..total_entries {
+        let entry = parse_zip_cd_entry(&cd, &mut cursor)?;
+        let normalized_name = entry.raw_name.replace('\\', "/");
+        let is_unix = (entry.version_made_by >> 8) == ZIP_UNIX_OS;
+        let unix_mode = if is_unix {
+            (entry.ext_attr >> 16) as u16
+        } else {
+            0
+        };
+        let is_dir =
+            normalized_name.ends_with('/') || (is_unix && (unix_mode & 0o170000) == 0o040000);
+        let Some(rel) = strip_archive_path(&normalized_name, strip)? else {
+            continue;
+        };
+        if is_dir {
+            tracker.record_dir(&rel)?;
+            continue;
+        }
+        if entry.flags & ZIP_FLAG_ENCRYPTED != 0 {
+            bail!("encrypted zip entry '{rel}' is not supported");
+        }
+        seek_zip_entry_data(&mut file, len, entry.local_offset, entry.comp_size)?;
+        if is_unix && (unix_mode & 0o170000) == 0o120000 {
+            let payload = read_zip_symlink(&mut file, &entry)?;
+            let link_target = String::from_utf8(payload).context("non-UTF-8 zip symlink target")?;
+            tracker.record_symlink(&rel, &link_target)?;
+            continue;
+        }
+        let digest = store_zip_entry(&mut file, &entry, cache)?;
+        tracker.record_file(&rel, digest, is_unix && (unix_mode & 0o111) != 0)?;
+    }
+    tracker.finish()
+}
+
+fn read_zip_central_directory(file: &mut File, len: u64) -> Result<(Vec<u8>, u16)> {
     if len < 22 {
         bail!("zip archive is truncated ({len} bytes)");
     }
@@ -320,82 +337,51 @@ fn extract_zip(archive_path: &Path, strip: &str, cache: &LayeredCache) -> Result
     file.seek(SeekFrom::Start(cd_offset as u64))?;
     let mut cd = vec![0u8; cd_size as usize];
     file.read_exact(&mut cd)?;
-    let mut tracker = ExtractTracker::default();
-    let mut cursor = 0usize;
-    for _ in 0..total_entries {
-        if read_u32(&cd, cursor)? != ZIP_CD_SIG {
-            bail!("invalid zip central directory signature");
-        }
-        let version_made_by = read_u16(&cd, cursor + 4)?;
-        let flags = read_u16(&cd, cursor + 8)?;
-        let method = read_u16(&cd, cursor + 10)?;
-        let expected_crc = read_u32(&cd, cursor + 16)?;
-        let comp_size = read_u32(&cd, cursor + 20)? as u64;
-        let uncomp_size = read_u32(&cd, cursor + 24)? as u64;
-        let name_len = read_u16(&cd, cursor + 28)? as usize;
-        let extra_len = read_u16(&cd, cursor + 30)? as usize;
-        let comment_len = read_u16(&cd, cursor + 32)? as usize;
-        let ext_attr = read_u32(&cd, cursor + 38)?;
-        let local_offset = read_u32(&cd, cursor + 42)? as u64;
-        let name_start = cursor
-            .checked_add(46)
-            .ok_or_else(|| anyhow!("zip central directory entry overflow"))?;
-        let name_end = name_start
-            .checked_add(name_len)
-            .ok_or_else(|| anyhow!("zip entry name overflow"))?;
-        let name_bytes = cd
-            .get(name_start..name_end)
-            .ok_or_else(|| anyhow!("truncated zip entry name"))?;
-        let raw_name = str::from_utf8(name_bytes).context("non-UTF-8 zip entry name")?;
-        let next_cursor = name_end
-            .checked_add(extra_len)
-            .and_then(|pos| pos.checked_add(comment_len))
-            .filter(|pos| *pos <= cd.len())
-            .ok_or_else(|| anyhow!("truncated zip central directory entry"))?;
-        cursor = next_cursor;
-        let normalized_name = raw_name.replace('\\', "/");
-        let is_unix = (version_made_by >> 8) == ZIP_UNIX_OS;
-        let unix_mode = if is_unix { (ext_attr >> 16) as u16 } else { 0 };
-        let is_dir =
-            normalized_name.ends_with('/') || (is_unix && (unix_mode & 0o170000) == 0o040000);
-        let Some(rel) = strip_archive_path(&normalized_name, strip)? else {
-            continue;
-        };
-        if is_dir {
-            tracker.record_dir(&rel)?;
-            continue;
-        }
-        if flags & ZIP_FLAG_ENCRYPTED != 0 {
-            bail!("encrypted zip entry '{rel}' is not supported");
-        }
-        let data_offset = seek_zip_entry_data(&mut file, len, local_offset, comp_size)?;
-        file.seek(SeekFrom::Start(data_offset))?;
-        if is_unix && (unix_mode & 0o170000) == 0o120000 {
-            let mut payload = Vec::new();
-            read_zip_stream(
-                &mut file,
-                comp_size,
-                uncomp_size,
-                expected_crc,
-                method,
-                MAX_SYMLINK_BYTES,
-                &mut payload,
-            )?;
-            let link_target = String::from_utf8(payload).context("non-UTF-8 zip symlink target")?;
-            tracker.record_symlink(&rel, &link_target)?;
-            continue;
-        }
-        let digest = store_zip_entry(
-            &mut file,
-            comp_size,
-            uncomp_size,
-            expected_crc,
-            method,
-            cache,
-        )?;
-        tracker.record_file(&rel, digest, is_unix && (unix_mode & 0o111) != 0)?;
+    Ok((cd, total_entries))
+}
+
+fn parse_zip_cd_entry<'a>(cd: &'a [u8], cursor: &mut usize) -> Result<ZipCdEntry<'a>> {
+    let base = *cursor;
+    if read_u32(cd, base)? != ZIP_CD_SIG {
+        bail!("invalid zip central directory signature");
     }
-    tracker.finish()
+    let version_made_by = read_u16(cd, base + 4)?;
+    let flags = read_u16(cd, base + 8)?;
+    let method = read_u16(cd, base + 10)?;
+    let expected_crc = read_u32(cd, base + 16)?;
+    let comp_size = read_u32(cd, base + 20)? as u64;
+    let uncomp_size = read_u32(cd, base + 24)? as u64;
+    let name_len = read_u16(cd, base + 28)? as usize;
+    let extra_len = read_u16(cd, base + 30)? as usize;
+    let comment_len = read_u16(cd, base + 32)? as usize;
+    let ext_attr = read_u32(cd, base + 38)?;
+    let local_offset = read_u32(cd, base + 42)? as u64;
+    let name_start = base
+        .checked_add(46)
+        .ok_or_else(|| anyhow!("zip central directory entry overflow"))?;
+    let name_end = name_start
+        .checked_add(name_len)
+        .ok_or_else(|| anyhow!("zip entry name overflow"))?;
+    let name_bytes = cd
+        .get(name_start..name_end)
+        .ok_or_else(|| anyhow!("truncated zip entry name"))?;
+    let raw_name = str::from_utf8(name_bytes).context("non-UTF-8 zip entry name")?;
+    *cursor = name_end
+        .checked_add(extra_len)
+        .and_then(|pos| pos.checked_add(comment_len))
+        .filter(|pos| *pos <= cd.len())
+        .ok_or_else(|| anyhow!("truncated zip central directory entry"))?;
+    Ok(ZipCdEntry {
+        raw_name,
+        version_made_by,
+        flags,
+        method,
+        expected_crc,
+        comp_size,
+        uncomp_size,
+        ext_attr,
+        local_offset,
+    })
 }
 
 fn seek_zip_entry_data(
@@ -403,7 +389,7 @@ fn seek_zip_entry_data(
     archive_len: u64,
     local_offset: u64,
     comp_size: u64,
-) -> Result<u64> {
+) -> Result<()> {
     if local_offset
         .checked_add(30)
         .is_none_or(|end| end > archive_len)
@@ -419,12 +405,10 @@ fn seek_zip_entry_data(
     if read_u16(&header, 6)? & ZIP_FLAG_ENCRYPTED != 0 {
         bail!("encrypted zip local entry is not supported");
     }
-    let name_len = read_u16(&header, 26)? as u64;
-    let extra_len = read_u16(&header, 28)? as u64;
+    let skip_len = read_u16(&header, 26)? as u64 + read_u16(&header, 28)? as u64;
     let data_offset = local_offset
         .checked_add(30)
-        .and_then(|pos| pos.checked_add(name_len))
-        .and_then(|pos| pos.checked_add(extra_len))
+        .and_then(|pos| pos.checked_add(skip_len))
         .ok_or_else(|| anyhow!("zip local data offset overflow"))?;
     let data_end = data_offset
         .checked_add(comp_size)
@@ -432,7 +416,79 @@ fn seek_zip_entry_data(
     if data_end > archive_len {
         bail!("zip entry payload extends past end of archive");
     }
-    Ok(data_offset)
+    if skip_len > 0 {
+        file.seek(SeekFrom::Current(skip_len as i64))?;
+    }
+    Ok(())
+}
+
+fn store_zip_entry(
+    file: &mut File,
+    entry: &ZipCdEntry<'_>,
+    cache: &LayeredCache,
+) -> Result<Digest> {
+    with_zip_entry_reader(file, entry, entry.uncomp_size.saturating_add(1), |reader| {
+        let mut stream = reader;
+        let digest = cache.local().put_reader(&mut stream)?;
+        let size = digest.size_bytes;
+        Ok((digest, size))
+    })
+}
+
+fn read_zip_symlink(file: &mut File, entry: &ZipCdEntry<'_>) -> Result<Vec<u8>> {
+    with_zip_entry_reader(file, entry, MAX_SYMLINK_BYTES.saturating_add(1), |reader| {
+        let mut payload = Vec::new();
+        reader.read_to_end(&mut payload)?;
+        if payload.len() as u64 > MAX_SYMLINK_BYTES {
+            bail!("zip symlink target exceeds {MAX_SYMLINK_BYTES} bytes");
+        }
+        let size = payload.len() as u64;
+        Ok((payload, size))
+    })
+}
+
+fn with_zip_entry_reader<T>(
+    file: &mut File,
+    entry: &ZipCdEntry<'_>,
+    limit: u64,
+    consume: impl FnOnce(&mut dyn Read) -> Result<(T, u64)>,
+) -> Result<T> {
+    let limited = Read::by_ref(file).take(entry.comp_size);
+    let (value, actual_size, actual_crc) = match entry.method {
+        ZIP_METHOD_STORE => {
+            let mut reader = CrcReader::new(limited.take(limit));
+            let (value, size) = consume(&mut reader)?;
+            (value, size, reader.sum())
+        }
+        ZIP_METHOD_DEFLATE => {
+            let mut reader = CrcReader::new(DeflateDecoder::new(limited).take(limit));
+            let (value, size) = consume(&mut reader)?;
+            (value, size, reader.sum())
+        }
+        other => bail!("unsupported zip compression method {other}"),
+    };
+    verify_zip_entry_integrity(
+        actual_size,
+        entry.uncomp_size,
+        actual_crc,
+        entry.expected_crc,
+    )?;
+    Ok(value)
+}
+
+fn verify_zip_entry_integrity(
+    actual_size: u64,
+    expected_size: u64,
+    actual_crc: u32,
+    expected_crc: u32,
+) -> Result<()> {
+    if actual_size != expected_size {
+        bail!("zip entry size mismatch: expected {expected_size} bytes, got {actual_size}");
+    }
+    if actual_crc != expected_crc {
+        bail!("zip entry CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}");
+    }
+    Ok(())
 }
 
 struct CrcReader<R> {
@@ -461,75 +517,100 @@ impl<R: Read> Read for CrcReader<R> {
     }
 }
 
-fn verify_zip_entry_integrity(
-    actual_size: u64,
-    expected_size: u64,
-    actual_crc: u32,
-    expected_crc: u32,
-) -> Result<()> {
-    if actual_size != expected_size {
-        bail!("zip entry size mismatch: expected {expected_size} bytes, got {actual_size}");
-    }
-    if actual_crc != expected_crc {
-        bail!("zip entry CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}");
-    }
-    Ok(())
+struct ExtractTracker {
+    track_hardlinks: bool,
+    dirs: BTreeSet<String>,
+    entries: BTreeSet<String>,
+    symlinks: BTreeMap<String, String>,
+    regular_files: BTreeMap<String, (Digest, bool)>,
+    tree_entries: Vec<TreeEntry>,
 }
 
-fn store_zip_entry(
-    file: &mut File,
-    comp_size: u64,
-    uncomp_size: u64,
-    expected_crc: u32,
-    method: u16,
-    cache: &LayeredCache,
-) -> Result<Digest> {
-    let limit = uncomp_size.saturating_add(1);
-    let limited = Read::by_ref(file).take(comp_size);
-    let (digest, actual_crc) = match method {
-        ZIP_METHOD_STORE => {
-            let mut reader = CrcReader::new(limited.take(limit));
-            let digest = cache.local().put_reader(&mut reader)?;
-            (digest, reader.sum())
+impl ExtractTracker {
+    fn new(track_hardlinks: bool) -> Self {
+        Self {
+            track_hardlinks,
+            dirs: BTreeSet::new(),
+            entries: BTreeSet::new(),
+            symlinks: BTreeMap::new(),
+            regular_files: BTreeMap::new(),
+            tree_entries: Vec::new(),
         }
-        ZIP_METHOD_DEFLATE => {
-            let mut reader = CrcReader::new(DeflateDecoder::new(limited).take(limit));
-            let digest = cache.local().put_reader(&mut reader)?;
-            (digest, reader.sum())
-        }
-        other => bail!("unsupported zip compression method {other}"),
-    };
-    verify_zip_entry_integrity(digest.size_bytes, uncomp_size, actual_crc, expected_crc)?;
-    Ok(digest)
-}
+    }
 
-fn read_zip_stream(
-    file: &mut File,
-    comp_size: u64,
-    uncomp_size: u64,
-    expected_crc: u32,
-    method: u16,
-    max_bytes: u64,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let limited = Read::by_ref(file).take(comp_size);
-    match method {
-        ZIP_METHOD_STORE => {
-            limited.take(max_bytes + 1).read_to_end(out)?;
+    fn record_dir(&mut self, rel: &str) -> Result<()> {
+        if self.entries.contains(rel) {
+            bail!("archive directory '{rel}' conflicts with existing file or symlink");
         }
-        ZIP_METHOD_DEFLATE => {
-            DeflateDecoder::new(limited)
-                .take(max_bytes + 1)
-                .read_to_end(out)?;
+        self.record_ancestors(rel, "archive directory")?;
+        self.dirs.insert(rel.to_string());
+        Ok(())
+    }
+
+    fn record_entry(&mut self, rel: &str) -> Result<()> {
+        if self.dirs.contains(rel) || !self.entries.insert(rel.to_string()) {
+            bail!("duplicate or conflicting archive entry '{rel}'");
         }
-        other => bail!("unsupported zip compression method {other}"),
+        self.record_ancestors(rel, "archive entry")
     }
-    if out.len() as u64 > max_bytes {
-        bail!("zip symlink target exceeds {max_bytes} bytes");
+
+    fn record_ancestors(&mut self, rel: &str, kind: &str) -> Result<()> {
+        let mut cursor = rel;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if self.dirs.contains(parent) {
+                return Ok(());
+            }
+            if self.entries.contains(parent) {
+                bail!("{kind} '{rel}' traverses existing file or symlink '{parent}'");
+            }
+            self.dirs.insert(parent.to_string());
+            cursor = parent;
+        }
+        Ok(())
     }
-    let mut crc = Crc::new();
-    crc.update(out);
-    verify_zip_entry_integrity(out.len() as u64, uncomp_size, crc.sum(), expected_crc)
+
+    fn record_file(&mut self, rel: &str, digest: Digest, executable: bool) -> Result<()> {
+        self.record_entry(rel)?;
+        if self.track_hardlinks {
+            self.regular_files
+                .insert(rel.to_string(), (digest.clone(), executable));
+        }
+        self.tree_entries.push(TreeEntry {
+            rel_path: rel.to_string(),
+            digest,
+            executable,
+            symlink_target: None,
+        });
+        Ok(())
+    }
+
+    fn record_hardlink(&mut self, rel: &str, src_rel: &str) -> Result<()> {
+        let Some((digest, executable)) = self.regular_files.get(src_rel).cloned() else {
+            bail!("tar hardlink '{rel}' target '{src_rel}' is not an extracted regular file");
+        };
+        self.record_file(rel, digest, executable)
+    }
+
+    fn record_symlink(&mut self, rel: &str, target: &str) -> Result<()> {
+        self.record_entry(rel)?;
+        validate_tree_symlink(rel, target)?;
+        self.symlinks.insert(rel.to_string(), target.to_string());
+        self.tree_entries.push(TreeEntry {
+            rel_path: rel.to_string(),
+            digest: Digest {
+                sha256: sha256_bytes(target.as_bytes()),
+                size_bytes: target.len() as u64,
+            },
+            executable: false,
+            symlink_target: Some(target.to_string()),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<TreeManifest> {
+        validate_symlink_map(&self.symlinks)?;
+        TreeManifest::from_entries(self.tree_entries)
+    }
 }
 
 fn strip_archive_path(raw: &str, strip: &str) -> Result<Option<String>> {
@@ -545,7 +626,8 @@ fn strip_archive_path(raw: &str, strip: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(norm
-        .strip_prefix(&format!("{strip}/"))
+        .strip_prefix(strip)
+        .and_then(|rest| rest.strip_prefix('/'))
         .map(ToString::to_string))
 }
 

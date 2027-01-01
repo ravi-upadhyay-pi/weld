@@ -227,6 +227,86 @@ pub fn verdict_from_batch_entry(
     }
 }
 
+/// Precomputed case-invariant digest state shared across all cases of one mapped test execution.
+pub struct PreparedMapDigest<'a> {
+    map_name: &'a str,
+    run_cmd: JsonValue,
+    env: BTreeMap<&'a str, JsonValue>,
+    uncovered_inputs: BTreeMap<String, JsonValue>,
+    platform: &'a PlatformSpec,
+    by_path: BTreeMap<String, &'a ArtifactValue>,
+}
+
+impl<'a> PreparedMapDigest<'a> {
+    /// Precomputes the case-invariant fields and input lookup map for `spec`.
+    pub fn new(
+        spec: &'a MapSpec,
+        inputs: &'a BTreeMap<ArtifactId, ArtifactValue>,
+        platform: &'a PlatformSpec,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<Self> {
+        let covered: BTreeSet<&ArtifactId> = spec.fingerprint_covered_inputs.iter().collect();
+        for id in &spec.inputs {
+            if !covered.contains(id) && !inputs.contains_key(id) {
+                bail!(
+                    "uncovered map input '{}' missing from staged inputs",
+                    id.canonical_rel_path()
+                );
+            }
+        }
+        let uncovered_inputs: BTreeMap<String, JsonValue> = inputs
+            .iter()
+            .filter(|(id, _)| !covered.contains(id))
+            .map(|(id, val)| (id.canonical_rel_path(), val.digest_summary()))
+            .collect();
+        let by_path: BTreeMap<String, &'a ArtifactValue> = inputs
+            .iter()
+            .map(|(id, val)| (id.canonical_rel_path(), val))
+            .collect();
+        let env: BTreeMap<&'a str, JsonValue> = spec
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), canonical_cmd_args(v, resolve_tset)))
+            .collect();
+        Ok(Self {
+            map_name: &spec.map_name,
+            run_cmd: canonical_cmd_args(&spec.run_cmd, resolve_tset),
+            env,
+            uncovered_inputs,
+            platform,
+            by_path,
+        })
+    }
+
+    /// Computes the independent cache digest for one discovered map item.
+    pub fn compute_case_digest(&self, case: &TestCaseSpec) -> Result<String> {
+        let mut sorted_case_inputs = case.inputs.clone();
+        sorted_case_inputs.sort();
+        sorted_case_inputs.dedup();
+        let mut case_inputs = Vec::with_capacity(sorted_case_inputs.len());
+        for rel in &sorted_case_inputs {
+            let Some(val) = self.by_path.get(rel) else {
+                bail!(
+                    "case '{}' input '{rel}' missing from staged inputs",
+                    case.id
+                );
+            };
+            case_inputs.push((rel.as_str(), val.digest_summary()));
+        }
+        let payload = json!({
+            "map_name": self.map_name,
+            "run_cmd": self.run_cmd,
+            "env": self.env,
+            "case_id": case.id,
+            "fingerprint": case.fingerprint,
+            "case_inputs": case_inputs,
+            "uncovered_inputs": self.uncovered_inputs,
+            "platform": self.platform,
+        });
+        Ok(sha256_bytes(&serde_json::to_vec(&payload)?))
+    }
+}
+
 /// Computes the independent cache digest for one discovered map item.
 /// Inputs listed in `spec.fingerprint_covered_inputs` are omitted unless referenced directly by `case.inputs`.
 pub fn compute_map_item_digest(
@@ -246,51 +326,5 @@ pub fn compute_map_item_digest_with_tsets(
     platform: &PlatformSpec,
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<String> {
-    let covered: BTreeSet<&ArtifactId> = spec.fingerprint_covered_inputs.iter().collect();
-    let by_path: BTreeMap<String, &ArtifactValue> = inputs
-        .iter()
-        .map(|(id, val)| (id.canonical_rel_path(), val))
-        .collect();
-    let mut sorted_case_inputs = case.inputs.clone();
-    sorted_case_inputs.sort();
-    sorted_case_inputs.dedup();
-    let mut case_inputs = Vec::with_capacity(sorted_case_inputs.len());
-    for rel in &sorted_case_inputs {
-        let Some(val) = by_path.get(rel) else {
-            bail!(
-                "case '{}' input '{rel}' missing from staged inputs",
-                case.id
-            );
-        };
-        case_inputs.push((rel.as_str(), val.digest_summary()));
-    }
-    let mut uncovered: BTreeMap<String, JsonValue> = BTreeMap::new();
-    for id in &spec.inputs {
-        if covered.contains(id) {
-            continue;
-        }
-        let Some(val) = inputs.get(id) else {
-            bail!(
-                "uncovered map input '{}' missing from staged inputs",
-                id.canonical_rel_path()
-            );
-        };
-        uncovered.insert(id.canonical_rel_path(), val.digest_summary());
-    }
-    let env_canon: BTreeMap<&str, JsonValue> = spec
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), canonical_cmd_args(v, resolve_tset)))
-        .collect();
-    let payload = json!({
-        "map_name": spec.map_name,
-        "run_cmd": canonical_cmd_args(&spec.run_cmd, resolve_tset),
-        "env": env_canon,
-        "case_id": case.id,
-        "fingerprint": case.fingerprint,
-        "case_inputs": case_inputs,
-        "uncovered_inputs": uncovered,
-        "platform": platform,
-    });
-    Ok(sha256_bytes(&serde_json::to_vec(&payload)?))
+    PreparedMapDigest::new(spec, inputs, platform, resolve_tset)?.compute_case_digest(case)
 }

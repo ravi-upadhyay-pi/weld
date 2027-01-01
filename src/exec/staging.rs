@@ -88,21 +88,6 @@ impl Drop for ExecSandbox {
     }
 }
 
-fn create_short_tmp_dir(fallback_parent: &Path) -> Result<(Option<TempDir>, PathBuf)> {
-    #[cfg(unix)]
-    if let Ok(tmp) = Builder::new().prefix("w-").tempdir_in("/tmp") {
-        let path = tmp.path().to_path_buf();
-        return Ok((Some(tmp), path));
-    }
-    if let Ok(tmp) = Builder::new().prefix("w-").tempdir() {
-        let path = tmp.path().to_path_buf();
-        return Ok((Some(tmp), path));
-    }
-    let path = fallback_parent.join("tmp");
-    fs::create_dir_all(&path)?;
-    Ok((None, path))
-}
-
 /// Stages all action inputs into `exec_root` using unified canonical relative paths.
 /// Directories are symlinked to immutable `TreeCache` entries to preserve relative runtime paths.
 pub fn stage_inputs(
@@ -124,18 +109,30 @@ pub fn stage_inputs_with_writable_cwd(
     let writable_cwd_rel = writable_cwd
         .map(|id| normalize_rel_path(&id.canonical_rel_path()))
         .transpose()?;
+    let mut normalized = Vec::with_capacity(inputs.len());
     let mut staged_dirs: Vec<String> = Vec::new();
-    let mut to_stage = Vec::new();
-    let mut missing_candidates = Vec::new();
     for (id, value) in inputs {
         let rel = normalize_rel_path(&id.canonical_rel_path())?;
-        if staged_dirs.iter().any(|dir| is_same_or_within(&rel, dir)) {
-            continue;
-        }
-        collect_artifact_file_digests(value, &mut missing_candidates);
         if matches!(value, ArtifactValue::Directory { .. }) {
             staged_dirs.push(rel.clone());
         }
+        normalized.push((rel, value));
+    }
+    let mut to_stage = Vec::with_capacity(normalized.len());
+    let mut missing_candidates = Vec::new();
+    for (rel, value) in normalized {
+        let covered = match value {
+            ArtifactValue::Directory { .. } => {
+                staged_dirs.iter().any(|dir| is_strictly_within(&rel, dir))
+            }
+            ArtifactValue::File { .. } => {
+                staged_dirs.iter().any(|dir| is_same_or_within(&rel, dir))
+            }
+        };
+        if covered {
+            continue;
+        }
+        collect_artifact_file_digests(value, &mut missing_candidates);
         to_stage.push((rel, value));
     }
     cache.prefetch_missing_local(&missing_candidates)?;
@@ -168,17 +165,15 @@ pub fn stage_inputs_with_writable_cwd(
     Ok(())
 }
 
-fn is_same_or_within(path: &str, dir: &str) -> bool {
-    path == dir
-        || path
-            .strip_prefix(dir)
-            .is_some_and(|tail| tail.starts_with('/'))
-}
-
 /// Copies a directory tree into a writable staging location without hardlinking immutable storage.
 pub fn stage_dir_writable(src: &Path, dest: &Path) -> Result<()> {
     remove_if_exists(dest)?;
-    copy_tree_writable(src, src, dest)
+    let mut symlinks = Vec::new();
+    copy_tree_writable(src, src, dest, &mut symlinks)?;
+    for (target_path, link_target) in symlinks {
+        create_symlink(&link_target, &target_path)?;
+    }
+    Ok(())
 }
 
 /// Ensures parent directories exist inside `exec_root` for every declared action output.
@@ -225,13 +220,6 @@ pub fn capture_outputs(
         captured.insert(norm_short, value);
     }
     Ok(captured)
-}
-
-/// Captures a directory tree into CAS and returns its deterministic sorted `TreeManifest`.
-pub fn capture_directory(dir: &Path, cache: &LayeredCache) -> Result<TreeManifest> {
-    let dir_canon = canonicalize_clean(dir)
-        .with_context(|| format!("canonicalize output dir {}", dir.display()))?;
-    capture_directory_within(dir, &dir_canon, cache)
 }
 
 /// Materializes declared action outputs into `<repo_root>/<canonical_rel_path>`.
@@ -303,8 +291,12 @@ pub fn prune_stale_outputs(
     expected_files: &BTreeSet<String>,
     expected_dirs: &BTreeSet<String>,
 ) -> Result<()> {
-    let Ok(meta) = fs::symlink_metadata(target_dir) else {
-        return Ok(());
+    let meta = match fs::symlink_metadata(target_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("stat output dir {}", target_dir.display()));
+        }
     };
     if is_symlink_or_reparse(&meta) {
         bail!("output directory is a symlink: {}", target_dir.display());
@@ -319,11 +311,8 @@ pub fn prune_stale_outputs(
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            let rel = path
-                .strip_prefix(target_dir)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if is_within_expected_dir(&rel, expected_dirs) {
+            let rel = rel_slash_path(target_dir, &path)?;
+            if expected_dirs.iter().any(|dir| is_same_or_within(&rel, dir)) {
                 continue;
             }
             let entry_meta = fs::symlink_metadata(&path)?;
@@ -342,15 +331,6 @@ pub fn prune_stale_outputs(
         }
     }
     Ok(())
-}
-
-fn is_within_expected_dir(rel: &str, expected_dirs: &BTreeSet<String>) -> bool {
-    expected_dirs.iter().any(|dir| {
-        rel == dir
-            || rel
-                .strip_prefix(dir)
-                .is_some_and(|tail| tail.starts_with('/'))
-    })
 }
 
 /// Returns the canonical path of a declared output inside `root`.
@@ -385,6 +365,37 @@ pub fn check_no_redirected_ancestors(target: &Path, stop_at: &Path) -> Result<()
     Ok(())
 }
 
+fn create_short_tmp_dir(fallback_parent: &Path) -> Result<(Option<TempDir>, PathBuf)> {
+    #[cfg(unix)]
+    if let Ok(tmp) = Builder::new().prefix("w-").tempdir_in("/tmp") {
+        let path = tmp.path().to_path_buf();
+        return Ok((Some(tmp), path));
+    }
+    if let Ok(tmp) = Builder::new().prefix("w-").tempdir() {
+        let path = tmp.path().to_path_buf();
+        return Ok((Some(tmp), path));
+    }
+    let path = fallback_parent.join("tmp");
+    fs::create_dir_all(&path)?;
+    Ok((None, path))
+}
+
+fn is_same_or_within(path: &str, dir: &str) -> bool {
+    path == dir || is_strictly_within(path, dir)
+}
+
+fn is_strictly_within(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|tail| tail.starts_with('/'))
+}
+
+fn rel_slash_path(root: &Path, path: &Path) -> Result<String> {
+    Ok(path
+        .strip_prefix(root)?
+        .to_string_lossy()
+        .replace('\\', "/"))
+}
+
 fn capture_directory_within(
     dir: &Path,
     root_canon: &Path,
@@ -392,7 +403,7 @@ fn capture_directory_within(
 ) -> Result<TreeManifest> {
     let meta = fs::symlink_metadata(dir)
         .with_context(|| format!("missing output dir {}", dir.display()))?;
-    if !meta.is_dir() {
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
         bail!(
             "declared directory output is not a directory: {}",
             dir.display()
@@ -407,7 +418,7 @@ fn capture_directory_within(
         );
     }
     let mut entries = Vec::new();
-    walk_capture_dir(&dir_canon, &dir_canon, root_canon, cache, &mut entries)?;
+    walk_capture_dir(&dir_canon, &dir_canon, cache, &mut entries)?;
     validate_manifest_symlinks(&entries)?;
     TreeManifest::from_entries(entries)
 }
@@ -437,17 +448,13 @@ fn capture_file(
 fn walk_capture_dir(
     root: &Path,
     current: &Path,
-    exec_canon: &Path,
     cache: &LayeredCache,
     out: &mut Vec<TreeEntry>,
 ) -> Result<()> {
     for entry in fs::read_dir(current).with_context(|| format!("read dir {}", current.display()))? {
         let entry = entry?;
         let path = entry.path();
-        let rel = path
-            .strip_prefix(root)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_slash_path(root, &path)?;
         let meta = fs::symlink_metadata(&path)?;
         if is_symlink_or_reparse(&meta) {
             let target = fs::read_link(&path)?.to_string_lossy().to_string();
@@ -464,16 +471,12 @@ fn walk_capture_dir(
             continue;
         }
         if meta.is_dir() {
-            walk_capture_dir(root, &path, exec_canon, cache, out)?;
+            walk_capture_dir(root, &path, cache, out)?;
             continue;
         }
         if meta.is_file() {
-            let resolved = canonicalize_clean(&path)
-                .with_context(|| format!("resolve captured file '{rel}'"))?;
-            if !resolved.starts_with(exec_canon) {
-                bail!("captured file '{rel}' escapes execution root");
-            }
-            let digest = cache.put_file(&resolved)?;
+            // `root` is already canonical within `exec_canon` and symlinks are filtered above.
+            let digest = cache.put_file(&path)?;
             out.push(TreeEntry {
                 rel_path: rel,
                 digest,
@@ -492,36 +495,29 @@ fn materialize_dir_output(
     stats: &mut Stats,
 ) -> Result<()> {
     validate_manifest_symlinks(&manifest.entries)?;
-    if fs::symlink_metadata(dest).is_ok_and(|meta| !meta.is_dir()) {
+    let mut expected = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(manifest.entries.len());
+    for entry in manifest.entries.iter() {
+        let rel = normalize_rel_path(&entry.rel_path)?;
+        if !expected.insert(rel.clone()) {
+            bail!("duplicate entry '{rel}' in directory output manifest");
+        }
+        normalized.push((rel, entry));
+    }
+    if fs::symlink_metadata(dest).is_ok_and(|meta| is_symlink_or_reparse(&meta) || !meta.is_dir()) {
         remove_if_exists(dest)?;
     }
     fs::create_dir_all(dest)?;
-    let expected: BTreeSet<String> = manifest
-        .entries
-        .iter()
-        .map(|entry| entry.rel_path.clone())
-        .collect();
     prune_stale_outputs(dest, &expected, &BTreeSet::new())?;
-    let mut seen = BTreeSet::new();
-    for entry in manifest.entries.iter() {
-        let rel = normalize_rel_path(&entry.rel_path)?;
-        if !seen.insert(rel.clone()) {
-            bail!("duplicate entry '{rel}' in directory output manifest");
+    let mut symlinks = Vec::new();
+    for (rel, entry) in normalized {
+        if let Some(link_target) = &entry.symlink_target {
+            symlinks.push((rel, link_target.as_str()));
+            continue;
         }
-        let target_path = if let Some((ancestor_rel, file_name)) = rel.rsplit_once('/') {
-            check_no_symlinks(dest, ancestor_rel)?.join(file_name)
-        } else {
-            dest.join(&rel)
-        };
+        let target_path = resolve_output_entry_path(dest, &rel)?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
-        }
-        if let Some(link_target) = &entry.symlink_target {
-            validate_tree_symlink(&rel, link_target)?;
-            remove_if_exists(&target_path)?;
-            create_symlink(link_target, &target_path)?;
-            stats.artifacts_materialized += 1;
-            continue;
         }
         if !output_matches_digest(cache, &entry.digest, &target_path, entry.executable) {
             if !cache.get_to_file(&entry.digest, &target_path, entry.executable)? {
@@ -533,7 +529,23 @@ fn materialize_dir_output(
             stats.artifacts_materialized += 1;
         }
     }
+    for (rel, link_target) in symlinks {
+        let target_path = resolve_output_entry_path(dest, &rel)?;
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        remove_if_exists(&target_path)?;
+        create_symlink(link_target, &target_path)?;
+        stats.artifacts_materialized += 1;
+    }
     Ok(())
+}
+
+fn resolve_output_entry_path(dest: &Path, rel: &str) -> Result<PathBuf> {
+    if let Some((ancestor_rel, file_name)) = rel.rsplit_once('/') {
+        return Ok(check_no_symlinks(dest, ancestor_rel)?.join(file_name));
+    }
+    Ok(dest.join(rel))
 }
 
 fn collect_artifact_file_digests(value: &ArtifactValue, out: &mut Vec<Digest>) {
@@ -559,7 +571,12 @@ fn output_matches_digest(
         || file_matches(dest, &digest.sha256, executable)
 }
 
-fn copy_tree_writable(root: &Path, src: &Path, dest: &Path) -> Result<()> {
+fn copy_tree_writable(
+    root: &Path,
+    src: &Path,
+    dest: &Path,
+    symlinks: &mut Vec<(PathBuf, String)>,
+) -> Result<()> {
     fs::create_dir_all(dest).with_context(|| format!("create dir {}", dest.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("read dir {}", src.display()))? {
         let entry = entry?;
@@ -567,17 +584,14 @@ fn copy_tree_writable(root: &Path, src: &Path, dest: &Path) -> Result<()> {
         let meta = fs::symlink_metadata(&entry_path)?;
         let target_path = dest.join(entry.file_name());
         if is_symlink_or_reparse(&meta) {
-            let rel = entry_path
-                .strip_prefix(root)?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = rel_slash_path(root, &entry_path)?;
             let link_target = fs::read_link(&entry_path)?.to_string_lossy().to_string();
             validate_tree_symlink(&rel, &link_target)?;
-            create_symlink(&link_target, &target_path)?;
+            symlinks.push((target_path, link_target));
             continue;
         }
         if meta.is_dir() {
-            copy_tree_writable(root, &entry_path, &target_path)?;
+            copy_tree_writable(root, &entry_path, &target_path, symlinks)?;
             continue;
         }
         if meta.is_file() {
