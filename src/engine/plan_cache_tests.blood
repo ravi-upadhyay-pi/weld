@@ -6,7 +6,8 @@ priv fn request(roots: Map<str, str>, name: str, config: str) -> Plan needs { st
     let ledger = weld.engine.ledger.Ledger {}
     let label = weld.model.label.parse_label(name, weld.model.label.RepoId.root(), "")?
     let delta = weld.changes.Delta { baseline: name.clone() }
-    let plan = cached(mut db, mut ledger, roots, [label], Config { id: config.clone() })?
+    let memo = Memo {}
+    let plan = cached(mut db, mut ledger, roots, [label], Config { id: config.clone() }, mut memo)?
     ledger.flush(mut db, delta)?
     plan
 }
@@ -27,7 +28,8 @@ test "cached_reopen_restores_dependency_order_and_tests" {
         let ledger = weld.engine.ledger.Ledger {}
         assert weld.store.graph.snapshot(mut db)?.entries.len() == 1
         let left = cold.actions[1].owner.target.clone()
-        let warm = cached(mut db, mut ledger, roots, [left], Config { id: "cfg" })?
+        let memo = Memo {}
+        let warm = cached(mut db, mut ledger, roots, [left], Config { id: "cfg" }, mut memo)?
 
         assert warm.actions.len() == 2 && warm.actions[0].owner.target.name == "base"
         assert warm.tests.contains(warm.actions[1].owner)
@@ -82,5 +84,36 @@ test "cached_glob_membership_and_configuration_are_part_of_the_plan" {
         assert request(roots, "main", "next")?.actions[0].owner.config_id == "next"
         std.sys.write_text("/app/sub/BUILD", "")?
         assert request(roots, "main", "cfg")?.actions[0].inputs.is_empty()
+    }
+}
+
+test "cached_restores_nested_providers_and_invalidates_resident_analysis" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", """
+            rule make() {
+                let bin = ctx.actions.write(out: "tool", content: "v1")
+                return [RunInfo { args: [bin] }, Info { data: {items: [false, 7]} }]
+            }
+            make(name: "app")
+            """)?
+        let cold = request(roots, "app", "cfg")?
+        let db = weld.store.graph.open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        assert weld.store.graph.snapshot(mut db)?.entries.len() == 1
+        let memo = Memo { enabled: true }
+        let ledger = weld.engine.ledger.Ledger {}
+        let owner = cold.actions[0].owner
+        let labels: Vec<weld.model.label.CanonicalLabel> = [owner.target.clone()]
+        let config = Config { id: "cfg" }
+        let disk = cached(mut db, mut ledger, roots, labels, config, mut memo)?
+        let resident = cached(mut db, mut ledger, roots, labels, config, mut memo)?
+
+        assert disk.targets.get(owner)?.providers == cold.targets.get(owner)?.providers
+        assert resident.targets.get(owner)? == disk.targets.get(owner)?
+        std.sys.write_text("/app/BUILD", "rule make() {}\nmake(name: \"app\")")?
+        assert cached(mut db, mut ledger, roots, labels, config, mut memo)?.actions.is_empty()
     }
 }

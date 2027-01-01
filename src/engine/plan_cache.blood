@@ -1,23 +1,28 @@
 namespace weld.engine.plan
 
-/// Reuse an ordered analysis closure, never action results or dynamic callbacks.
-pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config) -> Plan
+/// One entry bounds memory even when a daemon serves many configurations.
+pub struct Memo {
+    pub enabled: bool = false
+    request: str = ""
+    inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}
+    plan: Plan = Plan {}
+}
+
+/// Reuse only the immutable analysis and schedule. Always reevaluate action hits.
+pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config, mut memo: Memo) -> Plan
     needs { std.sys.Fs } fails { weld.error.WeldError } {
     if labels.is_empty() { return Plan {} }
     let request = weld.lang.cone.blake3_hex("${std.json.encode(roots)}:${std.json.encode(labels)}:${config.id}")
-    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v2:$request" } }
+    if memo.enabled && memo.request == request && memo.inputs.current() { return memo.plan.clone() }
+    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v3:$request" } }
     let old = ledger.read(mut db, key) catch { e => fail weld.error.msg("read analysis: $e") }
     if old is .Some(node) && node.state is .Valid {
         if (try std.json.decode<Snapshot>(node.value_json)) is .Ok(saved) && saved.inputs.current() {
-            return schedule(restore(move saved))?
+            return restore(mut memo, request, move saved)?
         }
     }
     let graph = resolve(roots, labels, config)?
-    if graph.plan.modules.len() != 0 { return schedule(graph.plan)? }
-    for label in graph.plan.targets.keys_view() {
-        // Arbitrary provider maps contain tuples without a lossless JSON representation.
-        if graph.plan.targets.get_view(label) is .Some(result) && !result.providers.is_empty() { return schedule(graph.plan)? }
-    }
+    if graph.plan.modules.len() != 0 { return remember(mut memo, request, graph.inputs, graph.plan)? }
     let saved = Snapshot { inputs: graph.inputs, targets: [] }
     // Drain in reverse order so restore can move each target into the plan with pop().
     while graph.plan.targets.len() != 0 {
@@ -25,11 +30,12 @@ pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, r
         let result = graph.plan.targets.remove(label) ?? fail weld.error.msg("missing analysis for ${label.format()}")
         saved.targets.push(SavedTarget {
             is_test: graph.plan.tests.contains(label), label, actions: result.actions,
+            providers: save_fields(result.providers)?,
             outputs: result.default_outputs, tsets: result.tsets, compatible: result.compatible
         })
     }
     let _ = ledger.record(key, old, std.json.encode(saved), [])
-    schedule(restore(move saved))?
+    restore(mut memo, request, move saved)?
 }
 
 @derive(std.Json)
@@ -46,17 +52,28 @@ priv struct SavedTarget {
     outputs: Vec<weld.model.action.ArtifactId>
     tsets: Vec<weld.model.action.TSetNode>
     compatible: bool
+    providers: Vec<SavedField>
 }
 
-priv fn restore(move saved: Snapshot) -> Plan {
+priv fn restore(mut memo: Memo, request: str, move saved: Snapshot) -> Plan fails { weld.error.WeldError } {
     let plan = Plan {}
     while !saved.targets.is_empty() {
         let result = saved.targets.pop() ?? break
         if result.is_test { let _ = plan.tests.insert(result.label.clone()) }
         plan.targets.insert(result.label.clone(), weld.model.provider.AnalysisResult {
-            label: result.label, providers: [], actions: result.actions,
+            label: result.label, providers: load_fields(result.providers), actions: result.actions,
             default_outputs: result.outputs, tsets: result.tsets, compatible: result.compatible
         })
     }
-    plan
+    remember(mut memo, request, saved.inputs, move plan)?
+}
+
+priv fn remember(mut memo: Memo, request: str, move inputs: weld.engine.loading.Inputs, move plan: Plan) -> Plan fails { weld.error.WeldError } {
+    let scheduled = schedule(move plan)?
+    if memo.enabled {
+        memo.request = request.clone()
+        memo.inputs = inputs
+        memo.plan = scheduled.clone()
+    }
+    scheduled
 }

@@ -372,8 +372,9 @@ and cache counts alongside elapsed build time.
 
 ## 10. Areas for improvement
 
-Plans with dynamic callbacks or custom providers are analyzed again on the
-next invocation. The scheduler runs independent local actions together, but
+The daemon keeps the last validated plan and schedule in memory. Provider
+values persist across restarts, but plans with dynamic callbacks are analyzed
+again after a restart. The scheduler runs independent local actions together, but
 waits for each group to finish before starting the next. A slow action can
 therefore delay unrelated work. The daemon serializes requests; it doesn't
 keep the entire build graph in memory.

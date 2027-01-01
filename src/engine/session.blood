@@ -24,7 +24,7 @@ priv struct Session {
     build: Build = Build {}
 }
 
-pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config) -> Build
+pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo) -> Build
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
@@ -38,7 +38,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let baseline = weld.store.graph.baseline(mut db) catch { e => fail weld.error.msg("load baseline: $e") }
     let delta = weld.changes.reconcile(roots, baseline)?
     let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict: false }
-    let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config)?
+    let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo)?
     let active: Vec<weld.model.label.CanonicalLabel> = []
     for label in labels {
         let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
