@@ -39,6 +39,13 @@ pub enum SandboxMode {
     Off
 }
 
+/// Windows uses the file extension rather than the POSIX execute bits.
+pub fn executable(path: str, info: std.sys.Stat) -> bool {
+    if !(info.kind is .File) { return false }
+    if std.os.target() is .Windows { return path.ends_with(".exe") || path.ends_with(".EXE") }
+    (info.mode & 0o111) != 0
+}
+
 /// Controls which action outputs are uploaded to remote caches.
 @derive(Copy, Eq, Hash, Show)
 pub enum CacheUploadScope {

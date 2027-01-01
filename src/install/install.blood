@@ -29,7 +29,7 @@ pub fn list(bin_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.
 priv fn directory(raw: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
     let path = if raw.is_empty() { "~/.local/bin" } else { raw.clone() }
     if path == "~" || path.starts_with("~/") {
-        let .Some(home) = std.sys.Env.var("HOME") else { fail weld.error.msg("set HOME or pass --bin-dir") }
+        let .Some(home) = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) else { fail weld.error.msg("set a home directory or pass --bin-dir") }
         path = "$home${path[1..path.len()]}"
     }
     std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
@@ -68,7 +68,8 @@ priv fn validate(name: str) fails { weld.error.WeldError } {
 
 priv fn update(bin: str, name: str, request: Option<Request>, force: bool) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
     validate(name)?
-    commit(bin, name, request, force) catch {
+    let file = if std.os.target() is .Windows && !name.ends_with(".exe") { "$name.exe" } else { name.clone() }
+    commit(bin, file, request, force) catch {
         std.sys.IoError { kind, path } => fail weld.error.from_io(path, std.sys.IoError { kind, path: path.clone() })
         _ => ?
     }
@@ -146,6 +147,7 @@ priv fn prepare(stage: str, bundles: str, root: str, plan: Launch) -> (str, str)
             return ("", digest.sha256.clone())
         }
     }
+    if std.os.target() is .Windows { fail weld.error.msg("Windows installation requires a standalone .exe artifact") }
     let hash = weld.model.digest.sha256_hex(std.json.encode(files))
     let bundle = "$bundles/$hash"
     if !std.sys.Fs.exists(bundle)? {

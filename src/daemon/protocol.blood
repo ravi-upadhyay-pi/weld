@@ -25,6 +25,7 @@ priv fn binary_id() -> str needs { std.sys.Fs, std.sys.Process } fails { weld.er
 }
 
 priv fn runtime_dir() -> str {
+    if std.os.target() is .Windows { return "" }
     let .Some(uid) = std.os.current_euid() else { return "" }
     "/tmp/weld-$uid"
 }

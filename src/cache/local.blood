@@ -4,7 +4,7 @@ namespace weld.cache.local
 pub fn capture(root: str, path: str) -> weld.model.action.ArtifactValue needs { std.sys.Fs } fails { weld.error.WeldError } {
     let info = stat(path)?
     match info.kind {
-        .File => .File { digest: ingest(root, path)?, executable: (info.mode & 0o111) != 0 }
+        .File => .File { digest: ingest(root, path)?, executable: weld.model.policy.executable(path, info) }
         .Dir => {
             let entries: Vec<weld.model.digest.TreeEntry> = []
             walk(root, path, "", mut entries)?
@@ -58,7 +58,16 @@ pub fn materialize(root: str, value: weld.model.action.ArtifactValue, path: str)
         }
     }
     let replacing = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
-    if replacing {
+    if replacing && std.os.target() is .Windows {
+        // Windows has no exchange primitive. Keep the old tree until publication succeeds.
+        let backup = "$stage.previous"
+        std.sys.Fs.rename(path, backup) catch { e => fail weld.error.from_io(path, e) }
+        std.sys.Fs.rename(output, path) catch { e => {
+            std.sys.Fs.rename(backup, path) catch { err => fail weld.error.from_io(path, err) }
+            fail weld.error.from_io(path, e)
+        } }
+        std.sys.Fs.remove_tree(backup) catch { e => fail weld.error.from_io(backup, e) }
+    } else if replacing {
         std.sys.Fs.exchange(output, path) catch { e => fail weld.error.from_io(path, e) }
     } else {
         std.sys.Fs.rename(output, path) catch { e => fail weld.error.from_io(path, e) }
@@ -74,7 +83,7 @@ priv fn walk(root: str, dir: str, prefix: str, mut entries: Vec<weld.model.diges
         let info = stat(path)?
         match info.kind {
             .Dir => walk(root, path, "$rel_path/", mut entries)?
-            .File => entries.push(weld.model.digest.TreeEntry { rel_path, digest: ingest(root, path)?, executable: (info.mode & 0o111) != 0 })
+            .File => entries.push(weld.model.digest.TreeEntry { rel_path, digest: ingest(root, path)?, executable: weld.model.policy.executable(path, info) })
             .Symlink => {
                 let target = std.sys.Fs.read_link(path) catch { e => fail weld.error.from_io(path, e) }
                 entries.push(weld.model.digest.TreeEntry { rel_path, digest: weld.model.digest.digest_bytes(target), executable: false, symlink_target: .Some(target) })

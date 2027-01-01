@@ -240,10 +240,14 @@ priv fn run_action(owner: weld.model.label.ConfiguredLabel, a: Args, refs: Map<s
             if !text.contains(key) { continue }
             let variable = "WELD_PATH_${env.len()}"
             env.push(weld.model.action.EnvVar { name: variable.clone(), value: command(.Str(key.clone()), refs)? })
-            text = text.replace(key, "\"$$$variable\"")
+            text = text.replace(key, if std.os.target() is .Windows { "\"%$variable%\"" } else { "\"$$$variable\"" })
         }
         validate_refs(text)?
-        weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(move text)] }
+        if std.os.target() is .Windows {
+            weld.model.action.CmdSpec { parts: [.Literal("C:/Windows/System32/cmd.exe"), .Literal("/d"), .Literal("/c"), .Literal(move text)] }
+        } else {
+            weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(move text)] }
+        }
     } else { command(value, refs)? }
     let cwd: Option<str> = if a.get("cwd") is .Null { .None } else { .Some(a.required("cwd")?) }
     .Run { cmd, env, cwd, timeout_ms: a.number("timeout_ms")? }

@@ -12,6 +12,10 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
     let argv = render(spec, prefix, tsets)?
     if argv.is_empty() { fail weld.error.msg("command expanded to empty argv") }
     let vars: Map<str, str> = Map.new()
+    if std.os.target() is .Windows {
+        vars.insert("TEMP", scratch.clone())
+        vars.insert("TMP", scratch.clone())
+    }
     vars.insert("TMPDIR", scratch.clone())
     vars.insert("WELD_SCRATCH_PATH", scratch.clone())
     for entry in env {
@@ -71,12 +75,15 @@ priv fn isolated(root: str, scratch: str, dir: str, tool: str, argv: Vec<str>, v
 }
 
 priv fn program(root: str, name: str, search: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
-    if name.starts_with("/") { return name.clone() }
+    if std.path.OsPath.from_str(name).is_absolute() { return name.clone() }
     let staged = "$root/${weld.model.label.normalize_rel_path(name)?}"
     if executable(staged) { return staged }
+    if std.os.target() is .Windows && executable("$staged.exe") { return "$staged.exe" }
     if !name.contains("/") && !name.contains("\\") {
-        for dir in search.split(":") {
-            if dir.starts_with("/") && executable("$dir/$name") { return "$dir/$name" }
+        for dir in search.split(if std.os.target() is .Windows { ";" } else { ":" }) {
+            if !std.path.OsPath.from_str(dir).is_absolute() { continue }
+            if executable("$dir/$name") { return "$dir/$name" }
+            if std.os.target() is .Windows && executable("$dir/$name.exe") { return "$dir/$name.exe" }
         }
     }
     fail weld.error.msg("tool '$name' not executable in staged inputs or explicit PATH")
@@ -85,7 +92,7 @@ priv fn program(root: str, name: str, search: str) -> str needs { std.sys.Fs } f
 priv fn executable(path: str) -> bool needs { std.sys.Fs } {
     let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
     let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
-    stat.kind is .File && (stat.mode & 0o111) != 0
+    weld.model.policy.executable(resolved, stat)
 }
 
 priv fn render(spec: weld.model.action.CmdSpec, prefix: str, tsets: Map<str, weld.model.action.TSetNode>) -> Vec<str> fails { weld.error.WeldError } {
