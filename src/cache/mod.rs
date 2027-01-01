@@ -174,8 +174,7 @@ impl LayeredCache {
         self.local.materialize_tree(manifest)
     }
 
-    /// Resolves a `DownloadFile` blob through local CAS -> remote REAPI CAS -> download cache
-    /// before allowing network download.
+    /// Resolves a `DownloadFile` blob through local CAS -> download cache before allowing network download.
     pub fn resolve_download(
         &self,
         sha256: &str,
@@ -190,18 +189,21 @@ impl LayeredCache {
                 }));
             }
         }
-        if let Some(remote) = &self.remote
-            && let Some(size) = size_bytes
-        {
-            let digest = Digest {
-                sha256: sha256.to_string(),
-                size_bytes: size,
-            };
-            if remote.get_blob_to_local(&digest, &self.local)? {
-                return Ok(Some(digest));
-            }
-        }
         self.local.ingest_from_download_cache(sha256, size_bytes)
+    }
+
+    /// Fetches an `ActionResult` from the local action cache only when all output blobs are local.
+    pub fn get_action_result_local_only(
+        &self,
+        action_digest: &Digest,
+    ) -> Result<Option<ActionResultValue>> {
+        let Some(local_result) = self.local.get_action_result(action_digest)? else {
+            return Ok(None);
+        };
+        if !self.all_outputs_local(&local_result)? {
+            return Ok(None);
+        }
+        Ok(Some(local_result))
     }
 
     /// Persists a verified downloaded file into the shared cross-repo download cache.
@@ -235,14 +237,20 @@ impl LayeredCache {
         Ok(Some((remapped, CacheHitSource::Remote)))
     }
 
-    /// Stores locally by `short_path` and uploads to remote REAPI keyed by canonical workspace-relative paths.
+    /// Stores locally by `short_path` and uploads to remote REAPI when `upload_remote` is true.
     pub fn put_action_result_canonical(
         &self,
         action_digest: &Digest,
         owner_prefix: &str,
         result: &ActionResultValue,
+        upload_remote: bool,
     ) -> Result<()> {
-        self.upload_action_result_if_allowed(action_digest, result, Some(owner_prefix))
+        self.upload_action_result_if_allowed(
+            action_digest,
+            result,
+            Some(owner_prefix),
+            upload_remote,
+        )
     }
 
     /// Returns true when `digest` is already verified in local CAS.
@@ -283,21 +291,12 @@ impl LayeredCache {
         remote.batch_download_to_local(&missing, &self.local)
     }
 
-    fn ensure_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
-        let mut seen = BTreeSet::new();
-        let mut missing = Vec::new();
+    fn all_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
         for value in result.outputs.values() {
             let mut found_all = true;
             value.try_for_each_file_digest::<Error>(|digest| {
-                if !found_all || (self.remote.is_some() && !seen.insert(digest.sha256.as_str())) {
-                    return Ok(());
-                }
-                if !self.local.contains_blob(digest)? {
-                    if self.remote.is_none() {
-                        found_all = false;
-                    } else {
-                        missing.push(digest.clone());
-                    }
+                if found_all && !self.local.contains_blob(digest)? {
+                    found_all = false;
                 }
                 Ok(())
             })?;
@@ -305,12 +304,27 @@ impl LayeredCache {
                 return Ok(false);
             }
         }
-        match &self.remote {
-            Some(remote) if !missing.is_empty() => {
-                remote.batch_download_to_local(&missing, &self.local)
-            }
-            _ => Ok(true),
+        Ok(true)
+    }
+
+    fn ensure_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
+        let Some(remote) = &self.remote else {
+            return self.all_outputs_local(result);
+        };
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        for value in result.outputs.values() {
+            value.try_for_each_file_digest::<Error>(|digest| {
+                if seen.insert(digest.sha256.as_str()) && !self.local.contains_blob(digest)? {
+                    missing.push(digest.clone());
+                }
+                Ok(())
+            })?;
         }
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        remote.batch_download_to_local(&missing, &self.local)
     }
 
     fn upload_action_result_if_allowed(
@@ -318,9 +332,10 @@ impl LayeredCache {
         action_digest: &Digest,
         result: &ActionResultValue,
         owner_prefix: Option<&str>,
+        upload_remote: bool,
     ) -> Result<()> {
         self.local.put_action_result(action_digest, result)?;
-        if !self.allow_upload {
+        if !self.allow_upload || !upload_remote {
             return Ok(());
         }
         let Some(remote) = &self.remote else {
@@ -416,7 +431,7 @@ impl ActionCache for LayeredCache {
     }
 
     fn put_action_result(&self, action_digest: &Digest, result: &ActionResultValue) -> Result<()> {
-        self.upload_action_result_if_allowed(action_digest, result, None)
+        self.upload_action_result_if_allowed(action_digest, result, None, true)
     }
 }
 

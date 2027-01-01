@@ -25,6 +25,7 @@ use crate::model::ActionKind;
 use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
+use crate::model::CacheUploadScope;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::CmdArgsSpec;
@@ -222,6 +223,9 @@ impl CommandSession<'_> {
     ) -> Result<ActionDagPlan> {
         let mut discovery = DagDiscovery::new(self, stack);
         discovery.enqueue_dirty_from_artifacts(roots)?;
+        if discovery.track_frontier {
+            discovery.record_boundary_seeds(roots)?;
+        }
         while let Some(node) = discovery.queue.pop_front() {
             let analysis_val = discovery.cached_analysis(&node.0)?;
             let Value::TargetAnalysis(analysis) = analysis_val.as_ref() else {
@@ -239,6 +243,11 @@ impl CommandSession<'_> {
                         .insert((node.0.clone(), dyn_spec.dynamic_idx))
                     {
                         discovery.enqueue_dirty_from_artifacts(&dyn_spec.inputs)?;
+                        if discovery.track_frontier
+                            && !self.repo_graph.is_immutable(&node.0.target.repo)
+                        {
+                            discovery.record_boundary_seeds(&dyn_spec.inputs)?;
+                        }
                     }
                 }
                 continue;
@@ -255,6 +264,7 @@ impl CommandSession<'_> {
                 .labels
                 .insert(node.clone(), (action.category.clone(), identifier));
             let dep_nodes = discovery.collect_action_dep_nodes(&action.kind)?;
+            discovery.record_frontier_node(&node, &action.kind, &dep_nodes);
             let mut added_deps = 0usize;
             for dep_node in dep_nodes {
                 if dep_node == node || !discovery.caches.is_dirty(self, &dep_node)? {
@@ -272,6 +282,7 @@ impl CommandSession<'_> {
                 *discovery.in_degree.entry(node).or_insert(0) += added_deps;
             }
         }
+        discovery.populate_frontier_actions();
         Ok(discovery.into_plan())
     }
 
@@ -599,6 +610,10 @@ struct DagDiscovery<'a, 'rt> {
     deferred_dynamic_specs: HashSet<(ConfiguredLabel, u32)>,
     queue: VecDeque<ActionNode>,
     has_dynamic_wave: bool,
+    track_frontier: bool,
+    boundary_seeds: HashSet<ActionNode>,
+    remote_cacheable: HashSet<ActionNode>,
+    forwarding_deps: HashMap<ActionNode, Vec<ActionNode>>,
 }
 
 impl<'a, 'rt> DagDiscovery<'a, 'rt> {
@@ -618,6 +633,74 @@ impl<'a, 'rt> DagDiscovery<'a, 'rt> {
             deferred_dynamic_specs: HashSet::new(),
             queue: VecDeque::new(),
             has_dynamic_wave: false,
+            track_frontier: session.upload_scope == CacheUploadScope::Frontier,
+            boundary_seeds: HashSet::new(),
+            remote_cacheable: HashSet::new(),
+            forwarding_deps: HashMap::new(),
+        }
+    }
+
+    fn record_boundary_seeds(&mut self, artifacts: &[ArtifactId]) -> Result<()> {
+        let mut nodes = Vec::new();
+        self.visit_written_input_nodes(artifacts.iter().cloned(), &mut nodes)?;
+        for node in nodes {
+            if self.session.repo_graph.is_immutable(&node.0.target.repo) {
+                self.boundary_seeds.insert(node);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_frontier_node(
+        &mut self,
+        node: &ActionNode,
+        kind: &ActionKind,
+        dep_nodes: &HashSet<ActionNode>,
+    ) {
+        if !self.track_frontier {
+            return;
+        }
+        if !self.session.repo_graph.is_immutable(&node.0.target.repo) {
+            for dep in dep_nodes {
+                if self.session.repo_graph.is_immutable(&dep.0.target.repo) {
+                    self.boundary_seeds.insert(dep.clone());
+                }
+            }
+            return;
+        }
+        if kind.uses_remote_action_cache() {
+            self.remote_cacheable.insert(node.clone());
+            return;
+        }
+        if kind.forwards_input_blobs() {
+            let upstream = dep_nodes
+                .iter()
+                .filter(|dep| self.session.repo_graph.is_immutable(&dep.0.target.repo))
+                .cloned()
+                .collect();
+            self.forwarding_deps.insert(node.clone(), upstream);
+        }
+    }
+
+    fn populate_frontier_actions(&self) {
+        if !self.track_frontier || self.boundary_seeds.is_empty() {
+            return;
+        }
+        let mut queue: VecDeque<ActionNode> = self.boundary_seeds.iter().cloned().collect();
+        let mut seen: HashSet<ActionNode> = self.boundary_seeds.clone();
+        while let Some(node) = queue.pop_front() {
+            if self.remote_cacheable.contains(&node) {
+                self.session.frontier_actions.insert(node);
+                continue;
+            }
+            let Some(upstream) = self.forwarding_deps.get(&node) else {
+                continue;
+            };
+            for dep in upstream {
+                if seen.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
         }
     }
 

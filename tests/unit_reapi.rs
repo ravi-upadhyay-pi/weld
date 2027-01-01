@@ -7,6 +7,7 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -21,6 +22,7 @@ use parking_lot::Mutex;
 use tar::Builder as TarBuilder;
 use tar::Header as TarHeader;
 use tempfile::tempdir;
+use url::Url;
 
 use super::PATH_GET_CAPABILITIES;
 use super::ReapiClient;
@@ -1420,7 +1422,7 @@ fn layered_cache_bwtb_skips_downloading_blobs_on_remote_action_cache_hit() {
         duration_ms: 0,
     };
     writer_cache
-        .put_action_result_canonical(&action_digest, "weld-out/gen/cfg/root/0/pkg", &result)
+        .put_action_result_canonical(&action_digest, "weld-out/gen/cfg/root/0/pkg", &result, true)
         .unwrap();
     let reader_dir = tempdir().unwrap();
     let reader_cache = LayeredCache::with_remote(
@@ -2179,4 +2181,227 @@ fn decode_reapi_tree_rejects_dag_bomb_exceeding_entry_limit() {
 
     // Assert: decoding stops at the entry/visit limit instead of expanding 2^20 directories.
     assert!(err.to_string().contains("maximum entry count"));
+}
+
+#[cfg(unix)]
+fn run_git_cmd(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+#[cfg(unix)]
+fn setup_immutable_chain_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+    let ext_dir = tempdir().unwrap();
+    let ext = ext_dir.path();
+    fs::write(ext.join("WELD"), "repo(name = \"ext\")\n").unwrap();
+    fs::write(
+        ext.join("defs.bzl"),
+        r#"
+def _internal_impl(ctx):
+    out = ctx.actions.declare_output("internal.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf 'internal-secret' > \"$1\"", "--", out.as_output()],
+        category = "Internal",
+    )
+    return [DefaultInfo(default_output = out)]
+
+def _boundary_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("boundary.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cat \"$1\" > \"$2\" && printf ':boundary' >> \"$2\"", "--", src, out.as_output()],
+        category = "Boundary",
+    )
+    return [DefaultInfo(default_output = out)]
+
+def _copy_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.copy_file("copied.txt", src)
+    return [DefaultInfo(default_output = out)]
+
+internal_rule = rule(impl = _internal_impl, attrs = {})
+boundary_rule = rule(impl = _boundary_impl, attrs = {"src": attrs.dep()})
+copy_rule = rule(impl = _copy_impl, attrs = {"src": attrs.dep()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ext.join("BUILD"),
+        r#"
+load(":defs.bzl", "internal_rule", "boundary_rule", "copy_rule")
+internal_rule(name = "internal")
+boundary_rule(name = "boundary", src = ":internal")
+copy_rule(name = "boundary_copy", src = ":boundary", visibility = ["PUBLIC"])
+"#,
+    )
+    .unwrap();
+    run_git_cmd(ext, &["init"]);
+    run_git_cmd(ext, &["config", "user.name", "Test User"]);
+    run_git_cmd(ext, &["config", "user.email", "test@example.com"]);
+    run_git_cmd(ext, &["add", "."]);
+    run_git_cmd(ext, &["commit", "-m", "initial ext"]);
+    let rev = run_git_cmd(ext, &["rev-parse", "HEAD"]);
+    let ext_url = Url::from_directory_path(ext).unwrap().to_string();
+    let root_dir = tempdir().unwrap();
+    let root = root_dir.path();
+    fs::write(
+        root.join("WELD"),
+        format!(
+            r#"
+repo(name = "app")
+git_dep(name = "ext", url = "{ext_url}", rev = "{rev}")
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("defs.bzl"),
+        r#"
+def _app_impl(ctx):
+    src = ctx.attrs.src[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("app.txt")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "cat \"$1\" > \"$2\" && printf ':app' >> \"$2\"", "--", src, out.as_output()],
+        category = "App",
+    )
+    return [DefaultInfo(default_output = out)]
+
+app_rule = rule(impl = _app_impl, attrs = {"src": attrs.dep()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("BUILD"),
+        r#"
+load(":defs.bzl", "app_rule")
+app_rule(name = "app", src = "@ext//:boundary_copy")
+"#,
+    )
+    .unwrap();
+    (ext_dir, root_dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn download_and_extract_actions_skip_remote_action_cache_and_upload() {
+    // Arrange: build a local .tar.gz archive served over file:// and an empty remote REAPI server.
+    let server = MockServer::start();
+    let repo_dir = tempdir().unwrap();
+    let repo = repo_dir.path();
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = TarBuilder::new(&mut encoder);
+        let data = b"archive-member";
+        let mut header = TarHeader::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "pkg/item.txt", &data[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let tgz_bytes = encoder.finish().unwrap();
+    let tgz_sha = sha256_bytes(&tgz_bytes);
+    let tgz_size = tgz_bytes.len();
+    let archive_path = repo.join("payload.tar.gz");
+    fs::write(&archive_path, &tgz_bytes).unwrap();
+    let archive_url = Url::from_file_path(&archive_path).unwrap().to_string();
+    fs::write(repo.join("WELD"), "repo(name = \"dl_local\")\n").unwrap();
+    fs::write(
+        repo.join("defs.bzl"),
+        format!(
+            r#"
+def _fetch_impl(ctx):
+    archive = ctx.actions.declare_output("archive.tar.gz")
+    ctx.actions.download_file(
+        archive,
+        url = "{archive_url}",
+        sha256 = "{tgz_sha}",
+        size_bytes = {tgz_size},
+    )
+    extracted = ctx.actions.declare_output("extracted", dir = True)
+    ctx.actions.extract_archive(extracted, archive, strip_prefix = "pkg")
+    return [DefaultInfo(default_output = extracted)]
+
+fetch = rule(impl = _fetch_impl, attrs = {{}})
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("BUILD"),
+        "load(\":defs.bzl\", \"fetch\")\nfetch(name = \"pkg\")\n",
+    )
+    .unwrap();
+
+    // Act: build download_file + extract_archive with remote cache upload enabled.
+    let output = run_weld_remote(repo, &server.addr, true, &["build", "//:pkg"]);
+
+    // Assert: build succeeds locally while remote AC, CAS, and blob fetches remain untouched.
+    assert!(output.ok, "{:?}", output.error);
+    let state = server.state.lock();
+    assert!(state.action_results.is_empty());
+    assert!(state.blobs.is_empty());
+    assert!(state.fetched_blobs.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn frontier_upload_scope_uploads_mutable_and_boundary_only_skipping_immutable_internals() {
+    // Arrange: mutable root app depending via copy_file on an immutable git_dep with internal -> boundary.
+    let server = MockServer::start();
+    let (_ext_dir, root_dir) = setup_immutable_chain_repo();
+    let internal_sha = sha256_bytes(b"internal-secret");
+    let boundary_sha = sha256_bytes(b"internal-secret:boundary");
+    let app_sha = sha256_bytes(b"internal-secret:boundary:app");
+
+    // Act: build //:app with default frontier remote-cache upload scope.
+    let output = run_weld_remote(root_dir.path(), &server.addr, true, &["build", "//:app"]);
+
+    // Assert: only app and boundary run actions upload; immutable internal action stays local.
+    assert!(output.ok, "{:?}", output.error);
+    let state = server.state.lock();
+    assert_eq!(state.action_results.len(), 2);
+    assert!(state.blobs.contains_key(&app_sha));
+    assert!(state.blobs.contains_key(&boundary_sha));
+    assert!(!state.blobs.contains_key(&internal_sha));
+}
+
+#[cfg(unix)]
+#[test]
+fn all_upload_scope_uploads_immutable_internal_actions() {
+    // Arrange: mutable root app depending via copy_file on an immutable git_dep with internal -> boundary.
+    let server = MockServer::start();
+    let (_ext_dir, root_dir) = setup_immutable_chain_repo();
+    let internal_sha = sha256_bytes(b"internal-secret");
+    let boundary_sha = sha256_bytes(b"internal-secret:boundary");
+    let app_sha = sha256_bytes(b"internal-secret:boundary:app");
+
+    // Act: build //:app with --remote-cache-upload-scope all.
+    let output = run_weld_remote(
+        root_dir.path(),
+        &server.addr,
+        true,
+        &["--remote-cache-upload-scope", "all", "build", "//:app"],
+    );
+
+    // Assert: app, boundary, and immutable internal run actions all upload to remote cache.
+    assert!(output.ok, "{:?}", output.error);
+    let state = server.state.lock();
+    assert_eq!(state.action_results.len(), 3);
+    assert!(state.blobs.contains_key(&app_sha));
+    assert!(state.blobs.contains_key(&boundary_sha));
+    assert!(state.blobs.contains_key(&internal_sha));
 }

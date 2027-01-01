@@ -9,6 +9,7 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 
+use crate::model::CacheUploadScope;
 use crate::model::PersistencePolicy;
 use crate::model::SandboxMode;
 use crate::model::UiMode;
@@ -50,6 +51,9 @@ pub struct CliArgs {
     /// Upload locally executed action results to the remote REAPI v2 cache.
     #[arg(long = "remote-cache-upload", global = true)]
     pub remote_cache_upload: bool,
+    /// Control which executed actions upload results to the remote REAPI v2 cache (`frontier` or `all`).
+    #[arg(long = "remote-cache-upload-scope", global = true, value_enum)]
+    pub remote_cache_upload_scope: Option<CacheUploadScopeArg>,
     /// Require `WELD.lock` to cover all external Git dependencies without updates.
     #[arg(long, global = true)]
     pub locked: bool,
@@ -226,6 +230,22 @@ impl FromStr for StaleCleanArg {
         raw.parse::<u32>().map(Self::Days).map_err(|_| {
             format!("invalid --stale value '{raw}': expected non-negative integer days")
         })
+    }
+}
+
+/// Controls which executed actions upload results to the remote REAPI v2 cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CacheUploadScopeArg {
+    Frontier,
+    All,
+}
+
+impl From<CacheUploadScopeArg> for CacheUploadScope {
+    fn from(value: CacheUploadScopeArg) -> Self {
+        match value {
+            CacheUploadScopeArg::Frontier => Self::Frontier,
+            CacheUploadScopeArg::All => Self::All,
+        }
     }
 }
 

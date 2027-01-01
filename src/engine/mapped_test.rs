@@ -64,7 +64,7 @@ impl CommandSession<'_> {
             .clone();
         let mut edges = vec![make_edge(0, &analysis_rec)];
         let (inputs, _) = self.collect_map_inputs(&spec, &spec.discover_cmd, stack, &mut edges)?;
-        self.ensure_inputs_local_or_recover(&inputs, stack)?;
+        self.ensure_inputs_local_or_recover(&inputs, true, stack)?;
         let resolve_tset = |id: &str| self.resolve_tset(id);
         let (sandbox, argv, env_map) =
             self.prepare_sandbox_command(&spec.discover_cmd, &spec.env, &inputs, &resolve_tset)?;
@@ -208,7 +208,7 @@ impl CommandSession<'_> {
         reports: &mut BTreeMap<String, TestCaseReport>,
         stack: &CallStack,
     ) -> Result<()> {
-        self.ensure_inputs_local_or_recover(inputs, stack)?;
+        self.ensure_inputs_local_or_recover(inputs, true, stack)?;
         let chunk_size = if !spec.batch {
             1
         } else if spec.max_batch_size == 0 {

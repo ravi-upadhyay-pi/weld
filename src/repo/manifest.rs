@@ -30,11 +30,14 @@ use starlark::values::dict::DictRef;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 
+use crate::model::CacheUploadScope;
 use crate::model::PersistencePolicy;
 use crate::model::SandboxMode;
 use crate::model::StorageConfig;
 use crate::model::UiMode;
 use crate::model::WatcherMode;
+use crate::model::parse_cache_upload_scope;
+use crate::model::parse_cas_retention;
 use crate::model::parse_persistence_policy;
 use crate::model::parse_sandbox_mode;
 use crate::model::parse_ui_mode;
@@ -102,6 +105,8 @@ pub struct RemoteCacheConfig {
     pub address: String,
     pub upload: bool,
     pub tls: bool,
+    #[serde(default)]
+    pub upload_scope: CacheUploadScope,
 }
 
 /// Local path override entry used in workspace `WELD` manifests and `.weld.local`.
@@ -475,11 +480,16 @@ fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] stale_cas_days: NoneOr<i32>,
         #[starlark(default = NoneOr::None)] prune_cas_on_graph_prune: NoneOr<bool>,
         #[starlark(default = NoneOr::None)] daemon_max_nodes: NoneOr<i32>,
+        #[starlark(default = NoneOr::None)] cas_retention: NoneOr<String>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let overlay =
-            parse_storage_overlay(stale_cas_days, prune_cas_on_graph_prune, daemon_max_nodes)
-                .map_err(starlark::Error::new_other)?;
+        let overlay = parse_storage_overlay(
+            stale_cas_days,
+            prune_cas_on_graph_prune,
+            daemon_max_nodes,
+            cas_retention,
+        )
+        .map_err(starlark::Error::new_other)?;
         with_common_settings(eval, |settings| settings.storage.merge(&overlay))?;
         Ok(NoneOr::None)
     }
@@ -521,9 +531,11 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
         address: &str,
         #[starlark(default = false)] upload: bool,
         #[starlark(default = NoneOr::None)] tls: NoneOr<bool>,
+        #[starlark(default = "frontier")] upload_scope: &str,
     ) -> starlark::Result<RemoteCacheValue> {
         Ok(RemoteCacheValue {
-            config: build_remote_cache(address, upload, tls).map_err(starlark::Error::new_other)?,
+            config: build_remote_cache(address, upload, tls, upload_scope)
+                .map_err(starlark::Error::new_other)?,
         })
     }
 
@@ -695,6 +707,7 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         address: &str,
         #[starlark(default = false)] upload: bool,
         #[starlark(default = NoneOr::None)] tls: NoneOr<bool>,
+        #[starlark(default = "frontier")] upload_scope: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let state = require_state::<LocalEvalState>(eval)?;
@@ -704,8 +717,8 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
                 state.filename
             )));
         }
-        let parsed =
-            build_remote_cache(address, upload, tls).map_err(starlark::Error::new_other)?;
+        let parsed = build_remote_cache(address, upload, tls, upload_scope)
+            .map_err(starlark::Error::new_other)?;
         state.config.borrow_mut().remote_cache = Some(parsed);
         *state.cache_called.borrow_mut() = true;
         Ok(NoneOr::None)
@@ -734,11 +747,18 @@ fn parse_storage_overlay(
     stale_cas_days: NoneOr<i32>,
     prune_cas_on_graph_prune: NoneOr<bool>,
     daemon_max_nodes: NoneOr<i32>,
+    cas_retention: NoneOr<String>,
 ) -> Result<StorageConfig> {
+    let parsed_retention = cas_retention
+        .into_option()
+        .as_deref()
+        .map(parse_cas_retention)
+        .transpose()?;
     Ok(StorageConfig {
         stale_cas_days: parse_non_negative("storage.stale_cas_days", stale_cas_days)?,
         prune_cas_on_graph_prune: prune_cas_on_graph_prune.into_option(),
         daemon_max_nodes: parse_non_negative("storage.daemon_max_nodes", daemon_max_nodes)?,
+        cas_retention: parsed_retention,
     })
 }
 
@@ -759,7 +779,12 @@ fn expand_branch_target(target: &str, current: &str) -> String {
     target.to_string()
 }
 
-fn build_remote_cache(address: &str, upload: bool, tls: NoneOr<bool>) -> Result<RemoteCacheConfig> {
+fn build_remote_cache(
+    address: &str,
+    upload: bool,
+    tls: NoneOr<bool>,
+    upload_scope: &str,
+) -> Result<RemoteCacheConfig> {
     if address.trim().is_empty() {
         bail!("cache address cannot be empty");
     }
@@ -768,6 +793,7 @@ fn build_remote_cache(address: &str, upload: bool, tls: NoneOr<bool>) -> Result<
         address: address.to_string(),
         upload,
         tls: tls.into_option().unwrap_or(default_tls),
+        upload_scope: parse_cache_upload_scope(upload_scope)?,
     })
 }
 

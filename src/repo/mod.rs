@@ -83,6 +83,13 @@ impl RepoGraph {
         self.repos.get(id)
     }
 
+    /// Returns true when `repo` is pinned to an immutable revision.
+    pub fn is_immutable(&self, repo: &RepoId) -> bool {
+        self.repos
+            .get(repo)
+            .is_some_and(|entry| entry.rev.is_some())
+    }
+
     /// Resolves a local repository alias declared inside `from_repo` to its canonical `RepoId`.
     pub fn resolve_alias(&self, from_repo: &RepoId, alias: &str) -> Result<RepoId> {
         if alias.is_empty() {

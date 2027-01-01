@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
@@ -11,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Error;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::mapref::entry::Entry;
 use parking_lot::Condvar;
@@ -19,6 +21,8 @@ use parking_lot::Mutex;
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::RecoverySlot;
+use crate::engine::action_dag::artifact_action_node;
+use crate::engine::action_dag::collect_kind_inputs;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::SlotError;
 use crate::exec::staging::check_no_redirected_ancestors;
@@ -29,6 +33,7 @@ use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::BuiltOutput;
+use crate::model::CacheUploadScope;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
@@ -194,17 +199,19 @@ impl CommandSession<'_> {
     pub(super) fn ensure_inputs_local_or_recover(
         &self,
         inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        mark_frontier: bool,
         stack: &CallStack,
     ) -> Result<()> {
         let batch: Vec<(&ArtifactId, &ArtifactValue)> = inputs.iter().collect();
-        self.ensure_batch_local_or_recover(&batch, stack)
+        self.ensure_batch_local_or_recover(&batch, mark_frontier, stack)
     }
 
     /// Ensures all non-`Source` artifact blobs in `resolved` are present in local CAS via one batched fetch,
-    /// transparently rebuilding any producers whose blobs remain missing.
+    /// transparently rebuilding any missing producers in parallel.
     pub(super) fn ensure_batch_local_or_recover(
         &self,
         resolved: &[(&ArtifactId, &ArtifactValue)],
+        mark_frontier: bool,
         stack: &CallStack,
     ) -> Result<()> {
         let mut missing_local = Vec::new();
@@ -233,7 +240,9 @@ impl CommandSession<'_> {
         if still_missing.is_empty() {
             return Ok(());
         }
-        let mut recovered_producers: HashMap<(ConfiguredLabel, u32), Arc<Value>> = HashMap::new();
+        let mut missing_items = Vec::new();
+        let mut unique_producers = Vec::new();
+        let mut seen_producers = HashSet::new();
         for (artifact_id, value) in resolved {
             if matches!(artifact_id, ArtifactId::Source { .. }) {
                 continue;
@@ -254,14 +263,43 @@ impl CommandSession<'_> {
             else {
                 continue;
             };
-            self.ensure_artifact_local_or_recover(
+            let producer_key = (owner.clone(), action_idx);
+            if seen_producers.insert(producer_key.clone()) {
+                unique_producers.push(producer_key);
+            }
+            missing_items.push((owner, action_idx, short_path, sub_path, *value));
+        }
+        let recovered_results =
+            self.scheduler
+                .map_parallel(unique_producers, |(owner, action_idx)| {
+                    if mark_frontier
+                        && self.upload_scope == CacheUploadScope::Frontier
+                        && self.repo_graph.is_immutable(&owner.target.repo)
+                    {
+                        self.mark_frontier_boundary(&owner, action_idx, stack)?;
+                    }
+                    let encoded = Key::ActionExec {
+                        owner: owner.clone(),
+                        action_idx,
+                    }
+                    .encode();
+                    let rebuilt =
+                        self.recover_producer_single_flight(&owner, action_idx, &encoded, stack)?;
+                    Ok(((owner, action_idx), rebuilt))
+                });
+        let mut recovered_producers = HashMap::with_capacity(recovered_results.len());
+        for item in recovered_results {
+            let (producer_key, rebuilt) = item?;
+            recovered_producers.insert(producer_key, rebuilt);
+        }
+        for (owner, action_idx, short_path, sub_path, value) in missing_items {
+            self.verify_recovered_artifact(
                 owner,
                 action_idx,
                 short_path,
                 &sub_path,
                 value,
-                stack,
-                &mut recovered_producers,
+                &recovered_producers,
             )?;
         }
         Ok(())
@@ -333,16 +371,54 @@ impl CommandSession<'_> {
         Ok(())
     }
 
+    fn mark_frontier_boundary(
+        &self,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        stack: &CallStack,
+    ) -> Result<()> {
+        let mut queue = VecDeque::from([(owner.clone(), action_idx)]);
+        let mut visited = HashSet::new();
+        while let Some((cur_owner, cur_idx)) = queue.pop_front() {
+            if !self.repo_graph.is_immutable(&cur_owner.target.repo)
+                || !visited.insert((cur_owner.clone(), cur_idx))
+            {
+                continue;
+            }
+            let (analysis, _) = self.demand_target_analysis(&cur_owner, stack)?;
+            let Some(action) =
+                self.lookup_action_spec(&analysis, &cur_owner, cur_idx, true, stack, None)?
+            else {
+                continue;
+            };
+            if action.kind.uses_remote_action_cache() {
+                self.frontier_actions.insert((cur_owner, cur_idx));
+                continue;
+            }
+            if !action.kind.forwards_input_blobs() {
+                continue;
+            }
+            let mut inputs = Vec::new();
+            let resolve_tset = |id: &str| self.resolve_tset(id);
+            collect_kind_inputs(&action.kind, &resolve_tset, &mut inputs);
+            for input in inputs {
+                if let Some(upstream) = artifact_action_node(&input) {
+                    queue.push_back(upstream);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn ensure_artifact_local_or_recover(
+    fn verify_recovered_artifact(
         &self,
         owner: &ConfiguredLabel,
         action_idx: u32,
         short_path: &str,
         sub_path: &str,
         value: &ArtifactValue,
-        stack: &CallStack,
-        recovered_producers: &mut HashMap<(ConfiguredLabel, u32), Arc<Value>>,
+        recovered_producers: &HashMap<(ConfiguredLabel, u32), Arc<Value>>,
     ) -> Result<()> {
         if self.artifact_blobs_local(value)? {
             return Ok(());
@@ -352,16 +428,14 @@ impl CommandSession<'_> {
             action_idx,
         }
         .encode();
-        let producer_key = (owner.clone(), action_idx);
-        let rebuilt_val = match recovered_producers.get(&producer_key) {
-            Some(existing) => Arc::clone(existing),
-            None => {
-                let rebuilt =
-                    self.recover_producer_single_flight(owner, action_idx, &encoded, stack)?;
-                recovered_producers.insert(producer_key, Arc::clone(&rebuilt));
-                rebuilt
-            }
-        };
+        let rebuilt_val = recovered_producers
+            .get(&(owner.clone(), action_idx))
+            .ok_or_else(|| {
+                anyhow!(
+                    "recovery rebuild missing ActionExec value for '{}'",
+                    Key::display_encoded(&encoded)
+                )
+            })?;
         let Value::ActionExec(ActionResultValue { outputs, .. }) = rebuilt_val.as_ref() else {
             bail!(
                 "recovery rebuild missing ActionExec value for '{}'",
@@ -474,7 +548,7 @@ impl CommandSession<'_> {
         let items: Vec<(ArtifactId, ArtifactValue)> = resolved.into_iter().collect();
         let batch: Vec<(&ArtifactId, &ArtifactValue)> =
             items.iter().map(|(id, val)| (id, val)).collect();
-        self.ensure_batch_local_or_recover(&batch, stack)?;
+        self.ensure_batch_local_or_recover(&batch, true, stack)?;
         let mut materialized = Vec::new();
         let mut action_groups: GroupedActionOutputs = BTreeMap::new();
         for (artifact_id, val) in items {

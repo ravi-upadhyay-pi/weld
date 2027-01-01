@@ -841,6 +841,7 @@ config(build = {{"mode": "local"}})
             stale_cas_days: Some(7),
             prune_cas_on_graph_prune: Some(false),
             daemon_max_nodes: Some(500),
+            cas_retention: None,
         }
     );
     assert_eq!(manifest.sandbox, Some(SandboxMode::Off));

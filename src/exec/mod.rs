@@ -120,8 +120,9 @@ impl ActionExecutor for LocalExecutor {
             } => (*local_only, *allow_cache_upload),
             _ => (false, true),
         };
-        let uses_cache = ctx.action.kind.uses_action_cache() && !local_only;
-        if !uses_cache {
+        let uses_local_cache = ctx.action.kind.uses_local_action_cache() && !local_only;
+        let uses_remote_cache = ctx.action.kind.uses_remote_action_cache() && !local_only;
+        if !uses_local_cache {
             return self.execute_uncached(ctx, action_digest);
         }
         let digest_obj = Digest {
@@ -135,18 +136,23 @@ impl ActionExecutor for LocalExecutor {
             .iter()
             .map(|out| out.short_path.clone())
             .collect();
-        if let Some((cached, _source)) = ctx.cache.get_action_result_canonical(
-            &digest_obj,
-            &owner_prefix,
-            &expected_short_paths,
-        )? {
-            return Ok(cached);
+        let cached = if uses_remote_cache {
+            ctx.cache
+                .get_action_result_canonical(&digest_obj, &owner_prefix, &expected_short_paths)?
+                .map(|(result, _source)| result)
+        } else {
+            ctx.cache.get_action_result_local_only(&digest_obj)?
+        };
+        if let Some(hit) = cached {
+            return Ok(hit);
         }
         let result = self.execute_uncached(ctx, action_digest)?;
-        if allow_cache_upload {
-            ctx.cache
-                .put_action_result_canonical(&digest_obj, &owner_prefix, &result)?;
-        }
+        ctx.cache.put_action_result_canonical(
+            &digest_obj,
+            &owner_prefix,
+            &result,
+            uses_remote_cache && allow_cache_upload,
+        )?;
         Ok(result)
     }
 }

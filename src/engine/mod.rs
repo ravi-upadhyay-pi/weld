@@ -65,6 +65,7 @@ use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
 use crate::fs_util::FileStamp;
 use crate::fs_util::canonicalize_clean;
+use crate::model::CacheUploadScope;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
@@ -211,6 +212,8 @@ pub struct CommandSession<'rt> {
     pub baseline_mode: String,
     pub offline: bool,
     pub sandbox_mode: SandboxMode,
+    pub upload_scope: CacheUploadScope,
+    pub frontier_actions: DashSet<(ConfiguredLabel, u32)>,
     pub workspace_roots: Vec<PathBuf>,
     pub progress: ProgressReporter,
 }
@@ -609,6 +612,8 @@ impl WorkspaceRuntime {
             baseline_mode: "cold".to_string(),
             offline: args.offline,
             sandbox_mode: policies.sandbox_mode,
+            upload_scope: policies.upload_scope,
+            frontier_actions: DashSet::new(),
             workspace_roots,
             progress,
         };
@@ -662,6 +667,15 @@ impl WorkspaceRuntime {
             .map(SandboxMode::from)
             .or_else(|| root_manifest.and_then(|manifest| manifest.sandbox))
             .unwrap_or(SandboxMode::Auto);
+        let upload_scope = args
+            .remote_cache_upload_scope
+            .map(CacheUploadScope::from)
+            .or_else(|| {
+                root_manifest
+                    .and_then(|manifest| manifest.remote_cache.as_ref())
+                    .map(|cfg| cfg.upload_scope)
+            })
+            .unwrap_or(CacheUploadScope::Frontier);
         let change_source: Arc<dyn ChangeSource> = if watcher_mode == WatcherMode::Vcs {
             Arc::new(DefaultChangeSource::with_stamp_cache(Arc::clone(
                 &self.local_cache,
@@ -682,6 +696,7 @@ impl WorkspaceRuntime {
             persistence_trigger,
             change_source,
             sandbox_mode,
+            upload_scope,
             config,
         })
     }
@@ -1080,6 +1095,7 @@ struct SessionPolicies {
     persistence_trigger: Arc<dyn PersistenceTrigger>,
     change_source: Arc<dyn ChangeSource>,
     sandbox_mode: SandboxMode,
+    upload_scope: CacheUploadScope,
     config: ConfigContext,
 }
 

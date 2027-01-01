@@ -36,6 +36,7 @@ use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
+use crate::model::CacheUploadScope;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Digest;
@@ -99,7 +100,8 @@ impl CommandSession<'_> {
             } => (*local_only, *allow_cache_upload),
             _ => (false, true),
         };
-        let uses_cache = action.kind.uses_action_cache() && !local_only;
+        let uses_local_cache = action.kind.uses_local_action_cache() && !local_only;
+        let uses_remote_cache = action.kind.uses_remote_action_cache() && !local_only;
         let owner_prefix = canonical_output_prefix(owner);
         let expected_short_paths: Vec<String> = action
             .outputs
@@ -110,10 +112,14 @@ impl CommandSession<'_> {
             sha256: digest.clone(),
             size_bytes: 0,
         };
-        if uses_cache
+        if uses_local_cache
             && !bypass_action_cache
-            && let Some(hit) =
-                self.lookup_cached_action(&digest_obj, &owner_prefix, &expected_short_paths)?
+            && let Some(hit) = self.lookup_cached_action(
+                &digest_obj,
+                &owner_prefix,
+                &expected_short_paths,
+                uses_remote_cache,
+            )?
         {
             return Ok(ComputedNode {
                 value: Value::ActionExec(hit),
@@ -129,9 +135,16 @@ impl CommandSession<'_> {
             stack,
             &resolve_tset,
         )?;
-        if uses_cache && allow_cache_upload {
-            self.cache
-                .put_action_result_canonical(&digest_obj, &owner_prefix, &executed)?;
+        if uses_local_cache {
+            let upload_remote = uses_remote_cache
+                && allow_cache_upload
+                && self.should_upload_to_remote(owner, action_idx);
+            self.cache.put_action_result_canonical(
+                &digest_obj,
+                &owner_prefix,
+                &executed,
+                upload_remote,
+            )?;
         }
         self.counters
             .actions_executed
@@ -186,7 +199,7 @@ impl CommandSession<'_> {
                 spec.bzl_path
             )
         })?;
-        let input_handles = self.materialize_dynamic_inputs(&spec, stack, &mut edges)?;
+        let input_handles = self.materialize_dynamic_inputs(owner, &spec, stack, &mut edges)?;
         let outputs: Vec<ArtifactId> = spec
             .outputs
             .iter()
@@ -561,21 +574,38 @@ impl CommandSession<'_> {
         Ok(())
     }
 
+    fn should_upload_to_remote(&self, owner: &ConfiguredLabel, action_idx: u32) -> bool {
+        match self.upload_scope {
+            CacheUploadScope::All => true,
+            CacheUploadScope::Frontier => {
+                !self.repo_graph.is_immutable(&owner.target.repo)
+                    || self.frontier_actions.contains(&(owner.clone(), action_idx))
+            }
+        }
+    }
+
     fn lookup_cached_action(
         &self,
         digest_obj: &Digest,
         owner_prefix: &str,
         expected_short_paths: &[String],
+        use_remote: bool,
     ) -> Result<Option<ActionResultValue>> {
         self.counters
             .action_cache_lookups
             .fetch_add(1, Ordering::Relaxed);
-        let Some((hit, source)) = self.cache.get_action_result_canonical(
-            digest_obj,
-            owner_prefix,
-            expected_short_paths,
-        )?
-        else {
+        let found = if use_remote {
+            self.cache.get_action_result_canonical(
+                digest_obj,
+                owner_prefix,
+                expected_short_paths,
+            )?
+        } else {
+            self.cache
+                .get_action_result_local_only(digest_obj)?
+                .map(|result| (result, CacheHitSource::Local))
+        };
+        let Some((hit, source)) = found else {
             return Ok(None);
         };
         self.counters
@@ -610,7 +640,8 @@ impl CommandSession<'_> {
         if action.kind.needs_input_bytes()
             || (bypass_action_cache && action.kind.forwards_input_blobs())
         {
-            self.ensure_inputs_local_or_recover(inputs, stack)?;
+            let mark_frontier = !self.repo_graph.is_immutable(&owner.target.repo);
+            self.ensure_inputs_local_or_recover(inputs, mark_frontier, stack)?;
         }
         let sandbox = if action.kind.needs_sandbox() {
             Some(ExecSandbox::new_in(&self.runtime.exec_tmp_root)?)
@@ -643,6 +674,7 @@ impl CommandSession<'_> {
 
     fn materialize_dynamic_inputs(
         &self,
+        owner: &ConfiguredLabel,
         spec: &DynamicSpec,
         stack: &CallStack,
         edges: &mut Vec<Edge>,
@@ -663,7 +695,8 @@ impl CommandSession<'_> {
             }
             unique_inputs.push((id, val));
         }
-        self.ensure_inputs_local_or_recover(&resolved, stack)?;
+        let mark_frontier = !self.repo_graph.is_immutable(&owner.target.repo);
+        self.ensure_inputs_local_or_recover(&resolved, mark_frontier, stack)?;
         let mut input_handles = Vec::with_capacity(unique_inputs.len());
         for (id, val) in unique_inputs {
             let ArtifactValue::File { digest, .. } = val else {

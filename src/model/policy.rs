@@ -30,12 +30,49 @@ pub fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode> {
     }
 }
 
+/// Controls which executed `Run` actions upload results to the remote action cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheUploadScope {
+    #[default]
+    Frontier,
+    All,
+}
+
+/// Parses a remote cache upload scope string (`frontier` or `all`).
+pub fn parse_cache_upload_scope(raw: &str) -> Result<CacheUploadScope> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "frontier" => Ok(CacheUploadScope::Frontier),
+        "all" => Ok(CacheUploadScope::All),
+        _ => bail!("invalid cache upload scope '{raw}': expected frontier or all"),
+    }
+}
+
+/// Controls which local CAS blobs and action-cache entries are retained across builds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CasRetention {
+    #[default]
+    All,
+    Frontier,
+}
+
+/// Parses a local CAS retention mode string (`all` or `frontier`).
+pub fn parse_cas_retention(raw: &str) -> Result<CasRetention> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok(CasRetention::All),
+        "frontier" => Ok(CasRetention::Frontier),
+        _ => bail!("invalid cas retention mode '{raw}': expected all or frontier"),
+    }
+}
+
 /// Optional storage and daemon retention overrides declared in configuration files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub stale_cas_days: Option<u32>,
     pub prune_cas_on_graph_prune: Option<bool>,
     pub daemon_max_nodes: Option<usize>,
+    pub cas_retention: Option<CasRetention>,
 }
 
 /// Effective storage and daemon retention settings after applying defaults.
@@ -44,6 +81,7 @@ pub struct ResolvedStorageConfig {
     pub stale_cas_days: u32,
     pub prune_cas_on_graph_prune: bool,
     pub daemon_max_nodes: usize,
+    pub cas_retention: CasRetention,
 }
 
 impl StorageConfig {
@@ -58,6 +96,9 @@ impl StorageConfig {
         if let Some(max_nodes) = overlay.daemon_max_nodes {
             self.daemon_max_nodes = Some(max_nodes);
         }
+        if let Some(retention) = overlay.cas_retention {
+            self.cas_retention = Some(retention);
+        }
     }
 
     /// Resolves optional overrides into concrete values using default thresholds.
@@ -66,6 +107,7 @@ impl StorageConfig {
             stale_cas_days: self.stale_cas_days.unwrap_or(DEFAULT_STALE_CAS_DAYS),
             prune_cas_on_graph_prune: self.prune_cas_on_graph_prune.unwrap_or(false),
             daemon_max_nodes: self.daemon_max_nodes.unwrap_or(DEFAULT_DAEMON_MAX_NODES),
+            cas_retention: self.cas_retention.unwrap_or_default(),
         }
     }
 }

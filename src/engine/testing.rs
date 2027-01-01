@@ -272,7 +272,7 @@ impl CommandSession<'_> {
         resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
         stack: &CallStack,
     ) -> Result<SubprocessOutput> {
-        self.ensure_inputs_local_or_recover(inputs, stack)?;
+        self.ensure_inputs_local_or_recover(inputs, true, stack)?;
         let (sandbox, argv, env_map) =
             self.prepare_sandbox_command(cmd_spec, env_specs, inputs, resolve_tset)?;
         let output = run_subprocess(

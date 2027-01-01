@@ -96,12 +96,17 @@ pub enum ActionKind {
 }
 
 impl ActionKind {
-    /// Returns true when action results should be looked up and stored in action caches.
-    pub fn uses_action_cache(&self) -> bool {
+    /// Returns true when action results should be looked up and stored in the local action cache.
+    pub fn uses_local_action_cache(&self) -> bool {
         matches!(
             self,
             Self::Run { .. } | Self::DownloadFile { .. } | Self::ExtractArchive { .. }
         )
+    }
+
+    /// Returns true when action results should be looked up and stored in remote action caches.
+    pub fn uses_remote_action_cache(&self) -> bool {
+        matches!(self, Self::Run { .. })
     }
 
     /// Returns true when executing this action requires an isolated temporary sandbox directory.
