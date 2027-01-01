@@ -16,6 +16,7 @@ pub fn is_manifest_call(name: str) -> bool {
 /// Static summary of one top-level definition in a `.weld` module.
 @derive(Eq, Show)
 pub struct DefCone {
+    pub provides_test: bool = false
     pub name: str
     /// Local top-level definitions referenced directly by this item.
     pub local_deps: Vec<str>
@@ -151,7 +152,7 @@ pub fn compute_module_cones(
         })
         cones.insert(name.clone(), DefCone {
             name: name.clone(), local_deps: locals, ext_deps: external,
-            own_hash: blake3_hex(walk.out), cone_hash: ""
+            provides_test: walk.refs.contains("TestInfo"), own_hash: blake3_hex(walk.out), cone_hash: ""
         })
     }
     for name in definitions.keys_view() {
@@ -175,6 +176,7 @@ priv fn resolve(
         bytes.push_str("def:$name\n${cone.own_hash}\n")
         for dep in cone.local_deps {
             let hash = resolve(file, dep, ext_hashes, mut cones)?
+            if cones.get_view(dep) is .Some(child) && child.provides_test { cone.provides_test = true }
             bytes.push_str("local:$dep=$hash\n")
         }
         for pair in cone.ext_deps {

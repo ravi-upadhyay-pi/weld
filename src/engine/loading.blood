@@ -82,7 +82,7 @@ priv fn target(graph: Graph, file: str, declaration: weld.lang.eval.Call) -> Tar
             for item in m.items {
                 if item is .RuleDef { name, params: fields, is_test: flag, .. } && name == call.name {
                     params = fields.clone()
-                    is_test = flag
+                    is_test = flag || graph.test_rules.contains((module.clone(), name.clone()))
                 }
             }
         }

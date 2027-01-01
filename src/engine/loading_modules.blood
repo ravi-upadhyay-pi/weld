@@ -4,6 +4,7 @@ priv struct Graph {
     modules: Vec<weld.lang.ast.Module> = []
     sources: Map<str, str> = Map.new()
     hashes: Map<str, Map<str, str>> = Map.new()
+    test_rules: Set<(str, str)> = Set.new()
     uses_glob: bool = false
 }
 
@@ -45,7 +46,10 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, repo: weld.model.label.Rep
     }
     let exports: Map<str, str> = Map.new()
     for key in cones.keys_view() {
-        if cones.get_view(key) is .Some(cone) { exports.insert(key.clone(), cone.cone_hash.clone()) }
+        if cones.get_view(key) is .Some(cone) {
+            exports.insert(key.clone(), cone.cone_hash.clone())
+            if cone.provides_test { let _ = graph.test_rules.insert((file.clone(), key.clone())) }
+        }
     }
     graph.hashes.insert(file.clone(), move exports)
     graph.modules.push(move module)

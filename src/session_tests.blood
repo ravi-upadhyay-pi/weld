@@ -394,7 +394,7 @@ test "dispatch_validates_build_and_runs_test_provider_only_for_tests" {
         let root = tmp.path()
         std.sys.write_text("$root/BUILD", """
             repo("app")
-            test_rule check() {
+            rule check() {
                 let data = ctx.actions.write(out: "data", content: "ok")
                 return [
                     DefaultInfo { outputs: [data] },
