@@ -33,6 +33,7 @@ use super::DefaultChangeSource;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::WatchWaitStatus;
 use super::discover_repo_packages;
+use super::filter_git_ignored;
 use super::git::decode_git_baseline;
 use super::git::encode_git_baseline;
 use super::observe_dir;
@@ -1346,4 +1347,152 @@ fn watch_change_source_unwatched_repo_does_not_spin_active_watcher() {
 
     // Assert: overflow flag on the unwatched repo does not spin wait_for_changes.
     assert_eq!(status, WatchWaitStatus::Timeout);
+}
+
+#[cfg(unix)]
+#[test]
+fn filter_git_ignored_with_symlink_ancestor_preserves_other_ignored_paths() {
+    // Arrange: git repo ignoring `ignored.txt` with a symlinked directory alongside it.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
+    fs::create_dir_all(repo.join("real")).unwrap();
+    fs::write(repo.join("real/file.txt"), "data").unwrap();
+    fs::write(repo.join("ignored.txt"), "secret").unwrap();
+    symlink(repo.join("real"), repo.join("link")).unwrap();
+    commit_all(&repo, "init");
+
+    // Act: query both a path traversing the symlink and the gitignored file in one batch.
+    let ignored = filter_git_ignored(
+        &repo,
+        &["link/file.txt".to_string(), "ignored.txt".to_string()],
+    );
+
+    // Assert: the symlink pathspec error does not drop `ignored.txt` from ignore tracking.
+    assert!(ignored.contains("ignored.txt"));
+}
+
+#[test]
+fn reconcile_git_delta_pruned_ignored_input_returns_noop_clean() {
+    // Arrange: git repo with a gitignored file whose SourceFile node is no longer in the graph.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "local.cfg\n").unwrap();
+    commit_all(&repo, "init");
+    fs::write(repo.join("local.cfg"), "v1").unwrap();
+    let db_path = repo.join("weld-out/state/graph.db");
+    let repo_str = repo.to_string_lossy().to_string();
+    {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+        let baseline = store.get_baseline(&RepoId::root()).unwrap();
+        let mut git_state = decode_git_baseline(&baseline).unwrap();
+        git_state.ignored_inputs.insert("local.cfg".to_string());
+        store.set_baseline(
+            RepoId::root(),
+            encode_git_baseline(
+                &baseline.repo_root,
+                baseline.checkout_rev.as_deref(),
+                &git_state,
+            ),
+        );
+        store.commit().unwrap();
+    }
+
+    // Act: reconcile after the ignored input node is absent (post-prune).
+    let (outcome, persisted_ignored) = {
+        let store = GraphSession::open(&db_path, &repo_str).unwrap();
+        let mut stats = Stats::default();
+        let out = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+        let baseline = store.get_baseline(&RepoId::root()).unwrap();
+        let ignored = decode_git_baseline(&baseline).unwrap().ignored_inputs;
+        store.commit().unwrap();
+        (out, ignored)
+    };
+
+    // Assert: stale ignored entry is evicted so reconcile takes the `noop_clean` fast path.
+    assert_eq!(outcome.mode, "noop_clean");
+    assert!(persisted_ignored.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_repo_packages_symlink_named_weld_does_not_prune_subtree() {
+    // Arrange: directory with a symlink named `WELD` and a nested package under `child/BUILD`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(repo.join("sub/child")).unwrap();
+    fs::write(repo.join("target.weld"), "").unwrap();
+    symlink(repo.join("target.weld"), repo.join("sub/WELD")).unwrap();
+    fs::write(repo.join("sub/child/BUILD"), "").unwrap();
+
+    // Act: discover packages inside the repository root.
+    let packages = discover_repo_packages(&repo).unwrap();
+
+    // Assert: symlinked `WELD` is not treated as a nested repository boundary.
+    assert_eq!(packages, vec!["sub/child".to_string()]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_cancel_before_dirty_returns_cancelled_with_zero_debounce() {
+    // Arrange: active watcher with a pending dirty edit and cancellation already requested.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    fs::write(repo.join("a.txt"), "v1").unwrap();
+    let store =
+        GraphSession::open(&repo.join("weld-out/graph.db"), &repo.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
+        .unwrap();
+    fs::write(repo.join("a.txt"), "v2").unwrap();
+    assert_eq!(
+        watcher.wait_for_changes(
+            Duration::ZERO,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+        ),
+        WatchWaitStatus::Changed
+    );
+    let cancel = AtomicBool::new(true);
+
+    // Act: call wait_for_changes with zero debounce while cancel is already true.
+    let status = watcher.wait_for_changes(Duration::ZERO, Duration::from_secs(1), &cancel);
+
+    // Assert: cancellation takes priority over pending dirty paths and zero debounce.
+    assert_eq!(status, WatchWaitStatus::Cancelled);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_checkout_rev_roundtrip_triggers_full_rescan() {
+    // Arrange: watch repo on None, transition to Some("rev1"), then back to None.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    fs::write(repo.join("a.txt"), "v1").unwrap();
+    let store =
+        GraphSession::open(&repo.join("weld-out/graph.db"), &repo.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
+        .unwrap();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &repo, Some("rev1"), &store, &mut stats)
+        .unwrap();
+
+    // Act: reconcile back to mutable working tree (`checkout_rev = None`).
+    let outcome = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
+        .unwrap();
+
+    // Assert: transition clears prior watcher state and performs a full rescan instead of `watcher_clean`.
+    assert_ne!(outcome.mode, "watcher_clean");
+    let baseline = store.get_baseline(&RepoId::root()).unwrap();
+    assert_eq!(baseline.checkout_rev, None);
 }

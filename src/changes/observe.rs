@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::fs;
+use std::fs::DirEntry;
 use std::fs::Metadata;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
@@ -44,45 +46,20 @@ pub(crate) fn observe_file_with_cache(
 ) -> Result<FileObservation> {
     let norm = normalize_rel_path(rel_path)?;
     let leaf = repo_root.join(&norm);
-    let mut cursor = repo_root.to_path_buf();
-    let mut last_meta = None;
-    for part in norm.split('/') {
-        cursor.push(part);
-        let meta = match fs::symlink_metadata(&cursor) {
-            Ok(meta) => meta,
-            Err(err) if is_missing_error(&err) => {
-                if let Some(local) = cache {
-                    local.remove_source_stamp(&leaf);
-                }
-                return Ok(FileObservation::Missing);
-            }
-            Err(err) => return Err(err).with_context(|| format!("stat {}", cursor.display())),
-        };
-        if is_symlink_or_reparse(&meta) {
-            if let Some(local) = cache {
-                local.remove_source_stamp(&leaf);
-            }
-            let target = fs::read_link(&cursor)?;
-            return Ok(FileObservation::Symlink {
-                target: target.to_string_lossy().to_string(),
-            });
+    let obs = match walk_no_symlinks(repo_root, &norm)? {
+        WalkState::Present { meta, .. } if meta.is_file() => {
+            return observe_regular_file(&leaf, &meta, cache, stats);
         }
-        last_meta = Some(meta);
-    }
-    let Some(meta) = last_meta else {
-        return Ok(FileObservation::Missing);
+        WalkState::Present { meta, .. } if meta.is_dir() => FileObservation::Directory,
+        WalkState::Symlink(path) => FileObservation::Symlink {
+            target: fs::read_link(&path)?.to_string_lossy().to_string(),
+        },
+        WalkState::Missing | WalkState::Present { .. } => FileObservation::Missing,
     };
-    if !meta.is_file() {
-        if let Some(local) = cache {
-            local.remove_source_stamp(&leaf);
-        }
-        return Ok(if meta.is_dir() {
-            FileObservation::Directory
-        } else {
-            FileObservation::Missing
-        });
+    if let Some(local) = cache {
+        local.remove_source_stamp(&leaf);
     }
-    observe_regular_file(&leaf, &meta, cache, stats)
+    Ok(obs)
 }
 
 /// Observes a single host file path by following symlinks so `/bin/cp` hashes its real target.
@@ -107,13 +84,10 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
     let mut level = vec![String::new()];
     while !level.is_empty() {
         // Batch gitignore checks per tree depth rather than spawning Git once per directory.
-        let observations = observe_dirs_batch(repo_root, &level)?;
+        let observations = observe_dirs_batch_internal(repo_root, &level)?;
         let mut next_level = Vec::new();
-        for (pkg, obs) in level.into_iter().zip(observations) {
-            if !obs.exists {
-                continue;
-            }
-            if !pkg.is_empty() && repo_root.join(&pkg).join(MANIFEST_FILE).exists() {
+        for (pkg, (obs, has_manifest_file)) in level.into_iter().zip(observations) {
+            if !obs.exists || (!pkg.is_empty() && has_manifest_file) {
                 continue;
             }
             if obs.has_build_file {
@@ -121,7 +95,7 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
             }
             for entry in obs.entries {
                 if entry.is_dir {
-                    next_level.push(join_repo_rel(&pkg, &entry.name)?);
+                    next_level.push(format_child_rel(&pkg, &entry.name));
                 }
             }
         }
@@ -133,6 +107,29 @@ pub fn discover_repo_packages(repo_root: &Path) -> Result<Vec<String>> {
 
 /// Observes multiple package directories using one batched `git check-ignore` invocation.
 pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<DirObservation>> {
+    Ok(observe_dirs_batch_internal(repo_root, packages)?
+        .into_iter()
+        .map(|(obs, _)| obs)
+        .collect())
+}
+
+struct RawEntry {
+    name: String,
+    rel: String,
+    is_dir: bool,
+    is_file: bool,
+}
+
+enum WalkState {
+    Missing,
+    Symlink(PathBuf),
+    Present { path: PathBuf, meta: Metadata },
+}
+
+fn observe_dirs_batch_internal(
+    repo_root: &Path,
+    packages: &[String],
+) -> Result<Vec<(DirObservation, bool)>> {
     let mut raw_dirs = Vec::with_capacity(packages.len());
     let mut check_paths = Vec::new();
     for package in packages {
@@ -149,41 +146,46 @@ pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<D
         raw_dirs.push(raw);
     }
     let ignored = filter_git_ignored_rules(repo_root, &check_paths);
-    let mut observations = Vec::with_capacity(raw_dirs.len());
-    for raw in raw_dirs {
-        let Some(raw_entries) = raw else {
-            observations.push(missing_dir());
-            continue;
-        };
-        let mut entries = Vec::new();
-        let mut has_build_file = false;
-        for entry in raw_entries {
-            if ignored.contains(&entry.rel) {
-                continue;
-            }
-            if entry.is_file && entry.name == "BUILD" {
-                has_build_file = true;
-            }
-            entries.push(DirEntryInfo {
-                name: entry.name,
-                is_dir: entry.is_dir,
-            });
+    Ok(raw_dirs
+        .into_iter()
+        .map(|raw| build_dir_observation(raw, &ignored))
+        .collect())
+}
+
+fn build_dir_observation(
+    raw: Option<Vec<RawEntry>>,
+    ignored: &BTreeSet<String>,
+) -> (DirObservation, bool) {
+    let Some(raw_entries) = raw else {
+        return (missing_dir(), false);
+    };
+    let mut entries = Vec::new();
+    let mut has_build_file = false;
+    let mut has_manifest_file = false;
+    for entry in raw_entries {
+        if entry.is_file && entry.name == MANIFEST_FILE {
+            has_manifest_file = true;
         }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
-        observations.push(DirObservation {
+        if ignored.contains(&entry.rel) {
+            continue;
+        }
+        if entry.is_file && entry.name == "BUILD" {
+            has_build_file = true;
+        }
+        entries.push(DirEntryInfo {
+            name: entry.name,
+            is_dir: entry.is_dir,
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    (
+        DirObservation {
             exists: true,
             has_build_file,
             entries,
-        });
-    }
-    Ok(observations)
-}
-
-struct RawEntry {
-    name: String,
-    rel: String,
-    is_dir: bool,
-    is_file: bool,
+        },
+        has_manifest_file,
+    )
 }
 
 fn observe_regular_file(
@@ -211,6 +213,9 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
     let Some(full) = check_dir_no_symlinks(repo_root, &norm_package)? else {
         return Ok(None);
     };
+    if is_ignored_repo_path(&norm_package) {
+        return Ok(Some(Vec::new()));
+    }
     let entries = match fs::read_dir(&full) {
         Ok(entries) => entries,
         Err(err) if is_missing_error(&err) => return Ok(None),
@@ -220,19 +225,71 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        let rel = join_repo_rel(&norm_package, &name)?;
-        if is_ignored_repo_path(&rel) {
+        if is_ignored_repo_entry(&name) {
             continue;
         }
-        let file_type = entry.file_type()?;
+        let Some((is_dir, is_file)) = entry_kind(&entry)? else {
+            continue;
+        };
+        let rel = if name.contains('\\') {
+            join_repo_rel(&norm_package, &name)?
+        } else {
+            format_child_rel(&norm_package, &name)
+        };
         raw_entries.push(RawEntry {
             rel,
             name,
-            is_dir: file_type.is_dir(),
-            is_file: file_type.is_file(),
+            is_dir,
+            is_file,
         });
     }
     Ok(Some(raw_entries))
+}
+
+fn entry_kind(entry: &DirEntry) -> Result<Option<(bool, bool)>> {
+    let file_type = entry.file_type()?;
+    #[cfg(windows)]
+    if file_type.is_dir() || file_type.is_file() {
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(err) if is_missing_error(&err) => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("stat {}", entry.path().display()));
+            }
+        };
+        if is_symlink_or_reparse(&meta) {
+            return Ok(Some((false, false)));
+        }
+    }
+    Ok(Some((file_type.is_dir(), file_type.is_file())))
+}
+
+fn format_child_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        return name.to_string();
+    }
+    format!("{parent}/{name}")
+}
+
+fn walk_no_symlinks(repo_root: &Path, norm_rel: &str) -> Result<WalkState> {
+    let mut cursor = repo_root.to_path_buf();
+    let mut last_meta = None;
+    for part in norm_rel.split('/') {
+        cursor.push(part);
+        let meta = match fs::symlink_metadata(&cursor) {
+            Ok(meta) => meta,
+            Err(err) if is_missing_error(&err) => return Ok(WalkState::Missing),
+            Err(err) => return Err(err).with_context(|| format!("stat {}", cursor.display())),
+        };
+        if is_symlink_or_reparse(&meta) {
+            return Ok(WalkState::Symlink(cursor));
+        }
+        last_meta = Some(meta);
+    }
+    Ok(match last_meta {
+        Some(meta) => WalkState::Present { path: cursor, meta },
+        None => WalkState::Missing,
+    })
 }
 
 fn check_dir_no_symlinks(repo_root: &Path, norm_package: &str) -> Result<Option<PathBuf>> {
@@ -244,23 +301,10 @@ fn check_dir_no_symlinks(repo_root: &Path, norm_package: &str) -> Result<Option<
             Err(err) => Err(err).with_context(|| format!("stat {}", repo_root.display())),
         };
     }
-    let mut cursor = repo_root.to_path_buf();
-    let mut last_meta = None;
-    for part in norm_package.split('/') {
-        cursor.push(part);
-        let meta = match fs::symlink_metadata(&cursor) {
-            Ok(meta) => meta,
-            Err(err) if is_missing_error(&err) => return Ok(None),
-            Err(err) => return Err(err).with_context(|| format!("stat {}", cursor.display())),
-        };
-        if is_symlink_or_reparse(&meta) {
-            return Ok(None);
-        }
-        last_meta = Some(meta);
-    }
-    Ok(last_meta
-        .is_some_and(|meta| meta.is_dir())
-        .then_some(cursor))
+    Ok(match walk_no_symlinks(repo_root, norm_package)? {
+        WalkState::Present { path, meta } if meta.is_dir() => Some(path),
+        _ => None,
+    })
 }
 
 fn is_missing_error(err: &IoError) -> bool {

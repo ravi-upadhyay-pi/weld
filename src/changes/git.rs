@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::io::BufWriter;
 use std::io::Write;
@@ -9,17 +8,19 @@ use std::process::Command;
 use std::process::Stdio;
 use std::thread;
 
-use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::fs_util::FileStamp;
+use crate::fs_util::is_symlink_or_reparse;
+use crate::fs_util::non_empty_env_os;
 use crate::fs_util::sha256_bytes;
 use crate::model::Baseline;
 use crate::model::label::BUILTIN_IGNORED_DIRS;
 use crate::model::label::normalize_rel_path;
 
 pub(crate) const VCS_KIND_GIT: &str = "git";
+const GIT_ARG_BYTE_BUDGET: usize = 16 * 1024;
 
 /// Git-specific baseline metadata persisted inside `Baseline::vcs_state`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,12 +58,19 @@ pub(crate) fn encode_git_baseline(
 
 /// Returns the subset of `paths` ignored by Git according to `.gitignore`, info/exclude, and index state.
 pub fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
-    filter_git_ignored_impl(repo_root, paths, false)
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    filter_git_ignored_refs(repo_root, &refs)
+}
+
+/// Returns the subset of borrowed `paths` ignored by Git according to `.gitignore`, info/exclude, and index state.
+pub(super) fn filter_git_ignored_refs(repo_root: &Path, paths: &[&str]) -> BTreeSet<String> {
+    filter_git_ignored_impl(repo_root, paths, false, true)
 }
 
 /// Returns the subset of `paths` matching `.gitignore`/exclude rules even if already tracked in the index.
 pub fn filter_git_ignored_rules(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
-    filter_git_ignored_impl(repo_root, paths, true)
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    filter_git_ignored_impl(repo_root, &refs, true, true)
 }
 
 pub(super) struct GitSnapshot {
@@ -70,7 +78,7 @@ pub(super) struct GitSnapshot {
     pub(super) prefix: String,
     pub(super) dirty_paths: BTreeSet<String>,
     pub(super) untracked_paths: BTreeSet<String>,
-    pub(super) ignore_rules_digest: Option<String>,
+    pub(super) ignore_rules_digest: String,
 }
 
 pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
@@ -132,12 +140,12 @@ pub(super) fn compute_git_candidates(
     repo_root: &Path,
     saved: &GitBaseline,
     snap: &GitSnapshot,
-) -> Result<Option<BTreeSet<String>>> {
-    let Some(saved_head) = saved.git_head.as_deref() else {
-        return Ok(None);
-    };
-    if saved.ignore_rules_digest != snap.ignore_rules_digest || saved.git_prefix != snap.prefix {
-        return Ok(None);
+) -> Option<BTreeSet<String>> {
+    let saved_head = saved.git_head.as_deref()?;
+    if saved.ignore_rules_digest.as_deref() != Some(snap.ignore_rules_digest.as_str())
+        || saved.git_prefix != snap.prefix
+    {
+        return None;
     }
     let mut paths: BTreeSet<String> = snap
         .dirty_paths
@@ -149,7 +157,7 @@ pub(super) fn compute_git_candidates(
         .collect();
     if saved_head != snap.head {
         if !commit_exists(repo_root, saved_head) {
-            return Ok(None);
+            return None;
         }
         let pathspecs = git_pathspecs(&snap.prefix);
         let diff_args: Vec<&str> = [
@@ -169,11 +177,9 @@ pub(super) fn compute_git_candidates(
         .into_iter()
         .chain(pathspecs.iter().map(String::as_str))
         .collect();
-        let Some(diff_raw) = run_git_stdout(repo_root, &diff_args) else {
-            return Ok(None);
-        };
+        let diff_raw = run_git_stdout(repo_root, &diff_args)?;
         if !collect_diff_raw_paths(&diff_raw, &snap.prefix, &mut paths) {
-            return Ok(None);
+            return None;
         }
     }
     let needs_rehash = paths.iter().any(|path| {
@@ -182,10 +188,7 @@ pub(super) fn compute_git_candidates(
             || path.ends_with("/.gitignore")
             || fs::symlink_metadata(repo_root.join(path)).is_ok_and(|meta| meta.is_dir())
     });
-    if needs_rehash {
-        return Ok(None);
-    }
-    Ok(Some(paths))
+    (!needs_rehash).then_some(paths)
 }
 
 /// Resolves and stamps `.git/info/exclude` and global `core.excludesFile` for watcher invalidation.
@@ -219,7 +222,7 @@ pub(super) fn build_baseline(
             dirty_paths: snap.dirty_paths.clone(),
             untracked_paths: snap.untracked_paths.clone(),
             ignored_inputs,
-            ignore_rules_digest: snap.ignore_rules_digest.clone(),
+            ignore_rules_digest: Some(snap.ignore_rules_digest.clone()),
         },
         None => GitBaseline {
             ignored_inputs,
@@ -266,7 +269,12 @@ enum MappedGitPath {
     Invalid,
 }
 
-fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -> BTreeSet<String> {
+fn filter_git_ignored_impl(
+    repo_root: &Path,
+    paths: &[&str],
+    no_index: bool,
+    allow_symlink_retry: bool,
+) -> BTreeSet<String> {
     if paths.is_empty() || !has_git_context(repo_root) {
         return BTreeSet::new();
     }
@@ -275,13 +283,10 @@ fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -
     } else {
         &["check-ignore", "-z", "--stdin"]
     };
-    let Ok(mut child) = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let Ok(mut child) = git_cmd(repo_root)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
     else {
         return BTreeSet::new();
@@ -301,29 +306,53 @@ fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -
         });
         child.wait_with_output().ok()
     });
-    let Some(output) = output.filter(|out| out.status.success()) else {
+    let Some(output) = output else {
         return BTreeSet::new();
     };
-    String::from_utf8(output.stdout)
-        .map(|stdout| {
-            stdout
-                .split('\0')
-                .filter(|entry| !entry.is_empty())
-                .filter_map(|entry| normalize_rel_path(entry).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    match output.status.code() {
+        Some(0) => String::from_utf8(output.stdout)
+            .map(|stdout| {
+                stdout
+                    .split('\0')
+                    .filter(|entry| !entry.is_empty())
+                    .filter_map(|entry| normalize_rel_path(entry).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Some(1) => BTreeSet::new(),
+        _ if allow_symlink_retry => {
+            let filtered: Vec<&str> = paths
+                .iter()
+                .copied()
+                .filter(|path| !has_symlink_ancestor(repo_root, path))
+                .collect();
+            if filtered.len() < paths.len() {
+                filter_git_ignored_impl(repo_root, &filtered, no_index, false)
+            } else {
+                BTreeSet::new()
+            }
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
+fn has_symlink_ancestor(repo_root: &Path, path: &str) -> bool {
+    let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
+        return false;
+    };
+    let mut cursor = repo_root.to_path_buf();
+    for part in parent.split('/') {
+        cursor.push(part);
+        if fs::symlink_metadata(&cursor).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn commit_exists(repo_root: &Path, rev: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["cat-file", "-e", &format!("{rev}^{{commit}}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let rev_spec = format!("{rev}^{{commit}}");
+    run_git_ok(repo_root, &["cat-file", "-e", &rev_spec])
 }
 
 fn collect_diff_raw_paths(raw: &str, prefix: &str, out: &mut BTreeSet<String>) -> bool {
@@ -350,7 +379,11 @@ fn promote_dir_and_gitlink_paths(
 ) {
     let mut missing = Vec::new();
     let mut dirs = BTreeSet::new();
-    for path in dirty.iter().chain(untracked.iter()) {
+    for (is_dirty, path) in dirty
+        .iter()
+        .map(|p| (true, p))
+        .chain(untracked.iter().map(|p| (false, p)))
+    {
         if path.ends_with('/') {
             continue;
         }
@@ -359,7 +392,8 @@ fn promote_dir_and_gitlink_paths(
                 dirs.insert(path.clone());
             }
             Ok(_) => {}
-            Err(_) => missing.push(path.clone()),
+            Err(_) if is_dirty => missing.push(path.as_str()),
+            Err(_) => {}
         }
     }
     let gitlinks = if missing.is_empty() {
@@ -367,6 +401,9 @@ fn promote_dir_and_gitlink_paths(
     } else {
         find_gitlink_paths(repo_root, &missing)
     };
+    if dirs.is_empty() && gitlinks.is_empty() {
+        return;
+    }
     for set in [dirty, untracked] {
         *set = set
             .iter()
@@ -381,25 +418,40 @@ fn promote_dir_and_gitlink_paths(
     }
 }
 
-fn find_gitlink_paths(repo_root: &Path, candidates: &[String]) -> BTreeSet<String> {
+fn find_gitlink_paths(repo_root: &Path, candidates: &[&str]) -> BTreeSet<String> {
     let mut gitlinks = BTreeSet::new();
-    for base_args in [
-        &["ls-tree", "-r", "-z", "HEAD", "--"][..],
-        &["ls-files", "--stage", "-z", "--"][..],
-    ] {
-        let args: Vec<&str> = base_args
-            .iter()
-            .copied()
-            .chain(candidates.iter().map(String::as_str))
-            .collect();
-        let Some(raw) = run_git_stdout(repo_root, &args) else {
-            continue;
-        };
-        for entry in raw.split('\0').filter(|item| item.starts_with("160000 ")) {
-            if let Some((_, path)) = entry.split_once('\t')
-                && let Ok(norm) = normalize_rel_path(path)
-            {
-                gitlinks.insert(norm);
+    let mut start = 0;
+    while start < candidates.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < candidates.len() {
+            let cost = candidates[end].len() + 1;
+            if end > start && bytes + cost > GIT_ARG_BYTE_BUDGET {
+                break;
+            }
+            bytes += cost;
+            end += 1;
+        }
+        let chunk = &candidates[start..end];
+        start = end;
+        for base_args in [
+            &["ls-tree", "-r", "-z", "HEAD", "--"][..],
+            &["ls-files", "--stage", "-z", "--"][..],
+        ] {
+            let args: Vec<&str> = base_args
+                .iter()
+                .copied()
+                .chain(chunk.iter().copied())
+                .collect();
+            let Some(raw) = run_git_stdout(repo_root, &args) else {
+                continue;
+            };
+            for entry in raw.split('\0').filter(|item| item.starts_with("160000 ")) {
+                if let Some((_, path)) = entry.split_once('\t')
+                    && let Ok(norm) = normalize_rel_path(path)
+                {
+                    gitlinks.insert(norm);
+                }
             }
         }
     }
@@ -407,7 +459,7 @@ fn find_gitlink_paths(repo_root: &Path, candidates: &[String]) -> BTreeSet<Strin
 }
 
 fn has_git_context(repo_root: &Path) -> bool {
-    if env::var_os("GIT_DIR").is_some() {
+    if non_empty_env_os("GIT_DIR").is_some() {
         return true;
     }
     let mut cursor = Some(repo_root);
@@ -431,15 +483,7 @@ fn is_repo_root_ignored_by_ancestor(git_dir: &Path, repo_root: &Path) -> bool {
     if rel_str.is_empty() {
         return false;
     }
-    Command::new("git")
-        .arg("-C")
-        .arg(git_dir)
-        .args(["check-ignore", "-q", "--", &rel_str])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    run_git_ok(git_dir, &["check-ignore", "-q", "--", &rel_str])
 }
 
 fn insert_mapped_path(
@@ -467,7 +511,7 @@ fn resolve_global_excludes_path(repo_root: &Path) -> Option<PathBuf> {
     .unwrap_or_else(default_global_excludes_path)
 }
 
-fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<String> {
+fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> String {
     let mut payload = Vec::new();
     let slots = [
         (
@@ -491,7 +535,7 @@ fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<S
         }
         payload.push(0);
     }
-    Some(sha256_bytes(&payload))
+    sha256_bytes(&payload)
 }
 
 fn resolve_repo_path(repo_root: &Path, raw: &str) -> Option<PathBuf> {
@@ -508,20 +552,12 @@ fn resolve_repo_path(repo_root: &Path, raw: &str) -> Option<PathBuf> {
 }
 
 fn default_global_excludes_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
+    if let Some(xdg) = non_empty_env_os("XDG_CONFIG_HOME") {
         return Some(PathBuf::from(xdg).join("git/ignore"));
     }
-    if let Ok(home) = env::var("HOME")
-        && !home.is_empty()
-    {
-        return Some(PathBuf::from(home).join(".config/git/ignore"));
-    }
-    env::var("USERPROFILE")
-        .ok()
-        .filter(|profile| !profile.is_empty())
-        .map(|profile| PathBuf::from(profile).join(".config/git/ignore"))
+    non_empty_env_os("HOME")
+        .or_else(|| non_empty_env_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".config/git/ignore"))
 }
 
 fn normalize_git_prefix(raw: &str) -> Option<String> {
@@ -584,15 +620,25 @@ fn is_ancestor_gitignore(norm: &str, prefix: &str) -> bool {
         .is_some_and(|dir| prefix.starts_with(&format!("{dir}/")) && prefix.len() > dir.len() + 1)
 }
 
-fn run_git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
+fn git_cmd(repo_root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(repo_root)
-        .args(args)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn run_git_ok(repo_root: &Path, args: &[&str]) -> bool {
+    git_cmd(repo_root)
+        .args(args)
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn run_git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let output = git_cmd(repo_root).args(args).output().ok()?;
     output
         .status
         .success()

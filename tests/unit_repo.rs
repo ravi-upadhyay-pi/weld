@@ -13,6 +13,7 @@ use url::Url;
 use super::DefaultRepoResolver;
 use super::RepoResolver;
 use super::ResolveOptions;
+use super::find_repo_root;
 use super::find_workspace_manifest;
 use super::git_fetch::GitCache;
 use super::git_fetch::normalize_git_origin;
@@ -1176,4 +1177,117 @@ fn inspect_workspace_shared_member_and_repo_reports_name_and_conflicts() {
     assert_eq!(report.repos[0].repo_name.as_deref(), Some("app"));
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(report.conflicts[0].pins.len(), 2);
+}
+
+#[test]
+fn find_repo_root_explicit_regular_file_returns_error() {
+    // Arrange: a regular file path instead of a directory.
+    let tmp = TempDir::new().unwrap();
+    let file_path = tmp.path().join("WELD");
+    fs::write(&file_path, "").unwrap();
+
+    // Act: pass the regular file as explicit `--repo`.
+    let err = find_repo_root(Some(&file_path), tmp.path()).unwrap_err();
+
+    // Assert: explicit non-directory path is rejected immediately.
+    assert!(
+        err.to_string().contains("not a directory"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_rev_escaping_symlink_in_archive_returns_error() {
+    // Arrange: git repo committing a symlink pointing outside the checkout root.
+    let tmp = TempDir::new().unwrap();
+    let origin = tmp.path().join("origin");
+    fs::create_dir_all(&origin).unwrap();
+    run_git(&origin, &["init", "-b", "main"]);
+    run_git(&origin, &["config", "user.name", "Test User"]);
+    run_git(&origin, &["config", "user.email", "test@example.com"]);
+    symlink("/etc/passwd", origin.join("WELD")).unwrap();
+    run_git(&origin, &["add", "."]);
+    run_git(&origin, &["commit", "-m", "bad symlink"]);
+    let rev = run_git(&origin, &["rev-parse", "HEAD"]);
+    let cache = GitCache::new(tmp.path().join("cache"));
+
+    // Act: check out the revision containing the escaping symlink.
+    let err = cache
+        .checkout_rev(&file_url(&origin), &rev, false)
+        .unwrap_err();
+
+    // Assert: archive extraction rejects the escaping symlink target.
+    assert!(
+        format!("{err:#}").contains("unsafe symlink target"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn checkout_rev_missing_commit_on_reachable_remote_reports_not_found() {
+    // Arrange: reachable local git remote that does not contain the requested commit SHA.
+    let tmp = TempDir::new().unwrap();
+    let origin = tmp.path().join("origin");
+    init_git_repo(&origin, &[("WELD", "repo(name = \"origin\")\n")]);
+    let cache = GitCache::new(tmp.path().join("cache"));
+    let missing_sha = "0".repeat(40);
+
+    // Act: attempt to fetch the non-existent commit SHA from the reachable remote.
+    let err = cache
+        .checkout_rev(&file_url(&origin), &missing_sha, false)
+        .unwrap_err();
+
+    // Assert: error explains that the commit was not found instead of trailing with an empty stderr.
+    assert!(
+        err.to_string().contains("not found as a commit object"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn resolve_root_override_visited_transitively_stamps_manifest_once() {
+    // Arrange: root overrides git dep `lib` to `local_lib`, reached first via `app` and then from root.
+    let tmp = TempDir::new().unwrap();
+    let local_lib = tmp.path().join("local_lib");
+    fs::create_dir_all(&local_lib).unwrap();
+    fs::write(local_lib.join("WELD"), "repo(name = \"local_lib\")\n").unwrap();
+    let mid = tmp.path().join("mid");
+    fs::create_dir_all(&mid).unwrap();
+    let unreachable = "https://example.invalid/unreachable.git";
+    fs::write(
+        mid.join("WELD"),
+        format!(
+            "repo(name = \"mid\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
+            "0".repeat(40)
+        ),
+    )
+    .unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("WELD"),
+        format!(
+            "local_dep(\"app\", \"{}\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
+            starlark_path(&mid),
+            "0".repeat(40),
+        ),
+    )
+    .unwrap();
+    let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
+    let options = ResolveOptions {
+        overrides: BTreeMap::from([("lib".to_string(), local_lib.clone())]),
+        ..ResolveOptions::default()
+    };
+
+    // Act: resolve tracked so inspected manifest stamps are returned.
+    let (_graph, stamped) = resolver.resolve_tracked(&root, &options).unwrap();
+    let lib_manifest = canonicalize_clean(&local_lib).unwrap().join("WELD");
+    let count = stamped
+        .iter()
+        .filter(|(path, _)| *path == lib_manifest)
+        .count();
+
+    // Assert: the overridden manifest is read and stamped only once.
+    assert_eq!(count, 1);
 }

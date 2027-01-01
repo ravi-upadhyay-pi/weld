@@ -17,14 +17,12 @@ use anyhow::anyhow;
 use anyhow::bail;
 
 use crate::fs_util::canonicalize_clean;
-use crate::fs_util::check_no_symlinks;
 use crate::model::MANIFEST_FILE;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::RepoId;
 use crate::model::label::normalize_rel_path;
 use crate::repo::git_fetch::normalize_git_origin;
 use crate::repo::manifest::ParsedManifest;
-use crate::repo::manifest::PathOverride;
 use crate::repo::manifest::RepoManifest;
 use crate::repo::manifest::WorkspaceManifest;
 use crate::repo::manifest::parse_manifest;
@@ -135,8 +133,12 @@ impl RepoGraph {
 /// Discovers the repository root from explicit override or walking up for a repo `WELD` manifest or `.git`.
 pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(path) = explicit {
-        return canonicalize_clean(path)
-            .map_err(|err| anyhow!("invalid --repo '{}': {err}", path.display()));
+        let resolved = canonicalize_clean(path)
+            .map_err(|err| anyhow!("invalid --repo '{}': {err}", path.display()))?;
+        if !resolved.is_dir() {
+            bail!("invalid --repo '{}': not a directory", path.display());
+        }
+        return Ok(resolved);
     }
     let mut cursor = cwd;
     loop {
@@ -231,18 +233,6 @@ pub(super) fn canonical_origin_with_subdir(origin: &str, subdir: Option<&str>) -
         return Ok(norm_origin);
     };
     Ok(format!("{norm_origin}#{}", normalize_rel_path(raw_subdir)?))
-}
-
-pub(super) fn resolve_override_path(root: &Path, entry: &PathOverride) -> Result<PathBuf> {
-    let base = resolve_relative_dir(root, &entry.path);
-    let Some(raw_subdir) = entry.subdir.as_deref() else {
-        return Ok(base);
-    };
-    let norm = normalize_rel_path(raw_subdir)?;
-    if base.is_dir() {
-        return check_no_symlinks(&base, &norm);
-    }
-    Ok(base.join(norm))
 }
 
 pub(super) fn load_required_file<T>(path: &Path, parse: fn(&str) -> Result<T>) -> Result<T> {

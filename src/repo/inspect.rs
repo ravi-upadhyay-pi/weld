@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -8,17 +7,20 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::fs_util::canonicalize_clean;
+use crate::fs_util::check_no_symlinks;
+use crate::model::label::normalize_rel_path;
 use crate::repo::canonical_origin_with_subdir;
 use crate::repo::load_required_file;
 use crate::repo::manifest::DepSpec;
 use crate::repo::manifest::MANIFEST_FILE;
+use crate::repo::manifest::PathOverride;
 use crate::repo::manifest::RemoteCacheConfig;
 use crate::repo::manifest::RepoManifest;
 use crate::repo::manifest::parse_repo_manifest;
 use crate::repo::manifest::parse_workspace_manifest;
-use crate::repo::resolve_override_path;
 use crate::repo::resolve_relative_dir;
 
+/// Machine-readable report emitted by `weld repo inspect`.
 #[derive(Debug, Clone, Serialize)]
 pub struct RepoInspectReport {
     pub name: String,
@@ -67,7 +69,7 @@ pub struct DepConflict {
 }
 
 /// One member's pinned revision participating in a `DepConflict`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ConflictPin {
     pub owner: String,
     pub dep_name: String,
@@ -76,8 +78,7 @@ pub struct ConflictPin {
 
 /// Parses `<dir>/WELD` into a machine-readable inspection report.
 pub fn inspect_repo(dir: &Path) -> Result<RepoInspectReport> {
-    let manifest_path = dir.join(MANIFEST_FILE);
-    let manifest = load_required_file(&manifest_path, parse_repo_manifest)?;
+    let manifest = load_required_file(&dir.join(MANIFEST_FILE), parse_repo_manifest)?;
     let mut deps = Vec::with_capacity(manifest.deps.len());
     for (name, spec) in manifest.deps {
         deps.push(match spec {
@@ -125,8 +126,7 @@ pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
     let ws = load_required_file(&root.join(MANIFEST_FILE), parse_workspace_manifest)?;
     let mut scanned: BTreeMap<PathBuf, (String, RepoManifest)> = BTreeMap::new();
     for member in &ws.members {
-        let member_dir = resolve_relative_dir(&root, member);
-        scan_workspace_repo(&member_dir, member, &mut scanned)?;
+        scan_workspace_repo(&resolve_relative_dir(&root, member), member, &mut scanned)?;
     }
     let mut repos = Vec::with_capacity(ws.repos.len());
     for (name, entry) in &ws.repos {
@@ -202,21 +202,29 @@ fn collect_pin_conflicts(
     }
     let mut conflicts = Vec::new();
     for (canonical_origin, mut pins) in pins_by_origin {
-        let distinct_revs: BTreeSet<&str> = pins.iter().map(|pin| pin.rev.as_str()).collect();
-        if distinct_revs.len() <= 1 {
+        let Some(first) = pins.first() else {
+            continue;
+        };
+        if pins[1..].iter().all(|pin| pin.rev == first.rev) {
             continue;
         }
-        pins.sort_by(|left, right| {
-            (&left.owner, &left.dep_name, &left.rev).cmp(&(
-                &right.owner,
-                &right.dep_name,
-                &right.rev,
-            ))
-        });
+        pins.sort();
         conflicts.push(DepConflict {
             canonical_origin,
             pins,
         });
     }
     Ok(conflicts)
+}
+
+fn resolve_override_path(root: &Path, entry: &PathOverride) -> Result<PathBuf> {
+    let base = resolve_relative_dir(root, &entry.path);
+    let Some(raw_subdir) = entry.subdir.as_deref() else {
+        return Ok(base);
+    };
+    let norm = normalize_rel_path(raw_subdir)?;
+    if base.is_dir() {
+        return check_no_symlinks(&base, &norm);
+    }
+    Ok(base.join(norm))
 }

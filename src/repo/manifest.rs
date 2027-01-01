@@ -196,9 +196,7 @@ pub fn parse_manifest(input: &str) -> Result<ParsedManifest> {
         );
     }
     if has_repo {
-        let mut manifest = state.manifest.into_inner();
-        state.settings.into_inner().apply_to_manifest(&mut manifest);
-        return Ok(ParsedManifest::Repo(manifest));
+        return Ok(ParsedManifest::Repo(state.manifest.into_inner()));
     }
     if has_workspace {
         return Ok(ParsedManifest::Workspace(state.workspace.into_inner()));
@@ -230,20 +228,22 @@ pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
 
 /// Parses a declarative Starlark `.weld.local` document.
 pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
-    let state = LocalEvalState::for_local();
-    eval_manifest(LOCAL_CONFIG_FILE, input, local_globals(), &state)?;
-    let mut config = state.config.into_inner();
-    state.settings.into_inner().apply_to_local(&mut config);
-    Ok(config)
+    eval_local_config(LOCAL_CONFIG_FILE, true, input)
 }
 
 /// Parses a declarative Starlark user `config.weld` document (disallows `local_repo()`).
 pub fn parse_user_config(input: &str) -> Result<LocalConfig> {
-    let state = LocalEvalState::for_user();
-    eval_manifest(USER_CONFIG_FILE, input, local_globals(), &state)?;
-    let mut config = state.config.into_inner();
-    state.settings.into_inner().apply_to_local(&mut config);
-    Ok(config)
+    eval_local_config(USER_CONFIG_FILE, false, input)
+}
+
+fn eval_local_config(
+    filename: &'static str,
+    allow_local_repo: bool,
+    input: &str,
+) -> Result<LocalConfig> {
+    let state = LocalEvalState::new(filename, allow_local_repo);
+    eval_manifest(filename, input, local_globals(), &state)?;
+    Ok(state.config.into_inner())
 }
 
 /// Resolves the global user configuration path (`WELD_CONFIG`, XDG, `HOME`, `APPDATA`, or `USERPROFILE`).
@@ -260,26 +260,14 @@ pub(super) fn user_config_path_from(
         }
         return Some(PathBuf::from(raw));
     }
-    if let Some(xdg) = non_empty_os(env_lookup, "XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(xdg).join("weld").join(USER_CONFIG_FILE));
-    }
-    if let Some(home) = non_empty_os(env_lookup, "HOME") {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("weld")
-                .join(USER_CONFIG_FILE),
-        );
-    }
-    if let Some(appdata) = non_empty_os(env_lookup, "APPDATA") {
-        return Some(PathBuf::from(appdata).join("weld").join(USER_CONFIG_FILE));
-    }
-    non_empty_os(env_lookup, "USERPROFILE").map(|profile| {
-        PathBuf::from(profile)
-            .join(".config")
-            .join("weld")
-            .join(USER_CONFIG_FILE)
-    })
+    let base = non_empty_os(env_lookup, "XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| non_empty_os(env_lookup, "HOME").map(|dir| PathBuf::from(dir).join(".config")))
+        .or_else(|| non_empty_os(env_lookup, "APPDATA").map(PathBuf::from))
+        .or_else(|| {
+            non_empty_os(env_lookup, "USERPROFILE").map(|dir| PathBuf::from(dir).join(".config"))
+        })?;
+    Some(base.join("weld").join(USER_CONFIG_FILE))
 }
 
 /// Parses a JSON `WELD.lock` document, rejecting unknown fields and unsupported versions.
@@ -330,34 +318,13 @@ impl<'v> StarlarkValue<'v> for RemoteCacheValue {}
 
 impl_simple_alloc!(RemoteCacheValue);
 
-#[derive(Default)]
-struct CommonSettings {
-    persistence: Option<PersistencePolicy>,
-    watcher: Option<WatcherMode>,
-    storage: StorageConfig,
-    sandbox: Option<SandboxMode>,
-    build_materialize: Option<bool>,
-    ui: Option<UiMode>,
-}
-
-impl CommonSettings {
-    fn apply_to_manifest(self, manifest: &mut RepoManifest) {
-        manifest.persistence = self.persistence;
-        manifest.watcher = self.watcher;
-        manifest.storage = self.storage;
-        manifest.sandbox = self.sandbox;
-        manifest.build_materialize = self.build_materialize;
-        manifest.ui = self.ui;
-    }
-
-    fn apply_to_local(self, config: &mut LocalConfig) {
-        config.persistence = self.persistence;
-        config.watcher = self.watcher;
-        config.storage = self.storage;
-        config.sandbox = self.sandbox;
-        config.build_materialize = self.build_materialize;
-        config.ui = self.ui;
-    }
+struct CommonSettingsMut<'a> {
+    persistence: &'a mut Option<PersistencePolicy>,
+    watcher: &'a mut Option<WatcherMode>,
+    storage: &'a mut StorageConfig,
+    sandbox: &'a mut Option<SandboxMode>,
+    build_materialize: &'a mut Option<bool>,
+    ui: &'a mut Option<UiMode>,
 }
 
 #[derive(Default, ProvidesStaticType)]
@@ -368,7 +335,6 @@ struct ManifestEvalState {
     has_workspace_decls: RefCell<bool>,
     manifest: RefCell<RepoManifest>,
     workspace: RefCell<WorkspaceManifest>,
-    settings: RefCell<CommonSettings>,
 }
 
 #[derive(ProvidesStaticType)]
@@ -377,27 +343,15 @@ struct LocalEvalState {
     allow_local_repo: bool,
     cache_called: RefCell<bool>,
     config: RefCell<LocalConfig>,
-    settings: RefCell<CommonSettings>,
 }
 
 impl LocalEvalState {
-    fn for_local() -> Self {
+    fn new(filename: &'static str, allow_local_repo: bool) -> Self {
         Self {
-            filename: LOCAL_CONFIG_FILE,
-            allow_local_repo: true,
+            filename,
+            allow_local_repo,
             cache_called: RefCell::new(false),
             config: RefCell::new(LocalConfig::default()),
-            settings: RefCell::new(CommonSettings::default()),
-        }
-    }
-
-    fn for_user() -> Self {
-        Self {
-            filename: USER_CONFIG_FILE,
-            allow_local_repo: false,
-            cache_called: RefCell::new(false),
-            config: RefCell::new(LocalConfig::default()),
-            settings: RefCell::new(CommonSettings::default()),
         }
     }
 }
@@ -462,17 +416,35 @@ fn require_state<'v, 'a, 'e, S: ProvidesStaticType<'e> + 'e>(
 
 fn with_common_settings<R>(
     eval: &Evaluator<'_, '_, '_>,
-    update: impl FnOnce(&mut CommonSettings) -> R,
+    update: impl FnOnce(CommonSettingsMut<'_>) -> R,
 ) -> starlark::Result<R> {
     let extra = eval
         .extra
         .ok_or_else(|| starlark::Error::new_other(anyhow!("missing manifest evaluator state")))?;
     if let Some(state) = extra.downcast_ref::<ManifestEvalState>() {
         *state.has_repo_decls.borrow_mut() = true;
-        return Ok(update(&mut state.settings.borrow_mut()));
+        let mut manifest_guard = state.manifest.borrow_mut();
+        let manifest = &mut *manifest_guard;
+        return Ok(update(CommonSettingsMut {
+            persistence: &mut manifest.persistence,
+            watcher: &mut manifest.watcher,
+            storage: &mut manifest.storage,
+            sandbox: &mut manifest.sandbox,
+            build_materialize: &mut manifest.build_materialize,
+            ui: &mut manifest.ui,
+        }));
     }
     if let Some(state) = extra.downcast_ref::<LocalEvalState>() {
-        return Ok(update(&mut state.settings.borrow_mut()));
+        let mut config_guard = state.config.borrow_mut();
+        let config = &mut *config_guard;
+        return Ok(update(CommonSettingsMut {
+            persistence: &mut config.persistence,
+            watcher: &mut config.watcher,
+            storage: &mut config.storage,
+            sandbox: &mut config.sandbox,
+            build_materialize: &mut config.build_materialize,
+            ui: &mut config.ui,
+        }));
     }
     Err(starlark::Error::new_other(anyhow!(
         "unexpected manifest evaluator state"
@@ -486,7 +458,7 @@ fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let parsed = parse_persistence_policy(mode).map_err(starlark::Error::new_other)?;
-        with_common_settings(eval, |settings| settings.persistence = Some(parsed))?;
+        with_common_settings(eval, |settings| *settings.persistence = Some(parsed))?;
         Ok(NoneOr::None)
     }
 
@@ -495,7 +467,7 @@ fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let parsed = parse_watcher_mode(mode).map_err(starlark::Error::new_other)?;
-        with_common_settings(eval, |settings| settings.watcher = Some(parsed))?;
+        with_common_settings(eval, |settings| *settings.watcher = Some(parsed))?;
         Ok(NoneOr::None)
     }
 
@@ -517,7 +489,7 @@ fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let parsed = parse_sandbox_mode(mode).map_err(starlark::Error::new_other)?;
-        with_common_settings(eval, |settings| settings.sandbox = Some(parsed))?;
+        with_common_settings(eval, |settings| *settings.sandbox = Some(parsed))?;
         Ok(NoneOr::None)
     }
 
@@ -527,7 +499,7 @@ fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         with_common_settings(eval, |settings| {
             if let NoneOr::Other(value) = materialize {
-                settings.build_materialize = Some(value);
+                *settings.build_materialize = Some(value);
             }
         })?;
         Ok(NoneOr::None)
@@ -538,7 +510,7 @@ fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let parsed = parse_ui_mode(mode).map_err(starlark::Error::new_other)?;
-        with_common_settings(eval, |settings| settings.ui = Some(parsed))?;
+        with_common_settings(eval, |settings| *settings.ui = Some(parsed))?;
         Ok(NoneOr::None)
     }
 }
@@ -570,22 +542,21 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
         }
         let parsed_toolchains =
             unpack_string_list(toolchains, "toolchains").map_err(starlark::Error::new_other)?;
-        let parsed_config = match config {
-            NoneOr::None => BTreeMap::new(),
-            NoneOr::Other(val) => unpack_config_dict(val).map_err(starlark::Error::new_other)?,
-        };
-        let parsed_cache = match remote_cache {
-            NoneOr::None => None,
-            NoneOr::Other(val) => Some(
+        let parsed_config = config
+            .into_option()
+            .map(unpack_config_dict)
+            .transpose()
+            .map_err(starlark::Error::new_other)?
+            .unwrap_or_default();
+        let parsed_cache = remote_cache
+            .into_option()
+            .map(|val| {
                 val.downcast_ref::<RemoteCacheValue>()
                     .map(|entry| entry.config.clone())
-                    .ok_or_else(|| {
-                        starlark::Error::new_other(anyhow!(
-                            "remote_cache must be created by cache()"
-                        ))
-                    })?,
-            ),
-        };
+                    .ok_or_else(|| anyhow!("remote_cache must be created by cache()"))
+            })
+            .transpose()
+            .map_err(starlark::Error::new_other)?;
         *state.repo_called.borrow_mut() = true;
         *state.has_repo_decls.borrow_mut() = true;
         let mut manifest = state.manifest.borrow_mut();
@@ -606,14 +577,13 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let state = require_state::<ManifestEvalState>(eval)?;
-        let rev_opt = none_or_to_opt(rev);
-        let branch_opt = none_or_to_opt(branch);
-        let branches_opt = match branches {
-            NoneOr::None => None,
-            NoneOr::Other(val) => {
-                Some(unpack_branch_policy(name, val).map_err(starlark::Error::new_other)?)
-            }
-        };
+        let rev_opt = rev.into_option();
+        let branch_opt = branch.into_option();
+        let branches_opt = branches
+            .into_option()
+            .map(|val| unpack_branch_policy(name, val))
+            .transpose()
+            .map_err(starlark::Error::new_other)?;
         let selector_count = usize::from(rev_opt.is_some())
             + usize::from(branch_opt.is_some())
             + usize::from(branches_opt.is_some());
@@ -632,7 +602,7 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
                 rev: rev_opt,
                 branch: branch_opt,
                 branches: branches_opt,
-                subdir: none_or_to_opt(subdir),
+                subdir: subdir.into_option(),
             },
         )
         .map_err(starlark::Error::new_other)?;
@@ -653,7 +623,7 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
             name,
             DepSpec::Path {
                 path: path.to_string(),
-                subdir: none_or_to_opt(subdir),
+                subdir: subdir.into_option(),
             },
         )
         .map_err(starlark::Error::new_other)?;
@@ -673,10 +643,12 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
         }
         let parsed_members =
             unpack_string_list(members, "members").map_err(starlark::Error::new_other)?;
-        let parsed_repos = match repos {
-            NoneOr::None => BTreeMap::new(),
-            NoneOr::Other(val) => unpack_repo_overrides(val).map_err(starlark::Error::new_other)?,
-        };
+        let parsed_repos = repos
+            .into_option()
+            .map(unpack_repo_overrides)
+            .transpose()
+            .map_err(starlark::Error::new_other)?
+            .unwrap_or_default();
         let mut workspace = state.workspace.borrow_mut();
         for (name, entry) in parsed_repos {
             insert_unique_override(&mut workspace.repos, &name, entry)
@@ -696,16 +668,7 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let state = require_state::<ManifestEvalState>(eval)?;
         *state.has_workspace_decls.borrow_mut() = true;
-        let mut workspace = state.workspace.borrow_mut();
-        insert_unique_override(
-            &mut workspace.repos,
-            name,
-            PathOverride {
-                path: path.to_string(),
-                subdir: none_or_to_opt(subdir),
-            },
-        )
-        .map_err(starlark::Error::new_other)?;
+        insert_override_arg(&mut state.workspace.borrow_mut().repos, name, path, subdir)?;
         Ok(NoneOr::None)
     }
 }
@@ -724,16 +687,7 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
                 "local_repo() is only allowed in {LOCAL_CONFIG_FILE}, not {USER_CONFIG_FILE}"
             )));
         }
-        let mut config = state.config.borrow_mut();
-        insert_unique_override(
-            &mut config.repos,
-            name,
-            PathOverride {
-                path: path.to_string(),
-                subdir: none_or_to_opt(subdir),
-            },
-        )
-        .map_err(starlark::Error::new_other)?;
+        insert_override_arg(&mut state.config.borrow_mut().repos, name, path, subdir)?;
         Ok(NoneOr::None)
     }
 
@@ -766,10 +720,7 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         for (section, raw_fields) in kwargs {
             let values =
                 unpack_config_section(&section, raw_fields).map_err(starlark::Error::new_other)?;
-            let target = cfg.config.entry(section).or_default();
-            for (key, value) in values {
-                target.insert(key, value);
-            }
+            cfg.config.entry(section).or_default().extend(values);
         }
         Ok(NoneOr::None)
     }
@@ -784,23 +735,21 @@ fn parse_storage_overlay(
     prune_cas_on_graph_prune: NoneOr<bool>,
     daemon_max_nodes: NoneOr<i32>,
 ) -> Result<StorageConfig> {
-    let stale_days = match none_or_to_opt(stale_cas_days) {
-        Some(raw) => Some(u32::try_from(raw).map_err(|_| {
-            anyhow!("storage.stale_cas_days must be a non-negative integer, got {raw}")
-        })?),
-        None => None,
-    };
-    let max_nodes = match none_or_to_opt(daemon_max_nodes) {
-        Some(raw) => Some(usize::try_from(raw).map_err(|_| {
-            anyhow!("storage.daemon_max_nodes must be a non-negative integer, got {raw}")
-        })?),
-        None => None,
-    };
     Ok(StorageConfig {
-        stale_cas_days: stale_days,
-        prune_cas_on_graph_prune: none_or_to_opt(prune_cas_on_graph_prune),
-        daemon_max_nodes: max_nodes,
+        stale_cas_days: parse_non_negative("storage.stale_cas_days", stale_cas_days)?,
+        prune_cas_on_graph_prune: prune_cas_on_graph_prune.into_option(),
+        daemon_max_nodes: parse_non_negative("storage.daemon_max_nodes", daemon_max_nodes)?,
     })
+}
+
+fn parse_non_negative<T: TryFrom<i32>>(field: &str, value: NoneOr<i32>) -> Result<Option<T>> {
+    value
+        .into_option()
+        .map(|raw| {
+            T::try_from(raw)
+                .map_err(|_| anyhow!("{field} must be a non-negative integer, got {raw}"))
+        })
+        .transpose()
 }
 
 fn expand_branch_target(target: &str, current: &str) -> String {
@@ -808,13 +757,6 @@ fn expand_branch_target(target: &str, current: &str) -> String {
         return current.to_string();
     }
     target.to_string()
-}
-
-fn none_or_to_opt<T>(value: NoneOr<T>) -> Option<T> {
-    match value {
-        NoneOr::None => None,
-        NoneOr::Other(inner) => Some(inner),
-    }
 }
 
 fn build_remote_cache(address: &str, upload: bool, tls: NoneOr<bool>) -> Result<RemoteCacheConfig> {
@@ -825,8 +767,25 @@ fn build_remote_cache(address: &str, upload: bool, tls: NoneOr<bool>) -> Result<
     Ok(RemoteCacheConfig {
         address: address.to_string(),
         upload,
-        tls: none_or_to_opt(tls).unwrap_or(default_tls),
+        tls: tls.into_option().unwrap_or(default_tls),
     })
+}
+
+fn insert_override_arg(
+    repos: &mut BTreeMap<String, PathOverride>,
+    name: &str,
+    path: &str,
+    subdir: NoneOr<String>,
+) -> starlark::Result<()> {
+    insert_unique_override(
+        repos,
+        name,
+        PathOverride {
+            path: path.to_string(),
+            subdir: subdir.into_option(),
+        },
+    )
+    .map_err(starlark::Error::new_other)
 }
 
 fn insert_unique_dep(
@@ -859,15 +818,26 @@ fn insert_unique_override(
     Ok(())
 }
 
-fn unpack_branch_policy(alias: &str, value: Value<'_>) -> Result<BranchPolicy> {
-    let dict = DictRef::from_value(value)
-        .ok_or_else(|| anyhow!("git_dep '{alias}' branches must be a dict"))?;
-    let mut rules = BTreeMap::new();
-    let mut default = None;
-    for (raw_key, raw_target) in dict.iter() {
+fn visit_str_dict(
+    value: Value<'_>,
+    context: &str,
+    mut visit: impl FnMut(&str, Value<'_>) -> Result<()>,
+) -> Result<()> {
+    let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("{context} must be a dict"))?;
+    for (raw_key, raw_val) in dict.iter() {
         let key = raw_key
             .unpack_str()
-            .ok_or_else(|| anyhow!("git_dep '{alias}' branch rule key must be a string"))?;
+            .ok_or_else(|| anyhow!("{context} keys must be strings"))?;
+        visit(key, raw_val)?;
+    }
+    Ok(())
+}
+
+fn unpack_branch_policy(alias: &str, value: Value<'_>) -> Result<BranchPolicy> {
+    let mut rules = BTreeMap::new();
+    let mut default = None;
+    let context = format!("git_dep '{alias}' branches");
+    visit_str_dict(value, &context, |key, raw_target| {
         let target = raw_target
             .unpack_str()
             .ok_or_else(|| anyhow!("git_dep '{alias}' branch rule '{key}' must be a string"))?;
@@ -879,18 +849,14 @@ fn unpack_branch_policy(alias: &str, value: Value<'_>) -> Result<BranchPolicy> {
         } else {
             rules.insert(key.to_string(), target.to_string());
         }
-    }
+        Ok(())
+    })?;
     Ok(BranchPolicy { rules, default })
 }
 
 fn unpack_repo_overrides(value: Value<'_>) -> Result<BTreeMap<String, PathOverride>> {
-    let dict =
-        DictRef::from_value(value).ok_or_else(|| anyhow!("workspace 'repos' must be a dict"))?;
     let mut out = BTreeMap::new();
-    for (raw_name, raw_entry) in dict.iter() {
-        let name = raw_name
-            .unpack_str()
-            .ok_or_else(|| anyhow!("workspace 'repos' keys must be strings"))?;
+    visit_str_dict(value, "workspace 'repos'", |name, raw_entry| {
         let entry = if let Some(path) = raw_entry.unpack_str() {
             PathOverride {
                 path: path.to_string(),
@@ -899,20 +865,16 @@ fn unpack_repo_overrides(value: Value<'_>) -> Result<BTreeMap<String, PathOverri
         } else {
             unpack_override_dict(name, raw_entry)?
         };
-        insert_unique_override(&mut out, name, entry)?;
-    }
+        insert_unique_override(&mut out, name, entry)
+    })?;
     Ok(out)
 }
 
 fn unpack_override_dict(name: &str, value: Value<'_>) -> Result<PathOverride> {
-    let dict = DictRef::from_value(value)
-        .ok_or_else(|| anyhow!("workspace repo '{name}' must be a string or dict"))?;
     let mut path = None;
     let mut subdir = None;
-    for (raw_key, raw_val) in dict.iter() {
-        let key = raw_key
-            .unpack_str()
-            .ok_or_else(|| anyhow!("workspace repo '{name}' keys must be strings"))?;
+    let context = format!("workspace repo '{name}'");
+    visit_str_dict(value, &context, |key, raw_val| {
         let text = raw_val
             .unpack_str()
             .ok_or_else(|| anyhow!("workspace repo '{name}'.{key} must be a string"))?;
@@ -921,36 +883,31 @@ fn unpack_override_dict(name: &str, value: Value<'_>) -> Result<PathOverride> {
             "subdir" => subdir = Some(text.to_string()),
             other => bail!("unknown key '{other}' in workspace repo '{name}'"),
         }
-    }
+        Ok(())
+    })?;
     let path = path.ok_or_else(|| anyhow!("workspace repo '{name}' missing required 'path'"))?;
     Ok(PathOverride { path, subdir })
 }
 
 fn unpack_config_dict(value: Value<'_>) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("'config' must be a dict"))?;
     let mut out = BTreeMap::new();
-    for (raw_section, raw_fields) in dict.iter() {
-        let section = raw_section
-            .unpack_str()
-            .ok_or_else(|| anyhow!("'config' section names must be strings"))?;
+    visit_str_dict(value, "'config'", |section, raw_fields| {
         out.insert(
             section.to_string(),
             unpack_config_section(section, raw_fields)?,
         );
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
 fn unpack_config_section(section: &str, value: Value<'_>) -> Result<BTreeMap<String, String>> {
-    let dict = DictRef::from_value(value)
-        .ok_or_else(|| anyhow!("config section '{section}' must be a dict"))?;
     let mut out = BTreeMap::new();
-    for (raw_key, raw_val) in dict.iter() {
-        let key = raw_key
-            .unpack_str()
-            .ok_or_else(|| anyhow!("config section '{section}' keys must be strings"))?;
+    let context = format!("config section '{section}'");
+    visit_str_dict(value, &context, |key, raw_val| {
         out.insert(key.to_string(), scalar_to_string(section, key, raw_val)?);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

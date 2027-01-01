@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use tar::Archive;
+use tar::EntryType;
 use tempfile::TempDir;
 use url::Url;
 
@@ -22,6 +25,9 @@ use crate::fs_util::non_empty_env_os;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::user_cache_base_dir;
+use crate::fs_util::validate_symlink_map;
+use crate::fs_util::validate_tree_symlink;
+use crate::model::label::normalize_rel_path;
 
 /// Local cache managing bare Git mirrors and immutable commit checkouts.
 #[derive(Debug, Clone)]
@@ -311,12 +317,20 @@ fn fetch_mirror(mirror: &Path, url: &str, rev: &str) -> Result<()> {
         .args(["fetch", "--quiet", "--prune", "--", url, "+refs/*:refs/*"])
         .output()
         .context("spawn git fetch all")?;
-    if !fallback.status.success() || !mirror_has_commit(mirror, rev) {
+    if !fallback.status.success() {
         let stderr = String::from_utf8_lossy(&fallback.stderr);
         bail!(
             "failed to fetch commit '{rev}' from '{url}': {}",
             stderr.trim()
         );
+    }
+    if !mirror_has_commit(mirror, rev) {
+        let direct_err = String::from_utf8_lossy(&direct.stderr);
+        let detail = direct_err.trim();
+        if detail.is_empty() {
+            bail!("commit '{rev}' was not found as a commit object on '{url}'");
+        }
+        bail!("commit '{rev}' was not found as a commit object on '{url}': {detail}");
     }
     Ok(())
 }
@@ -344,9 +358,12 @@ fn extract_archive(mirror: &Path, rev: &str, dest: &Path) -> Result<()> {
             buf
         });
         let mut archive = Archive::new(stdout);
-        let result = archive.unpack(dest);
-        drop(archive);
-        if result.is_err() {
+        let result = unpack_archive_safely(&mut archive, dest, rev);
+        // Drain trailing tar block padding so `git archive` does not exit on SIGPIPE.
+        if result.is_ok() {
+            let _ = io::copy(&mut archive.into_inner(), &mut io::sink());
+        } else {
+            drop(archive);
             let _ = child.kill();
         }
         let err_bytes = err_handle.join().unwrap_or_default();
@@ -368,4 +385,32 @@ fn extract_archive(mirror: &Path, rev: &str, dest: &Path) -> Result<()> {
         return Err(err).with_context(|| format!("unpack archive for '{rev}'"));
     }
     Ok(())
+}
+
+fn unpack_archive_safely<R: Read>(archive: &mut Archive<R>, dest: &Path, rev: &str) -> Result<()> {
+    let mut symlinks = BTreeMap::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        match entry.header().entry_type() {
+            EntryType::Symlink => {
+                let entry_rel = normalize_rel_path(&entry.path()?.to_string_lossy())?;
+                let target_path = entry
+                    .link_name()?
+                    .ok_or_else(|| anyhow!("missing symlink target at '{entry_rel}'"))?;
+                let target = target_path
+                    .to_str()
+                    .ok_or_else(|| anyhow!("non-UTF-8 symlink target at '{entry_rel}'"))?;
+                validate_tree_symlink(&entry_rel, target)?;
+                symlinks.insert(entry_rel, target.to_string());
+            }
+            EntryType::Link => {
+                bail!("hardlink entry rejected in archive for '{rev}'");
+            }
+            _ => {}
+        }
+        if !entry.unpack_in(dest)? {
+            bail!("unsafe archive entry path in '{rev}'");
+        }
+    }
+    validate_symlink_map(&symlinks)
 }

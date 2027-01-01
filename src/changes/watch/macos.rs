@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::fs;
@@ -427,94 +426,86 @@ extern "C" fn on_fs_event(
     // SAFETY: FSEvents passes `num_events` C string pointers and `num_events` flags.
     let paths = unsafe { slice::from_raw_parts(event_paths as *const *const c_char, num_events) };
     let flags = unsafe { slice::from_raw_parts(event_flags, num_events) };
-    let mut max_barrier_seen = 0u64;
-    let mut saw_overflow = false;
-    {
-        let mut dirty = ctx.dirty.lock();
-        if dirty.overflowed {
-            saw_overflow = true;
-        } else {
-            for (raw_path, flag) in paths.iter().zip(flags.iter()) {
-                if flag & OVERFLOW_FLAGS != 0 {
-                    mark_dirty_overflow(&mut dirty);
-                    saw_overflow = true;
-                    break;
-                }
-                if raw_path.is_null() {
-                    continue;
-                }
-                // SAFETY: FSEvents provides valid NUL-terminated UTF-8 path strings.
-                let Ok(path_str) = (unsafe { CStr::from_ptr(*raw_path) }).to_str() else {
-                    mark_dirty_overflow(&mut dirty);
-                    saw_overflow = true;
-                    break;
-                };
-                let event_path = Path::new(path_str);
-                if event_path == ctx.repo_root {
-                    mark_dirty_overflow(&mut dirty);
-                    saw_overflow = true;
-                    break;
-                }
-                let Some(rel_path) = relativize_event_path(&ctx.repo_root, event_path) else {
-                    continue;
-                };
-                if let Some(seq_str) = rel_path.strip_prefix(BARRIER_PREFIX)
-                    && let Ok(seq) = seq_str.parse::<u64>()
-                {
-                    max_barrier_seen = max_barrier_seen.max(seq);
-                    continue;
-                }
-                if is_ignored_repo_path(&rel_path) {
-                    continue;
-                }
-                if rel_path == ".gitignore"
-                    || rel_path.ends_with("/.gitignore")
-                    || (flag & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR != 0
-                        && flag & DIR_TREE_INVALIDATION_FLAGS != 0)
-                {
-                    mark_dirty_overflow(&mut dirty);
-                    saw_overflow = true;
-                    break;
-                }
-                record_dirty_path(&mut dirty, rel_path);
-                if dirty.overflowed {
-                    saw_overflow = true;
-                    break;
-                }
-            }
-        }
+    let (max_barrier_seen, saw_overflow) = process_event_batch(ctx, paths, flags);
+    if max_barrier_seen == 0 && !saw_overflow {
+        return;
     }
-    if max_barrier_seen > 0 || saw_overflow {
-        let mut state = ctx.barrier.state.lock();
-        let mut wake = false;
-        if max_barrier_seen > state.seen_seq {
-            state.seen_seq = max_barrier_seen;
-            wake = true;
-        }
-        if saw_overflow && !state.overflowed {
-            state.overflowed = true;
-            wake = true;
-        }
-        if wake {
-            ctx.barrier.ready.notify_all();
-        }
+    let mut state = ctx.barrier.state.lock();
+    let mut wake = false;
+    if max_barrier_seen > state.seen_seq {
+        state.seen_seq = max_barrier_seen;
+        wake = true;
+    }
+    if saw_overflow && !state.overflowed {
+        state.overflowed = true;
+        wake = true;
+    }
+    if wake {
+        ctx.barrier.ready.notify_all();
     }
 }
 
+fn process_event_batch(
+    ctx: &CallbackContext,
+    paths: &[*const c_char],
+    flags: &[FSEventStreamEventFlags],
+) -> (u64, bool) {
+    let mut dirty = ctx.dirty.lock();
+    if dirty.overflowed {
+        return (0, true);
+    }
+    let mut max_barrier_seen = 0u64;
+    for (raw_path, flag) in paths.iter().zip(flags.iter()) {
+        if flag & OVERFLOW_FLAGS != 0 {
+            mark_dirty_overflow(&mut dirty);
+            return (max_barrier_seen, true);
+        }
+        if raw_path.is_null() {
+            continue;
+        }
+        // SAFETY: FSEvents provides valid NUL-terminated UTF-8 path strings.
+        let Ok(path_str) = (unsafe { CStr::from_ptr(*raw_path) }).to_str() else {
+            mark_dirty_overflow(&mut dirty);
+            return (max_barrier_seen, true);
+        };
+        let event_path = Path::new(path_str);
+        if event_path == ctx.repo_root {
+            mark_dirty_overflow(&mut dirty);
+            return (max_barrier_seen, true);
+        }
+        let Some(rel_path) = relativize_event_path(&ctx.repo_root, event_path) else {
+            continue;
+        };
+        if let Some(seq_str) = rel_path.strip_prefix(BARRIER_PREFIX)
+            && let Ok(seq) = seq_str.parse::<u64>()
+        {
+            max_barrier_seen = max_barrier_seen.max(seq);
+            continue;
+        }
+        if is_ignored_repo_path(&rel_path) {
+            continue;
+        }
+        if rel_path == ".gitignore"
+            || rel_path.ends_with("/.gitignore")
+            || (flag & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR != 0
+                && flag & DIR_TREE_INVALIDATION_FLAGS != 0)
+        {
+            mark_dirty_overflow(&mut dirty);
+            return (max_barrier_seen, true);
+        }
+        record_dirty_path(&mut dirty, rel_path);
+        if dirty.overflowed {
+            return (max_barrier_seen, true);
+        }
+    }
+    (max_barrier_seen, false)
+}
+
 fn relativize_event_path(repo_root: &Path, event_path: &Path) -> Option<String> {
-    let stripped = event_path.strip_prefix(repo_root).ok()?;
-    let lossy = stripped.to_string_lossy();
-    let normalized = if lossy.contains('\\') {
-        Cow::Owned(lossy.replace('\\', "/"))
-    } else {
-        lossy
-    };
-    let trimmed = normalized.trim_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() == normalized.len() {
-        return Some(normalized.into_owned());
-    }
-    Some(trimmed.to_string())
+    let trimmed = event_path
+        .strip_prefix(repo_root)
+        .ok()?
+        .to_str()?
+        .trim_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
