@@ -4,36 +4,14 @@ use std::mem::MaybeUninit;
 use std::time::Duration;
 
 use anyhow::Result;
-use anyhow::bail;
 
-use crate::cli::UiMode;
+use crate::fs_util::is_env_truthy;
+use crate::model::UiMode;
+use crate::model::parse_ui_mode;
 
 const MIN_TERM_WIDTH: usize = 40;
 const MAX_TERM_WIDTH: usize = 240;
 const DEFAULT_TERM_WIDTH: usize = 80;
-
-const CI_ENV_VARS: &[&str] = &[
-    "CI",
-    "GITHUB_ACTIONS",
-    "GITLAB_CI",
-    "BUILDKITE",
-    "CIRCLECI",
-    "TF_BUILD",
-    "JENKINS_URL",
-];
-
-const AGENT_NON_EMPTY_ENV_VARS: &[&str] = &[
-    "CLAUDECODE",
-    "CODEX_CI",
-    "CODEX_SANDBOX",
-    "CODEX_THREAD_ID",
-    "OPENAI_CODEX",
-    "CURSOR_AGENT",
-    "GEMINI_CLI",
-    "OPENCODE",
-    "AIDER",
-    "AMP_CURRENT_THREAD_ID",
-];
 
 /// Effective output mode after combining flags, environment, and TTY detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,18 +34,19 @@ pub struct UiContext {
 
 /// Resolves effective UI mode, color support, CI annotations, and terminal width.
 pub fn resolve_ui_context(
-    ui: UiMode,
+    cli_ui: Option<UiMode>,
+    config_ui: Option<UiMode>,
     json: bool,
     env_lookup: impl Fn(&str) -> Option<String>,
     is_tty: bool,
     term_width: usize,
 ) -> Result<UiContext> {
-    let mode = resolve_mode(ui, json, &env_lookup, is_tty)?;
+    let mode = resolve_mode(cli_ui, config_ui, json, &env_lookup, is_tty)?;
     let no_color = env_non_empty(&env_lookup, "NO_COLOR");
     let clicolor_zero = env_lookup("CLICOLOR").as_deref() == Some("0");
     let dumb_term = env_lookup("TERM").as_deref() == Some("dumb");
-    let forced_color =
-        env_truthy(&env_lookup, "FORCE_COLOR") || env_truthy(&env_lookup, "CLICOLOR_FORCE");
+    let forced_color = env_lookup("FORCE_COLOR").is_some_and(|val| is_env_truthy(&val))
+        || env_lookup("CLICOLOR_FORCE").is_some_and(|val| is_env_truthy(&val));
     let color = mode == ResolvedUi::Interactive
         && !no_color
         && !clicolor_zero
@@ -218,7 +197,8 @@ pub fn format_elapsed_clock(elapsed: Duration) -> String {
 }
 
 fn resolve_mode(
-    ui: UiMode,
+    cli_ui: Option<UiMode>,
+    config_ui: Option<UiMode>,
     json: bool,
     env_lookup: &impl Fn(&str) -> Option<String>,
     is_tty: bool,
@@ -226,28 +206,26 @@ fn resolve_mode(
     if json {
         return Ok(ResolvedUi::Json);
     }
-    if ui != UiMode::Auto {
-        return Ok(map_ui_mode(ui));
-    }
-    if let Some(raw) = env_lookup("WELD_UI") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let parsed = parse_ui_mode(trimmed)?;
-            if parsed != UiMode::Auto {
-                return Ok(map_ui_mode(parsed));
-            }
+    if let Some(ui) = cli_ui {
+        if ui != UiMode::Auto {
+            return Ok(map_ui_mode(ui));
         }
+    } else if let Some(raw) = env_lookup("WELD_UI")
+        && !raw.trim().is_empty()
+    {
+        let parsed = parse_ui_mode(&raw)?;
+        if parsed != UiMode::Auto {
+            return Ok(map_ui_mode(parsed));
+        }
+    } else if let Some(cfg_ui) = config_ui
+        && cfg_ui != UiMode::Auto
+    {
+        return Ok(map_ui_mode(cfg_ui));
     }
-    if CI_ENV_VARS.iter().any(|name| env_enabled(env_lookup, name)) {
+    if env_enabled(env_lookup, "CI") {
         return Ok(ResolvedUi::Ci);
     }
-    let agent_detected = AGENT_NON_EMPTY_ENV_VARS
-        .iter()
-        .any(|name| env_non_empty(env_lookup, name))
-        || env_truthy(env_lookup, "AI_AGENT")
-        || env_truthy(env_lookup, "AGENT")
-        || env_lookup("TERM").as_deref() == Some("dumb");
-    if agent_detected {
+    if env_lookup("TERM").as_deref() == Some("dumb") {
         return Ok(ResolvedUi::Agent);
     }
     if is_tty {
@@ -266,19 +244,6 @@ fn map_ui_mode(mode: UiMode) -> ResolvedUi {
     }
 }
 
-fn parse_ui_mode(raw: &str) -> Result<UiMode> {
-    match raw.to_ascii_lowercase().as_str() {
-        "auto" => Ok(UiMode::Auto),
-        "interactive" => Ok(UiMode::Interactive),
-        "agent" => Ok(UiMode::Agent),
-        "ci" => Ok(UiMode::Ci),
-        "quiet" => Ok(UiMode::Quiet),
-        _ => bail!(
-            "invalid WELD_UI value '{raw}': expected one of auto, interactive, agent, ci, quiet"
-        ),
-    }
-}
-
 fn env_non_empty(env_lookup: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
     env_lookup(name).is_some_and(|val| !val.trim().is_empty())
 }
@@ -288,15 +253,6 @@ fn env_enabled(env_lookup: &impl Fn(&str) -> Option<String>, name: &str) -> bool
         let trimmed = val.trim();
         !trimmed.is_empty()
             && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no")
-    })
-}
-
-fn env_truthy(env_lookup: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
-    env_lookup(name).is_some_and(|val| {
-        matches!(
-            val.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
     })
 }
 

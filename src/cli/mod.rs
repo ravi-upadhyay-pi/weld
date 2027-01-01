@@ -9,6 +9,8 @@ use clap::Subcommand;
 use clap::ValueEnum;
 
 use crate::model::PersistencePolicy;
+use crate::model::SandboxMode;
+use crate::model::UiMode;
 use crate::model::WatcherMode;
 
 /// Semantic version string shared by CLI `--version` and daemon binary checks.
@@ -50,15 +52,42 @@ impl From<WatcherArg> for WatcherMode {
     }
 }
 
+/// Controls whether local action execution uses OS sandboxing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxArg {
+    Auto,
+    Off,
+}
+
+impl From<SandboxArg> for SandboxMode {
+    fn from(arg: SandboxArg) -> Self {
+        match arg {
+            SandboxArg::Auto => Self::Auto,
+            SandboxArg::Off => Self::Off,
+        }
+    }
+}
+
 /// Controls CLI presentation style across terminals, AI agents, and CI environments.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-pub enum UiMode {
-    #[default]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UiArg {
     Auto,
     Interactive,
     Agent,
     Ci,
     Quiet,
+}
+
+impl From<UiArg> for UiMode {
+    fn from(arg: UiArg) -> Self {
+        match arg {
+            UiArg::Auto => Self::Auto,
+            UiArg::Interactive => Self::Interactive,
+            UiArg::Agent => Self::Agent,
+            UiArg::Ci => Self::Ci,
+            UiArg::Quiet => Self::Quiet,
+        }
+    }
 }
 
 /// Build, test, run, and query Starlark targets using a persistent local graph.
@@ -107,8 +136,8 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub json: bool,
     /// Control CLI progress, colors, and summary formatting on stderr.
-    #[arg(long, global = true, value_enum, default_value_t = UiMode::Auto)]
-    pub ui: UiMode,
+    #[arg(long, global = true, value_enum)]
+    pub ui: Option<UiArg>,
     /// Control when graph state and CAS stamps are flushed to SQLite.
     #[arg(long, global = true, value_enum)]
     pub persistence: Option<PersistenceArg>,
@@ -132,6 +161,15 @@ pub enum Command {
         /// Copy a single materialized file output atomically to `PATH`.
         #[arg(long = "out", value_name = "PATH")]
         out: Option<PathBuf>,
+        /// Skip writing outputs under `weld-out/gen` while still running actions and validations.
+        #[arg(
+            long = "no-materialize",
+            conflicts_with_all = ["materialize", "out", "show_outputs"]
+        )]
+        no_materialize: bool,
+        /// Materialize outputs under `weld-out/gen`, overriding `build(materialize = False)`.
+        #[arg(long = "materialize")]
+        materialize: bool,
     },
     /// Run the selected tests and report cached and fresh results.
     Test {

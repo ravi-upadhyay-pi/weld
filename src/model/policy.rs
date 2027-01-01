@@ -6,6 +6,94 @@ use serde::Serialize;
 /// Unified manifest filename used for repositories and workspaces.
 pub const MANIFEST_FILE: &str = "WELD";
 
+/// Default age threshold (in days) after which unreferenced CAS blobs are stale.
+pub const DEFAULT_STALE_CAS_DAYS: u32 = 14;
+
+/// Default maximum number of graph nodes retained in the resident daemon.
+pub const DEFAULT_DAEMON_MAX_NODES: usize = 50_000;
+
+/// Controls whether local action execution uses OS sandboxing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+/// Parses a sandbox mode string (`auto` or `off`).
+pub fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SandboxMode::Auto),
+        "off" => Ok(SandboxMode::Off),
+        _ => bail!("invalid sandbox mode '{raw}': expected auto or off"),
+    }
+}
+
+/// Optional storage and daemon retention overrides declared in configuration files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageConfig {
+    pub stale_cas_days: Option<u32>,
+    pub prune_cas_on_graph_prune: Option<bool>,
+    pub daemon_max_nodes: Option<usize>,
+}
+
+/// Effective storage and daemon retention settings after applying defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedStorageConfig {
+    pub stale_cas_days: u32,
+    pub prune_cas_on_graph_prune: bool,
+    pub daemon_max_nodes: usize,
+}
+
+impl StorageConfig {
+    /// Overlays any fields set on `overlay` onto `self` without clearing unspecified fields.
+    pub fn merge(&mut self, overlay: &StorageConfig) {
+        if let Some(days) = overlay.stale_cas_days {
+            self.stale_cas_days = Some(days);
+        }
+        if let Some(prune) = overlay.prune_cas_on_graph_prune {
+            self.prune_cas_on_graph_prune = Some(prune);
+        }
+        if let Some(max_nodes) = overlay.daemon_max_nodes {
+            self.daemon_max_nodes = Some(max_nodes);
+        }
+    }
+
+    /// Resolves optional overrides into concrete values using default thresholds.
+    pub fn resolve(&self) -> ResolvedStorageConfig {
+        ResolvedStorageConfig {
+            stale_cas_days: self.stale_cas_days.unwrap_or(DEFAULT_STALE_CAS_DAYS),
+            prune_cas_on_graph_prune: self.prune_cas_on_graph_prune.unwrap_or(true),
+            daemon_max_nodes: self.daemon_max_nodes.unwrap_or(DEFAULT_DAEMON_MAX_NODES),
+        }
+    }
+}
+
+/// Controls CLI presentation style across terminals, AI agents, and CI environments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Auto,
+    Interactive,
+    Agent,
+    Ci,
+    Quiet,
+}
+
+/// Parses a UI mode string (`auto`, `interactive`, `agent`, `ci`, or `quiet`).
+pub fn parse_ui_mode(raw: &str) -> Result<UiMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(UiMode::Auto),
+        "interactive" => Ok(UiMode::Interactive),
+        "agent" => Ok(UiMode::Agent),
+        "ci" => Ok(UiMode::Ci),
+        "quiet" => Ok(UiMode::Quiet),
+        _ => bail!("invalid ui mode '{raw}': expected auto, interactive, agent, ci, or quiet"),
+    }
+}
+
 /// Controls whether repository change detection prefers an OS watcher or pure VCS delta checks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

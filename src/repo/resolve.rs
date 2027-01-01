@@ -15,6 +15,7 @@ use crate::fs_util::canonicalize_clean;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::short_hash;
 use crate::model::MANIFEST_FILE;
+use crate::model::UiMode;
 use crate::model::format_cycle;
 use crate::model::label::RepoId;
 use crate::model::label::normalize_rel_path;
@@ -41,8 +42,32 @@ use crate::repo::manifest::WorkspaceManifest;
 use crate::repo::manifest::parse_local_config;
 use crate::repo::manifest::parse_lock_file;
 use crate::repo::manifest::parse_repo_manifest;
+use crate::repo::manifest::parse_user_config;
 use crate::repo::manifest::parse_workspace_manifest;
 use crate::repo::resolve_relative_dir;
+
+/// Resolves effective `ui(mode = ...)` layering `WELD`, optional `config.weld`, and `.weld.local`.
+pub fn load_effective_ui_mode(
+    repo_root: Option<&Path>,
+    user_config_path: Option<&Path>,
+) -> Result<Option<UiMode>> {
+    let mut ui = match repo_root {
+        Some(root) => load_optional_path(&root.join(MANIFEST_FILE), parse_repo_manifest)?.ui,
+        None => None,
+    };
+    if let Some(path) = user_config_path
+        && let Some(user_ui) = load_optional_path(path, parse_user_config)?.ui
+    {
+        ui = Some(user_ui);
+    }
+    if let Some(root) = repo_root
+        && let Some(local_ui) =
+            load_optional_path(&root.join(LOCAL_CONFIG_FILE), parse_local_config)?.ui
+    {
+        ui = Some(local_ui);
+    }
+    Ok(ui)
+}
 
 /// Default filesystem + Git repository resolver implementing diamond unification and overrides.
 #[derive(Debug, Clone)]
@@ -83,6 +108,10 @@ impl DefaultRepoResolver {
             }
             None => (canonical_root.clone(), WorkspaceManifest::default()),
         };
+        if let Some(path) = options.user_config_path.as_deref() {
+            let user_cfg = load_optional_path_tracked(path, parse_user_config, &mut stamped)?;
+            merge_local_config(&mut root_manifest, &user_cfg);
+        }
         let local_cfg = load_optional_file_tracked(
             &canonical_root,
             LOCAL_CONFIG_FILE,
@@ -528,6 +557,16 @@ fn merge_local_config(manifest: &mut RepoManifest, local_cfg: &LocalConfig) {
     if let Some(watcher) = local_cfg.watcher {
         manifest.watcher = Some(watcher);
     }
+    manifest.storage.merge(&local_cfg.storage);
+    if let Some(sandbox) = local_cfg.sandbox {
+        manifest.sandbox = Some(sandbox);
+    }
+    if let Some(build_materialize) = local_cfg.build_materialize {
+        manifest.build_materialize = Some(build_materialize);
+    }
+    if let Some(ui) = local_cfg.ui {
+        manifest.ui = Some(ui);
+    }
     for (section, entries) in &local_cfg.config {
         let target = manifest.config.entry(section.clone()).or_default();
         for (key, value) in entries {
@@ -693,18 +732,32 @@ fn collect_root_override_origins(
     Ok(origins)
 }
 
+fn load_optional_path<T: Default>(path: &Path, parse: fn(&str) -> Result<T>) -> Result<T> {
+    if !path.is_file() {
+        return Ok(T::default());
+    }
+    load_required_file(path, parse)
+}
+
+fn load_optional_path_tracked<T: Default>(
+    path: &Path,
+    parse: fn(&str) -> Result<T>,
+    stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
+) -> Result<T> {
+    let stamp = FileStamp::from_path(path);
+    let exists = stamp.is_some() && path.is_file();
+    stamped.push((path.to_path_buf(), stamp));
+    if !exists {
+        return Ok(T::default());
+    }
+    load_required_file(path, parse)
+}
+
 fn load_optional_file_tracked<T: Default>(
     dir: &Path,
     filename: &str,
     parse: fn(&str) -> Result<T>,
     stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
 ) -> Result<T> {
-    let path = dir.join(filename);
-    let stamp = FileStamp::from_path(&path);
-    let exists = stamp.is_some() && path.is_file();
-    stamped.push((path.clone(), stamp));
-    if !exists {
-        return Ok(T::default());
-    }
-    load_required_file(&path, parse)
+    load_optional_path_tracked(&dir.join(filename), parse, stamped)
 }

@@ -27,6 +27,7 @@ use tempfile::PathPersistError;
 use crate::cache::stamps::BlobStamp;
 use crate::cache::stamps::HostFileStamp;
 use crate::cache::stamps::STAMP_CACHE_FILE;
+use crate::fs_util::env_truthy;
 use crate::fs_util::hex_encode;
 #[cfg(unix)]
 use crate::fs_util::is_executable;
@@ -86,7 +87,7 @@ impl LocalCache {
                 .with_context(|| format!("create cache dir {}", dir.display()))?;
         }
         let stamps_path = cas_dir.join(STAMP_CACHE_FILE);
-        let force_verify = env::var_os("WELD_VERIFY_CAS").is_some_and(|val| val == "1");
+        let force_verify = env_truthy("WELD_VERIFY_CAS");
         Ok(Self {
             cas_dir,
             cas_root,

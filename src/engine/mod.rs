@@ -79,6 +79,7 @@ use crate::repo::RepoGraph;
 use crate::repo::ResolveOptions;
 use crate::repo::find_repo_root;
 use crate::repo::git_fetch::GitCache;
+use crate::repo::user_config_path;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
 
@@ -141,6 +142,7 @@ struct CachedRepoGraph {
     locked: bool,
     offline: bool,
     overrides: BTreeMap<String, PathBuf>,
+    user_config_path: Option<PathBuf>,
     stamped: Vec<(PathBuf, Option<FileStamp>)>,
     graph: RepoGraph,
 }
@@ -283,6 +285,21 @@ pub fn execute_on_runtime(
     execute_on_runtime_with_policy(runtime, args, cwd, progress, start, false)
 }
 
+fn resolve_build_materialize(
+    no_materialize: bool,
+    materialize: bool,
+    requires_outputs: bool,
+    config_materialize: Option<bool>,
+) -> bool {
+    if no_materialize {
+        return false;
+    }
+    if materialize || requires_outputs {
+        return true;
+    }
+    config_materialize.unwrap_or(true)
+}
+
 fn execute_on_runtime_with_policy(
     runtime: &WorkspaceRuntime,
     args: &CliArgs,
@@ -295,7 +312,25 @@ fn execute_on_runtime_with_policy(
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
     let outcome = match &args.command {
-        Command::Build { targets, .. } => session.run_build(targets, &current_pkg),
+        Command::Build {
+            targets,
+            out,
+            show_outputs,
+            no_materialize,
+            materialize,
+        } => {
+            let config_materialize = session
+                .repo_graph
+                .get(&session.repo_graph.root)
+                .and_then(|entry| entry.manifest.build_materialize);
+            let effective_materialize = resolve_build_materialize(
+                *no_materialize,
+                *materialize,
+                out.is_some() || *show_outputs,
+                config_materialize,
+            );
+            session.run_build(targets, &current_pkg, effective_materialize)
+        }
         Command::Test {
             targets,
             case_filter,
@@ -547,12 +582,14 @@ impl WorkspaceRuntime {
         offline: bool,
         overrides: BTreeMap<String, PathBuf>,
     ) -> Result<RepoGraph> {
+        let user_cfg = user_config_path();
         {
             let guard = self.repo_graph_cache.lock();
             if let Some(cached) = guard.as_ref()
                 && cached.locked == locked
                 && cached.offline == offline
                 && cached.overrides == overrides
+                && cached.user_config_path == user_cfg
                 && cached
                     .stamped
                     .iter()
@@ -571,12 +608,14 @@ impl WorkspaceRuntime {
                 trusted_branch_fetch: false,
                 current_branch: None,
                 overrides: overrides.clone(),
+                user_config_path: user_cfg.clone(),
             },
         )?;
         *self.repo_graph_cache.lock() = Some(CachedRepoGraph {
             locked,
             offline,
             overrides,
+            user_config_path: user_cfg,
             stamped,
             graph: graph.clone(),
         });

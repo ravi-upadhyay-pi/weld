@@ -56,6 +56,7 @@ use crate::repo::manifest::LOCK_VERSION;
 use crate::repo::manifest::LockFile;
 use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
+use crate::repo::user_config_path;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 
 impl CommandSession<'_> {
@@ -63,6 +64,7 @@ impl CommandSession<'_> {
         &self,
         raw_targets: &[String],
         current_pkg: &str,
+        materialize: bool,
     ) -> Result<CommandOutput> {
         let stack = CallStack::default();
         let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
@@ -91,7 +93,7 @@ impl CommandSession<'_> {
                     config: config_id.clone(),
                 };
                 let (outputs, incompatible) = self.run_with_eviction_retry(|| {
-                    self.build_and_materialize_target(&configured, subtarget.as_deref(), &stack)
+                    self.build_target(&configured, subtarget.as_deref(), materialize, &stack)
                 })?;
                 if incompatible {
                     if !is_wildcard {
@@ -292,7 +294,7 @@ impl CommandSession<'_> {
         })?;
         let (materialized, _) = self.run_with_eviction_retry(|| {
             let (mut built, _) =
-                self.build_and_materialize_target(&configured, subtarget.as_deref(), &stack)?;
+                self.build_target(&configured, subtarget.as_deref(), true, &stack)?;
             let mut extra = self.materialize_artifact_list(&label, &run_inputs, &stack)?;
             built.append(&mut extra);
             Ok((built, false))
@@ -677,6 +679,7 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
             trusted_branch_fetch: true,
             current_branch: None,
             overrides,
+            user_config_path: user_config_path(),
         },
     )?;
     let mut locked = Vec::new();

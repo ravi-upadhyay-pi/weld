@@ -71,6 +71,7 @@ fn run_weld(repo: &Path, args: &[&str]) -> (Output, Value) {
         .arg("--repo")
         .arg(repo)
         .arg("--json")
+        .env("WELD_CONFIG", "")
         .env("WELD_NO_DAEMON", "1")
         .args(rest)
         .output()
@@ -1619,6 +1620,7 @@ local_dep("util", "../util", subdir = "pkg")
         .args(["repo", "inspect", "--dir"])
         .arg(dir.path())
         .arg("--json")
+        .env("WELD_CONFIG", "")
         .output()
         .unwrap();
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1671,6 +1673,7 @@ local_repo("missing", "does-not-exist")
         .args(["workspace", "status", "--dir"])
         .arg(ws.path())
         .arg("--json")
+        .env("WELD_CONFIG", "")
         .output()
         .unwrap();
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1767,6 +1770,7 @@ fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
         .args(["run", "--repo"])
         .arg(root.path())
         .args(["--json", "@ext//:tool", "--", "exit-with", "0"])
+        .env("WELD_CONFIG", "")
         .env("WELD_NO_DAEMON", "1")
         .current_dir(&sub)
         .output()
@@ -1796,9 +1800,8 @@ impl Drop for DaemonGuard {
         let _ = Command::new(weld_bin())
             .args(["daemon", "stop", "--repo"])
             .arg(&self.0)
+            .env("WELD_CONFIG", "")
             .env_remove("WELD_NO_DAEMON")
-            .env_remove("CI")
-            .env_remove("GITHUB_ACTIONS")
             .output();
     }
 }
@@ -1810,9 +1813,8 @@ fn run_weld_daemon(repo: &Path, args: &[&str]) -> (Output, Value) {
         .arg(repo)
         .arg("--json")
         .args(args)
+        .env("WELD_CONFIG", "")
         .env_remove("WELD_NO_DAEMON")
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
         .env("WELD_DAEMON_IDLE_SECS", "30")
         .output()
         .expect("spawn weld daemon client");
@@ -2142,11 +2144,13 @@ ok_rule = rule(impl = _ok_impl, attrs = {})
     // Act: build in --ui=agent mode, then run cquery and aquery --json.
     let build_cmd = Command::new(weld_bin())
         .current_dir(dir.path())
+        .env("WELD_CONFIG", "")
         .args(["--no-daemon", "--ui", "agent", "build", "//:hello"])
         .output()
         .unwrap();
     let cquery_cmd = Command::new(weld_bin())
         .current_dir(dir.path())
+        .env("WELD_CONFIG", "")
         .args(["--no-daemon", "cquery", "deps(//:hello)"])
         .output()
         .unwrap();
@@ -2168,6 +2172,74 @@ ok_rule = rule(impl = _ok_impl, attrs = {})
     assert!(aquery_cmd.status.success(), "{aquery_json}");
     assert_eq!(aquery_json["aquery_actions"][0]["owner"], "//:hello");
     assert_eq!(aquery_json["aquery_actions"][0]["category"], "write");
+}
+
+#[test]
+fn build_no_materialize_runs_actions_and_validations_without_writing_gen() {
+    // Arrange: repo with a passing and failing validated target backed by fixture actions.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "hello");
+    write_file(&repo.join("broken.txt"), "BROKEN");
+    write_file(
+        &repo.join("defs.bzl"),
+        &format!(
+            r#"
+def _validated_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.run([{fixture}, "copy", "--prefix", "OK:", ctx.attrs.src, out.as_output()], category = "gen")
+    val = ctx.actions.declare_output("val.txt")
+    if ctx.attrs.fail_validation:
+        ctx.actions.run([{fixture}, "make-runner", ctx.attrs.src, val.as_output()], category = "val")
+    else:
+        ctx.actions.run([{fixture}, "copy", "--prefix", "V:", ctx.attrs.src, val.as_output()], category = "val")
+    return [
+        DefaultInfo(default_output = out),
+        ValidationInfo(validations = [ValidationSpec(name = "lint", validation_result = val)]),
+    ]
+
+validated = rule(
+    impl = _validated_impl,
+    attrs = {{
+        "src": attrs.source(),
+        "fail_validation": attrs.bool(default = False),
+    }},
+)
+"#
+        ),
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "validated")
+validated(name = "good", src = "in.txt")
+validated(name = "bad_val", src = "broken.txt", fail_validation = True)
+"#,
+    );
+
+    // Act: build both targets with --no-materialize, then materialize //:good normally.
+    let (good_no_mat_out, good_no_mat_json) =
+        run_weld(repo, &["build", "--no-materialize", "//:good"]);
+    let gen_exists_after_no_mat = repo.join("weld-out").join("gen").exists();
+    let (bad_val_out, bad_val_json) = run_weld(repo, &["build", "--no-materialize", "//:bad_val"]);
+    let (good_mat_out, good_mat_json) = run_weld(repo, &["build", "//:good"]);
+
+    // Assert: actions and validations executed without writing gen/; subsequent materialize reuses cache.
+    assert!(good_no_mat_out.status.success(), "{good_no_mat_json}");
+    assert!(
+        good_no_mat_json.get("materialized").is_none(),
+        "{good_no_mat_json}"
+    );
+    assert_eq!(good_no_mat_json["stats"]["actions_executed"], 2);
+    assert!(!gen_exists_after_no_mat);
+    assert!(!bad_val_out.status.success(), "{bad_val_json}");
+    assert!(good_mat_out.status.success(), "{good_mat_json}");
+    assert_eq!(good_mat_json["stats"]["actions_executed"], 0);
+    assert_eq!(
+        fs::read_to_string(first_materialized_path(&good_mat_json)).unwrap(),
+        "OK:hello"
+    );
 }
 
 #[cfg(unix)]

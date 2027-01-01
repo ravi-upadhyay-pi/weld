@@ -14,7 +14,6 @@ use dashmap::mapref::entry::Entry;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-use crate::cache::CasStore;
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::RecoverySlot;
@@ -46,11 +45,13 @@ use crate::repo::FileStamp;
 type GroupedActionOutputs = BTreeMap<(ConfiguredLabel, u32), BTreeMap<String, ArtifactValue>>;
 
 impl CommandSession<'_> {
-    /// Ensures all transitive `ValidationInfo` actions succeed and materializes selected outputs.
-    pub fn build_and_materialize_target(
+    /// Ensures transitive `ValidationInfo` actions succeed, executes requested artifact actions,
+    /// and materializes outputs when `materialize` is true.
+    pub fn build_target(
         &self,
         configured: &ConfiguredLabel,
         subtarget: Option<&str>,
+        materialize: bool,
         stack: &CallStack,
     ) -> Result<(Vec<BuiltOutput>, bool)> {
         let (analysis, _) = self.demand_target_analysis(configured, stack)?;
@@ -62,6 +63,13 @@ impl CommandSession<'_> {
             self.select_subtarget_providers(&configured.target, subtarget, &analysis)?;
         let mut requested = Vec::new();
         collect_default_artifacts(&providers, &mut requested);
+        if !materialize {
+            for artifact_id in &requested {
+                let mut sink = Vec::new();
+                self.resolve_artifact_value_deferred(artifact_id, stack, &mut sink)?;
+            }
+            return Ok((Vec::new(), false));
+        }
         let (expected_files_by_dir, expected_dirs_by_dir) =
             collect_expected_outputs(&analysis.providers, configured);
         let (materialized, action_groups) =

@@ -36,7 +36,11 @@ pub use crate::repo::inspect::WorkspaceRepoStatus;
 pub use crate::repo::inspect::WorkspaceStatusReport;
 pub use crate::repo::inspect::inspect_repo;
 pub use crate::repo::inspect::inspect_workspace;
+pub use crate::repo::manifest::USER_CONFIG_FILE;
+pub use crate::repo::manifest::parse_user_config;
+pub use crate::repo::manifest::user_config_path;
 pub use crate::repo::resolve::DefaultRepoResolver;
+pub use crate::repo::resolve::load_effective_ui_mode;
 
 /// Options controlling repository resolution precedence and remote fetching.
 #[derive(Debug, Clone, Default)]
@@ -46,6 +50,7 @@ pub struct ResolveOptions {
     pub trusted_branch_fetch: bool,
     pub current_branch: Option<String>,
     pub overrides: BTreeMap<String, PathBuf>,
+    pub user_config_path: Option<PathBuf>,
 }
 
 /// Resolved repository node inside a `RepoGraph`.

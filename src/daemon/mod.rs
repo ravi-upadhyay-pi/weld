@@ -17,6 +17,7 @@ use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::DaemonCommand;
 use crate::cli::progress::ProgressReporter;
+use crate::fs_util::env_truthy;
 
 pub use crate::daemon::protocol::ClientRequest;
 pub use crate::daemon::protocol::CommandResponse;
@@ -29,8 +30,6 @@ pub fn is_daemon_eligible(args: &CliArgs) -> bool {
         return false;
     }
     if env_truthy("WELD_NO_DAEMON")
-        || env_truthy("CI")
-        || env_truthy("GITHUB_ACTIONS")
         || env_truthy("WELD_VERIFY_CAS")
         || env_non_empty("GIT_DIR")
         || env_non_empty("GIT_WORK_TREE")
@@ -104,10 +103,6 @@ pub fn flush_if_running(repo_root: &Path) -> Result<bool> {
         let _ = repo_root;
         Ok(false)
     }
-}
-
-fn env_truthy(name: &str) -> bool {
-    env::var(name).is_ok_and(|val| val == "1" || val.eq_ignore_ascii_case("true"))
 }
 
 fn env_non_empty(name: &str) -> bool {

@@ -1355,7 +1355,7 @@ use_arm = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers =
 
     // Act: build the consumer target under the arm64 platform.
     let (built, incompatible) = session
-        .build_and_materialize_target(&configured, None, &CallStack::default())
+        .build_target(&configured, None, true, &CallStack::default())
         .unwrap();
 
     // Assert: @weld//cpu:aarch64 normalized to @weld//cpu:arm64 and matched the toolchain.
@@ -1713,7 +1713,7 @@ alias(name = "top", actual = ":leaf")
         config: session.target_config_id(),
     };
 
-    // Act: run only prefetch_actions_for_targets without build_and_materialize_target.
+    // Act: run only prefetch_actions_for_targets without build_target.
     session
         .prefetch_actions_for_targets(&[(configured, None)], &CallStack::default())
         .unwrap();
@@ -2063,7 +2063,7 @@ chain(name = "n4", dep = ":n3")
     let cfg = session.target_config_id();
 
     // Act: build //:n4, commit graph, and inspect normalized tset_nodes and m2.txt action_idx.
-    let output = session.run_build(&["//:n4".to_string()], "").unwrap();
+    let output = session.run_build(&["//:n4".to_string()], "", true).unwrap();
     assert!(output.ok, "{:?}", output.error);
     session.store.commit().unwrap();
     let conn = rusqlite::Connection::open(repo.join("weld-out/graph.db")).unwrap();

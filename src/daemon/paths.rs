@@ -132,6 +132,7 @@ pub(super) fn lock_path(repo_root: &Path) -> PathBuf {
 fn compute_env_fingerprint() -> String {
     let keys = [
         "WELD_CACHE_DIR",
+        "WELD_CONFIG",
         "WELD_DOWNLOAD_CACHE",
         "WELD_WATCHER",
         "HOME",

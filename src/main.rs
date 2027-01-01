@@ -48,10 +48,13 @@ use crate::fs_util::atomic_write_from;
 use crate::fs_util::canonicalize_clean;
 use crate::model::BuiltOutput;
 use crate::model::CommandOutput;
+use crate::model::UiMode;
 use crate::repo::find_repo_root;
 use crate::repo::find_workspace_manifest;
 use crate::repo::inspect_repo;
 use crate::repo::inspect_workspace;
+use crate::repo::load_effective_ui_mode;
+use crate::repo::user_config_path;
 use crate::store::snapshot::restore_snapshot;
 use crate::store::snapshot::save_snapshot;
 
@@ -153,8 +156,18 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         let code = daemon::handle_daemon_command(command, &repo, parsed.json)?;
         return Ok(ExitCode::from(code));
     }
+    let repo_root = match &parsed.command {
+        Command::Lock => None,
+        _ => Some(find_repo_root(parsed.repo_override.as_deref(), &cwd)?),
+    };
+    let config_ui = if parsed.json || parsed.ui.is_some() {
+        None
+    } else {
+        load_effective_ui_mode(repo_root.as_deref(), user_config_path().as_deref())?
+    };
     let ui_ctx = resolve_ui_context(
-        parsed.ui,
+        parsed.ui.map(UiMode::from),
+        config_ui,
         parsed.json,
         |name| env::var(name).ok(),
         stderr().is_terminal(),
@@ -163,15 +176,10 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     let renderer = Arc::new(UiRenderer::new(ui_ctx));
     let progress = ProgressReporter::with_renderer(renderer);
     let stream_events = matches!(ui_ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci);
-    let repo_root = match &parsed.command {
-        Command::Lock => None,
-        Command::Clean => {
-            let clean_repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
-            daemon::stop_if_running(&clean_repo)?;
-            Some(clean_repo)
-        }
-        _ => Some(find_repo_root(parsed.repo_override.as_deref(), &cwd)?),
-    };
+    if matches!(parsed.command, Command::Clean) {
+        let clean_repo = repo_root.as_deref().expect("clean command has repo root");
+        daemon::stop_if_running(clean_repo)?;
+    }
     let show_outputs = matches!(
         parsed.command,
         Command::Build {

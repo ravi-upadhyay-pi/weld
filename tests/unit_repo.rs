@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 use tempfile::TempDir;
@@ -14,6 +16,7 @@ use super::ResolveOptions;
 use super::find_workspace_manifest;
 use super::git_fetch::GitCache;
 use super::git_fetch::normalize_git_origin;
+use super::load_effective_ui_mode;
 use super::manifest::DepSpec;
 use super::manifest::LOCK_VERSION;
 use super::manifest::LockFile;
@@ -23,12 +26,17 @@ use super::manifest::parse_local_config;
 use super::manifest::parse_lock_file;
 use super::manifest::parse_manifest;
 use super::manifest::parse_repo_manifest;
+use super::manifest::parse_user_config;
 use super::manifest::parse_workspace_manifest;
+use super::manifest::user_config_path_from;
 use super::resolve::apply_subdir;
 use crate::changes::WatcherMode;
 use crate::fs_util::canonicalize_clean;
 use crate::model::CanonicalLabel;
 use crate::model::RepoId;
+use crate::model::SandboxMode;
+use crate::model::StorageConfig;
+use crate::model::UiMode;
 use crate::store::PersistencePolicy;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -751,6 +759,171 @@ config(build = {"profile": "release"}, extra = {"flag": "on"})
     assert_eq!(manifest.config["build"]["profile"], "release");
     assert_eq!(manifest.config["build"]["jobs"], "2");
     assert_eq!(manifest.config["extra"]["flag"], "on");
+}
+
+#[test]
+fn user_config_precedence_cli_beats_local_beats_user_beats_manifest() {
+    // Arrange: WELD, config.weld, .weld.local, and CLI override layering partial storage fields.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("app");
+    let user_cfg_path = tmp.path().join("config.weld");
+    let cli_dep = tmp.path().join("cli_dep");
+    let local_dep = tmp.path().join("local_dep");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&cli_dep).unwrap();
+    fs::create_dir_all(&local_dep).unwrap();
+    fs::write(cli_dep.join("WELD"), r#"repo(name = "cli_dep")"#).unwrap();
+    fs::write(local_dep.join("WELD"), r#"repo(name = "local_dep")"#).unwrap();
+    fs::write(
+        root.join("WELD"),
+        r#"repo(name = "app", config = {"build": {"mode": "base", "keep": "1"}})
+git_dep("dep", "https://example.invalid/dep.git", rev = "0000000000000000000000000000000000000000")
+persistence("always")
+watcher("vcs")
+storage(stale_cas_days = 30, prune_cas_on_graph_prune = False, daemon_max_nodes = 1000)
+sandbox("auto")
+build(materialize = True)
+ui("interactive")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &user_cfg_path,
+        r#"persistence("on_success")
+watcher("os")
+storage(stale_cas_days = 7, daemon_max_nodes = 2000)
+sandbox("off")
+build(materialize = False)
+ui("ci")
+cache("127.0.0.1:7777", upload = False, tls = False)
+config(build = {"mode": "user"}, user_only = {"a": "1"})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".weld.local"),
+        format!(
+            r#"local_repo("dep", "{}")
+storage(daemon_max_nodes = 500)
+ui("agent")
+cache("127.0.0.1:8888", upload = True, tls = False)
+config(build = {{"mode": "local"}})
+"#,
+            starlark_path(&local_dep)
+        ),
+    )
+    .unwrap();
+    let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
+    let options = ResolveOptions {
+        overrides: BTreeMap::from([("dep".to_string(), cli_dep)]),
+        user_config_path: Some(user_cfg_path.clone()),
+        ..ResolveOptions::default()
+    };
+
+    // Act: resolve tracked graph and inspect effective UI mode with and without repo root.
+    let (graph, stamped) = resolver.resolve_tracked(&root, &options).unwrap();
+    let repo_ui = load_effective_ui_mode(Some(&root), Some(&user_cfg_path)).unwrap();
+    let user_only_ui = load_effective_ui_mode(None, Some(&user_cfg_path)).unwrap();
+
+    // Assert: CLI beats .weld.local beats config.weld beats WELD and partial storage merges cleanly.
+    let manifest = &graph.get(&RepoId::root()).unwrap().manifest;
+    assert_eq!(
+        graph.resolve_alias(&RepoId::root(), "dep").unwrap(),
+        RepoId::parse("cli_dep").unwrap()
+    );
+    assert_eq!(manifest.persistence, Some(PersistencePolicy::OnSuccess));
+    assert_eq!(manifest.watcher, Some(WatcherMode::Os));
+    assert_eq!(
+        manifest.storage,
+        StorageConfig {
+            stale_cas_days: Some(7),
+            prune_cas_on_graph_prune: Some(false),
+            daemon_max_nodes: Some(500),
+        }
+    );
+    assert_eq!(manifest.sandbox, Some(SandboxMode::Off));
+    assert_eq!(manifest.build_materialize, Some(false));
+    assert_eq!(manifest.ui, Some(UiMode::Agent));
+    assert_eq!(
+        manifest.remote_cache.as_ref().unwrap().address,
+        "127.0.0.1:8888"
+    );
+    assert_eq!(manifest.config["build"]["mode"], "local");
+    assert_eq!(manifest.config["build"]["keep"], "1");
+    assert_eq!(manifest.config["user_only"]["a"], "1");
+    assert_eq!(repo_ui, Some(UiMode::Agent));
+    assert_eq!(user_only_ui, Some(UiMode::Ci));
+    assert!(stamped.iter().any(|(path, _)| path == &user_cfg_path));
+    assert!(
+        stamped
+            .iter()
+            .any(|(path, _)| path == &root.join(".weld.local"))
+    );
+}
+
+#[test]
+fn user_config_local_repo_rejected_in_config_weld() {
+    // Arrange: config.weld snippets containing disallowed local_repo() and negative storage value.
+    let bad_local_repo = r#"local_repo("dep", "../dep")"#;
+    let bad_storage = r#"storage(stale_cas_days = -1)"#;
+
+    // Act: parse both invalid user config documents.
+    let repo_err = parse_user_config(bad_local_repo).unwrap_err().to_string();
+    let storage_err = parse_user_config(bad_storage).unwrap_err().to_string();
+
+    // Assert: explicit diagnostics reject local_repo() and negative integers.
+    assert!(
+        repo_err.contains("local_repo() is only allowed in .weld.local, not config.weld"),
+        "{repo_err}"
+    );
+    assert!(
+        storage_err.contains("non-negative integer"),
+        "{storage_err}"
+    );
+}
+
+#[test]
+fn user_config_path_precedence_respects_env_disable_and_fallbacks() {
+    // Arrange: synthetic env lookup closures for each platform fallback tier.
+    let disabled = |name: &str| (name == "WELD_CONFIG").then(|| OsString::from(""));
+    let explicit = |name: &str| (name == "WELD_CONFIG").then(|| OsString::from("/custom/weld.cfg"));
+    let xdg = |name: &str| match name {
+        "XDG_CONFIG_HOME" => Some(OsString::from("/xdg")),
+        "HOME" => Some(OsString::from("/home/u")),
+        _ => None,
+    };
+    let home = |name: &str| (name == "HOME").then(|| OsString::from("/home/u"));
+    let appdata = |name: &str| match name {
+        "APPDATA" => Some(OsString::from("/appdata")),
+        "USERPROFILE" => Some(OsString::from("/profile")),
+        _ => None,
+    };
+    let profile = |name: &str| (name == "USERPROFILE").then(|| OsString::from("/profile"));
+
+    // Act: resolve user config paths across every fallback branch.
+    let disabled_res = user_config_path_from(&disabled);
+    let explicit_res = user_config_path_from(&explicit);
+    let xdg_res = user_config_path_from(&xdg);
+    let home_res = user_config_path_from(&home);
+    let appdata_res = user_config_path_from(&appdata);
+    let profile_res = user_config_path_from(&profile);
+
+    // Assert: empty WELD_CONFIG disables loading and fallback order matches contract.
+    assert_eq!(disabled_res, None);
+    assert_eq!(explicit_res, Some(PathBuf::from("/custom/weld.cfg")));
+    assert_eq!(xdg_res, Some(PathBuf::from("/xdg/weld/config.weld")));
+    assert_eq!(
+        home_res,
+        Some(PathBuf::from("/home/u/.config/weld/config.weld"))
+    );
+    assert_eq!(
+        appdata_res,
+        Some(PathBuf::from("/appdata/weld/config.weld"))
+    );
+    assert_eq!(
+        profile_res,
+        Some(PathBuf::from("/profile/.config/weld/config.weld"))
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::env;
 #[cfg(windows)]
 use std::ffi::OsStr;
 #[cfg(windows)]
@@ -78,6 +79,19 @@ const HEX_DIGITS: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 ];
 static LINK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns true when `raw` matches a truthy flag value (`1`, `true`, `yes`, or `on`).
+pub fn is_env_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns true when environment variable `name` is set to a truthy flag value.
+pub fn env_truthy(name: &str) -> bool {
+    env::var(name).is_ok_and(|val| is_env_truthy(&val))
+}
 
 /// Lightweight filesystem stamp used to validate cached manifests, ignore files, and outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]

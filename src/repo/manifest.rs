@@ -1,8 +1,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -29,14 +32,20 @@ use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 
 use crate::model::PersistencePolicy;
+use crate::model::SandboxMode;
+use crate::model::StorageConfig;
+use crate::model::UiMode;
 use crate::model::WatcherMode;
 use crate::model::parse_persistence_policy;
+use crate::model::parse_sandbox_mode;
+use crate::model::parse_ui_mode;
 use crate::model::parse_watcher_mode;
 use crate::starlark::impl_simple_alloc;
 
 pub const LOCK_VERSION: u32 = 1;
 pub use crate::model::MANIFEST_FILE;
 pub const LOCAL_CONFIG_FILE: &str = ".weld.local";
+pub const USER_CONFIG_FILE: &str = "config.weld";
 pub const LOCK_FILE_NAME: &str = "WELD.lock";
 
 /// Result of evaluating a unified `WELD` manifest file.
@@ -57,6 +66,10 @@ pub struct RepoManifest {
     pub remote_cache: Option<RemoteCacheConfig>,
     pub persistence: Option<PersistencePolicy>,
     pub watcher: Option<WatcherMode>,
+    pub storage: StorageConfig,
+    pub sandbox: Option<SandboxMode>,
+    pub build_materialize: Option<bool>,
+    pub ui: Option<UiMode>,
 }
 
 /// Dependency declaration added via `git_dep(...)` or `local_dep(...)`.
@@ -131,7 +144,7 @@ impl Default for LockFile {
     }
 }
 
-/// Parsed optional gitignored `.weld.local`.
+/// Parsed optional gitignored `.weld.local` or user `config.weld`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalConfig {
     pub repos: BTreeMap<String, PathOverride>,
@@ -139,6 +152,10 @@ pub struct LocalConfig {
     pub config: BTreeMap<String, BTreeMap<String, String>>,
     pub persistence: Option<PersistencePolicy>,
     pub watcher: Option<WatcherMode>,
+    pub storage: StorageConfig,
+    pub sandbox: Option<SandboxMode>,
+    pub build_materialize: Option<bool>,
+    pub ui: Option<UiMode>,
 }
 
 impl BranchPolicy {
@@ -228,9 +245,52 @@ pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
 
 /// Parses a declarative Starlark `.weld.local` document.
 pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
-    let state = LocalEvalState::default();
+    let state = LocalEvalState::for_local();
     eval_manifest(LOCAL_CONFIG_FILE, input, local_globals(), &state)?;
     Ok(state.config.into_inner())
+}
+
+/// Parses a declarative Starlark user `config.weld` document (disallows `local_repo()`).
+pub fn parse_user_config(input: &str) -> Result<LocalConfig> {
+    let state = LocalEvalState::for_user();
+    eval_manifest(USER_CONFIG_FILE, input, local_globals(), &state)?;
+    Ok(state.config.into_inner())
+}
+
+/// Resolves the global user configuration path (`WELD_CONFIG`, XDG, `HOME`, `APPDATA`, or `USERPROFILE`).
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_path_from(&|name| env::var_os(name))
+}
+
+pub(super) fn user_config_path_from(
+    env_lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_lookup("WELD_CONFIG") {
+        if raw.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(raw));
+    }
+    if let Some(xdg) = non_empty_os(env_lookup, "XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("weld").join(USER_CONFIG_FILE));
+    }
+    if let Some(home) = non_empty_os(env_lookup, "HOME") {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("weld")
+                .join(USER_CONFIG_FILE),
+        );
+    }
+    if let Some(appdata) = non_empty_os(env_lookup, "APPDATA") {
+        return Some(PathBuf::from(appdata).join("weld").join(USER_CONFIG_FILE));
+    }
+    non_empty_os(env_lookup, "USERPROFILE").map(|profile| {
+        PathBuf::from(profile)
+            .join(".config")
+            .join("weld")
+            .join(USER_CONFIG_FILE)
+    })
 }
 
 /// Parses a JSON `WELD.lock` document, rejecting unknown fields and unsupported versions.
@@ -291,10 +351,32 @@ struct ManifestEvalState {
     workspace: RefCell<WorkspaceManifest>,
 }
 
-#[derive(Default, ProvidesStaticType)]
+#[derive(ProvidesStaticType)]
 struct LocalEvalState {
+    filename: &'static str,
+    allow_local_repo: bool,
     cache_called: RefCell<bool>,
     config: RefCell<LocalConfig>,
+}
+
+impl LocalEvalState {
+    fn for_local() -> Self {
+        Self {
+            filename: LOCAL_CONFIG_FILE,
+            allow_local_repo: true,
+            cache_called: RefCell::new(false),
+            config: RefCell::new(LocalConfig::default()),
+        }
+    }
+
+    fn for_user() -> Self {
+        Self {
+            filename: USER_CONFIG_FILE,
+            allow_local_repo: false,
+            cache_called: RefCell::new(false),
+            config: RefCell::new(LocalConfig::default()),
+        }
+    }
 }
 
 fn manifest_dialect() -> Dialect {
@@ -522,6 +604,55 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
         state.manifest.borrow_mut().watcher = Some(parsed);
         Ok(NoneOr::None)
     }
+
+    fn storage<'v>(
+        #[starlark(default = NoneOr::None)] stale_cas_days: NoneOr<i32>,
+        #[starlark(default = NoneOr::None)] prune_cas_on_graph_prune: NoneOr<bool>,
+        #[starlark(default = NoneOr::None)] daemon_max_nodes: NoneOr<i32>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<ManifestEvalState>(eval)?;
+        let overlay =
+            parse_storage_overlay(stale_cas_days, prune_cas_on_graph_prune, daemon_max_nodes)
+                .map_err(starlark::Error::new_other)?;
+        *state.has_repo_decls.borrow_mut() = true;
+        state.manifest.borrow_mut().storage.merge(&overlay);
+        Ok(NoneOr::None)
+    }
+
+    fn sandbox<'v>(
+        #[starlark(default = "auto")] mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<ManifestEvalState>(eval)?;
+        let parsed = parse_sandbox_mode(mode).map_err(starlark::Error::new_other)?;
+        *state.has_repo_decls.borrow_mut() = true;
+        state.manifest.borrow_mut().sandbox = Some(parsed);
+        Ok(NoneOr::None)
+    }
+
+    fn build<'v>(
+        #[starlark(default = NoneOr::None)] materialize: NoneOr<bool>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<ManifestEvalState>(eval)?;
+        *state.has_repo_decls.borrow_mut() = true;
+        if let NoneOr::Other(value) = materialize {
+            state.manifest.borrow_mut().build_materialize = Some(value);
+        }
+        Ok(NoneOr::None)
+    }
+
+    fn ui<'v>(
+        #[starlark(default = "auto")] mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<ManifestEvalState>(eval)?;
+        let parsed = parse_ui_mode(mode).map_err(starlark::Error::new_other)?;
+        *state.has_repo_decls.borrow_mut() = true;
+        state.manifest.borrow_mut().ui = Some(parsed);
+        Ok(NoneOr::None)
+    }
 }
 
 #[starlark_module]
@@ -533,6 +664,11 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         let state = require_state::<LocalEvalState>(eval)?;
+        if !state.allow_local_repo {
+            return Err(starlark::Error::new_other(anyhow!(
+                "local_repo() is only allowed in {LOCAL_CONFIG_FILE}, not {USER_CONFIG_FILE}"
+            )));
+        }
         let mut config = state.config.borrow_mut();
         insert_unique_override(
             &mut config.repos,
@@ -555,7 +691,8 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         let state = require_state::<LocalEvalState>(eval)?;
         if *state.cache_called.borrow() {
             return Err(starlark::Error::new_other(anyhow!(
-                "cache() may only be called once in {LOCAL_CONFIG_FILE}"
+                "cache() may only be called once in {}",
+                state.filename
             )));
         }
         let parsed =
@@ -601,6 +738,79 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         state.config.borrow_mut().watcher = Some(parsed);
         Ok(NoneOr::None)
     }
+
+    fn storage<'v>(
+        #[starlark(default = NoneOr::None)] stale_cas_days: NoneOr<i32>,
+        #[starlark(default = NoneOr::None)] prune_cas_on_graph_prune: NoneOr<bool>,
+        #[starlark(default = NoneOr::None)] daemon_max_nodes: NoneOr<i32>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let overlay =
+            parse_storage_overlay(stale_cas_days, prune_cas_on_graph_prune, daemon_max_nodes)
+                .map_err(starlark::Error::new_other)?;
+        state.config.borrow_mut().storage.merge(&overlay);
+        Ok(NoneOr::None)
+    }
+
+    fn sandbox<'v>(
+        #[starlark(default = "auto")] mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let parsed = parse_sandbox_mode(mode).map_err(starlark::Error::new_other)?;
+        state.config.borrow_mut().sandbox = Some(parsed);
+        Ok(NoneOr::None)
+    }
+
+    fn build<'v>(
+        #[starlark(default = NoneOr::None)] materialize: NoneOr<bool>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        if let NoneOr::Other(value) = materialize {
+            state.config.borrow_mut().build_materialize = Some(value);
+        }
+        Ok(NoneOr::None)
+    }
+
+    fn ui<'v>(
+        #[starlark(default = "auto")] mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        let parsed = parse_ui_mode(mode).map_err(starlark::Error::new_other)?;
+        state.config.borrow_mut().ui = Some(parsed);
+        Ok(NoneOr::None)
+    }
+}
+
+fn non_empty_os(env_lookup: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
+    env_lookup(name).filter(|val| !val.is_empty())
+}
+
+fn parse_storage_overlay(
+    stale_cas_days: NoneOr<i32>,
+    prune_cas_on_graph_prune: NoneOr<bool>,
+    daemon_max_nodes: NoneOr<i32>,
+) -> Result<StorageConfig> {
+    let stale_days = match none_or_to_opt(stale_cas_days) {
+        Some(raw) => Some(u32::try_from(raw).map_err(|_| {
+            anyhow!("storage.stale_cas_days must be a non-negative integer, got {raw}")
+        })?),
+        None => None,
+    };
+    let max_nodes = match none_or_to_opt(daemon_max_nodes) {
+        Some(raw) => Some(usize::try_from(raw).map_err(|_| {
+            anyhow!("storage.daemon_max_nodes must be a non-negative integer, got {raw}")
+        })?),
+        None => None,
+    };
+    Ok(StorageConfig {
+        stale_cas_days: stale_days,
+        prune_cas_on_graph_prune: none_or_to_opt(prune_cas_on_graph_prune),
+        daemon_max_nodes: max_nodes,
+    })
 }
 
 fn expand_branch_target(target: &str, current: &str) -> String {

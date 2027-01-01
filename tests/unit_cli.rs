@@ -88,6 +88,8 @@ fn build_with_flags_captures_jobs_config_overrides_and_remote_cache() {
         targets,
         show_outputs,
         out,
+        no_materialize,
+        materialize,
     } = cli.command
     else {
         panic!("expected Build command");
@@ -95,6 +97,8 @@ fn build_with_flags_captures_jobs_config_overrides_and_remote_cache() {
     assert_eq!(targets, ["//..."]);
     assert!(show_outputs);
     assert!(out.is_none());
+    assert!(!no_materialize);
+    assert!(!materialize);
 }
 
 #[test]
@@ -206,11 +210,11 @@ fn ui_flag_parses_all_modes_and_rejects_legacy_progress() {
     let legacy_err = CliArgs::try_parse_from(["weld", "--progress", "plain", "build", "//:app"]);
 
     // Assert: --ui parses every variant and --progress is rejected.
-    assert_eq!(default_cli.ui, UiMode::Auto);
-    assert_eq!(interactive_cli.ui, UiMode::Interactive);
-    assert_eq!(agent_cli.ui, UiMode::Agent);
-    assert_eq!(ci_cli.ui, UiMode::Ci);
-    assert_eq!(quiet_cli.ui, UiMode::Quiet);
+    assert_eq!(default_cli.ui, None);
+    assert_eq!(interactive_cli.ui, Some(UiArg::Interactive));
+    assert_eq!(agent_cli.ui, Some(UiArg::Agent));
+    assert_eq!(ci_cli.ui, Some(UiArg::Ci));
+    assert_eq!(quiet_cli.ui, Some(UiArg::Quiet));
     assert!(legacy_err.is_err());
 }
 
@@ -237,25 +241,43 @@ fn resolve_ui_context_prioritizes_json_flag_env_ci_agent_and_tty() {
     let none = |_name: &str| None;
     let weld_ci = |name: &str| (name == "WELD_UI").then(|| "ci".to_string());
     let weld_bad = |name: &str| (name == "WELD_UI").then(|| "fancy".to_string());
-    let ci_env = |name: &str| (name == "GITHUB_ACTIONS").then(|| "true".to_string());
-    let agent_tty = |name: &str| (name == "GEMINI_CLI").then(|| "1".to_string());
+    let ci_env = |name: &str| match name {
+        "CI" | "GITHUB_ACTIONS" => Some("true".to_string()),
+        _ => None,
+    };
+    let dumb_tty = |name: &str| (name == "TERM").then(|| "dumb".to_string());
     let no_color = |name: &str| (name == "NO_COLOR").then(|| "1".to_string());
 
     // Act: resolve contexts across combinations.
-    let json_wins = resolve_ui_context(UiMode::Interactive, true, ci_env, true, 120).unwrap();
-    let flag_wins = resolve_ui_context(UiMode::Quiet, false, ci_env, true, 120).unwrap();
-    let env_wins = resolve_ui_context(UiMode::Auto, false, weld_ci, true, 120).unwrap();
-    let env_invalid = resolve_ui_context(UiMode::Auto, false, weld_bad, true, 120);
-    let ci_ctx = resolve_ui_context(UiMode::Auto, false, ci_env, true, 120).unwrap();
-    let agent_ctx = resolve_ui_context(UiMode::Auto, false, agent_tty, true, 120).unwrap();
-    let tty_ctx = resolve_ui_context(UiMode::Auto, false, none, true, 10).unwrap();
-    let nocolor_ctx = resolve_ui_context(UiMode::Auto, false, no_color, true, 500).unwrap();
-    let pipe_ctx = resolve_ui_context(UiMode::Auto, false, none, false, 80).unwrap();
+    let json_wins =
+        resolve_ui_context(Some(UiMode::Interactive), None, true, ci_env, true, 120).unwrap();
+    let flag_wins =
+        resolve_ui_context(Some(UiMode::Quiet), None, false, ci_env, true, 120).unwrap();
+    let env_wins =
+        resolve_ui_context(None, Some(UiMode::Quiet), false, weld_ci, true, 120).unwrap();
+    let cfg_wins = resolve_ui_context(None, Some(UiMode::Ci), false, none, true, 120).unwrap();
+    let auto_flag_beats_cfg = resolve_ui_context(
+        Some(UiMode::Auto),
+        Some(UiMode::Ci),
+        false,
+        weld_ci,
+        true,
+        120,
+    )
+    .unwrap();
+    let env_invalid = resolve_ui_context(None, None, false, weld_bad, true, 120);
+    let ci_ctx = resolve_ui_context(None, None, false, ci_env, true, 120).unwrap();
+    let agent_ctx = resolve_ui_context(None, None, false, dumb_tty, true, 120).unwrap();
+    let tty_ctx = resolve_ui_context(None, None, false, none, true, 10).unwrap();
+    let nocolor_ctx = resolve_ui_context(None, None, false, no_color, true, 500).unwrap();
+    let pipe_ctx = resolve_ui_context(None, None, false, none, false, 80).unwrap();
 
     // Assert: precedence, color gating, and width clamping match the contract.
     assert_eq!(json_wins.mode, ResolvedUi::Json);
     assert_eq!(flag_wins.mode, ResolvedUi::Quiet);
     assert_eq!(env_wins.mode, ResolvedUi::Ci);
+    assert_eq!(cfg_wins.mode, ResolvedUi::Ci);
+    assert_eq!(auto_flag_beats_cfg.mode, ResolvedUi::Interactive);
     assert!(env_invalid.is_err());
     assert_eq!(ci_ctx.mode, ResolvedUi::Ci);
     assert!(ci_ctx.github_actions);
@@ -268,6 +290,115 @@ fn resolve_ui_context_prioritizes_json_flag_env_ci_agent_and_tty() {
     assert!(!nocolor_ctx.color);
     assert_eq!(nocolor_ctx.term_width, 240);
     assert_eq!(pipe_ctx.mode, ResolvedUi::Agent);
+}
+
+#[test]
+fn ui_auto_ignores_vendor_agent_env_vars_and_uses_tty_and_ci() {
+    // Arrange: vendor agent and vendor CI env vars that must not trigger auto detection.
+    let ignored_vars = [
+        "CLAUDECODE",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "OPENAI_CODEX",
+        "CURSOR_AGENT",
+        "GEMINI_CLI",
+        "OPENCODE",
+        "AIDER",
+        "AMP_CURRENT_THREAD_ID",
+        "AI_AGENT",
+        "AGENT",
+        "GITLAB_CI",
+        "BUILDKITE",
+        "CIRCLECI",
+        "TF_BUILD",
+        "JENKINS_URL",
+        "GITHUB_ACTIONS",
+    ];
+    let vendor_env = |name: &str| ignored_vars.contains(&name).then(|| "1".to_string());
+    let ci_env = |name: &str| (name == "CI").then(|| "true".to_string());
+    let none = |_name: &str| None;
+
+    // Act: resolve auto UI across TTY, non-TTY, vendor env vars, and CI.
+    let tty_with_vendors = resolve_ui_context(None, None, false, vendor_env, true, 100).unwrap();
+    let pipe_ctx = resolve_ui_context(None, None, false, none, false, 100).unwrap();
+    let ci_ctx = resolve_ui_context(None, None, false, ci_env, true, 100).unwrap();
+
+    // Assert: vendor env vars are ignored; only CI, TERM=dumb, and TTY drive auto mode.
+    assert_eq!(tty_with_vendors.mode, ResolvedUi::Interactive);
+    assert_eq!(pipe_ctx.mode, ResolvedUi::Agent);
+    assert_eq!(ci_ctx.mode, ResolvedUi::Ci);
+    assert!(!ci_ctx.github_actions);
+    assert!(tty_with_vendors.github_actions);
+}
+
+#[test]
+fn build_no_materialize_conflicts_with_out_and_show_outputs() {
+    // Arrange: valid and conflicting build flag invocations.
+    let no_mat = CliArgs::try_parse_from(["weld", "build", "--no-materialize", "//:app"]).unwrap();
+    let mat = CliArgs::try_parse_from(["weld", "build", "--materialize", "//:app"]).unwrap();
+
+    // Act: parse conflicting combinations with --no-materialize.
+    let with_materialize = CliArgs::try_parse_from([
+        "weld",
+        "build",
+        "--no-materialize",
+        "--materialize",
+        "//:app",
+    ]);
+    let with_out = CliArgs::try_parse_from([
+        "weld",
+        "build",
+        "--no-materialize",
+        "--out",
+        "a.bin",
+        "//:app",
+    ]);
+    let with_show_outputs = CliArgs::try_parse_from([
+        "weld",
+        "build",
+        "--no-materialize",
+        "--show-outputs",
+        "//:app",
+    ]);
+    let with_show_output_alias = CliArgs::try_parse_from([
+        "weld",
+        "build",
+        "--no-materialize",
+        "--show-output",
+        "//:app",
+    ]);
+
+    // Assert: standalone flags succeed while all conflicting pairs fail argument validation.
+    assert!(matches!(
+        no_mat.command,
+        Command::Build {
+            no_materialize: true,
+            materialize: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        mat.command,
+        Command::Build {
+            no_materialize: false,
+            materialize: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        with_materialize.unwrap_err().kind(),
+        ErrorKind::ArgumentConflict
+    );
+    assert_eq!(with_out.unwrap_err().kind(), ErrorKind::ArgumentConflict);
+    assert_eq!(
+        with_show_outputs.unwrap_err().kind(),
+        ErrorKind::ArgumentConflict
+    );
+    assert_eq!(
+        with_show_output_alias.unwrap_err().kind(),
+        ErrorKind::ArgumentConflict
+    );
 }
 
 #[test]
