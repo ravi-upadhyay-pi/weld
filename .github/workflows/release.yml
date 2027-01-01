@@ -27,7 +27,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=(weld-linux-x86_64 weld-linux-aarch64 weld-macos-aarch64)
+          assets=(weld-linux-x86_64 weld-linux-aarch64 weld-macos-aarch64 weld-windows-x86_64.exe)
           for asset in "${assets[@]}"; do
             test -s "$asset"
             sha256sum "$asset" | cmp - "$asset.sha256"

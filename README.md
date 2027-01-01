@@ -36,7 +36,7 @@ side by side without changing the dependency pin that CI uses.
 ## Quick start
 
 GitHub [releases](https://github.com/ravi-upadhyay-pi/weld/releases) include
-`weld-linux-x86_64`, `weld-linux-aarch64`, `weld-macos-aarch64`, and
+`weld-linux-x86_64`, `weld-linux-aarch64`, `weld-macos-aarch64`, `weld-windows-x86_64.exe`, and
 `SHA256SUMS.txt`. Pin the version in CI. For example, on Linux x86-64:
 
 ```sh

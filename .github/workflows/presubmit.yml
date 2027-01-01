@@ -68,3 +68,62 @@ jobs:
             ${{ runner.temp }}/${{ matrix.asset }}
             ${{ runner.temp }}/${{ matrix.asset }}.sha256
           if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          $archive = "$env:RUNNER_TEMP/blood.zip"
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff') { throw 'Blood checksum mismatch' }
+          Expand-Archive $archive "$env:RUNNER_TEMP/toolchain"
+          "$env:RUNNER_TEMP/toolchain/bin" >> $env:GITHUB_PATH
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint src
+      - run: blood test --engine native src/cli/args_tests.blood src/lang src/model src/engine/plan_tests.blood src/engine/query_tests.blood
+      - name: Build and exercise the Windows binary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $asset = 'weld-windows-x86_64.exe'
+          $binary = "$env:RUNNER_TEMP/$asset"
+          blood build --release -o $binary
+          $version = & $binary --version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag does not match Weld version' }
+          $fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP/weld smoke"
+          Copy-Item $binary "$fixture/input.exe"
+          Copy-Item .github/windows.BUILD "$fixture/BUILD"
+          Set-Location $fixture
+          & $binary build :tool --out exported.exe
+          if ((& ./exported.exe --version) -ne $version) { throw 'Export failed' }
+          & $binary test //...
+          & $binary state save graph.snapshot
+          & $binary clean
+          & $binary state restore graph.snapshot
+          $warm = & $binary --json test //... | ConvertFrom-Json
+          if (!$warm.ok -or $warm.tests.Count -ne 1 -or $warm.stats.actions_executed -ne 0) { throw 'Expected a restored test verdict' }
+          & $binary install :tool --bin-dir bin
+          if ((& ./bin/tool.exe --version) -ne $version) { throw 'Install failed' }
+          & $binary uninstall tool --bin-dir bin
+          if (Test-Path ./bin/tool.exe) { throw 'Uninstall failed' }
+          $hash = (Get-FileHash $binary).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$binary.sha256", "$hash  $asset`n")
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: weld-windows-x86_64.exe
+          path: |
+            ${{ runner.temp }}/weld-windows-x86_64.exe
+            ${{ runner.temp }}/weld-windows-x86_64.exe.sha256
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+repo("windows_smoke")
+
+rule executable(src: File) {
+    let bin = ctx.actions.copy(src: src, out: "tool.exe", executable: true)
+    return [DefaultInfo { outputs: [bin] }, RunInfo { args: [bin] }]
+}
+
+executable(name: "tool", src: "input.exe")
+test(name: "version", cmd: ["$(exe :tool)", "--version"])
