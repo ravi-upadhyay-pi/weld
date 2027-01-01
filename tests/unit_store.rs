@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
@@ -51,6 +52,7 @@ use crate::model::Value;
 use crate::model::Visibility;
 use crate::model::compute_tset_node_id;
 use crate::store::schema::remove_sidecar_files;
+use crate::store::sqlite::extract_artifact_refs_from_blob;
 use crate::store::sqlite::load_all_baselines;
 use crate::store::sqlite::read_node_id;
 use crate::store::sqlite::read_node_raw;
@@ -1906,4 +1908,82 @@ fn remove_sidecar_files_non_utf8_unix_path_removes_sidecars() {
 
     // Assert: every non-UTF-8 sidecar file is removed.
     assert!(sidecars.iter().all(|path| !path.exists()));
+}
+
+#[test]
+fn session_external_commit_without_meta_change_detected_on_first_check() {
+    // Arrange: a warm DB opened by session A after an initial node exists.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let writer = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_w, _) = writer.begin_run().unwrap();
+    let key = b"meta-unchanged:node".to_vec();
+    writer
+        .put_node(
+            valid_node(key.clone(), KeyKind::ConfigValue, writer.alloc_rev(), run_w),
+            None,
+        )
+        .unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let _ = session.begin_run().unwrap();
+
+    // Act: mutate SQLite directly without altering next_run_id or next_rev, then begin next run.
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE nodes SET state = ?1 WHERE key_blob = ?2",
+        params![NodeState::Suspect.as_i64(), key],
+    )
+    .unwrap();
+    drop(conn);
+    let (_, reloaded) = session.begin_run().unwrap();
+
+    // Assert: data_version captured at open detects the external commit immediately.
+    assert!(reloaded);
+    assert_eq!(
+        session.get_node_state(&key).unwrap(),
+        Some(NodeState::Suspect)
+    );
+}
+
+#[test]
+fn session_rollback_uncommitted_after_repo_root_change_updates_rehomed() {
+    // Arrange: a session opened against `/repo` whose DB initially matches `/repo`.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    session.commit().unwrap();
+    assert!(!session.is_rehomed());
+
+    // Act: change saved repo_root on disk and reload the session.
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('repo_root', '/other')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    session.rollback_uncommitted().unwrap();
+
+    // Assert: rehomed reflects the reloaded database metadata.
+    assert!(session.is_rehomed());
+}
+
+#[test]
+fn extract_artifact_refs_from_blob_empty_or_unknown_tag_returns_error() {
+    // Arrange: empty and unknown-tag blobs alongside empty output digest sets.
+    let mut blobs = BTreeSet::new();
+    let mut trees = BTreeSet::new();
+    let mut actions = BTreeSet::new();
+
+    // Act: extract artifact refs from both malformed blobs.
+    let empty_err =
+        extract_artifact_refs_from_blob(b"k", &[], &mut blobs, &mut trees, &mut actions);
+    let unknown_err =
+        extract_artifact_refs_from_blob(b"k", &[255, 1, 2], &mut blobs, &mut trees, &mut actions);
+
+    // Assert: both malformed blobs fail instead of silently dropping live CAS refs.
+    assert!(empty_err.is_err());
+    assert!(unknown_err.is_err());
 }

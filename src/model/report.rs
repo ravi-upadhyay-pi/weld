@@ -18,16 +18,23 @@ pub struct TestVerdict {
     pub id: String,
     pub outcome: TestOutcome,
     pub input_digest: String,
-    #[serde(default)]
     pub diagnostics: String,
-    #[serde(default)]
     pub stdout: String,
-    #[serde(default)]
     pub stderr: String,
-    #[serde(default)]
     pub duration_ms: u64,
-    #[serde(default)]
     pub origin_run_id: u64,
+}
+
+impl TestVerdict {
+    /// Compares observable verdict fields, ignoring run duration and origin run ID.
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.outcome == other.outcome
+            && self.input_digest == other.input_digest
+            && self.diagnostics == other.diagnostics
+            && self.stdout == other.stdout
+            && self.stderr == other.stderr
+    }
 }
 
 /// Structured report entry for a single test case execution or cache hit.
@@ -82,8 +89,8 @@ impl fmt::Display for ActionFailure {
             "target '{}' action '{}' ({}) failed (exit {})",
             self.target, self.category, self.identifier, self.exit_code
         )?;
-        let stderr = self.stderr.trim();
-        let stdout = self.stdout.trim();
+        let stderr = self.stderr.trim_end();
+        let stdout = self.stdout.trim_end();
         if !stderr.is_empty() || !stdout.is_empty() {
             write!(f, ":")?;
         }
@@ -134,9 +141,7 @@ pub struct Stats {
     pub actions_executed: u64,
     pub action_cache_lookups: u64,
     pub action_cache_hits: u64,
-    #[serde(default)]
     pub action_cache_local_hits: u64,
-    #[serde(default)]
     pub action_cache_remote_hits: u64,
     pub map_items_executed: u64,
     pub map_items_reused: u64,
@@ -177,16 +182,4 @@ pub struct CommandOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_exit_code: Option<i32>,
     pub stats: Stats,
-}
-
-impl TestVerdict {
-    /// Compares observable verdict fields, ignoring run duration and origin run ID.
-    pub fn semantic_eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.outcome == other.outcome
-            && self.input_digest == other.input_digest
-            && self.diagnostics == other.diagnostics
-            && self.stdout == other.stdout
-            && self.stderr == other.stderr
-    }
 }

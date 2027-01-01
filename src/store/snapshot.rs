@@ -54,7 +54,7 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
     let gz_tmp = NamedTempFile::new_in(dest_dir)?;
     let mut encoder = GzEncoder::new(BufWriter::new(gz_tmp.as_file()), Compression::fast());
     io::copy(&mut raw_reader, &mut encoder)?;
-    encoder.finish()?;
+    encoder.finish()?.flush()?;
     gz_tmp.as_file().sync_all()?;
     gz_tmp.into_temp_path().persist_noclobber(dest)?;
     sync_dir(dest_dir)?;
@@ -64,7 +64,6 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
 /// Validates a raw or gzip-compressed snapshot before atomically installing `state_dir/graph.db`.
 pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
     ensure!(src.is_file(), "no checkpoint at {}", src.display());
-    fs::create_dir_all(state_dir)?;
     let _lock = lock_state(state_dir)?;
     let dest = state_dir.join("graph.db");
     ensure_absent(&dest)?;

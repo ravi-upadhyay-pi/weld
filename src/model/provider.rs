@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -22,15 +23,6 @@ use crate::model::artifact::ArtifactId;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::RepoId;
 use crate::model::label::normalize_rel_path;
-
-pub const BUILTIN_DEFAULT_INFO: &str = "DefaultInfo";
-pub const BUILTIN_RUN_INFO: &str = "RunInfo";
-pub const BUILTIN_TEST_INFO: &str = "TestInfo";
-pub const BUILTIN_VALIDATION_INFO: &str = "ValidationInfo";
-pub const BUILTIN_CONSTRAINT_SETTING_INFO: &str = "ConstraintSettingInfo";
-pub const BUILTIN_CONSTRAINT_VALUE_INFO: &str = "ConstraintValueInfo";
-pub const BUILTIN_PLATFORM_INFO: &str = "PlatformInfo";
-pub const BUILTIN_CONFIG_SETTING_INFO: &str = "ConfigSettingInfo";
 
 /// Canonical identity of a builtin or Starlark-defined provider.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -90,9 +82,9 @@ impl JsonData {
             Self::Null => JsonValue::Null,
             Self::Bool(flag) => JsonValue::Bool(*flag),
             Self::Int(int_val) => JsonValue::Number(JsonNumber::from(*int_val)),
-            Self::Number(raw) => serde_json::from_str::<JsonNumber>(raw).map_or_else(
-                |_| JsonValue::Number(JsonNumber::from(0)),
-                JsonValue::Number,
+            Self::Number(raw) => JsonValue::Number(
+                raw.parse::<JsonNumber>()
+                    .expect("JsonData::Number must hold a valid JSON number"),
             ),
             Self::String(text) => JsonValue::String(text.clone()),
             Self::Array(items) => JsonValue::Array(items.iter().map(Self::to_serde_json).collect()),
@@ -283,71 +275,61 @@ impl CmdArgsSpec {
         exec_root: Option<&Path>,
         resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
     ) -> Result<Vec<String>> {
-        self.render_args_with_base(exec_root, false, None, None, resolve_tset)
+        self.render_args_with_ctx(&RenderContext {
+            exec_root,
+            abs_root: None,
+            relative_to: None,
+            absolute_suffix: None,
+            resolve_tset,
+        })
     }
 
-    fn render_args_with_base(
+    fn render_args_with_ctx<F: Fn(&str) -> Option<Arc<TSetNode>>>(
         &self,
-        exec_root: Option<&Path>,
-        inherited_absolute: bool,
-        inherited_relative_to: Option<&str>,
-        inherited_absolute_suffix: Option<&str>,
-        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        parent: &RenderContext<'_, F>,
     ) -> Result<Vec<String>> {
-        let absolute = self.absolute || inherited_absolute;
-        if absolute && exec_root.is_none() {
-            bail!("cmd_args(absolute = True) requires an execution root");
-        }
-        let relative_to = self.relative_to.as_deref().or(inherited_relative_to);
-        let absolute_suffix = self
-            .absolute_suffix
-            .as_deref()
-            .or(inherited_absolute_suffix);
+        let abs_root = if self.absolute {
+            let Some(root) = parent.exec_root else {
+                bail!("cmd_args(absolute = True) requires an execution root");
+            };
+            Some(root)
+        } else {
+            parent.abs_root
+        };
+        let suffix = match (self.absolute_suffix.as_deref(), parent.absolute_suffix) {
+            (Some(inner), Some(outer)) => Some(Cow::Owned(format!("{inner}{outer}"))),
+            (Some(inner), None) => Some(Cow::Borrowed(inner)),
+            (None, Some(outer)) => Some(Cow::Borrowed(outer)),
+            (None, None) => None,
+        };
+        let ctx = RenderContext {
+            exec_root: parent.exec_root,
+            abs_root,
+            relative_to: self.relative_to.as_deref().or(parent.relative_to),
+            absolute_suffix: suffix.as_deref(),
+            resolve_tset: parent.resolve_tset,
+        };
         let mut rendered = Vec::new();
         for part in &self.parts {
             match part {
-                CmdArgPart::Literal(text) => rendered.push(apply_arg_format(text, self)),
+                CmdArgPart::Literal(text) => {
+                    rendered.push(apply_arg_format(Cow::Borrowed(text), self));
+                }
                 CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
                     let rel = normalize_rel_path(&id.canonical_rel_path())?;
-                    rendered.push(format_arg_path(
-                        &rel,
-                        self,
-                        exec_root,
-                        absolute,
-                        relative_to,
-                        absolute_suffix,
-                    ));
+                    rendered.push(format_arg_path(&rel, self, &ctx));
                 }
-                CmdArgPart::Nested(inner) => {
-                    self.push_rendered_child(
-                        &mut rendered,
-                        inner,
-                        exec_root,
-                        absolute,
-                        relative_to,
-                        absolute_suffix,
-                        resolve_tset,
-                    )?;
+                CmdArgPart::Nested(nested) => {
+                    self.push_rendered_nested(&mut rendered, nested, &ctx)?;
                 }
                 CmdArgPart::TSetProjection {
                     root_id,
                     name,
                     order,
                 } => {
-                    let tset = TSet {
-                        root_id: root_id.clone(),
-                    };
-                    for (_, node) in tset.traverse(*order, resolve_tset) {
+                    for (_, node) in traverse_tset(root_id, *order, ctx.resolve_tset) {
                         if let Some(projected) = node.args_projections.get(name) {
-                            self.push_rendered_child(
-                                &mut rendered,
-                                projected,
-                                exec_root,
-                                absolute,
-                                relative_to,
-                                absolute_suffix,
-                                resolve_tset,
-                            )?;
+                            self.push_rendered_nested(&mut rendered, projected, &ctx)?;
                         }
                     }
                 }
@@ -369,56 +351,46 @@ impl CmdArgsSpec {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn push_rendered_child(
+    fn push_rendered_nested<F: Fn(&str) -> Option<Arc<TSetNode>>>(
         &self,
         out: &mut Vec<String>,
-        child: &Self,
-        exec_root: Option<&Path>,
-        absolute: bool,
-        relative_to: Option<&str>,
-        absolute_suffix: Option<&str>,
-        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        nested: &Self,
+        ctx: &RenderContext<'_, F>,
     ) -> Result<()> {
-        for item in child.render_args_with_base(
-            exec_root,
-            absolute,
-            relative_to,
-            absolute_suffix,
-            resolve_tset,
-        )? {
-            out.push(apply_arg_format(&item, self));
+        for item in nested.render_args_with_ctx(ctx)? {
+            out.push(apply_arg_format(Cow::Owned(item), self));
         }
         Ok(())
     }
 }
 
-fn apply_arg_format(value: &str, spec: &CmdArgsSpec) -> String {
+struct RenderContext<'a, F> {
+    exec_root: Option<&'a Path>,
+    abs_root: Option<&'a Path>,
+    relative_to: Option<&'a str>,
+    absolute_suffix: Option<&'a str>,
+    resolve_tset: &'a F,
+}
+
+fn apply_arg_format(value: Cow<'_, str>, spec: &CmdArgsSpec) -> String {
     match &spec.format {
-        Some(template) => template.replace("{}", value),
-        None => value.to_string(),
+        Some(template) => template.replace("{}", &value),
+        None => value.into_owned(),
     }
 }
 
-fn format_arg_path(
-    rel: &str,
-    spec: &CmdArgsSpec,
-    exec_root: Option<&Path>,
-    absolute: bool,
-    relative_to: Option<&str>,
-    absolute_suffix: Option<&str>,
-) -> String {
-    let mut adjusted = if let (true, Some(root)) = (absolute, exec_root) {
+fn format_arg_path<F>(rel: &str, spec: &CmdArgsSpec, ctx: &RenderContext<'_, F>) -> String {
+    let mut adjusted = if let Some(root) = ctx.abs_root {
         root.join(rel).to_string_lossy().to_string()
-    } else if let Some(base) = relative_to {
+    } else if let Some(base) = ctx.relative_to {
         relative_path_from(rel, base)
     } else {
         rel.to_string()
     };
-    if let Some(suffix) = absolute_suffix {
+    if let Some(suffix) = ctx.absolute_suffix {
         adjusted.push_str(suffix);
     }
-    apply_arg_format(&adjusted, spec)
+    apply_arg_format(Cow::Owned(adjusted), spec)
 }
 
 impl CanonicalProviderId {
@@ -432,35 +404,35 @@ impl CanonicalProviderId {
     }
 
     pub fn default_info() -> Self {
-        Self::builtin(BUILTIN_DEFAULT_INFO)
+        Self::builtin("DefaultInfo")
     }
 
     pub fn run_info() -> Self {
-        Self::builtin(BUILTIN_RUN_INFO)
+        Self::builtin("RunInfo")
     }
 
     pub fn test_info() -> Self {
-        Self::builtin(BUILTIN_TEST_INFO)
+        Self::builtin("TestInfo")
     }
 
     pub fn validation_info() -> Self {
-        Self::builtin(BUILTIN_VALIDATION_INFO)
+        Self::builtin("ValidationInfo")
     }
 
     pub fn constraint_setting_info() -> Self {
-        Self::builtin(BUILTIN_CONSTRAINT_SETTING_INFO)
+        Self::builtin("ConstraintSettingInfo")
     }
 
     pub fn constraint_value_info() -> Self {
-        Self::builtin(BUILTIN_CONSTRAINT_VALUE_INFO)
+        Self::builtin("ConstraintValueInfo")
     }
 
     pub fn platform_info() -> Self {
-        Self::builtin(BUILTIN_PLATFORM_INFO)
+        Self::builtin("PlatformInfo")
     }
 
     pub fn config_setting_info() -> Self {
-        Self::builtin(BUILTIN_CONFIG_SETTING_INFO)
+        Self::builtin("ConfigSettingInfo")
     }
 }
 
@@ -510,94 +482,98 @@ impl TSet {
         order: TraversalOrder,
         resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
     ) -> Vec<(String, Arc<TSetNode>)> {
-        let mut out = Vec::new();
-        let mut visited = HashSet::new();
-        match order {
-            TraversalOrder::Preorder => self.visit_preorder(resolve, &mut visited, &mut out),
-            TraversalOrder::Postorder => self.visit_postorder(resolve, &mut visited, &mut out),
-            TraversalOrder::Topological => {
-                self.visit_postorder(resolve, &mut visited, &mut out);
-                out.reverse();
-            }
-            TraversalOrder::Bfs => self.visit_bfs(resolve, &mut visited, &mut out),
-        }
-        out
+        traverse_tset(&self.root_id, order, resolve)
     }
+}
 
-    fn visit_preorder(
-        &self,
-        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-        visited: &mut HashSet<String>,
-        out: &mut Vec<(String, Arc<TSetNode>)>,
-    ) {
-        let mut stack = vec![self.root_id.clone()];
-        while let Some(id) = stack.pop() {
-            if visited.contains(&id) {
-                continue;
+fn traverse_tset(
+    root_id: &str,
+    order: TraversalOrder,
+    resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Vec<(String, Arc<TSetNode>)> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    match order {
+        TraversalOrder::Preorder => visit_preorder(root_id, resolve, &mut visited, &mut out),
+        TraversalOrder::Postorder => visit_postorder(root_id, resolve, &mut visited, &mut out),
+        TraversalOrder::Topological => {
+            visit_postorder(root_id, resolve, &mut visited, &mut out);
+            out.reverse();
+        }
+        TraversalOrder::Bfs => visit_bfs(root_id, resolve, &mut visited, &mut out),
+    }
+    out
+}
+
+fn visit_preorder(
+    root_id: &str,
+    resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<(String, Arc<TSetNode>)>,
+) {
+    let mut stack = vec![root_id.to_string()];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let Some(node) = resolve(&id) else {
+            continue;
+        };
+        for dep in node.deps.iter().rev() {
+            if !visited.contains(dep) {
+                stack.push(dep.clone());
             }
-            let Some(node) = resolve(&id) else {
-                continue;
-            };
-            visited.insert(id.clone());
-            for dep in node.deps.iter().rev() {
-                if !visited.contains(dep) {
-                    stack.push(dep.clone());
-                }
-            }
+        }
+        out.push((id, node));
+    }
+}
+
+fn visit_postorder(
+    root_id: &str,
+    resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<(String, Arc<TSetNode>)>,
+) {
+    let mut stack: Vec<(String, Option<Arc<TSetNode>>)> = vec![(root_id.to_string(), None)];
+    while let Some((id, cached)) = stack.pop() {
+        if let Some(node) = cached {
             out.push((id, node));
+            continue;
         }
-    }
-
-    fn visit_postorder(
-        &self,
-        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-        visited: &mut HashSet<String>,
-        out: &mut Vec<(String, Arc<TSetNode>)>,
-    ) {
-        let mut stack: Vec<(String, Option<Arc<TSetNode>>)> = vec![(self.root_id.clone(), None)];
-        while let Some((id, cached)) = stack.pop() {
-            if let Some(node) = cached {
-                out.push((id, node));
-                continue;
-            }
-            if visited.contains(&id) {
-                continue;
-            }
-            let Some(node) = resolve(&id) else {
-                continue;
-            };
-            visited.insert(id.clone());
-            stack.push((id, Some(Arc::clone(&node))));
-            for dep in node.deps.iter().rev() {
-                if !visited.contains(dep) {
-                    stack.push((dep.clone(), None));
-                }
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let Some(node) = resolve(&id) else {
+            continue;
+        };
+        stack.push((id, Some(Arc::clone(&node))));
+        for dep in node.deps.iter().rev() {
+            if !visited.contains(dep) {
+                stack.push((dep.clone(), None));
             }
         }
     }
+}
 
-    fn visit_bfs(
-        &self,
-        resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-        visited: &mut HashSet<String>,
-        out: &mut Vec<(String, Arc<TSetNode>)>,
-    ) {
-        let mut queue = VecDeque::new();
-        if let Some(root_node) = resolve(&self.root_id)
-            && visited.insert(self.root_id.clone())
-        {
-            queue.push_back((self.root_id.clone(), root_node));
+fn visit_bfs(
+    root_id: &str,
+    resolve: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<(String, Arc<TSetNode>)>,
+) {
+    let mut queue = VecDeque::from([root_id.to_string()]);
+    while let Some(id) = queue.pop_front() {
+        if !visited.insert(id.clone()) {
+            continue;
         }
-        while let Some((id, node)) = queue.pop_front() {
-            for dep in &node.deps {
-                if !visited.contains(dep)
-                    && let Some(dep_node) = resolve(dep)
-                    && visited.insert(dep.clone())
-                {
-                    queue.push_back((dep.clone(), dep_node));
-                }
+        let Some(node) = resolve(&id) else {
+            continue;
+        };
+        for dep in &node.deps {
+            if !visited.contains(dep) {
+                queue.push_back(dep.clone());
             }
-            out.push((id, node));
         }
+        out.push((id, node));
     }
 }

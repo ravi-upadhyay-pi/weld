@@ -27,6 +27,7 @@ use dashmap::DashSet;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use rusqlite::Connection;
+use serde::de::DeserializeOwned;
 
 use crate::model::ArtifactValue;
 use crate::model::Baseline;
@@ -42,10 +43,10 @@ use crate::model::TSetNode;
 use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::store::pool::DbFingerprint;
+use crate::store::pool::PooledReader;
 use crate::store::pool::ReaderPool;
 use crate::store::pool::fingerprints_match;
 use crate::store::pool::read_db_fingerprint;
-use crate::store::pool::read_initial_fingerprint;
 use crate::store::prune::PruneOutcome;
 use crate::store::prune::collect_owned_keys;
 use crate::store::prune::prune_dead_nodes_in_tx;
@@ -164,15 +165,15 @@ pub struct GraphSession {
     run_id: AtomicU64,
     cold_start: AtomicBool,
     has_run: AtomicBool,
-    rehomed: bool,
+    rehomed: AtomicBool,
     next_rev: AtomicU64,
     dirty: AtomicBool,
     max_cached_nodes: AtomicUsize,
     // Serializes `commit()` against concurrent overlay mutations without blocking parallel workers.
     commit_lock: RwLock<()>,
     reader_pool: ReaderPool,
-    monitor_conn: Mutex<Option<Connection>>,
-    last_fingerprint: Mutex<Option<DbFingerprint>>,
+    monitor_conn: Mutex<Connection>,
+    last_fingerprint: Mutex<DbFingerprint>,
     node_ids: DashMap<Vec<u8>, i64>,
     nodes: DashMap<Vec<u8>, CachedEntry<NodeRecord>>,
     dirty_node_keys: DashMap<Vec<u8>, ()>,
@@ -198,15 +199,15 @@ impl GraphSession {
             let _lock = lock_state(&state_dir)?;
             open_or_init_db(db_path, repo_root)?
         };
-        let initial_conn = match opened.read_conn.take() {
-            Some(conn) => conn,
-            None => open_read_conn(db_path)?,
-        };
-        let initial_fp = read_initial_fingerprint(db_path, opened.run_id, opened.next_rev).ok();
+        let monitor_conn = opened
+            .read_conn
+            .take()
+            .map_or_else(|| open_read_conn(db_path), Ok)?;
+        let initial_fp = read_db_fingerprint(db_path, &monitor_conn)?;
         let pool_size = thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4);
-        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size, Some(initial_conn))?;
+        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size, None);
         let baselines = DashMap::new();
         for (repo, baseline) in opened.baselines {
             baselines.insert(repo, baseline);
@@ -218,13 +219,13 @@ impl GraphSession {
             run_id: AtomicU64::new(opened.run_id),
             cold_start: AtomicBool::new(opened.cold_start),
             has_run: AtomicBool::new(false),
-            rehomed: opened.rehomed,
+            rehomed: AtomicBool::new(opened.rehomed),
             next_rev: AtomicU64::new(opened.next_rev),
             dirty: AtomicBool::new(opened.cold_start),
             max_cached_nodes: AtomicUsize::new(DEFAULT_DAEMON_MAX_NODES),
             commit_lock: RwLock::new(()),
             reader_pool,
-            monitor_conn: Mutex::new(None),
+            monitor_conn: Mutex::new(monitor_conn),
             last_fingerprint: Mutex::new(initial_fp),
             node_ids: DashMap::new(),
             nodes: DashMap::new(),
@@ -333,15 +334,17 @@ impl GraphSession {
             ));
             self.evict_pruned_overlay(&outcome);
         }
-        maybe_checkpoint_and_vacuum(&conn, &self.db_path)?;
-        if let Ok(fingerprint) = self.refresh_monitor_fingerprint() {
-            *self.last_fingerprint.lock() = Some(fingerprint);
-        }
         self.clear_dirty();
         self.evict_clean_if_over_cap_locked();
         self.counters
             .checkpoint_written
             .store(true, Ordering::Relaxed);
+        let checkpoint_result = maybe_checkpoint_and_vacuum(&conn, &self.db_path);
+        // Refresh even if checkpoint/vacuum failed so a partial vacuum is not misread as external mutation.
+        if let Ok(fingerprint) = self.refresh_monitor_fingerprint() {
+            *self.last_fingerprint.lock() = fingerprint;
+        }
+        checkpoint_result?;
         if let Some(live_refs) = outcome.cas_refs.as_ref() {
             on_prune_cas(live_refs)?;
         }
@@ -349,11 +352,8 @@ impl GraphSession {
     }
 
     fn refresh_monitor_fingerprint(&self) -> Result<DbFingerprint> {
-        let mut monitor = self.monitor_conn.lock();
-        if monitor.is_none() {
-            *monitor = Some(open_read_conn(&self.db_path)?);
-        }
-        read_db_fingerprint(&self.db_path, monitor.as_ref().expect("initialized"))
+        let monitor = self.monitor_conn.lock();
+        read_db_fingerprint(&self.db_path, &monitor)
     }
 
     fn external_modification_detected(&self) -> bool {
@@ -361,13 +361,9 @@ impl GraphSession {
             return true;
         };
         let mut last = self.last_fingerprint.lock();
-        let Some(prev) = last.as_ref() else {
-            *last = Some(current);
-            return false;
-        };
-        let modified = !fingerprints_match(prev, &current);
+        let modified = !fingerprints_match(&last, &current);
         if !modified {
-            *last = Some(current);
+            *last = current;
         }
         modified
     }
@@ -379,11 +375,14 @@ impl GraphSession {
 
     fn reload_from_disk_under_lock(&self) -> Result<u64> {
         let mut opened = open_or_init_db(&self.db_path, &self.repo_root)?;
-        self.reader_pool.reset(opened.read_conn.take());
-        let fresh_monitor = open_read_conn(&self.db_path)?;
+        self.reader_pool.reset(None);
+        let fresh_monitor = opened
+            .read_conn
+            .take()
+            .map_or_else(|| open_read_conn(&self.db_path), Ok)?;
         let fingerprint = read_db_fingerprint(&self.db_path, &fresh_monitor)?;
-        *self.monitor_conn.lock() = Some(fresh_monitor);
-        *self.last_fingerprint.lock() = Some(fingerprint);
+        *self.monitor_conn.lock() = fresh_monitor;
+        *self.last_fingerprint.lock() = fingerprint;
         self.node_ids.clear();
         self.nodes.clear();
         self.edges.clear();
@@ -397,6 +396,7 @@ impl GraphSession {
         self.run_id.store(opened.run_id, Ordering::Release);
         self.next_rev.store(opened.next_rev, Ordering::Release);
         self.cold_start.store(opened.cold_start, Ordering::Release);
+        self.rehomed.store(opened.rehomed, Ordering::Release);
         self.dirty.store(opened.cold_start, Ordering::Release);
         Ok(opened.run_id)
     }
@@ -511,54 +511,80 @@ impl GraphSession {
         }
     }
 
-    fn get_tree_manifest_unlocked(&self, tree_sha256: &str) -> Result<Option<Arc<TreeManifest>>> {
-        if let Some(cached) = self.tree_manifests.get(tree_sha256) {
+    fn get_or_load_postcard<T: DeserializeOwned + Send + Sync + 'static>(
+        &self,
+        cache: &DashMap<String, CachedEntry<Arc<T>>>,
+        key: &str,
+        label: &str,
+        read_raw: impl FnOnce(&Connection, &str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<Option<Arc<T>>> {
+        if let Some(cached) = cache.get(key) {
             cached.touch();
             return Ok(Some(Arc::clone(&cached.value)));
         }
         let raw = {
             let reader = self.reader_pool.checkout()?;
-            read_tree_manifest_raw(reader.conn(), tree_sha256)?
+            read_raw(reader.conn(), key)?
         };
         let Some(bytes) = raw else {
             return Ok(None);
         };
-        let manifest: TreeManifest =
-            postcard::from_bytes(&bytes).with_context(|| format!("decode tree '{tree_sha256}'"))?;
-        let entry = self
-            .tree_manifests
-            .entry(tree_sha256.to_string())
-            .or_insert_with(|| CachedEntry::new(Arc::new(manifest)));
+        let decoded: T =
+            postcard::from_bytes(&bytes).with_context(|| format!("decode {label} '{key}'"))?;
+        let entry = cache
+            .entry(key.to_string())
+            .or_insert_with(|| CachedEntry::new(Arc::new(decoded)));
         entry.touch();
         Ok(Some(Arc::clone(&entry.value)))
     }
 
-    fn cache_tree_manifest(&self, manifest: TreeManifest) -> bool {
-        let sha = manifest.tree_digest.sha256.clone();
-        if self.tree_manifests.contains_key(&sha) {
-            return false;
-        }
-        self.tree_manifests
-            .insert(sha.clone(), CachedEntry::new(Arc::new(manifest)));
-        self.dirty_tree_manifests.insert(sha, ());
-        true
+    fn get_tree_manifest_unlocked(&self, tree_sha256: &str) -> Result<Option<Arc<TreeManifest>>> {
+        self.get_or_load_postcard(
+            &self.tree_manifests,
+            tree_sha256,
+            "tree",
+            read_tree_manifest_raw,
+        )
     }
 
-    fn lookup_node_id(&self, key: &[u8]) -> Result<Option<i64>> {
+    fn cache_tree_manifest(&self, manifest: TreeManifest) -> bool {
+        let sha = manifest.tree_digest.sha256.clone();
+        insert_cached_if_absent(
+            &self.tree_manifests,
+            &self.dirty_tree_manifests,
+            sha,
+            manifest,
+        )
+    }
+
+    fn get_or_checkout<'r, 's>(
+        &'s self,
+        slot: &'r mut Option<PooledReader<'s>>,
+    ) -> Result<&'r PooledReader<'s>> {
+        if slot.is_none() {
+            *slot = Some(self.reader_pool.checkout()?);
+        }
+        Ok(slot.as_ref().expect("reader checked out"))
+    }
+
+    fn lookup_node_id_with_reader<'s>(
+        &'s self,
+        key: &[u8],
+        reader: &mut Option<PooledReader<'s>>,
+    ) -> Result<Option<i64>> {
         if let Some(id) = self.node_ids.get(key) {
             return Ok(Some(*id));
         }
-        let reader = self.reader_pool.checkout()?;
-        let id = read_node_id(reader.conn(), key)?;
+        let id = read_node_id(self.get_or_checkout(reader)?.conn(), key)?;
         if let Some(found) = id {
             self.node_ids.insert(key.to_vec(), found);
         }
         Ok(id)
     }
 
-    fn snapshot_dirty_edges(&self) -> (HashSet<Vec<u8>>, BTreeMap<Vec<u8>, Vec<Vec<u8>>>) {
+    fn snapshot_dirty_edges(&self) -> (HashSet<Vec<u8>>, HashMap<Vec<u8>, Vec<Vec<u8>>>) {
         let mut dirty_edge_snapshot = HashSet::new();
-        let mut overlay_reverse: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+        let mut overlay_reverse: HashMap<Vec<u8>, Vec<Vec<u8>>> = HashMap::new();
         for entry in self.dirty_edge_keys.iter() {
             let key = entry.key().clone();
             if let Some(edge_list) = self.edges.get(&key) {
@@ -574,26 +600,73 @@ impl GraphSession {
         (dirty_edge_snapshot, overlay_reverse)
     }
 
+    fn mark_downstream_suspect_via_cte(
+        &self,
+        seed_keys: &[Vec<u8>],
+        seed_set: &HashSet<&[u8]>,
+    ) -> Result<u64> {
+        let skip_persisted_suspect = self.dirty_promoted_keys.is_empty();
+        let db_downstream = {
+            let mut reader = None;
+            let mut seed_ids = Vec::new();
+            for key in seed_keys {
+                if let Some(id) = self.lookup_node_id_with_reader(key, &mut reader)? {
+                    seed_ids.push(id);
+                }
+            }
+            if seed_ids.is_empty() {
+                Vec::new()
+            } else {
+                read_downstream_suspect_candidates(
+                    self.get_or_checkout(&mut reader)?.conn(),
+                    &seed_ids,
+                    skip_persisted_suspect,
+                )?
+            }
+        };
+        self.counters
+            .reverse_edges_read
+            .fetch_add(db_downstream.len() as u64, Ordering::Relaxed);
+        let mut marked = 0u64;
+        for (id, key) in db_downstream {
+            self.node_ids.insert(key.clone(), id);
+            if seed_set.contains(key.as_slice()) {
+                continue;
+            }
+            if skip_persisted_suspect {
+                // CTE already filters `state != Suspect`, avoiding N+1 `read_node_state` queries.
+                if self.mark_known_non_suspect(&key) {
+                    marked += 1;
+                }
+            } else if self.mark_single_suspect(&key)? {
+                marked += 1;
+            }
+        }
+        Ok(marked)
+    }
+
     fn collect_downstream_with_overlay(
         &self,
         seed_keys: &[Vec<u8>],
         dirty_edge_snapshot: &HashSet<Vec<u8>>,
-        overlay_reverse: &BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+        overlay_reverse: &HashMap<Vec<u8>, Vec<Vec<u8>>>,
     ) -> Result<HashSet<Vec<u8>>> {
         let mut visited: HashSet<Vec<u8>> = seed_keys.iter().cloned().collect();
         let mut frontier: Vec<Vec<u8>> = visited.iter().cloned().collect();
         while !frontier.is_empty() {
-            let mut db_ids = Vec::new();
-            for key in &frontier {
-                if let Some(id) = self.lookup_node_id(key)? {
-                    db_ids.push(id);
+            let db_deps = {
+                let mut reader = None;
+                let mut db_ids = Vec::new();
+                for key in &frontier {
+                    if let Some(id) = self.lookup_node_id_with_reader(key, &mut reader)? {
+                        db_ids.push(id);
+                    }
                 }
-            }
-            let db_deps = if db_ids.is_empty() {
-                Vec::new()
-            } else {
-                let reader = self.reader_pool.checkout()?;
-                read_reverse_dependents(reader.conn(), &db_ids)?
+                if db_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    read_reverse_dependents(self.get_or_checkout(&mut reader)?.conn(), &db_ids)?
+                }
             };
             let mut next = Vec::new();
             for (dep_id, dep_key) in db_deps {
@@ -890,6 +963,20 @@ impl GraphSession {
     }
 }
 
+fn insert_cached_if_absent<T: Send + Sync + 'static>(
+    cache: &DashMap<String, CachedEntry<Arc<T>>>,
+    dirty: &DashMap<String, ()>,
+    key: String,
+    value: T,
+) -> bool {
+    if cache.contains_key(&key) {
+        return false;
+    }
+    cache.insert(key.clone(), CachedEntry::new(Arc::new(value)));
+    dirty.insert(key, ());
+    true
+}
+
 fn evict_clock_map<K, V, F>(map: &DashMap<K, CachedEntry<V>>, cap: usize, is_pinned: F)
 where
     K: Eq + Hash,
@@ -941,7 +1028,7 @@ impl GraphStore for GraphSession {
     }
 
     fn is_rehomed(&self) -> bool {
-        self.rehomed
+        self.rehomed.load(Ordering::Acquire)
     }
 
     fn set_max_cached_nodes(&self, max_nodes: usize) {
@@ -1025,7 +1112,8 @@ impl GraphStore for GraphSession {
             by_key.insert(key, record);
         }
         for entry in self.dirty_node_keys.iter() {
-            if let Some(record) = self.nodes.get(entry.key())
+            if !by_key.contains_key(entry.key())
+                && let Some(record) = self.nodes.get(entry.key())
                 && record.value.kind == kind
             {
                 by_key.insert(entry.key().clone(), record.value.clone());
@@ -1069,33 +1157,12 @@ impl GraphStore for GraphSession {
 
     fn get_tset_node(&self, node_id: &str) -> Result<Option<Arc<TSetNode>>> {
         let _guard = self.commit_lock.read();
-        if let Some(cached) = self.tset_nodes.get(node_id) {
-            cached.touch();
-            return Ok(Some(Arc::clone(&cached.value)));
-        }
-        let raw = {
-            let reader = self.reader_pool.checkout()?;
-            read_tset_node_raw(reader.conn(), node_id)?
-        };
-        let Some(bytes) = raw else {
-            return Ok(None);
-        };
-        let node: TSetNode =
-            postcard::from_bytes(&bytes).with_context(|| format!("decode tset '{node_id}'"))?;
-        let entry = self
-            .tset_nodes
-            .entry(node_id.to_string())
-            .or_insert_with(|| CachedEntry::new(Arc::new(node)));
-        entry.touch();
-        Ok(Some(Arc::clone(&entry.value)))
+        self.get_or_load_postcard(&self.tset_nodes, node_id, "tset", read_tset_node_raw)
     }
 
     fn put_tset_node(&self, node_id: String, node: TSetNode) -> Result<()> {
         let _guard = self.commit_lock.read();
-        if !self.tset_nodes.contains_key(&node_id) {
-            self.tset_nodes
-                .insert(node_id.clone(), CachedEntry::new(Arc::new(node)));
-            self.dirty_tset_nodes.insert(node_id, ());
+        if insert_cached_if_absent(&self.tset_nodes, &self.dirty_tset_nodes, node_id, node) {
             self.dirty.store(true, Ordering::Release);
         }
         Ok(())
@@ -1134,57 +1201,22 @@ impl GraphStore for GraphSession {
         let _guard = self.commit_lock.read();
         let (dirty_edge_snapshot, overlay_reverse) = self.snapshot_dirty_edges();
         let seed_set: HashSet<&[u8]> = seed_keys.iter().map(Vec::as_slice).collect();
-        let mut marked = 0u64;
-        if dirty_edge_snapshot.is_empty() {
-            let skip_persisted_suspect = self.dirty_promoted_keys.is_empty();
-            let mut seed_ids = Vec::new();
-            for key in seed_keys {
-                if let Some(id) = self.lookup_node_id(key)? {
-                    seed_ids.push(id);
-                }
-            }
-            let db_downstream = if seed_ids.is_empty() {
-                Vec::new()
-            } else {
-                let reader = self.reader_pool.checkout()?;
-                read_downstream_suspect_candidates(
-                    reader.conn(),
-                    &seed_ids,
-                    skip_persisted_suspect,
-                )?
-            };
-            self.counters
-                .reverse_edges_read
-                .fetch_add(db_downstream.len() as u64, Ordering::Relaxed);
-            for (id, key) in db_downstream {
-                self.node_ids.insert(key.clone(), id);
-                if seed_set.contains(key.as_slice()) {
-                    continue;
-                }
-                if skip_persisted_suspect {
-                    // CTE already filters `state != Suspect`, avoiding N+1 `read_node_state` queries.
-                    if self.mark_known_non_suspect(&key) {
-                        marked += 1;
-                    }
-                } else if self.mark_single_suspect(&key)? {
-                    marked += 1;
-                }
-            }
+        let marked = if dirty_edge_snapshot.is_empty() {
+            self.mark_downstream_suspect_via_cte(seed_keys, &seed_set)?
         } else {
             let affected = self.collect_downstream_with_overlay(
                 seed_keys,
                 &dirty_edge_snapshot,
                 &overlay_reverse,
             )?;
+            let mut count = 0u64;
             for key in affected {
-                if seed_set.contains(key.as_slice()) {
-                    continue;
-                }
-                if self.mark_single_suspect(&key)? {
-                    marked += 1;
+                if !seed_set.contains(key.as_slice()) && self.mark_single_suspect(&key)? {
+                    count += 1;
                 }
             }
-        }
+            count
+        };
         self.counters
             .nodes_marked_suspect
             .fetch_add(marked, Ordering::Relaxed);

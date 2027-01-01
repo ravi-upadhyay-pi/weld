@@ -67,6 +67,9 @@ pub(crate) fn lock_state(dir: &Path) -> Result<File> {
 
 /// Opens an existing compatible WAL database or recreates a fresh schema on cold/corrupt state.
 pub(crate) fn open_or_init_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
+    if !db_path.is_file() {
+        return recreate_fresh_db(db_path, repo_root);
+    }
     match try_open_readonly_fast(db_path, repo_root) {
         Ok(Some(state)) => return Ok(state),
         Ok(None) => {}
@@ -95,8 +98,8 @@ pub(crate) fn maybe_checkpoint_and_vacuum(conn: &Connection, db_path: &Path) -> 
         return Ok(());
     }
     match conn.execute_batch(&format!(
-        "PRAGMA wal_checkpoint(TRUNCATE);
-         PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES});"
+        "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES});
+         PRAGMA wal_checkpoint(TRUNCATE);"
     )) {
         Ok(()) => Ok(()),
         Err(err) if is_sqlite_busy(&err) => Ok(()),
@@ -144,7 +147,7 @@ pub(crate) fn open_write_conn(db_path: &Path) -> Result<Connection> {
 }
 
 /// Reads all key-value pairs from `meta` in a single query.
-pub(crate) fn read_all_meta(conn: &Connection) -> Result<BTreeMap<String, String>> {
+fn read_all_meta(conn: &Connection) -> Result<BTreeMap<String, String>> {
     let mut stmt = conn.prepare_cached("SELECT key, value FROM meta")?;
     let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -229,9 +232,6 @@ fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
 }
 
 fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<OpenedState>> {
-    if !db_path.is_file() {
-        return Ok(None);
-    }
     let conn = open_read_conn(db_path)?;
     let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if user_version != SCHEMA_VERSION {
@@ -259,27 +259,34 @@ fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<Open
 fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     let conn = open_write_conn(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
-    if !has_compatible_tables(&conn)? {
-        conn.execute_batch("ROLLBACK;")?;
-        drop(conn);
-        return recreate_fresh_db(db_path, repo_root);
+    let state = read_compatible_state(&conn, repo_root);
+    let rollback = conn.execute_batch("ROLLBACK;");
+    drop(conn);
+    let state = state?;
+    rollback?;
+    match state {
+        Some(opened) => Ok(opened),
+        None => recreate_fresh_db(db_path, repo_root),
     }
-    let meta = read_all_meta(&conn)?;
+}
+
+fn read_compatible_state(conn: &Connection, repo_root: &str) -> Result<Option<OpenedState>> {
+    if !has_compatible_tables(conn)? {
+        return Ok(None);
+    }
+    let meta = read_all_meta(conn)?;
     let Some((next_rev, run_id, saved_root)) = parse_compatible_meta(&meta) else {
-        conn.execute_batch("ROLLBACK;")?;
-        drop(conn);
-        return recreate_fresh_db(db_path, repo_root);
+        return Ok(None);
     };
-    let baselines = load_all_baselines(&conn)?;
-    conn.execute_batch("ROLLBACK;")?;
-    Ok(OpenedState {
+    let baselines = load_all_baselines(conn)?;
+    Ok(Some(OpenedState {
         next_rev,
         run_id,
         baselines,
         cold_start: false,
         rehomed: saved_root != repo_root,
         read_conn: None,
-    })
+    }))
 }
 
 fn recreate_fresh_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {

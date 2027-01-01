@@ -39,6 +39,24 @@ pub(crate) struct PruneOutcome {
     pub(crate) cas_refs: Option<LiveCasRefs>,
 }
 
+/// Computes live CAS references from `db_path`, returning empty refs if the DB does not exist yet.
+pub fn collect_live_cas_refs_from_db(db_path: &Path) -> Result<LiveCasRefs> {
+    if !db_path.is_file() {
+        return Ok(LiveCasRefs::default());
+    }
+    let conn = open_read_conn(db_path)?;
+    if !has_compatible_schema(&conn)? {
+        bail!(
+            "cannot prune unreferenced CAS entries: incompatible graph database at {}",
+            db_path.display()
+        );
+    }
+    let mut refs = collect_live_artifact_refs(&conn)?;
+    collect_tree_entry_blobs(&conn, &refs.trees, &mut refs.blobs)?;
+    collect_live_source_blobs(&conn, &mut refs.blobs)?;
+    Ok(refs)
+}
+
 /// Computes encoded keys for owned downstream nodes dropped when overwriting `old` with `new`.
 pub fn collect_dropped_prune_seeds(key: &Key, old: &Value, new: &Value) -> Vec<Vec<u8>> {
     let old_owned = collect_owned_keys(key, old);
@@ -235,29 +253,6 @@ pub(crate) fn prune_dead_nodes_in_tx(
     })
 }
 
-/// Computes live CAS references from `db_path`, returning empty refs if the DB does not exist yet.
-pub fn collect_live_cas_refs_from_db(db_path: &Path) -> Result<LiveCasRefs> {
-    if !db_path.is_file() {
-        return Ok(LiveCasRefs::default());
-    }
-    let conn = open_read_conn(db_path)?;
-    if !has_compatible_schema(&conn)? {
-        bail!(
-            "cannot prune unreferenced CAS entries: incompatible graph database at {}",
-            db_path.display()
-        );
-    }
-    collect_live_cas_refs_conn(&conn)
-}
-
-/// Computes all live CAS blob, tree manifest, and action digests referenced by surviving rows.
-pub(crate) fn collect_live_cas_refs_conn(conn: &Connection) -> Result<LiveCasRefs> {
-    let mut refs = collect_live_artifact_refs(conn)?;
-    collect_tree_entry_blobs(conn, &refs.trees, &mut refs.blobs)?;
-    collect_live_source_blobs(conn, &mut refs.blobs)?;
-    Ok(refs)
-}
-
 impl PruneOutcome {
     fn empty() -> Self {
         Self {
@@ -290,48 +285,23 @@ fn expand_dropped_artifact_projections(
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached("SELECT key_blob FROM nodes WHERE kind = ?1")?;
-    let rows = stmt.query_map(params![KeyKind::ArtifactProjection.as_i64()], |row| {
-        row.get::<_, Vec<u8>>(0)
-    })?;
+    let mut rows = stmt.query(params![KeyKind::ArtifactProjection.as_i64()])?;
     let mut extra = Vec::new();
-    for row in rows {
-        let key_blob = row?;
+    while let Some(row) = rows.next()? {
+        let key_blob = row.get_ref(0)?.as_blob()?;
         if let Ok(Key::ArtifactProjection {
             owner,
             action_idx,
             output_short_path,
             sub_path,
-        }) = Key::decode(&key_blob)
+        }) = Key::decode(key_blob)
             && !sub_path.is_empty()
             && dropped_roots.contains(&(owner, action_idx, output_short_path))
         {
-            extra.push(key_blob);
+            extra.push(key_blob.to_vec());
         }
     }
     Ok(extra)
-}
-
-fn for_each_node_blob_by_kinds(
-    conn: &Connection,
-    kinds: &[KeyKind],
-    mut on_row: impl FnMut(&[u8], &[u8]) -> Result<()>,
-) -> Result<()> {
-    let placeholders = sql_placeholders(kinds.len());
-    let sql = format!(
-        "SELECT key_blob, value_blob
-         FROM nodes
-         WHERE kind IN ({placeholders}) AND value_blob IS NOT NULL"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let kind_params = kinds.iter().map(|kind| kind.as_i64());
-    let rows = stmt.query_map(params_from_iter(kind_params), |row| {
-        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
-    for row in rows {
-        let (key_blob, blob) = row?;
-        on_row(&key_blob, &blob)?;
-    }
-    Ok(())
 }
 
 fn read_dead_keys(conn: &Connection) -> Result<Vec<Vec<u8>>> {
@@ -367,16 +337,14 @@ fn collect_tree_entry_blobs(
         return Ok(());
     }
     let mut stmt = conn.prepare_cached("SELECT tree_sha256, data FROM tree_manifests")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
-    for row in rows {
-        let (sha, data) = row?;
-        if !live_trees.contains(&sha) {
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let sha = row.get_ref(0)?.as_str()?;
+        if !live_trees.contains(sha) {
             continue;
         }
-        let manifest: TreeManifest =
-            postcard::from_bytes(&data).with_context(|| format!("decode tree '{sha}'"))?;
+        let manifest: TreeManifest = postcard::from_bytes(row.get_ref(1)?.as_blob()?)
+            .with_context(|| format!("decode tree '{sha}'"))?;
         for entry in manifest.entries.iter() {
             if entry.symlink_target.is_none() {
                 blobs_out.insert(entry.digest.sha256.clone());
@@ -473,6 +441,25 @@ fn read_all_tset_nodes(conn: &Connection) -> Result<BTreeMap<String, TSetNode>> 
         nodes.insert(node_id, node);
     }
     Ok(nodes)
+}
+
+fn for_each_node_blob_by_kinds(
+    conn: &Connection,
+    kinds: &[KeyKind],
+    mut on_row: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
+    let placeholders = sql_placeholders(kinds.len());
+    let sql = format!(
+        "SELECT key_blob, value_blob
+         FROM nodes
+         WHERE kind IN ({placeholders}) AND value_blob IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(kinds.iter().map(|kind| kind.as_i64())))?;
+    while let Some(row) = rows.next()? {
+        on_row(row.get_ref(0)?.as_blob()?, row.get_ref(1)?.as_blob()?)?;
+    }
+    Ok(())
 }
 
 fn read_string_keys(conn: &Connection, sql: &str) -> Result<Vec<String>> {

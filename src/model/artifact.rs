@@ -22,7 +22,6 @@ use sha2::Sha256;
 use crate::fs_util::hex_encode;
 use crate::fs_util::short_hash;
 use crate::fs_util::validate_symlink_map;
-use crate::fs_util::validate_tree_symlink;
 use crate::model::label::ConfiguredLabel;
 use crate::model::label::RepoId;
 use crate::model::label::is_normalized_rel_path;
@@ -136,22 +135,17 @@ impl ArtifactId {
     }
 
     /// Returns the comparison key ignoring non-identifying `Source::package` display metadata.
-    fn identity_key(&self) -> (u8, ArtifactIdentityKey<'_>) {
+    fn identity_key(&self) -> ArtifactIdentityKey<'_> {
         match self {
-            Self::Source { repo, path, .. } => {
-                (0, ArtifactIdentityKey::Source(repo, path.as_str()))
-            }
+            Self::Source { repo, path, .. } => ArtifactIdentityKey::Source(repo, path.as_str()),
             Self::Declared {
                 owner,
                 action_idx,
                 short_path,
                 is_dir,
-            } => (
-                1,
-                ArtifactIdentityKey::Declared(owner, *action_idx, short_path.as_str(), *is_dir),
-            ),
+            } => ArtifactIdentityKey::Declared(owner, *action_idx, short_path.as_str(), *is_dir),
             Self::Projected { base, sub_path } => {
-                (2, ArtifactIdentityKey::Projected(base, sub_path.as_str()))
+                ArtifactIdentityKey::Projected(base, sub_path.as_str())
             }
         }
     }
@@ -324,7 +318,6 @@ pub fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
     for entry in entries {
         if let Some(target) = &entry.symlink_target {
             let rel = normalize_rel_path(&entry.rel_path)?;
-            validate_tree_symlink(&rel, target)?;
             symlinks.insert(rel, target.clone());
         }
     }

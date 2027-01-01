@@ -10,6 +10,7 @@ use anyhow::bail;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::Result as RusqliteResult;
+use rusqlite::Row;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 use serde::Deserialize;
@@ -81,76 +82,38 @@ pub(crate) fn read_nodes_by_kind(
     kind: KeyKind,
 ) -> Result<Vec<(Vec<u8>, RawNodeRow)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT node_id, key_blob, state, value_rev, value_blob, error_text, updated_run_id
+        "SELECT node_id, state, value_rev, value_blob, error_text, updated_run_id, key_blob
          FROM nodes WHERE kind = ?1 ORDER BY key_blob",
     )?;
-    let rows = stmt.query_map(params![kind.as_i64()], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, Vec<u8>>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-            r.get::<_, Option<Vec<u8>>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, i64>(6)?,
-        ))
+    let rows = stmt.query_map(params![kind.as_i64()], |row| {
+        Ok((row.get::<_, Vec<u8>>(6)?, row_to_raw_node(row, kind)?))
     })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (node_id, key_blob, state_raw, value_rev, value_blob, error, updated_run_id) = row?;
-        out.push((
-            key_blob,
-            RawNodeRow {
-                node_id,
-                kind,
-                state: NodeState::from_i64(state_raw).unwrap_or(NodeState::Suspect),
-                value_rev: value_rev as u64,
-                value_blob,
-                error,
-                updated_run_id: updated_run_id as u64,
-            },
-        ));
-    }
-    Ok(out)
+    Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
 }
 
 /// Reads the raw serialized row for `key_blob` so callers can release the reader before decoding.
 pub(crate) fn read_node_raw(conn: &Connection, key_blob: &[u8]) -> Result<Option<RawNodeRow>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT node_id, kind, state, value_rev, value_blob, error_text, updated_run_id
+        "SELECT node_id, state, value_rev, value_blob, error_text, updated_run_id, kind
          FROM nodes WHERE key_blob = ?1",
     )?;
-    let row = stmt
-        .query_row(params![key_blob], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<Vec<u8>>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
+    let Some((kind_raw, node)) = stmt
+        .query_row(params![key_blob], |row| {
+            let kind_raw: i64 = row.get(6)?;
+            let kind = KeyKind::from_i64(kind_raw).unwrap_or(KeyKind::SourceFile);
+            Ok((kind_raw, row_to_raw_node(row, kind)?))
         })
-        .optional()?;
-    let Some((node_id, kind_raw, state_raw, value_rev, value_blob, error, updated_run_id)) = row
+        .optional()?
     else {
         return Ok(None);
     };
-    Ok(Some(RawNodeRow {
-        node_id,
-        kind: KeyKind::from_i64(kind_raw).ok_or_else(|| {
-            anyhow!(
-                "unknown KeyKind {kind_raw} for '{}'",
-                Key::display_encoded(key_blob)
-            )
-        })?,
-        state: NodeState::from_i64(state_raw).unwrap_or(NodeState::Suspect),
-        value_rev: value_rev as u64,
-        value_blob,
-        error,
-        updated_run_id: updated_run_id as u64,
-    }))
+    if KeyKind::from_i64(kind_raw).is_none() {
+        bail!(
+            "unknown KeyKind {kind_raw} for '{}'",
+            Key::display_encoded(key_blob)
+        );
+    }
+    Ok(Some(node))
 }
 
 /// Decodes a persisted `value_blob`, hydrating normalized directory manifests via `lookup_tree`.
@@ -241,9 +204,7 @@ pub(crate) fn read_reverse_dependents(
              WHERE e.dep_id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter()), read_id_key_row)?;
         for row in rows {
             let (node_id, key_blob) = row?;
             if seen.as_mut().is_none_or(|ids| ids.insert(node_id)) {
@@ -268,27 +229,13 @@ pub(crate) fn read_downstream_suspect_candidates(
     let suspect_state = NodeState::Suspect.as_i64();
     if seed_ids.len() <= SQL_CHUNK_SIZE {
         let placeholders = sql_placeholders(seed_ids.len());
-        let sql = format!(
-            "WITH RECURSIVE downstream(id) AS (
-                 SELECT e.node_id FROM edges e
-                 WHERE e.dep_id IN ({placeholders})
-                 UNION
-                 SELECT e.node_id FROM edges e
-                 JOIN downstream d ON e.dep_id = d.id
-             )
-             SELECT n.node_id, n.key_blob
-             FROM downstream d
-             JOIN nodes n ON n.node_id = d.id
-             WHERE (? = 0 OR n.state != ?)"
-        );
+        let sql = downstream_cte_sql(&format!("WHERE e.dep_id IN ({placeholders})"));
         let mut query = conn.prepare(&sql)?;
         let params = seed_ids
             .iter()
             .copied()
             .chain([state_filter, suspect_state]);
-        let rows = query.query_map(params_from_iter(params), |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
+        let rows = query.query_map(params_from_iter(params), read_id_key_row)?;
         return Ok(rows.collect::<RusqliteResult<Vec<_>>>()?);
     }
     conn.execute_batch(
@@ -303,22 +250,9 @@ pub(crate) fn read_downstream_suspect_candidates(
                     .replace('?', "(?)");
             conn.execute(&sql, params_from_iter(chunk.iter()))?;
         }
-        let mut query = conn.prepare_cached(
-            "WITH RECURSIVE downstream(id) AS (
-                 SELECT e.node_id FROM edges e
-                 JOIN _suspect_seeds s ON e.dep_id = s.seed_id
-                 UNION
-                 SELECT e.node_id FROM edges e
-                 JOIN downstream d ON e.dep_id = d.id
-             )
-             SELECT n.node_id, n.key_blob
-             FROM downstream d
-             JOIN nodes n ON n.node_id = d.id
-             WHERE (?1 = 0 OR n.state != ?2)",
-        )?;
-        let rows = query.query_map(params![state_filter, suspect_state], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
+        let sql = downstream_cte_sql("JOIN _suspect_seeds s ON e.dep_id = s.seed_id");
+        let mut query = conn.prepare_cached(&sql)?;
+        let rows = query.query_map(params![state_filter, suspect_state], read_id_key_row)?;
         Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
     })();
     let _ = conn.execute_batch("DELETE FROM _suspect_seeds;");
@@ -504,9 +438,10 @@ pub(crate) fn extract_artifact_refs_from_blob(
     actions_out: &mut BTreeSet<String>,
 ) -> Result<()> {
     let Some((&tag, payload)) = blob.split_first() else {
-        return Ok(());
+        bail!("empty value blob for '{}'", Key::display_encoded(key_blob));
     };
     match tag {
+        TAG_INLINE_VALUE => {}
         TAG_ACTION_EXEC => {
             let stored: StoredActionResult =
                 decode_payload(payload, "action result refs", key_blob)?;
@@ -522,9 +457,44 @@ pub(crate) fn extract_artifact_refs_from_blob(
                 decode_payload(payload, "artifact projection refs", key_blob)?;
             record_stored_artifact_ref(stored, blobs_out, trees_out);
         }
-        _ => {}
+        other => bail!(
+            "unknown value blob tag {other} for '{}'",
+            Key::display_encoded(key_blob)
+        ),
     }
     Ok(())
+}
+
+fn row_to_raw_node(row: &Row<'_>, kind: KeyKind) -> RusqliteResult<RawNodeRow> {
+    Ok(RawNodeRow {
+        node_id: row.get(0)?,
+        kind,
+        state: NodeState::from_i64(row.get(1)?).unwrap_or(NodeState::Suspect),
+        value_rev: row.get::<_, i64>(2)? as u64,
+        value_blob: row.get(3)?,
+        error: row.get(4)?,
+        updated_run_id: row.get::<_, i64>(5)? as u64,
+    })
+}
+
+fn read_id_key_row(row: &Row<'_>) -> RusqliteResult<(i64, Vec<u8>)> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+fn downstream_cte_sql(seed_filter: &str) -> String {
+    format!(
+        "WITH RECURSIVE downstream(id) AS (
+             SELECT e.node_id FROM edges e
+             {seed_filter}
+             UNION
+             SELECT e.node_id FROM edges e
+             JOIN downstream d ON e.dep_id = d.id
+         )
+         SELECT n.node_id, n.key_blob
+         FROM downstream d
+         JOIN nodes n ON n.node_id = d.id
+         WHERE (? = 0 OR n.state != ?)"
+    )
 }
 
 pub(crate) fn sql_placeholders(count: usize) -> String {

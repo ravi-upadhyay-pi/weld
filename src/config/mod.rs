@@ -96,14 +96,6 @@ impl Arch {
         Self::X86_64
     }
 
-    /// Returns the canonical lowercase name of this architecture.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::X86_64 => "x86_64",
-            Self::Aarch64 => "aarch64",
-        }
-    }
-
     /// Returns the canonical `@weld//cpu:*` constraint name for this architecture.
     pub fn constraint_name(self) -> &'static str {
         match self {

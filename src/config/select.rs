@@ -148,50 +148,26 @@ fn resolve_concat(
     settings: &BTreeMap<String, ConfigSettingSpec>,
     config: &ConfigContext,
 ) -> Result<RawAttrValue> {
-    if parts.is_empty() {
+    let Some((first, rest)) = parts.split_first() else {
         bail!("cannot concatenate empty value list");
+    };
+    let mut acc = resolve_attr_value(first, settings, config)?;
+    if !matches!(
+        acc,
+        RawAttrValue::List(_) | RawAttrValue::Str(_) | RawAttrValue::Dict(_)
+    ) {
+        bail!("cannot concatenate attribute value of kind {:?}", acc);
     }
-    let mut resolved_parts = Vec::with_capacity(parts.len());
-    for part in parts {
-        resolved_parts.push(resolve_attr_value(part, settings, config)?);
+    for part in rest {
+        match (&mut acc, resolve_attr_value(part, settings, config)?) {
+            (RawAttrValue::List(out), RawAttrValue::List(items)) => out.extend(items),
+            (RawAttrValue::Str(out), RawAttrValue::Str(text)) => out.push_str(&text),
+            (RawAttrValue::Dict(out), RawAttrValue::Dict(entries)) => out.extend(entries),
+            (RawAttrValue::List(_), _) => bail!("incompatible operand in list concatenation"),
+            (RawAttrValue::Str(_), _) => bail!("incompatible operand in string concatenation"),
+            (RawAttrValue::Dict(_), _) => bail!("incompatible operand in dict concatenation"),
+            _ => unreachable!("accumulator kind validated above"),
+        }
     }
-    match &resolved_parts[0] {
-        RawAttrValue::List(_) => concat_lists(resolved_parts),
-        RawAttrValue::Str(_) => concat_strings(resolved_parts),
-        RawAttrValue::Dict(_) => concat_dicts(resolved_parts),
-        other => bail!("cannot concatenate attribute value of kind {:?}", other),
-    }
-}
-
-fn concat_lists(parts: Vec<RawAttrValue>) -> Result<RawAttrValue> {
-    let mut combined = Vec::new();
-    for part in parts {
-        let RawAttrValue::List(items) = part else {
-            bail!("incompatible operand in list concatenation");
-        };
-        combined.extend(items);
-    }
-    Ok(RawAttrValue::List(combined))
-}
-
-fn concat_strings(parts: Vec<RawAttrValue>) -> Result<RawAttrValue> {
-    let mut combined = String::new();
-    for part in parts {
-        let RawAttrValue::Str(text) = part else {
-            bail!("incompatible operand in string concatenation");
-        };
-        combined.push_str(&text);
-    }
-    Ok(RawAttrValue::Str(combined))
-}
-
-fn concat_dicts(parts: Vec<RawAttrValue>) -> Result<RawAttrValue> {
-    let mut combined = BTreeMap::new();
-    for part in parts {
-        let RawAttrValue::Dict(entries) = part else {
-            bail!("incompatible operand in dict concatenation");
-        };
-        combined.extend(entries);
-    }
-    Ok(RawAttrValue::Dict(combined))
+    Ok(acc)
 }

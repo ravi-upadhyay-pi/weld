@@ -1,13 +1,22 @@
 use std::collections::BTreeMap;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use tempfile::tempdir;
 
 use crate::config::ConfigId;
 use crate::fs_util::short_hash;
+use crate::model::ActionFailure;
 use crate::model::ActionKind;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
+use crate::model::CmdArgPart;
+use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Digest;
 use crate::model::Key;
@@ -23,6 +32,7 @@ use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::model::Visibility;
 use crate::model::format_cycle;
+use crate::model::label::infer_current_package;
 use crate::model::label::scan_embedded_locations;
 
 fn sample_configured(repo: &str, pkg: &str, name: &str, cfg: &str) -> ConfiguredLabel {
@@ -583,4 +593,74 @@ fn action_kind_extract_archive_skips_sandbox() {
 
     // Assert: streaming archive extraction does not allocate an execution sandbox.
     assert!(!needs_sandbox);
+}
+
+#[test]
+#[cfg(unix)]
+fn infer_current_package_symlinked_root_and_dot_segments_normalizes() {
+    // Arrange: a real repo directory, a symlinked alias, and nested package directory.
+    let dir = tempdir().unwrap();
+    let real_root = dir.path().join("real");
+    let link_root = dir.path().join("link");
+    fs::create_dir_all(real_root.join("pkg/sub")).unwrap();
+    symlink(&real_root, &link_root).unwrap();
+    let canon_cwd = real_root.join("pkg/sub").canonicalize().unwrap();
+
+    // Act: infer package with an uncanonicalized root, a `.` segment, and a `..` segment.
+    let from_link = infer_current_package(&link_root, &canon_cwd);
+    let from_dot = infer_current_package(&real_root, &real_root.join("pkg/./sub"));
+    let from_parent = infer_current_package(&real_root, &real_root.join("pkg/../other"));
+
+    // Assert: symlinked root resolves the package, `.` collapses, and `..` falls back safely.
+    assert_eq!(from_link, "pkg/sub");
+    assert_eq!(from_dot, "pkg/sub");
+    assert_eq!(from_parent, "");
+}
+
+#[test]
+fn cmd_args_render_args_nested_absolute_suffix_concatenates_inner_then_outer() {
+    // Arrange: nested cmd_args with inner `.a` and outer `.b` absolute suffixes.
+    let inner = CmdArgsSpec {
+        parts: vec![CmdArgPart::Artifact(ArtifactId::Source {
+            repo: RepoId::root(),
+            path: "pkg/tool.sh".to_string(),
+            package: "pkg".to_string(),
+        })],
+        absolute_suffix: Some(".a".to_string()),
+        ..CmdArgsSpec::default()
+    };
+    let outer = CmdArgsSpec {
+        parts: vec![CmdArgPart::Nested(inner)],
+        absolute_suffix: Some(".b".to_string()),
+        ..CmdArgsSpec::default()
+    };
+
+    // Act: render the outer command args spec.
+    let rendered = outer
+        .render_args(Some(Path::new("/exec")), &|_| None)
+        .unwrap();
+
+    // Assert: outer suffix composes after inner suffix instead of being discarded.
+    assert_eq!(rendered, vec!["pkg/tool.sh.a.b"]);
+}
+
+#[test]
+fn action_failure_display_indented_output_preserves_leading_spaces() {
+    // Arrange: an ActionFailure with indented diagnostics and trailing newlines.
+    let failure = ActionFailure {
+        target: "//pkg:bin".to_string(),
+        category: "Compile".to_string(),
+        identifier: "main".to_string(),
+        command: vec!["cc".to_string()],
+        exit_code: 1,
+        stdout: "  out\n".to_string(),
+        stderr: "    ^\n".to_string(),
+        duration_ms: 5,
+    };
+
+    // Act: format the failure via Display.
+    let text = failure.to_string();
+
+    // Assert: leading indentation is preserved while trailing newlines are trimmed.
+    assert!(text.ends_with("stderr:\n    ^\nstdout:\n  out"), "{text}");
 }

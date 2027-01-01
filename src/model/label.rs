@@ -17,6 +17,9 @@ use serde::de::Error as DeError;
 use crate::fs_util::canonicalize_clean;
 use crate::fs_util::short_hash;
 
+/// Directory names unconditionally excluded from repository discovery, globs, and Git scans.
+pub const BUILTIN_IGNORED_DIRS: &[&str] = &[".git", "weld-out", "buck-out"];
+
 /// Deterministic identifier representing a resolved build configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -81,17 +84,7 @@ impl RepoId {
         if raw.is_empty() {
             return Ok(Self::root());
         }
-        let invalid = raw == "."
-            || raw == ".."
-            || raw.contains('/')
-            || raw.contains('\\')
-            || raw.contains(':')
-            || raw.contains('[')
-            || raw.contains(']')
-            || raw.contains('@')
-            || raw.contains('\0')
-            || raw.chars().any(char::is_whitespace);
-        if invalid {
+        if raw.contains('@') || has_invalid_segment_chars(raw) {
             bail!("invalid repository id '{raw}'");
         }
         Ok(Self(raw.to_string()))
@@ -145,9 +138,6 @@ impl CanonicalLabel {
             }
             return Self::new(repo, pkg, name);
         }
-        if rest.is_empty() {
-            bail!("invalid target label '{trimmed}': root target requires ':name'");
-        }
         let pkg = normalize_package(rest)?;
         if pkg.is_empty() {
             bail!("invalid target label '{trimmed}': root target requires ':name'");
@@ -183,7 +173,10 @@ impl CanonicalLabel {
 
 impl Display for CanonicalLabel {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.canonical())
+        if self.package.is_empty() {
+            return write!(formatter, "{}//:{}", self.repo, self.name);
+        }
+        write!(formatter, "{}//{}:{}", self.repo, self.package, self.name)
     }
 }
 
@@ -247,7 +240,10 @@ impl LabelRef {
 
 impl Display for LabelRef {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.canonical())
+        match &self.subtarget {
+            Some(sub) => write!(formatter, "{}[{sub}]", self.target),
+            None => Display::fmt(&self.target, formatter),
+        }
     }
 }
 
@@ -289,7 +285,7 @@ pub fn normalize_package(raw: &str) -> Result<String> {
     if raw.contains(':')
         || raw.contains('[')
         || raw.contains(']')
-        || raw.chars().any(|ch| ch.is_ascii_whitespace())
+        || raw.chars().any(char::is_whitespace)
     {
         bail!("invalid package path '{raw}'");
     }
@@ -331,22 +327,6 @@ pub fn join_repo_rel(package: &str, raw_path: &str) -> Result<String> {
     Ok(format!("{package}/{rel}"))
 }
 
-/// Returns true if `raw` is already a canonical relative path with `/` separators and no escapes.
-pub(crate) fn is_normalized_rel_path(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
-        return false;
-    }
-    if raw
-        .split('/')
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return false;
-    }
-    Path::new(raw)
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
-}
-
 /// Returns true if `raw` begins with a target label prefix (`:`, `//`, or `@`).
 pub fn is_label_like(raw: &str) -> bool {
     raw.starts_with(':') || raw.starts_with("//") || raw.starts_with('@')
@@ -359,30 +339,6 @@ pub fn package_matches_prefix(pkg: &str, prefix: &str) -> bool {
         || pkg
             .strip_prefix(prefix)
             .is_some_and(|tail| tail.starts_with('/'))
-}
-
-/// Parses recursive (`...`, `pkg/...`) and package-wildcard (`pkg:all`) patterns after repo prefix splitting.
-pub(crate) fn parse_repo_pattern(
-    trimmed: &str,
-    repo: RepoId,
-    rest: &str,
-) -> Result<Option<TargetPattern>> {
-    if rest == "..." {
-        return Ok(Some(TargetPattern::Recursive(repo, String::new())));
-    }
-    if let Some(pkg) = rest.strip_suffix("/...") {
-        if pkg.is_empty() {
-            bail!("invalid recursive target pattern '{trimmed}'");
-        }
-        return Ok(Some(TargetPattern::Recursive(
-            repo,
-            normalize_package(pkg)?,
-        )));
-    }
-    if let Some(pkg) = rest.strip_suffix(":all") {
-        return Ok(Some(TargetPattern::Package(repo, normalize_package(pkg)?)));
-    }
-    Ok(None)
 }
 
 /// Resolves a `.bzl` load label into `(repo, repo_relative_path)`.
@@ -471,21 +427,20 @@ pub fn infer_current_package(repo_root: &Path, cwd: &Path) -> String {
     let rel_buf = match cwd.strip_prefix(repo_root) {
         Ok(path) => path.to_path_buf(),
         Err(_) => {
-            let Some(canon) = canonicalize_clean(cwd).ok() else {
+            let (Ok(canon_cwd), Ok(canon_root)) =
+                (canonicalize_clean(cwd), canonicalize_clean(repo_root))
+            else {
                 return String::new();
             };
-            let Ok(path) = canon.strip_prefix(repo_root) else {
+            let Ok(path) = canon_cwd.strip_prefix(&canon_root) else {
                 return String::new();
             };
             path.to_path_buf()
         }
     };
     let text = rel_buf.to_string_lossy().replace('\\', "/");
-    if text == "." { String::new() } else { text }
+    normalize_package(&text).unwrap_or_default()
 }
-
-/// Directory names unconditionally excluded from repository discovery, globs, and Git scans.
-pub const BUILTIN_IGNORED_DIRS: &[&str] = &[".git", "weld-out", "buck-out"];
 
 /// Returns true if an entry name is always excluded from repository discovery and globs.
 pub fn is_ignored_repo_entry(name: &str) -> bool {
@@ -494,20 +449,50 @@ pub fn is_ignored_repo_entry(name: &str) -> bool {
 
 /// Validates a target name segment, rejecting separators, brackets, whitespace, and dot segments.
 pub fn validate_target_name(name: &str) -> Result<()> {
-    let invalid = name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains(':')
-        || name.contains('[')
-        || name.contains(']')
-        || name.contains('\0')
-        || name.chars().any(char::is_whitespace)
-        || name == "."
-        || name == "..";
-    if invalid {
+    if name.is_empty() || has_invalid_segment_chars(name) {
         bail!("invalid target name '{name}'");
     }
     Ok(())
+}
+
+/// Returns true if `raw` is already a canonical relative path with `/` separators and no escapes.
+pub(crate) fn is_normalized_rel_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return false;
+    }
+    if raw
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return false;
+    }
+    Path::new(raw)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Parses recursive (`...`, `pkg/...`) and package-wildcard (`pkg:all`) patterns after repo prefix splitting.
+pub(crate) fn parse_repo_pattern(
+    trimmed: &str,
+    repo: RepoId,
+    rest: &str,
+) -> Result<Option<TargetPattern>> {
+    if rest == "..." {
+        return Ok(Some(TargetPattern::Recursive(repo, String::new())));
+    }
+    if let Some(pkg) = rest.strip_suffix("/...") {
+        if pkg.is_empty() {
+            bail!("invalid recursive target pattern '{trimmed}'");
+        }
+        return Ok(Some(TargetPattern::Recursive(
+            repo,
+            normalize_package(pkg)?,
+        )));
+    }
+    if let Some(pkg) = rest.strip_suffix(":all") {
+        return Ok(Some(TargetPattern::Package(repo, normalize_package(pkg)?)));
+    }
+    Ok(None)
 }
 
 pub(crate) fn split_repo_prefix<'a>(
@@ -524,6 +509,13 @@ pub(crate) fn split_repo_prefix<'a>(
         return Ok((default_repo.clone(), rest));
     }
     bail!("invalid target label '{raw}': expected '//', '@repo//', or ':' prefix");
+}
+
+fn has_invalid_segment_chars(raw: &str) -> bool {
+    raw == "."
+        || raw == ".."
+        || raw.contains(['/', '\\', ':', '[', ']', '\0'])
+        || raw.chars().any(char::is_whitespace)
 }
 
 #[cfg(test)]

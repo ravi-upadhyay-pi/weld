@@ -1,9 +1,10 @@
-#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(not(unix))]
+use std::time::SystemTime;
 
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -33,31 +34,30 @@ pub(crate) struct DbFingerprint {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
     next_run_id: u64,
     next_rev: u64,
-    data_version: Option<i64>,
+    data_version: i64,
 }
 
 impl ReaderPool {
-    pub(crate) fn new(
-        db_path: PathBuf,
-        max_idle: usize,
-        initial: Option<Connection>,
-    ) -> Result<Self> {
-        let conn = match initial {
-            Some(existing) => existing,
-            None => open_read_conn(&db_path)?,
-        };
-        Ok(Self {
+    pub(crate) fn new(db_path: PathBuf, max_idle: usize, initial: Option<Connection>) -> Self {
+        Self {
             db_path,
-            idle: Mutex::new(vec![conn]),
+            idle: Mutex::new(initial.into_iter().collect()),
             max_idle: max_idle.clamp(1, MAX_READER_POOL),
-        })
+        }
     }
 
     pub(crate) fn checkout(&self) -> Result<PooledReader<'_>> {
-        let conn = match self.idle.lock().pop() {
-            Some(existing) => existing,
+        let existing = self.idle.lock().pop();
+        let conn = match existing {
+            Some(conn) => conn,
             None => open_read_conn(&self.db_path)?,
         };
         Ok(PooledReader {
@@ -93,49 +93,26 @@ impl Drop for PooledReader<'_> {
     }
 }
 
-pub(crate) fn read_initial_fingerprint(
-    db_path: &Path,
-    next_run_id: u64,
-    next_rev: u64,
-) -> Result<DbFingerprint> {
-    build_fingerprint(db_path, next_run_id, next_rev, None)
-}
-
 pub(crate) fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) -> bool {
-    #[cfg(unix)]
-    if prev.dev != current.dev || prev.ino != current.ino {
-        return false;
-    }
-    if prev.next_run_id != current.next_run_id || prev.next_rev != current.next_rev {
-        return false;
-    }
-    prev.data_version
-        .is_none_or(|prev_version| Some(prev_version) == current.data_version)
+    prev == current
 }
 
 pub(crate) fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {
     let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
     let next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
     let next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
-    build_fingerprint(db_path, next_run_id, next_rev, Some(data_version))
-}
-
-fn build_fingerprint(
-    #[cfg_attr(not(unix), allow(unused_variables))] db_path: &Path,
-    next_run_id: u64,
-    next_rev: u64,
-    data_version: Option<i64>,
-) -> Result<DbFingerprint> {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        let meta = fs::metadata(db_path)?;
-        (meta.dev(), meta.ino())
-    };
+    let meta = fs::metadata(db_path)?;
     Ok(DbFingerprint {
         #[cfg(unix)]
-        dev,
+        dev: meta.dev(),
         #[cfg(unix)]
-        ino,
+        ino: meta.ino(),
+        #[cfg(not(unix))]
+        len: meta.len(),
+        #[cfg(not(unix))]
+        modified: meta.modified().ok(),
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
         next_run_id,
         next_rev,
         data_version,
