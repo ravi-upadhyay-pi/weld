@@ -117,3 +117,29 @@ test "cached_restores_nested_providers_and_invalidates_resident_analysis" {
         assert cached(mut db, mut ledger, roots, labels, config, mut memo)?.actions.is_empty()
     }
 }
+
+test "journal_unrelated_unchanged_entries_are_not_written_on_an_edit" {
+    provide { std.sys.MemFs } {
+        let db = weld.store.graph.open("/db")?
+        defer bsqlite.Database.close(move db)
+        let key = weld.model.key.Key.SourceFile { repo: weld.model.label.RepoId.root(), rel_path: "edit" }
+        let other = weld.model.key.Key.SourceFile { repo: weld.model.label.RepoId.root(), rel_path: "other" }
+        let cold = weld.engine.ledger.Ledger {}
+        let _ = cold.begin(mut db, true)?
+        let _ = cold.record(key, .None, "old", [])
+        let _ = cold.record(other, .None, "same", [])
+        cold.flush(mut db, weld.changes.Delta { baseline: "old" })?
+        let next = weld.engine.ledger.Ledger {}
+        let _ = next.begin(mut db, true)?
+        let prev = next.read(mut db, key)?
+        let unchanged = next.read(mut db, other)?
+        let _ = next.record(key, prev, "new", [])
+        let _ = next.record(other, unchanged, "same", [])
+        let delta = weld.changes.Delta { baseline: "new" }
+        delta.changed.insert("", ["edit"])
+        next.flush(mut db, delta)?
+        let pending = weld.store.graph.pending(mut db)?
+        assert pending.len() == 2 && pending[1].updates.len() == 1
+        assert pending[1].updates[0].node.key == key.encode()
+    }
+}

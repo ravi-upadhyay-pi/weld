@@ -37,9 +37,10 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
     let db = weld.store.graph.open("$output/graph.db") catch { e => fail weld.error.msg("open build graph: $e") }
     defer bsqlite.Database.close(move db)
-    let baseline = weld.store.graph.baseline(mut db) catch { e => fail weld.error.msg("load baseline: $e") }
+    let ledger = weld.engine.ledger.Ledger {}
+    let baseline = ledger.begin(mut db, options.globals.persistence == "on-demand") catch { e => fail weld.error.msg("load baseline: $e") }
     let delta = weld.changes.reconcile(roots, baseline)?
-    let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict: weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox) }
+    let session = Session { cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict: weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox) }
     let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo)?
     let active: Vec<weld.model.label.CanonicalLabel> = []
     for label in labels {
@@ -87,6 +88,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     }
     let result = session.build
     result.stats.duration_ms = (std.sys.Clock.now() - start) / 1000000
+    if options.globals.persistence == "on-success" && (result.tests.any { report => !report.passed }) { return result }
     session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
     result
 }

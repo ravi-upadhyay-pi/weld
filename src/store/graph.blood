@@ -21,6 +21,7 @@ pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS edges (owner TEXT, dep TEXT, ordinal INTEGER, rev INTEGER, PRIMARY KEY(owner, ordinal))")?
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS consumers ON edges(dep)")?
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS baseline (id INTEGER PRIMARY KEY, value TEXT)")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY, delta TEXT)")?
     }?
     move db
 }
@@ -84,6 +85,7 @@ pub fn snapshot(mut db: bsqlite.Database) -> Snapshot needs { std.sys.Fs } fails
 
 pub fn restore(mut db: bsqlite.Database, saved: Snapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction() { mut tx =>
+        let _ = tx.exec("DELETE FROM pending")?
         let _ = tx.exec("DELETE FROM edges")?
         let _ = tx.exec("DELETE FROM nodes")?
         publish(mut tx, saved.entries, saved.baseline)?

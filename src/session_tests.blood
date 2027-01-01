@@ -432,3 +432,60 @@ test "dispatch_replacing_a_path_tool_invalidates_a_passing_test" {
         }
     }
 }
+
+test "dispatch_on_demand_reuses_pending_deltas_without_advancing_checkpoint" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-pending")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        write_repo(root)?
+        let args: Vec<str> = ["--repo", root.clone(), "--no-daemon", "--persistence", "on-demand", "--json", "build", ":generate"]
+        let _ = successful_report(args)?
+        assert successful_report(args)?.stats.actions_executed == 0
+        {
+            let db = weld.store.graph.open("$root/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            assert weld.store.graph.snapshot(mut db)?.entries.is_empty()
+            assert weld.store.graph.pending(mut db)?.len() == 1
+        }
+        std.sys.write_text("$root/input", "edit")?
+        assert successful_report(args)?.stats.actions_executed == 1
+        let _ = dispatch(["--repo", root.clone(), "state", "flush"])?
+        let db = weld.store.graph.open("$root/weld-out/graph.db")?
+        defer bsqlite.Database.close(move db)
+        assert !weld.store.graph.snapshot(mut db)?.entries.is_empty()
+        assert weld.store.graph.pending(mut db)?.is_empty()
+    }
+}
+
+test "dispatch_on_demand_snapshot_promotes_before_save_and_clean_discards_pending" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        write_repo(root)?
+        let args: Vec<str> = ["--repo", root.clone(), "--no-daemon", "--persistence", "on-demand", "--json", "test", ":check"]
+        let _ = successful_report(args)?
+        let _ = dispatch(["--repo", root.clone(), "state", "save", "$root/snapshot"])?
+        let _ = dispatch(["--repo", root.clone(), "clean"])?
+        let _ = dispatch(["--repo", root.clone(), "state", "restore", "$root/snapshot"])?
+        assert successful_report(args)?.tests[0].cases[0].cached
+        let _ = dispatch(["--repo", root.clone(), "clean"])?
+        assert !successful_report(args)?.tests[0].cases[0].cached
+    }
+}
+
+test "dispatch_on_success_does_not_checkpoint_failed_verdicts" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-success")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        write_repo(root)?
+        std.sys.write_text("$root/input", "bad")?
+        let args: Vec<str> = ["--repo", root.clone(), "--no-daemon", "--persistence", "on-success", "test", ":check"]
+        provide { std.sys.Stdio.Capture } { assert (try dispatch(args)).err() == .Some(weld.error.msg("tests failed")) }
+        let db = weld.store.graph.open("$root/weld-out/graph.db")?
+        defer bsqlite.Database.close(move db)
+        assert weld.store.graph.snapshot(mut db)?.entries.is_empty()
+    }
+}

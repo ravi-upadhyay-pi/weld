@@ -93,7 +93,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
     defer std.sys.Fs.close_quiet(move lock)
     match opt.command {
-        "state" if opt.args[0] == "flush" => return "Graph writes are synchronous.\n"
+        "state" if opt.args[0] == "flush" => return state(d.repo_root, "flush", "")?
         "state" => return state(d.repo_root, opt.args[0], opt.args[1])?
         "lock" | "update" => return weld.repo.lock(d, opt.command == "update", opt.args)?
         "clean" if !opt.stale.is_empty() => {
@@ -134,7 +134,7 @@ priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engi
     let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
     let roots = repositories(d, opt.globals)?
     let built = weld.engine.session.execute(d, roots, opt, config, mut memo)?
-    if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
+    if opt.globals.persistence != "on-demand" && d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
     built
 }
 
@@ -186,19 +186,19 @@ priv fn repositories(d: weld.repo.Discovery, globals: weld.cli.Globals) -> Map<s
 
 priv fn state(root: str, command: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
     if root.is_empty() { fail weld.error.msg("state requires a repository") }
-    if command != "save" && command != "restore" { fail weld.error.msg("expected state save or restore") }
+    if command != "save" && command != "restore" && command != "flush" { fail weld.error.msg("expected state save, restore or flush") }
     let destination = if command == "save" { path.clone() } else { "$root/weld-out/graph.db" }
-    if std.sys.Fs.exists(destination) catch { e => fail weld.error.from_io(destination, e) } {
+    if command != "flush" && (std.sys.Fs.exists(destination) catch { e => fail weld.error.from_io(destination, e) }) {
         fail weld.error.msg("refusing to overwrite $destination")
     }
     try {
         std.sys.Fs.make_dir_all("$root/weld-out")?
         let db = weld.store.graph.open("$root/weld-out/graph.db")?
         defer bsqlite.Database.close(move db)
-        if command == "save" {
-            weld.store.graph.save_snapshot(mut db, path)?
-        } else {
-            weld.store.graph.load_snapshot(mut db, path)?
+        if command == "restore" { weld.store.graph.load_snapshot(mut db, path)? }
+        else {
+            weld.store.graph.flush_pending(mut db)?
+            if command == "save" { weld.store.graph.save_snapshot(mut db, path)? }
         }
         ""
     } catch {

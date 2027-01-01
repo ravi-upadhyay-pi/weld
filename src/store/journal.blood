@@ -1,0 +1,36 @@
+namespace weld.store.graph
+
+/// A compact command delta in the same database as its parent revision.
+@derive(std.Json)
+pub struct Change {
+    pub dirty: Vec<str>
+    pub updates: Vec<Entry>
+    pub baseline: str
+}
+
+pub fn stage(mut db: bsqlite.Database, change: Change) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO pending(delta) VALUES(?)", [bsqlite.OwnedVal.text(std.json.encode(change))])?
+}
+
+pub fn pending(mut db: bsqlite.Database) -> Vec<Change> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT delta FROM pending ORDER BY id")?
+    let changes: Vec<Change> = []
+    for row in rows.rows {
+        let change = std.json.decode<Change>(text(row, 0)?) ?? fail bsqlite.Error.Corrupt
+        changes.push(change)
+    }
+    changes
+}
+
+/// Promote every staged command in order, including its invalidations, or none.
+pub fn flush_pending(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changes = pending(mut db)?
+    if changes.is_empty() { return }
+    db.transaction() { mut tx =>
+        for change in changes {
+            mark(mut tx, change.dirty)?
+            publish(mut tx, change.updates, change.baseline)?
+        }
+        let _ = tx.exec("DELETE FROM pending")?
+    }?
+}
