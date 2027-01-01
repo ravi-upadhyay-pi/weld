@@ -3,16 +3,12 @@ namespace weld.cli
 /// Returns stdout on success. Failed tests still emit their report before returning an error.
 pub fn render(build: weld.engine.session.Build, options: Options) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { weld.error.WeldError } {
-    if !options.globals.stats_json.is_empty() {
-        std.sys.Fs.write_atomic(options.globals.stats_json, std.json.encode(build.stats)) catch {
-            e => fail weld.error.from_io(options.globals.stats_json, e)
-        }
-    }
+    write_stats(options.globals.stats_json, build.stats)?
     let ok = true
     for report in build.tests { if !report.passed { ok = false } }
     let text = if options.globals.json {
         let result = JsonReport {
-            command: options.command.clone(), ok, targets: options.args.clone(), outputs: build.outputs.map { entry => entry.1.clone() },
+            command: options.command.clone(), ok, targets: options.args.clone(), outputs: build.outputs.map { entry => entry.path.clone() },
             tests: build.tests.clone(), stats: build.stats
         }
         "${std.json.encode(result)}\n"
@@ -42,7 +38,7 @@ priv fn ui_mode(requested: str) -> str needs { std.sys.Env, std.sys.Stdio } {
 priv fn summary(build: weld.engine.session.Build, options: Options, mode: str, ok: bool) -> str {
     let text = ""
     if options.show_outputs {
-        for (label, path) in build.outputs { text.push("$label $path\n") }
+        for entry in build.outputs { text.push("${entry.label} ${entry.path}\n") }
         return text
     }
     let total: u64 = 0
@@ -78,4 +74,12 @@ priv fn summary(build: weld.engine.session.Build, options: Options, mode: str, o
     }
     text.push("\n")
     text
+}
+
+pub fn write_stats(path: str, stats: weld.model.report.Stats) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !path.is_empty() {
+        std.sys.Fs.write_atomic(path, std.json.encode(stats)) catch {
+            e => fail weld.error.from_io(path, e)
+        }
+    }
 }

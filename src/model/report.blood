@@ -31,19 +31,6 @@ pub struct TestReport {
 /// Output artifact materialized into the workspace output tree.
 @derive(Eq, Show)
 pub struct BuiltOutput {
-    pub label: weld.model.label.CanonicalLabel
-    pub rel_path: str
-    pub abs_path: str
-}
-
-/// Top-level structured response for a CLI command.
-@derive(Eq, Show)
-pub struct CommandReport {
-    pub command: str
-    pub ok: bool
-    pub targets: Vec<str>
-    pub materialized: Vec<BuiltOutput>
-    pub tests: Vec<TestReport>
-    pub stats: Stats
-    pub error: Option<str> = .None
+    pub label: str
+    pub path: str
 }

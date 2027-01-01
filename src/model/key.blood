@@ -3,18 +3,10 @@ namespace weld.model.key
 /// Compact category identifier for persisted build-graph nodes.
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum KeyKind {
-    RepoManifest
-    WeldModuleDef
     SourceFile
-    Glob
-    Package
-    TargetDecl
     TargetAnalysis
     ActionExec
-    DynamicAction
     MapDiscover
-    MapBatch
-    TestRun
     ActionCache
     Published
     HostTool
@@ -22,18 +14,10 @@ pub enum KeyKind {
 
 pub fn KeyKind.as_i64(kind: KeyKind) -> i64 {
     match kind {
-        .RepoManifest => 0
-        .WeldModuleDef => 1
         .SourceFile => 2
-        .Glob => 3
-        .Package => 4
-        .TargetDecl => 5
         .TargetAnalysis => 6
         .ActionExec => 7
-        .DynamicAction => 8
         .MapDiscover => 9
-        .MapBatch => 10
-        .TestRun => 11
         .ActionCache => 12
         .Published => 13
         .HostTool => 14
@@ -42,18 +26,10 @@ pub fn KeyKind.as_i64(kind: KeyKind) -> i64 {
 
 pub fn KeyKind.from_i64(raw: i64) -> Option<KeyKind> {
     match raw {
-        0 => .Some(.RepoManifest)
-        1 => .Some(.WeldModuleDef)
         2 => .Some(.SourceFile)
-        3 => .Some(.Glob)
-        4 => .Some(.Package)
-        5 => .Some(.TargetDecl)
         6 => .Some(.TargetAnalysis)
         7 => .Some(.ActionExec)
-        8 => .Some(.DynamicAction)
         9 => .Some(.MapDiscover)
-        10 => .Some(.MapBatch)
-        11 => .Some(.TestRun)
         12 => .Some(.ActionCache)
         13 => .Some(.Published)
         14 => .Some(.HostTool)
@@ -64,40 +40,24 @@ pub fn KeyKind.from_i64(raw: i64) -> Option<KeyKind> {
 /// Typed identifier of every node in the incremental build graph.
 @derive(Eq, Hash, Show, std.Json)
 pub enum Key {
-    RepoManifest { repo: weld.model.label.RepoId }
-    WeldModuleDef { repo: weld.model.label.RepoId, path: str, symbol: str }
     SourceFile { repo: weld.model.label.RepoId, rel_path: str }
-    Glob { repo: weld.model.label.RepoId, pkg: str, pattern: str }
-    Package { repo: weld.model.label.RepoId, pkg: str }
-    TargetDecl { label: weld.model.label.CanonicalLabel }
     TargetAnalysis { label: weld.model.label.ConfiguredLabel }
     ActionExec { owner: weld.model.label.ConfiguredLabel, action_idx: u32 }
-    DynamicAction { owner: weld.model.label.ConfiguredLabel, dynamic_idx: u32 }
     MapDiscover { owner: weld.model.label.ConfiguredLabel, map_name: str }
-    MapBatch { owner: weld.model.label.ConfiguredLabel, map_name: str, batch_id: str }
     ActionCache { digest: str }
     Published
     HostTool { path: str }
-    TestRun { label: weld.model.label.ConfiguredLabel, case_key: str }
 }
 
 pub fn Key.kind(key: Key) -> KeyKind {
     match key {
-        .RepoManifest { .. } => .RepoManifest
-        .WeldModuleDef { .. } => .WeldModuleDef
         .SourceFile { .. } => .SourceFile
-        .Glob { .. } => .Glob
-        .Package { .. } => .Package
-        .TargetDecl { .. } => .TargetDecl
         .TargetAnalysis { .. } => .TargetAnalysis
         .ActionExec { .. } => .ActionExec
-        .DynamicAction { .. } => .DynamicAction
         .MapDiscover { .. } => .MapDiscover
-        .MapBatch { .. } => .MapBatch
         .ActionCache { .. } => .ActionCache
         .Published => .Published
         .HostTool { .. } => .HostTool
-        .TestRun { .. } => .TestRun
     }
 }
 
@@ -115,21 +75,13 @@ pub fn Key.decode(raw: str) -> Key fails { weld.error.WeldError } {
 /// Formats a concise human-readable key label for diagnostics and cycle traces.
 pub fn Key.display_short(key: Key) -> str {
     match key {
-        .RepoManifest { repo } => "repo:${repo.format()}//"
-        .WeldModuleDef { repo, path, symbol } => "def:${repo.format()}//$path:$symbol"
         .SourceFile { repo, rel_path } => "source:${repo.format()}//$rel_path"
-        .Glob { repo, pkg, pattern } => "glob:${repo.format()}//$pkg:$pattern"
-        .Package { repo, pkg } => "pkg:${repo.format()}//$pkg"
-        .TargetDecl { label } => "decl:${label.format()}"
         .TargetAnalysis { label } => "analysis:${label.format()}"
         .ActionExec { owner, action_idx } => "action:${owner.format()}#$action_idx"
-        .DynamicAction { owner, dynamic_idx } => "dynamic:${owner.format()}#$dynamic_idx"
         .MapDiscover { owner, map_name } => "map_discover:${owner.format()}:$map_name"
-        .MapBatch { owner, map_name, batch_id } => "map_batch:${owner.format()}:$map_name:$batch_id"
         .ActionCache { digest } => "ac:$digest"
         .Published => "published"
         .HostTool { path } => "host-tool:$path"
-        .TestRun { label, case_key } => "test:${label.format()}:$case_key"
     }
 }
 

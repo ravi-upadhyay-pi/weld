@@ -81,8 +81,11 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     if opt.command.ends_with("query") {
+        let start = std.sys.Clock.now()
         let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
-        return weld.engine.query.run(repositories(d, opt.globals)?, d.current_pkg, opt.command, opt.args[0], config)?
+        let result = weld.engine.query.run(repositories(d, opt.globals)?, d.current_pkg, opt.command, opt.args[0], config)?
+        weld.cli.write_stats(opt.globals.stats_json, weld.model.report.Stats { duration_ms: (std.sys.Clock.now() - start) / 1000000 })?
+        return result
     }
     // A command observes one checkout baseline and publishes one graph checkpoint.
     // The lock survives clean so waiters never end up holding different inodes.
@@ -111,6 +114,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     }
     let built = build(d, opt, mut memo)?
     if built.runnable is .Some(target) {
+        weld.cli.write_stats(opt.globals.stats_json, built.stats)?
         if opt.command == "run" {
             std.sys.Fs.lock(lock, .Unlock) catch { e => fail weld.error.from_io(output, e) }
             return weld.install.run(d.repo_root, target, opt.passthrough)?
@@ -119,7 +123,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     }
     if !opt.out.is_empty() {
         if built.outputs.len() != 1 { fail weld.error.msg("--out requires one output file") }
-        export_file(built.outputs[0].1, opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
+        export_file(built.outputs[0].path, opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
     }
     weld.cli.render(built, opt)?
 }
@@ -145,7 +149,7 @@ priv fn prepare_run(cwd: str, opt: weld.cli.Options, mut memo: weld.engine.plan.
     let built = build(d, opt, mut memo)?
     let .Some(target) = built.runnable else { fail weld.error.msg("missing runnable target") }
     let command = weld.install.command(d.repo_root, target, opt.passthrough)?
-    weld.daemon.Program { command, target: target.label.target.format(), outputs: built.outputs.map { entry => entry.1.clone() } }
+    weld.daemon.Program { command, target: target.label.target.format(), outputs: built.outputs.map { entry => entry.path.clone() } }
 }
 
 priv fn acquire(output: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {

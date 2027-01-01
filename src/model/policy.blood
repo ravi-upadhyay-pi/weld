@@ -60,15 +60,6 @@ pub enum CasRetention {
     Frontier
 }
 
-/// Strategy used to detect workspace file modifications.
-@derive(Copy, Eq, Hash, Show)
-pub enum WatcherMode {
-    Auto
-    Git
-    Watch
-    Cold
-}
-
 @derive(Eq, Show)
 pub struct StorageConfig {
     pub cas_retention: CasRetention = .All

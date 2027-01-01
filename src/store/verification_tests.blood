@@ -11,14 +11,15 @@ priv struct GraphOracle {
     target: weld.model.key.NodeState = .Valid
 }
 
-priv fn package_key(name: str) -> weld.model.key.Key {
-    .Package { repo: weld.model.label.RepoId.root(), pkg: name.clone() }
+priv fn analysis_key(name: str) -> weld.model.key.Key {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: name.clone() }
+    .TargetAnalysis { label: weld.model.label.ConfiguredLabel { target, config_id: "test" } }
 }
 
 priv fn rebuild(mut db: bsqlite.Database, mut model: GraphOracle, switch_input: bool, change_value: bool, refresh_target: bool)
     needs { std.sys.Fs } fails { bsqlite.Error } {
-    let choice = package_key("choice")
-    let target = package_key("target")
+    let choice = analysis_key("choice")
+    let target = analysis_key("target")
     let ledger = weld.engine.ledger.Ledger {}
     let previous = ledger.read(mut db, choice)?
     if switch_input { model.input = 1 - model.input }
@@ -37,8 +38,8 @@ priv fn rebuild(mut db: bsqlite.Database, mut model: GraphOracle, switch_input: 
 
 priv fn graph_trace(mut tape: std.Tape) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let model = GraphOracle {}
-    let choice = package_key("choice").encode()
-    let target = package_key("target").encode()
+    let choice = analysis_key("choice").encode()
+    let target = analysis_key("target").encode()
     let _ = {
         let db = open("/graph.db")?
         defer bsqlite.Database.close(move db)

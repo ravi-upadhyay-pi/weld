@@ -11,7 +11,7 @@ test "key encoding round-trips configured actions" {
 }
 
 test "key decoding rejects trailing data" {
-    let key = Key.RepoManifest { repo: weld.model.label.RepoId.root() }
+    let key = Key.SourceFile { repo: weld.model.label.RepoId.root(), rel_path: "src" }
 
     assert (try Key.decode("${key.encode()}!")).is_err()
 }

@@ -19,14 +19,6 @@ pub fn is_valid_sha256(s: str) -> bool {
     s.len() == 64 && std.enc.is_lower_hex(s)
 }
 
-/// Lightweight filesystem stat fingerprint for change-detection fast paths.
-@derive(Copy, Eq, Show)
-pub struct FileStamp {
-    pub size_bytes: u64
-    pub mtime_ns: i64
-    pub executable: bool
-}
-
 @derive(Eq, Ord, Show, std.Json)
 pub struct TreeEntry {
     pub rel_path: str

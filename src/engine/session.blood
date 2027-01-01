@@ -1,7 +1,7 @@
 namespace weld.engine.session
 
 pub struct Build {
-    pub outputs: Vec<(str, str)> = []
+    pub outputs: Vec<weld.model.report.BuiltOutput> = []
     pub tests: Vec<weld.model.report.TestReport> = []
     pub stats: weld.model.report.Stats = weld.model.report.Stats {}
     pub runnable: Option<weld.model.provider.AnalysisResult> = .None
@@ -151,7 +151,7 @@ priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, label: 
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
     project(mut s, id)?
     let path = "$root/${weld.exec.staging.relative(id)?}"
-    let entry = (label.format(), path.clone())
+    let entry = weld.model.report.BuiltOutput { label: label.format(), path: path.clone() }
     if s.build.outputs.contains(entry) { return }
     if id is .Source { repo, rel_path } {
         let dir = roots.get(repo.name) ?? fail weld.error.msg("unknown repository ${repo.name}")
