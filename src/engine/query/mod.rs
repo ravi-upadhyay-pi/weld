@@ -3,6 +3,7 @@ mod parser;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::mem;
 use std::slice;
 
 use anyhow::Result;
@@ -24,7 +25,6 @@ use crate::engine::scheduler::CallStack;
 use crate::fs_util::glob_matches;
 use crate::model::AqueryAction;
 use crate::model::CanonicalLabel;
-use crate::model::ConfiguredLabel;
 use crate::model::RepoId;
 
 /// Result of evaluating a `weld aquery` expression (either action nodes or artifact path sets).
@@ -39,6 +39,13 @@ enum AqueryValue {
     Paths(BTreeSet<String>),
 }
 
+#[derive(Clone, Copy)]
+enum SetOp {
+    Union,
+    Diff,
+    Intersect,
+}
+
 /// Evaluates a `weld uquery` expression over declared targets (including all `select()` branches).
 pub fn eval_uquery(
     session: &CommandSession<'_>,
@@ -48,8 +55,21 @@ pub fn eval_uquery(
     stack: &CallStack,
 ) -> Result<Vec<String>> {
     let expr = parse_query(expr_str, "uquery")?;
-    let result = eval_uquery_expr(session, &expr, current_repo, current_pkg, stack)?;
-    Ok(result.into_iter().collect())
+    let result = eval_target_expr(
+        session,
+        &expr,
+        stack,
+        &|items| {
+            Ok(session
+                .expand_patterns(items, current_repo, current_pkg, stack)?
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect())
+        },
+        &|label| direct_uquery_deps(session, label, stack),
+        |label| label,
+    )?;
+    Ok(result.into_iter().map(|label| label.canonical()).collect())
 }
 
 /// Evaluates a `weld cquery` expression over configured targets (respects `select()`, skips incompatible).
@@ -61,7 +81,14 @@ pub fn eval_cquery(
     stack: &CallStack,
 ) -> Result<Vec<String>> {
     let expr = parse_query(expr_str, "cquery")?;
-    let result = eval_cquery_expr(session, &expr, current_repo, current_pkg, stack)?;
+    let result = eval_target_expr(
+        session,
+        &expr,
+        stack,
+        &|items| expand_compatible_targets(session, items, current_repo, current_pkg, stack),
+        &|configured| direct_configured_deps(session, configured, stack),
+        |configured| &configured.target,
+    )?;
     Ok(result
         .into_iter()
         .map(|configured| configured.target.canonical())
@@ -83,163 +110,99 @@ pub fn eval_aquery(
     match eval_aquery_expr(session, &expr, current_repo, current_pkg, stack, &mut index)? {
         AqueryValue::Actions(keys) => Ok(AqueryResult::Actions(
             keys.into_iter()
-                .filter_map(|key| index.get(&key).cloned())
+                .filter_map(|key| index.remove(&key))
                 .collect(),
         )),
         AqueryValue::Paths(paths) => Ok(AqueryResult::Paths(paths.into_iter().collect())),
     }
 }
 
-fn eval_uquery_expr(
+fn eval_target_expr<N: Ord + Clone>(
     session: &CommandSession<'_>,
     expr: &QueryExpr,
-    current_repo: &RepoId,
-    current_pkg: &str,
     stack: &CallStack,
-) -> Result<BTreeSet<String>> {
+    expand: &impl Fn(&[String]) -> Result<BTreeSet<N>>,
+    direct_deps: &impl Fn(&N) -> Result<BTreeSet<N>>,
+    label_of: fn(&N) -> &CanonicalLabel,
+) -> Result<BTreeSet<N>> {
     match expr {
-        QueryExpr::Pattern(pattern) => {
-            let expanded = session.expand_patterns(
-                slice::from_ref(pattern),
-                current_repo,
-                current_pkg,
-                stack,
-            )?;
-            Ok(expanded
-                .into_iter()
-                .map(|(label, _)| label.canonical())
-                .collect())
-        }
-        QueryExpr::Set(items) => {
-            let expanded = session.expand_patterns(items, current_repo, current_pkg, stack)?;
-            Ok(expanded
-                .into_iter()
-                .map(|(label, _)| label.canonical())
-                .collect())
-        }
+        QueryExpr::Pattern(pattern) => expand(slice::from_ref(pattern)),
+        QueryExpr::Set(items) => expand(items),
         QueryExpr::Deps(inner, max_depth) => {
-            let roots = eval_uquery_expr(session, inner, current_repo, current_pkg, stack)?;
-            bfs_deps(&roots, *max_depth, |raw| {
-                direct_uquery_deps(session, raw, current_repo, stack)
-            })
+            let roots = eval_target_expr(session, inner, stack, expand, direct_deps, label_of)?;
+            bfs_deps(&roots, *max_depth, direct_deps)
         }
         QueryExpr::Rdeps(universe_expr, target_expr, max_depth) => {
             let universe =
-                eval_uquery_expr(session, universe_expr, current_repo, current_pkg, stack)?;
-            let targets = eval_uquery_expr(session, target_expr, current_repo, current_pkg, stack)?;
-            bfs_rdeps(&universe, &targets, *max_depth, |raw| {
-                direct_uquery_deps(session, raw, current_repo, stack)
-            })
+                eval_target_expr(session, universe_expr, stack, expand, direct_deps, label_of)?;
+            let targets =
+                eval_target_expr(session, target_expr, stack, expand, direct_deps, label_of)?;
+            bfs_rdeps(&universe, &targets, *max_depth, direct_deps)
         }
         QueryExpr::Kind(pattern, inner) => {
-            let candidates = eval_uquery_expr(session, inner, current_repo, current_pkg, stack)?;
+            let candidates =
+                eval_target_expr(session, inner, stack, expand, direct_deps, label_of)?;
             let mut matched = BTreeSet::new();
-            for raw_label in candidates {
-                let label = CanonicalLabel::parse(&raw_label, current_repo, "")?;
+            for item in candidates {
+                let label = label_of(&item);
                 if label.repo.as_str() == WELD_VIRTUAL_REPO {
                     continue;
                 }
-                let (decl, _) = session.demand_target_decl(&label, stack)?;
-                if decl.rule.name.contains(pattern) || glob_matches(pattern, &decl.rule.name) {
-                    matched.insert(raw_label);
+                let (decl, _) = session.demand_target_decl(label, stack)?;
+                if matches_kind(pattern, &decl.rule.name) {
+                    matched.insert(item);
                 }
             }
             Ok(matched)
         }
-        QueryExpr::Union(left, right) => {
-            let mut a = eval_uquery_expr(session, left, current_repo, current_pkg, stack)?;
-            a.extend(eval_uquery_expr(
-                session,
-                right,
-                current_repo,
-                current_pkg,
-                stack,
-            )?);
-            Ok(a)
-        }
-        QueryExpr::Diff(left, right) => {
-            let a = eval_uquery_expr(session, left, current_repo, current_pkg, stack)?;
-            let b = eval_uquery_expr(session, right, current_repo, current_pkg, stack)?;
-            Ok(a.difference(&b).cloned().collect())
-        }
-        QueryExpr::Intersect(left, right) => {
-            let a = eval_uquery_expr(session, left, current_repo, current_pkg, stack)?;
-            let b = eval_uquery_expr(session, right, current_repo, current_pkg, stack)?;
-            Ok(a.intersection(&b).cloned().collect())
-        }
+        QueryExpr::Union(left, right) => eval_target_set_op(
+            SetOp::Union,
+            session,
+            left,
+            right,
+            stack,
+            expand,
+            direct_deps,
+            label_of,
+        ),
+        QueryExpr::Diff(left, right) => eval_target_set_op(
+            SetOp::Diff,
+            session,
+            left,
+            right,
+            stack,
+            expand,
+            direct_deps,
+            label_of,
+        ),
+        QueryExpr::Intersect(left, right) => eval_target_set_op(
+            SetOp::Intersect,
+            session,
+            left,
+            right,
+            stack,
+            expand,
+            direct_deps,
+            label_of,
+        ),
         QueryExpr::Inputs(_) | QueryExpr::Outputs(_) => bail!("inputs/outputs require aquery"),
     }
 }
 
-fn eval_cquery_expr(
+#[allow(clippy::too_many_arguments)]
+fn eval_target_set_op<N: Ord + Clone>(
+    op: SetOp,
     session: &CommandSession<'_>,
-    expr: &QueryExpr,
-    current_repo: &RepoId,
-    current_pkg: &str,
+    left: &QueryExpr,
+    right: &QueryExpr,
     stack: &CallStack,
-) -> Result<BTreeSet<ConfiguredLabel>> {
-    match expr {
-        QueryExpr::Pattern(pattern) => expand_compatible_targets(
-            session,
-            slice::from_ref(pattern),
-            current_repo,
-            current_pkg,
-            stack,
-        ),
-        QueryExpr::Set(items) => {
-            expand_compatible_targets(session, items, current_repo, current_pkg, stack)
-        }
-        QueryExpr::Deps(inner, max_depth) => {
-            let roots = eval_cquery_expr(session, inner, current_repo, current_pkg, stack)?;
-            bfs_deps(&roots, *max_depth, |configured| {
-                direct_configured_deps(session, configured, stack)
-            })
-        }
-        QueryExpr::Rdeps(universe_expr, target_expr, max_depth) => {
-            let universe =
-                eval_cquery_expr(session, universe_expr, current_repo, current_pkg, stack)?;
-            let targets = eval_cquery_expr(session, target_expr, current_repo, current_pkg, stack)?;
-            bfs_rdeps(&universe, &targets, *max_depth, |configured| {
-                direct_configured_deps(session, configured, stack)
-            })
-        }
-        QueryExpr::Kind(pattern, inner) => {
-            let candidates = eval_cquery_expr(session, inner, current_repo, current_pkg, stack)?;
-            let mut matched = BTreeSet::new();
-            for configured in candidates {
-                if configured.target.repo.as_str() == WELD_VIRTUAL_REPO {
-                    continue;
-                }
-                let (decl, _) = session.demand_target_decl(&configured.target, stack)?;
-                if decl.rule.name.contains(pattern) || glob_matches(pattern, &decl.rule.name) {
-                    matched.insert(configured);
-                }
-            }
-            Ok(matched)
-        }
-        QueryExpr::Union(left, right) => {
-            let mut a = eval_cquery_expr(session, left, current_repo, current_pkg, stack)?;
-            a.extend(eval_cquery_expr(
-                session,
-                right,
-                current_repo,
-                current_pkg,
-                stack,
-            )?);
-            Ok(a)
-        }
-        QueryExpr::Diff(left, right) => {
-            let a = eval_cquery_expr(session, left, current_repo, current_pkg, stack)?;
-            let b = eval_cquery_expr(session, right, current_repo, current_pkg, stack)?;
-            Ok(a.difference(&b).cloned().collect())
-        }
-        QueryExpr::Intersect(left, right) => {
-            let a = eval_cquery_expr(session, left, current_repo, current_pkg, stack)?;
-            let b = eval_cquery_expr(session, right, current_repo, current_pkg, stack)?;
-            Ok(a.intersection(&b).cloned().collect())
-        }
-        QueryExpr::Inputs(_) | QueryExpr::Outputs(_) => bail!("inputs/outputs require aquery"),
-    }
+    expand: &impl Fn(&[String]) -> Result<BTreeSet<N>>,
+    direct_deps: &impl Fn(&N) -> Result<BTreeSet<N>>,
+    label_of: fn(&N) -> &CanonicalLabel,
+) -> Result<BTreeSet<N>> {
+    let a = eval_target_expr(session, left, stack, expand, direct_deps, label_of)?;
+    let b = eval_target_expr(session, right, stack, expand, direct_deps, label_of)?;
+    Ok(apply_set_op(op, a, b))
 }
 
 fn eval_aquery_expr(
@@ -317,81 +280,147 @@ fn eval_aquery_expr(
             let matched = candidates
                 .into_iter()
                 .filter(|key| {
-                    index.get(key).is_some_and(|action| {
-                        action.category.contains(pattern) || glob_matches(pattern, &action.category)
-                    })
+                    index
+                        .get(key)
+                        .is_some_and(|action| matches_kind(pattern, &action.category))
                 })
                 .collect();
             Ok(AqueryValue::Actions(matched))
         }
-        QueryExpr::Inputs(inner) => {
-            let actions = expect_actions(
-                eval_aquery_expr(session, inner, current_repo, current_pkg, stack, index)?,
-                "inputs",
-            )?;
-            let mut paths = BTreeSet::new();
-            for key in actions {
-                if let Some(action) = index.get(&key) {
-                    paths.extend(action.inputs.iter().cloned());
-                }
-            }
-            Ok(AqueryValue::Paths(paths))
-        }
-        QueryExpr::Outputs(inner) => {
-            let actions = expect_actions(
-                eval_aquery_expr(session, inner, current_repo, current_pkg, stack, index)?,
-                "outputs",
-            )?;
-            let mut paths = BTreeSet::new();
-            for key in actions {
-                if let Some(action) = index.get(&key) {
-                    paths.extend(action.outputs.iter().cloned());
-                }
-            }
-            Ok(AqueryValue::Paths(paths))
-        }
-        QueryExpr::Union(left, right) => {
-            let lhs = eval_aquery_expr(session, left, current_repo, current_pkg, stack, index)?;
-            let rhs = eval_aquery_expr(session, right, current_repo, current_pkg, stack, index)?;
-            match (lhs, rhs) {
-                (AqueryValue::Actions(mut a), AqueryValue::Actions(b)) => {
-                    a.extend(b);
-                    Ok(AqueryValue::Actions(a))
-                }
-                (AqueryValue::Paths(mut a), AqueryValue::Paths(b)) => {
-                    a.extend(b);
-                    Ok(AqueryValue::Paths(a))
-                }
-                _ => bail!("cannot union action set with path set in aquery"),
-            }
-        }
-        QueryExpr::Diff(left, right) => {
-            let lhs = eval_aquery_expr(session, left, current_repo, current_pkg, stack, index)?;
-            let rhs = eval_aquery_expr(session, right, current_repo, current_pkg, stack, index)?;
-            match (lhs, rhs) {
-                (AqueryValue::Actions(a), AqueryValue::Actions(b)) => {
-                    Ok(AqueryValue::Actions(a.difference(&b).cloned().collect()))
-                }
-                (AqueryValue::Paths(a), AqueryValue::Paths(b)) => {
-                    Ok(AqueryValue::Paths(a.difference(&b).cloned().collect()))
-                }
-                _ => bail!("cannot subtract action set and path set in aquery"),
-            }
-        }
-        QueryExpr::Intersect(left, right) => {
-            let lhs = eval_aquery_expr(session, left, current_repo, current_pkg, stack, index)?;
-            let rhs = eval_aquery_expr(session, right, current_repo, current_pkg, stack, index)?;
-            match (lhs, rhs) {
-                (AqueryValue::Actions(a), AqueryValue::Actions(b)) => {
-                    Ok(AqueryValue::Actions(a.intersection(&b).cloned().collect()))
-                }
-                (AqueryValue::Paths(a), AqueryValue::Paths(b)) => {
-                    Ok(AqueryValue::Paths(a.intersection(&b).cloned().collect()))
-                }
-                _ => bail!("cannot intersect action set with path set in aquery"),
-            }
+        QueryExpr::Inputs(inner) => eval_aquery_paths(
+            session,
+            inner,
+            current_repo,
+            current_pkg,
+            stack,
+            index,
+            true,
+        ),
+        QueryExpr::Outputs(inner) => eval_aquery_paths(
+            session,
+            inner,
+            current_repo,
+            current_pkg,
+            stack,
+            index,
+            false,
+        ),
+        QueryExpr::Union(left, right) => combine_aquery_exprs(
+            SetOp::Union,
+            session,
+            left,
+            right,
+            current_repo,
+            current_pkg,
+            stack,
+            index,
+        ),
+        QueryExpr::Diff(left, right) => combine_aquery_exprs(
+            SetOp::Diff,
+            session,
+            left,
+            right,
+            current_repo,
+            current_pkg,
+            stack,
+            index,
+        ),
+        QueryExpr::Intersect(left, right) => combine_aquery_exprs(
+            SetOp::Intersect,
+            session,
+            left,
+            right,
+            current_repo,
+            current_pkg,
+            stack,
+            index,
+        ),
+    }
+}
+
+fn eval_aquery_paths(
+    session: &CommandSession<'_>,
+    inner: &QueryExpr,
+    current_repo: &RepoId,
+    current_pkg: &str,
+    stack: &CallStack,
+    index: &mut BTreeMap<ActionKey, AqueryAction>,
+    inputs: bool,
+) -> Result<AqueryValue> {
+    let actions = expect_actions(
+        eval_aquery_expr(session, inner, current_repo, current_pkg, stack, index)?,
+        if inputs { "inputs" } else { "outputs" },
+    )?;
+    let mut paths = BTreeSet::new();
+    for key in actions {
+        if let Some(action) = index.get(&key) {
+            let items = if inputs {
+                &action.inputs
+            } else {
+                &action.outputs
+            };
+            paths.extend(items.iter().cloned());
         }
     }
+    Ok(AqueryValue::Paths(paths))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn combine_aquery_exprs(
+    op: SetOp,
+    session: &CommandSession<'_>,
+    left: &QueryExpr,
+    right: &QueryExpr,
+    current_repo: &RepoId,
+    current_pkg: &str,
+    stack: &CallStack,
+    index: &mut BTreeMap<ActionKey, AqueryAction>,
+) -> Result<AqueryValue> {
+    let lhs = eval_aquery_expr(session, left, current_repo, current_pkg, stack, index)?;
+    let rhs = eval_aquery_expr(session, right, current_repo, current_pkg, stack, index)?;
+    match (lhs, rhs) {
+        (AqueryValue::Actions(a), AqueryValue::Actions(b)) => {
+            Ok(AqueryValue::Actions(apply_set_op(op, a, b)))
+        }
+        (AqueryValue::Paths(a), AqueryValue::Paths(b)) => {
+            Ok(AqueryValue::Paths(apply_set_op(op, a, b)))
+        }
+        _ => {
+            let verb = match op {
+                SetOp::Union => "union",
+                SetOp::Diff => "subtract",
+                SetOp::Intersect => "intersect",
+            };
+            bail!("cannot {verb} action set with path set in aquery")
+        }
+    }
+}
+
+fn apply_set_op<T: Ord>(op: SetOp, mut a: BTreeSet<T>, mut b: BTreeSet<T>) -> BTreeSet<T> {
+    match op {
+        SetOp::Union => {
+            if a.len() < b.len() {
+                mem::swap(&mut a, &mut b);
+            }
+            a.extend(b);
+            a
+        }
+        SetOp::Diff => {
+            a.retain(|item| !b.contains(item));
+            a
+        }
+        SetOp::Intersect => {
+            if a.len() > b.len() {
+                mem::swap(&mut a, &mut b);
+            }
+            a.retain(|item| b.contains(item));
+            a
+        }
+    }
+}
+
+fn matches_kind(pattern: &str, value: &str) -> bool {
+    value.contains(pattern) || glob_matches(pattern, value)
 }
 
 fn expect_actions(value: AqueryValue, func: &str) -> Result<BTreeSet<ActionKey>> {

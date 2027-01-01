@@ -12,9 +12,12 @@ use serde_json::json;
 use crate::config::ConfigId;
 use crate::config::PlatformSpec;
 use crate::engine::CommandSession;
+use crate::engine::exec_action::collect_cmd_env_inputs;
+use crate::engine::mapped_test::encode_map_item_key;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::make_edge;
 use crate::exec::canonical_cmd_args;
+use crate::exec::local::SubprocessOutput;
 use crate::exec::local::render_cmd_args_with_tsets;
 use crate::exec::local::render_cmd_string_with_tsets;
 use crate::exec::local::run_subprocess;
@@ -30,7 +33,6 @@ use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Edge;
 use crate::model::FileObservation;
-use crate::model::Key;
 use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
@@ -41,9 +43,6 @@ use crate::model::TestCaseReport;
 use crate::model::TestOutcome;
 use crate::model::TestVerdict;
 use crate::model::Value;
-use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
-use crate::starlark::conv_cmd_json::is_host_env_tracked;
 
 /// Options controlling `weld test` execution.
 #[derive(Debug, Clone, Default)]
@@ -88,7 +87,7 @@ impl CommandSession<'_> {
             target: label.clone(),
             config: self.target_config_id(),
         };
-        let (analysis, _) = self.demand_target_analysis(&configured, stack)?;
+        let (analysis, analysis_rec) = self.demand_target_analysis(&configured, stack)?;
         if analysis.incompatible {
             return Ok((
                 TargetTestReport {
@@ -119,24 +118,42 @@ impl CommandSession<'_> {
             );
         }
         Ok((
-            self.execute_single_test(&configured, test_info, options.rerun, stack)?,
+            self.execute_single_test(&configured, &analysis_rec, test_info, options.rerun, stack)?,
             false,
         ))
+    }
+
+    pub(super) fn promote_reused_verdict(
+        &self,
+        encoded: &[u8],
+        prev: &NodeRecord,
+        edges: &[Edge],
+    ) -> Result<()> {
+        let prev_edges = self.store.get_forward_edges(encoded)?;
+        if prev_edges.as_ref() != edges {
+            let promoted = NodeRecord {
+                state: NodeState::Valid,
+                error: None,
+                updated_run_id: self.store.run_id(),
+                ..prev.clone()
+            };
+            self.store.put_node(promoted, Some(edges.into()))?;
+        } else if prev.state != NodeState::Valid {
+            self.store
+                .promote_node_valid(encoded, self.store.run_id())?;
+        }
+        Ok(())
     }
 
     fn execute_single_test(
         &self,
         configured: &ConfiguredLabel,
+        analysis_rec: &NodeRecord,
         test_info: &BTreeMap<String, ProviderValue>,
         rerun: bool,
         stack: &CallStack,
     ) -> Result<TargetTestReport> {
-        let item_key = Key::MapItem {
-            owner: configured.clone(),
-            map_name: "default".to_string(),
-            item_id: "main".to_string(),
-        };
-        let encoded = item_key.encode();
+        let encoded = encode_map_item_key(configured, "default", "main");
         if !rerun
             && let Some(prev) = self.store.get_node(&encoded)?
             && prev.state == NodeState::Valid
@@ -158,43 +175,14 @@ impl CommandSession<'_> {
             );
         };
         let env_specs = extract_env_specs(test_info);
-        let mut edges = Vec::new();
-        let mut needed_artifacts = Vec::new();
-        let mut host_paths = Vec::new();
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
-        collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut needed_artifacts);
-        collect_cmd_host_paths_with_tsets(cmd_spec, &resolve_tset, &mut host_paths);
-        for (env_key, spec) in &env_specs {
-            collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut needed_artifacts);
-            if is_host_env_tracked(env_key) {
-                collect_cmd_host_paths_with_tsets(spec, &resolve_tset, &mut host_paths);
-            }
-        }
-        let (_, analysis_rec) = self.demand_target_analysis(configured, stack)?;
-        edges.push(make_edge(0, &analysis_rec));
-        let mut inputs = BTreeMap::new();
-        let mut visited_written = BTreeSet::new();
-        for id in needed_artifacts {
-            if !inputs.contains_key(&id) {
-                let val = self.resolve_artifact_value_deferred(&id, stack, &mut edges)?;
-                inputs.insert(id.clone(), val);
-            }
-            self.collect_transitive_written_inputs_deferred(
-                &id,
-                stack,
-                &mut visited_written,
-                &mut edges,
-                &mut inputs,
-            )?;
-        }
-        let mut host_obs = BTreeMap::new();
-        for path in host_paths {
-            let rec = self.demand_node(&Key::HostFile { path: path.clone() }, stack)?;
-            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
-                host_obs.insert(path, obs.clone());
-            }
-            edges.push(make_edge(edges.len(), &rec));
-        }
+        let (inputs, host_obs, edges) = self.resolve_single_test_inputs(
+            analysis_rec,
+            cmd_spec,
+            &env_specs,
+            &resolve_tset,
+            stack,
+        )?;
         let input_digest = compute_single_test_digest(
             cmd_spec,
             &env_specs,
@@ -216,11 +204,55 @@ impl CommandSession<'_> {
                 vec![case_report_from_verdict(verdict.clone(), true)],
             ));
         }
-        self.ensure_inputs_local_or_recover(&inputs, stack)?;
+        let output =
+            self.run_single_test_sandboxed(cmd_spec, &env_specs, &inputs, &resolve_tset, stack)?;
+        let verdict = self.record_single_test_verdict(encoded, input_digest, output, edges)?;
+        Ok(target_test_report(
+            &configured.target.canonical(),
+            vec![case_report_from_verdict(verdict, false)],
+        ))
+    }
+
+    fn resolve_single_test_inputs(
+        &self,
+        analysis_rec: &NodeRecord,
+        cmd_spec: &CmdArgsSpec,
+        env_specs: &BTreeMap<String, CmdArgsSpec>,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        stack: &CallStack,
+    ) -> Result<(
+        BTreeMap<ArtifactId, ArtifactValue>,
+        BTreeMap<String, FileObservation>,
+        Vec<Edge>,
+    )> {
+        let mut needed_artifacts = Vec::new();
+        let mut host_paths = Vec::new();
+        collect_cmd_env_inputs(
+            cmd_spec,
+            env_specs,
+            resolve_tset,
+            &mut needed_artifacts,
+            &mut host_paths,
+        );
+        let mut edges = vec![make_edge(0, analysis_rec)];
+        let inputs = self.resolve_inputs_deferred(needed_artifacts, stack, &mut edges)?;
+        let host_obs = self.collect_host_observations(host_paths, stack, &mut edges)?;
+        Ok((inputs, host_obs, edges))
+    }
+
+    fn run_single_test_sandboxed(
+        &self,
+        cmd_spec: &CmdArgsSpec,
+        env_specs: &BTreeMap<String, CmdArgsSpec>,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+        stack: &CallStack,
+    ) -> Result<SubprocessOutput> {
+        self.ensure_inputs_local_or_recover(inputs, stack)?;
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
-        stage_inputs(sandbox.root(), &inputs, &self.cache)?;
-        let argv = render_cmd_args_with_tsets(cmd_spec, sandbox.root(), &resolve_tset)?;
-        let env_map = render_env_map(&env_specs, sandbox.root(), &resolve_tset)?;
+        stage_inputs(sandbox.root(), inputs, &self.cache)?;
+        let argv = render_cmd_args_with_tsets(cmd_spec, sandbox.root(), resolve_tset)?;
+        let env_map = render_env_map(env_specs, sandbox.root(), resolve_tset)?;
         let output = run_subprocess(
             sandbox.root(),
             sandbox.tmp_dir(),
@@ -231,6 +263,16 @@ impl CommandSession<'_> {
         self.counters
             .map_items_executed
             .fetch_add(1, Ordering::Relaxed);
+        Ok(output)
+    }
+
+    fn record_single_test_verdict(
+        &self,
+        encoded: Vec<u8>,
+        input_digest: String,
+        output: SubprocessOutput,
+        edges: Vec<Edge>,
+    ) -> Result<TestVerdict> {
         let outcome = if output.exit_code == 0 {
             TestOutcome::Pass
         } else {
@@ -270,32 +312,7 @@ impl CommandSession<'_> {
             },
             Some(edges.into()),
         )?;
-        Ok(target_test_report(
-            &configured.target.canonical(),
-            vec![case_report_from_verdict(verdict, false)],
-        ))
-    }
-
-    pub(super) fn promote_reused_verdict(
-        &self,
-        encoded: &[u8],
-        prev: &NodeRecord,
-        edges: &[Edge],
-    ) -> Result<()> {
-        let prev_edges = self.store.get_forward_edges(encoded)?;
-        if prev_edges.as_ref() != edges {
-            let promoted = NodeRecord {
-                state: NodeState::Valid,
-                error: None,
-                updated_run_id: self.store.run_id(),
-                ..prev.clone()
-            };
-            self.store.put_node(promoted, Some(edges.into()))?;
-        } else if prev.state != NodeState::Valid {
-            self.store
-                .promote_node_valid(encoded, self.store.run_id())?;
-        }
-        Ok(())
+        Ok(verdict)
     }
 
     fn expand_test_target_inner(
@@ -311,6 +328,10 @@ impl CommandSession<'_> {
         if !visiting.insert(canonical.clone()) {
             bail!("test_suite cycle detected involving '{canonical}'");
         }
+        if seen.contains(&canonical) {
+            visiting.remove(&canonical);
+            return Ok(());
+        }
         let (analysis, _) = self.demand_target_analysis(
             &ConfiguredLabel {
                 target: label.clone(),
@@ -318,32 +339,36 @@ impl CommandSession<'_> {
             },
             stack,
         )?;
-        if let Some(test_info) = analysis.providers.get(&CanonicalProviderId::test_info())
-            && test_info.get("type") == Some(&ProviderValue::Str("suite".to_string()))
+        let is_suite = analysis
+            .providers
+            .get(&CanonicalProviderId::test_info())
+            .is_some_and(|info| matches!(info.get("type"), Some(ProviderValue::Str(kind)) if kind == "suite"));
+        if is_suite
+            && let Some(ProviderValue::List(member_tests)) = analysis
+                .providers
+                .get(&CanonicalProviderId::test_info())
+                .and_then(|info| info.get("suite_tests"))
         {
-            if let Some(ProviderValue::List(member_tests)) = test_info.get("suite_tests") {
-                for member in member_tests {
-                    if let ProviderValue::Label {
-                        label: member_label,
-                        ..
-                    } = member
-                    {
-                        self.expand_test_target_inner(
-                            member_label,
-                            config,
-                            stack,
-                            visiting,
-                            seen,
-                            expanded,
-                        )?;
-                    }
-                }
+            for member in member_tests {
+                let ProviderValue::Label {
+                    label: member_label,
+                    ..
+                } = member
+                else {
+                    continue;
+                };
+                self.expand_test_target_inner(
+                    member_label,
+                    config,
+                    stack,
+                    visiting,
+                    seen,
+                    expanded,
+                )?;
             }
-            visiting.remove(&canonical);
-            return Ok(());
         }
         visiting.remove(&canonical);
-        if seen.insert(canonical) {
+        if seen.insert(canonical) && !is_suite {
             expanded.push(label.clone());
         }
         Ok(())
@@ -402,23 +427,24 @@ pub(super) fn extract_env_specs(
     fields: &BTreeMap<String, ProviderValue>,
 ) -> BTreeMap<String, CmdArgsSpec> {
     let mut map = BTreeMap::new();
-    if let Some(ProviderValue::Dict(entries)) = fields.get("env") {
-        for (key, val) in entries {
-            match val {
-                ProviderValue::CmdArgs(spec) => {
-                    map.insert(key.clone(), spec.clone());
-                }
-                ProviderValue::Str(text) => {
-                    map.insert(
-                        key.clone(),
-                        CmdArgsSpec {
-                            parts: vec![CmdArgPart::Literal(text.clone())],
-                            ..CmdArgsSpec::default()
-                        },
-                    );
-                }
-                _ => {}
+    let Some(ProviderValue::Dict(entries)) = fields.get("env") else {
+        return map;
+    };
+    for (key, val) in entries {
+        match val {
+            ProviderValue::CmdArgs(spec) => {
+                map.insert(key.clone(), spec.clone());
             }
+            ProviderValue::Str(text) => {
+                map.insert(
+                    key.clone(),
+                    CmdArgsSpec {
+                        parts: vec![CmdArgPart::Literal(text.clone())],
+                        ..CmdArgsSpec::default()
+                    },
+                );
+            }
+            _ => {}
         }
     }
     map

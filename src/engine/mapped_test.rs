@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use serde_json::json;
 
 use crate::engine::CommandSession;
+use crate::engine::exec_action::collect_cmd_env_inputs;
+use crate::engine::exec_action::fold_host_digest;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::make_edge;
@@ -25,13 +26,13 @@ use crate::exec::map_protocol::run_test_batch;
 use crate::exec::map_protocol::verdict_from_batch_entry;
 use crate::exec::staging::ExecSandbox;
 use crate::exec::staging::stage_inputs;
-use crate::fs_util::sha256_bytes;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::CanonicalLabel;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Edge;
+use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::KeyKind;
 use crate::model::MapDiscoverValue;
@@ -43,9 +44,6 @@ use crate::model::TestCaseReport;
 use crate::model::TestCaseSpec;
 use crate::model::TestOutcome;
 use crate::model::Value;
-use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
-use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
-use crate::starlark::conv_cmd_json::is_host_env_tracked;
 
 impl CommandSession<'_> {
     /// Computes `Key::MapDiscover` by executing the discovery command over staged inputs.
@@ -68,12 +66,7 @@ impl CommandSession<'_> {
             })?
             .clone();
         let mut edges = vec![make_edge(0, &analysis_rec)];
-        let (inputs, host_paths) =
-            self.collect_map_inputs(&spec, &spec.discover_cmd, stack, &mut edges)?;
-        for path in host_paths {
-            let rec = self.demand_node(&Key::HostFile { path }, stack)?;
-            edges.push(make_edge(edges.len(), &rec));
-        }
+        let (inputs, _) = self.collect_map_inputs(&spec, &spec.discover_cmd, stack, &mut edges)?;
         self.ensure_inputs_local_or_recover(&inputs, stack)?;
         let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
         stage_inputs(sandbox.root(), &inputs, &self.cache)?;
@@ -136,16 +129,49 @@ impl CommandSession<'_> {
             ));
         }
         let mut common_edges = vec![make_edge(0, &disc_rec)];
-        let (inputs, host_paths) =
+        let (inputs, host_obs) =
             self.collect_map_inputs(spec, &spec.run_cmd, stack, &mut common_edges)?;
-        let mut host_obs = BTreeMap::new();
-        for path in host_paths {
-            let rec = self.demand_node(&Key::HostFile { path: path.clone() }, stack)?;
-            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
-                host_obs.insert(path, obs.clone());
-            }
-            common_edges.push(make_edge(common_edges.len(), &rec));
+        let (mut reports, misses) = self.partition_mapped_cases(
+            configured,
+            spec,
+            selected,
+            &inputs,
+            &host_obs,
+            options.rerun,
+            &common_edges,
+        )?;
+        if misses.is_empty() {
+            return Ok(target_test_report(
+                &configured.target.canonical(),
+                reports.into_values().collect(),
+            ));
         }
+        self.execute_mapped_batches(
+            configured,
+            spec,
+            &inputs,
+            &common_edges,
+            misses,
+            &mut reports,
+            stack,
+        )?;
+        Ok(target_test_report(
+            &configured.target.canonical(),
+            reports.into_values().collect(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn partition_mapped_cases(
+        &self,
+        configured: &ConfiguredLabel,
+        spec: &MapSpec,
+        selected: Vec<TestCaseSpec>,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        host_obs: &BTreeMap<String, FileObservation>,
+        rerun: bool,
+        common_edges: &[Edge],
+    ) -> Result<(BTreeMap<String, TestCaseReport>, Vec<MappedCaseMiss>)> {
         let mut reports = BTreeMap::new();
         let mut misses = Vec::new();
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
@@ -153,33 +179,21 @@ impl CommandSession<'_> {
             let base_digest = compute_map_item_digest_with_tsets(
                 spec,
                 &case,
-                &inputs,
+                inputs,
                 &self.config.exec_platform,
                 &resolve_tset,
             )?;
-            let input_digest = if host_obs.is_empty() {
-                base_digest
-            } else {
-                sha256_bytes(&serde_json::to_vec(&json!({
-                    "base": base_digest,
-                    "host": host_obs,
-                }))?)
-            };
-            let item_key = Key::MapItem {
-                owner: configured.clone(),
-                map_name: spec.map_name.clone(),
-                item_id: case.id.clone(),
-            };
-            let encoded = item_key.encode();
+            let input_digest = fold_host_digest(base_digest, host_obs)?;
+            let encoded = encode_map_item_key(configured, &spec.map_name, &case.id);
             let prev = self.store.get_node(&encoded)?;
-            if !options.rerun
+            if !rerun
                 && let Some(prev_rec) = prev.as_ref()
                 && let Some(verdict) = reusable_pass_verdict(Some(prev_rec), &input_digest)
             {
                 self.counters
                     .map_items_reused
                     .fetch_add(1, Ordering::Relaxed);
-                self.promote_reused_verdict(&encoded, prev_rec, &common_edges)?;
+                self.promote_reused_verdict(&encoded, prev_rec, common_edges)?;
                 reports.insert(case.id, case_report_from_verdict(verdict.clone(), true));
                 continue;
             }
@@ -189,13 +203,21 @@ impl CommandSession<'_> {
                 prev,
             });
         }
-        if misses.is_empty() {
-            return Ok(target_test_report(
-                &configured.target.canonical(),
-                reports.into_values().collect(),
-            ));
-        }
-        self.ensure_inputs_local_or_recover(&inputs, stack)?;
+        Ok((reports, misses))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_mapped_batches(
+        &self,
+        configured: &ConfiguredLabel,
+        spec: &MapSpec,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        common_edges: &[Edge],
+        misses: Vec<MappedCaseMiss>,
+        reports: &mut BTreeMap<String, TestCaseReport>,
+        stack: &CallStack,
+    ) -> Result<()> {
+        self.ensure_inputs_local_or_recover(inputs, stack)?;
         let chunk_size = if !spec.batch {
             1
         } else if spec.max_batch_size == 0 {
@@ -203,10 +225,11 @@ impl CommandSession<'_> {
         } else {
             spec.max_batch_size
         };
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         let chunk_slices: Vec<&[MappedCaseMiss]> = misses.chunks(chunk_size).collect();
         let chunk_results = self.scheduler.map_parallel(chunk_slices, |chunk| {
             let sandbox = ExecSandbox::new_in(&self.runtime.exec_tmp_root)?;
-            stage_inputs(sandbox.root(), &inputs, &self.cache)?;
+            stage_inputs(sandbox.root(), inputs, &self.cache)?;
             let argv = render_cmd_args_with_tsets(&spec.run_cmd, sandbox.root(), &resolve_tset)?;
             let env_map = render_env_map(&spec.env, sandbox.root(), &resolve_tset)?;
             let batch_specs: Vec<TestCaseSpec> = chunk.iter().map(|m| m.case.clone()).collect();
@@ -227,16 +250,13 @@ impl CommandSession<'_> {
             self.record_batch_results(
                 configured,
                 &spec.map_name,
-                &common_edges,
+                common_edges,
                 chunk,
                 results,
-                &mut reports,
+                reports,
             )?;
         }
-        Ok(target_test_report(
-            &configured.target.canonical(),
-            reports.into_values().collect(),
-        ))
+        Ok(())
     }
 
     fn try_reuse_clean_cases(
@@ -247,12 +267,7 @@ impl CommandSession<'_> {
     ) -> Result<Option<Vec<TestCaseReport>>> {
         let mut reports = Vec::with_capacity(selected.len());
         for case in selected {
-            let encoded = Key::MapItem {
-                owner: configured.clone(),
-                map_name: map_name.to_string(),
-                item_id: case.id.clone(),
-            }
-            .encode();
+            let encoded = encode_map_item_key(configured, map_name, &case.id);
             let Some(rec) = self.store.get_node(&encoded)? else {
                 return Ok(None);
             };
@@ -307,12 +322,7 @@ impl CommandSession<'_> {
             };
             self.store.put_node(
                 NodeRecord {
-                    key: Key::MapItem {
-                        owner: configured.clone(),
-                        map_name: map_name.to_string(),
-                        item_id: miss.case.id.clone(),
-                    }
-                    .encode(),
+                    key: encode_map_item_key(configured, map_name, &miss.case.id),
                     kind: KeyKind::MapItem,
                     state,
                     value_rev: rev,
@@ -333,35 +343,31 @@ impl CommandSession<'_> {
         cmd: &CmdArgsSpec,
         stack: &CallStack,
         edges: &mut Vec<Edge>,
-    ) -> Result<(BTreeMap<ArtifactId, ArtifactValue>, Vec<String>)> {
+    ) -> Result<(
+        BTreeMap<ArtifactId, ArtifactValue>,
+        BTreeMap<String, FileObservation>,
+    )> {
         let mut needed = spec.inputs.clone();
-        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
-        collect_cmd_inputs_with_tsets(cmd, &resolve_tset, &mut needed);
         let mut host_paths = Vec::new();
-        collect_cmd_host_paths_with_tsets(cmd, &resolve_tset, &mut host_paths);
-        for (env_key, env_spec) in &spec.env {
-            collect_cmd_inputs_with_tsets(env_spec, &resolve_tset, &mut needed);
-            if is_host_env_tracked(env_key) {
-                collect_cmd_host_paths_with_tsets(env_spec, &resolve_tset, &mut host_paths);
-            }
-        }
-        let mut resolved = BTreeMap::new();
-        let mut visited_written = BTreeSet::new();
-        for id in needed {
-            if !resolved.contains_key(&id) {
-                let val = self.resolve_artifact_value_deferred(&id, stack, edges)?;
-                resolved.insert(id.clone(), val);
-            }
-            self.collect_transitive_written_inputs_deferred(
-                &id,
-                stack,
-                &mut visited_written,
-                edges,
-                &mut resolved,
-            )?;
-        }
-        Ok((resolved, host_paths))
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        collect_cmd_env_inputs(cmd, &spec.env, &resolve_tset, &mut needed, &mut host_paths);
+        let resolved = self.resolve_inputs_deferred(needed, stack, edges)?;
+        let host_obs = self.collect_host_observations(host_paths, stack, edges)?;
+        Ok((resolved, host_obs))
     }
+}
+
+pub(super) fn encode_map_item_key(
+    configured: &ConfiguredLabel,
+    map_name: &str,
+    item_id: &str,
+) -> Vec<u8> {
+    Key::MapItem {
+        owner: configured.clone(),
+        map_name: map_name.to_string(),
+        item_id: item_id.to_string(),
+    }
+    .encode()
 }
 
 struct MappedCaseMiss {

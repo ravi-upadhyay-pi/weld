@@ -10,6 +10,7 @@ use crate::engine::CommandSession;
 use crate::engine::action_dag::artifact_action_node;
 use crate::engine::action_dag::collect_kind_inputs;
 use crate::engine::analysis::WELD_VIRTUAL_REPO;
+use crate::engine::analysis::hydrate::is_label_like;
 use crate::engine::exec_action::collect_with_inputs_artifacts;
 use crate::engine::scheduler::CallStack;
 use crate::model::ActionKind;
@@ -23,6 +24,7 @@ use crate::model::RepoId;
 use crate::model::SelectExpr;
 use crate::model::TSetNode;
 use crate::model::TargetDecl;
+use crate::model::Value;
 use crate::model::label::scan_embedded_locations;
 
 pub(super) type ActionKey = (ConfiguredLabel, u32);
@@ -60,13 +62,14 @@ pub(super) fn bfs_rdeps<N: Ord + Clone>(
     max_depth: Option<usize>,
     mut direct_deps: impl FnMut(&N) -> Result<BTreeSet<N>>,
 ) -> Result<BTreeSet<N>> {
-    let search_space = bfs_deps(universe, None, |node| direct_deps(node))?;
     let mut reverse: BTreeMap<N, Vec<N>> = BTreeMap::new();
-    for node in &search_space {
-        for dep in direct_deps(node)? {
-            reverse.entry(dep).or_default().push(node.clone());
+    let _ = bfs_deps(universe, None, |node| {
+        let deps = direct_deps(node)?;
+        for dep in &deps {
+            reverse.entry(dep.clone()).or_default().push(node.clone());
         }
-    }
+        Ok(deps)
+    })?;
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for target in targets {
@@ -181,12 +184,16 @@ pub(super) fn direct_action_deps(
         &mut raw_inputs,
     )?;
     let mut deps = BTreeSet::new();
+    let mut checked_owners = BTreeSet::new();
     for id in raw_inputs {
-        if let Some(dep_key) = artifact_action_node(&id) {
+        let Some(dep_key) = artifact_action_node(&id) else {
+            continue;
+        };
+        if !index.contains_key(&dep_key) && checked_owners.insert(dep_key.0.clone()) {
             index_target_actions(session, &dep_key.0, stack, index)?;
-            if index.contains_key(&dep_key) {
-                deps.insert(dep_key);
-            }
+        }
+        if index.contains_key(&dep_key) {
+            deps.insert(dep_key);
         }
     }
     Ok(deps)
@@ -194,15 +201,13 @@ pub(super) fn direct_action_deps(
 
 pub(super) fn direct_uquery_deps(
     session: &CommandSession<'_>,
-    raw: &str,
-    current_repo: &RepoId,
+    label: &CanonicalLabel,
     stack: &CallStack,
-) -> Result<BTreeSet<String>> {
-    let label = CanonicalLabel::parse(raw, current_repo, "")?;
+) -> Result<BTreeSet<CanonicalLabel>> {
     if label.repo.as_str() == WELD_VIRTUAL_REPO {
         return Ok(BTreeSet::new());
     }
-    let (decl, _) = session.demand_target_decl(&label, stack)?;
+    let (decl, _) = session.demand_target_decl(label, stack)?;
     Ok(direct_declared_deps(session, &decl))
 }
 
@@ -269,6 +274,7 @@ fn collect_action_inputs_transitive(
     let mut queue = Vec::new();
     collect_kind_inputs(kind, resolve_tset, &mut queue);
     let mut visited = BTreeSet::new();
+    let mut analysis_cache: BTreeMap<ConfiguredLabel, Arc<Value>> = BTreeMap::new();
     while let Some(id) = queue.pop() {
         if !visited.insert(id.clone()) {
             continue;
@@ -277,22 +283,35 @@ fn collect_action_inputs_transitive(
         let Some((owner, action_idx)) = artifact_action_node(&id) else {
             continue;
         };
-        let (analysis, _) = session.demand_target_analysis(&owner, stack)?;
+        let value = match analysis_cache.get(&owner) {
+            Some(cached) => Arc::clone(cached),
+            None => {
+                let rec = session.demand_target_analysis_iterative(&owner, stack)?;
+                let Some(val) = rec.value else {
+                    continue;
+                };
+                analysis_cache.insert(owner, Arc::clone(&val));
+                val
+            }
+        };
+        let Value::TargetAnalysis(analysis) = value.as_ref() else {
+            continue;
+        };
         let Ok(pos) = analysis
             .actions
             .binary_search_by_key(&action_idx, |item| item.idx)
         else {
             continue;
         };
-        let mut nested = Vec::new();
-        if collect_with_inputs_artifacts(&analysis.actions[pos].kind, resolve_tset, &mut nested) {
-            queue.extend(nested);
-        }
+        collect_with_inputs_artifacts(&analysis.actions[pos].kind, resolve_tset, &mut queue);
     }
     Ok(())
 }
 
-fn direct_declared_deps(session: &CommandSession<'_>, decl: &TargetDecl) -> BTreeSet<String> {
+fn direct_declared_deps(
+    session: &CommandSession<'_>,
+    decl: &TargetDecl,
+) -> BTreeSet<CanonicalLabel> {
     let mut deps = BTreeSet::new();
     for raw in decl.attrs.values() {
         collect_label_strings(session, &decl.label, raw, &mut deps);
@@ -310,7 +329,7 @@ fn collect_label_strings(
     session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     raw: &RawAttrValue,
-    out: &mut BTreeSet<String>,
+    out: &mut BTreeSet<CanonicalLabel>,
 ) {
     match raw {
         RawAttrValue::Str(text) => record_if_label(session, owner, text, out),
@@ -341,17 +360,16 @@ fn record_if_label(
     session: &CommandSession<'_>,
     owner: &CanonicalLabel,
     text: &str,
-    out: &mut BTreeSet<String>,
+    out: &mut BTreeSet<CanonicalLabel>,
 ) {
-    let embedded = scan_embedded_locations(text);
-    for (inner, _) in &embedded {
+    for (inner, _) in scan_embedded_locations(text) {
         if let Ok(resolved) = session.resolve_dep_label(owner, inner) {
-            out.insert(resolved.target.canonical());
+            out.insert(resolved.target);
         }
     }
-    if (text.starts_with(':') || text.starts_with("//") || text.starts_with('@'))
+    if is_label_like(text)
         && let Ok(resolved) = session.resolve_dep_label(owner, text)
     {
-        out.insert(resolved.target.canonical());
+        out.insert(resolved.target);
     }
 }

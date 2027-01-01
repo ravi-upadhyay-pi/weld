@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::model::ActionKind;
@@ -21,19 +22,14 @@ pub fn normalize_declared_action_indices(
     tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
     current_owner: &ConfiguredLabel,
 ) {
-    let mut owner_idx: BTreeMap<String, u32> = BTreeMap::new();
-    for action in &analysis.actions {
-        for output in &action.outputs {
-            owner_idx.insert(output.short_path.clone(), action.idx);
-        }
-    }
+    let mut owner_idx = collect_action_output_indices(&analysis.actions);
     for dyn_spec in &analysis.dynamics {
         for (short_path, idx) in &dyn_spec.output_action_indices {
             owner_idx.insert(short_path.clone(), *idx);
         }
     }
     let rewrite = |id: &mut ArtifactId| rewrite_artifact_owner_idx(id, current_owner, &owner_idx);
-    let id_remap = normalize_tset_nodes(tset_nodes, &rewrite);
+    let id_remap = normalize_tset_nodes(tset_nodes, current_owner, &owner_idx, &rewrite);
     for fields in analysis.providers.0.values_mut() {
         for value in fields.values_mut() {
             rewrite_provider_artifacts(value, &rewrite, &id_remap);
@@ -72,14 +68,9 @@ pub fn normalize_dynamic_tset_nodes(
     tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
     current_owner: &ConfiguredLabel,
 ) {
-    let mut owner_idx: BTreeMap<String, u32> = BTreeMap::new();
-    for action in actions.iter() {
-        for output in &action.outputs {
-            owner_idx.insert(output.short_path.clone(), action.idx);
-        }
-    }
+    let owner_idx = collect_action_output_indices(actions);
     let rewrite = |id: &mut ArtifactId| rewrite_artifact_owner_idx(id, current_owner, &owner_idx);
-    let id_remap = normalize_tset_nodes(tset_nodes, &rewrite);
+    let id_remap = normalize_tset_nodes(tset_nodes, current_owner, &owner_idx, &rewrite);
     for action in actions.iter_mut() {
         rewrite_action_artifacts(&mut action.kind, &rewrite, &id_remap);
     }
@@ -91,6 +82,22 @@ pub fn normalize_dynamic_tset_nodes(
         collect_action_tset_roots(&action.kind, &mut roots);
     }
     retain_reachable_from_roots(roots, tset_nodes);
+}
+
+fn collect_action_output_indices(actions: &[ActionSpec]) -> BTreeMap<String, u32> {
+    let mut owner_idx = BTreeMap::new();
+    for action in actions {
+        for output in &action.outputs {
+            owner_idx.insert(output.short_path.clone(), action.idx);
+        }
+    }
+    owner_idx
+}
+
+fn remap_tset_id(id: &mut String, id_remap: &BTreeMap<String, String>) {
+    if let Some(new_id) = id_remap.get(id.as_str()) {
+        *id = new_id.clone();
+    }
 }
 
 fn rewrite_action_artifacts(
@@ -167,11 +174,7 @@ fn rewrite_cmd_artifacts(
         match part {
             CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => rewrite(id),
             CmdArgPart::Nested(inner) => rewrite_cmd_artifacts(inner, rewrite, id_remap),
-            CmdArgPart::TSetProjection { root_id, .. } => {
-                if let Some(new_id) = id_remap.get(root_id.as_str()) {
-                    *root_id = new_id.clone();
-                }
-            }
+            CmdArgPart::TSetProjection { root_id, .. } => remap_tset_id(root_id, id_remap),
             CmdArgPart::Literal(_) => {}
         }
     }
@@ -179,9 +182,7 @@ fn rewrite_cmd_artifacts(
         rewrite(hidden);
     }
     for proj in &mut spec.hidden_projections {
-        if let Some(new_id) = id_remap.get(proj.root_id.as_str()) {
-            proj.root_id = new_id.clone();
-        }
+        remap_tset_id(&mut proj.root_id, id_remap);
     }
 }
 
@@ -193,11 +194,7 @@ fn rewrite_provider_artifacts(
     match value {
         ProviderValue::Artifact(id) => rewrite(id),
         ProviderValue::CmdArgs(spec) => rewrite_cmd_artifacts(spec, rewrite, id_remap),
-        ProviderValue::TSet(tset) => {
-            if let Some(new_id) = id_remap.get(&tset.root_id) {
-                tset.root_id = new_id.clone();
-            }
-        }
+        ProviderValue::TSet(tset) => remap_tset_id(&mut tset.root_id, id_remap),
         ProviderValue::List(items) | ProviderValue::Tuple(items) => {
             for item in items {
                 rewrite_provider_artifacts(item, rewrite, id_remap);
@@ -219,15 +216,18 @@ fn rewrite_provider_artifacts(
 
 fn normalize_tset_nodes(
     tset_nodes: &mut [(String, Arc<TSetNode>)],
+    current_owner: &ConfiguredLabel,
+    owner_idx: &BTreeMap<String, u32>,
     rewrite: &impl Fn(&mut ArtifactId),
 ) -> BTreeMap<String, String> {
     let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
     for (old_id, node_arc) in tset_nodes.iter_mut() {
+        if !tset_node_needs_rewrite(node_arc, current_owner, owner_idx, &id_remap) {
+            continue;
+        }
         let mut updated = node_arc.as_ref().clone();
         for dep in &mut updated.deps {
-            if let Some(new_dep) = id_remap.get(dep.as_str()) {
-                *dep = new_dep.clone();
-            }
+            remap_tset_id(dep, &id_remap);
         }
         if let Some(val) = updated.value.as_deref_mut() {
             rewrite_provider_artifacts(val, rewrite, &id_remap);
@@ -240,14 +240,103 @@ fn normalize_tset_nodes(
                 rewrite(id);
             }
         }
-        if updated != *node_arc.as_ref() {
-            let new_id = compute_tset_node_id(&updated);
+        let new_id = compute_tset_node_id(&updated);
+        if new_id != *old_id {
             id_remap.insert(old_id.clone(), new_id.clone());
             *old_id = new_id;
-            *node_arc = Arc::new(updated);
         }
+        *node_arc = Arc::new(updated);
     }
     id_remap
+}
+
+fn tset_node_needs_rewrite(
+    node: &TSetNode,
+    current_owner: &ConfiguredLabel,
+    owner_idx: &BTreeMap<String, u32>,
+    id_remap: &BTreeMap<String, String>,
+) -> bool {
+    node.deps.iter().any(|dep| id_remap.contains_key(dep))
+        || node
+            .value
+            .as_deref()
+            .is_some_and(|val| provider_needs_rewrite(val, current_owner, owner_idx, id_remap))
+        || node
+            .args_projections
+            .values()
+            .any(|spec| cmd_needs_rewrite(spec, current_owner, owner_idx, id_remap))
+        || node.json_projection_inputs.values().any(|inputs| {
+            inputs
+                .iter()
+                .any(|id| artifact_needs_rewrite(id, current_owner, owner_idx))
+        })
+}
+
+fn artifact_needs_rewrite(
+    id: &ArtifactId,
+    current_owner: &ConfiguredLabel,
+    owner_idx: &BTreeMap<String, u32>,
+) -> bool {
+    match id {
+        ArtifactId::Declared {
+            owner,
+            action_idx,
+            short_path,
+            ..
+        } if owner == current_owner => owner_idx
+            .get(short_path)
+            .is_some_and(|actual| actual != action_idx),
+        ArtifactId::Projected { base, .. } => {
+            artifact_needs_rewrite(base, current_owner, owner_idx)
+        }
+        ArtifactId::Declared { .. } | ArtifactId::Source { .. } => false,
+    }
+}
+
+fn cmd_needs_rewrite(
+    spec: &CmdArgsSpec,
+    current_owner: &ConfiguredLabel,
+    owner_idx: &BTreeMap<String, u32>,
+    id_remap: &BTreeMap<String, String>,
+) -> bool {
+    spec.parts.iter().any(|part| match part {
+        CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
+            artifact_needs_rewrite(id, current_owner, owner_idx)
+        }
+        CmdArgPart::Nested(inner) => cmd_needs_rewrite(inner, current_owner, owner_idx, id_remap),
+        CmdArgPart::TSetProjection { root_id, .. } => id_remap.contains_key(root_id.as_str()),
+        CmdArgPart::Literal(_) => false,
+    }) || spec
+        .hidden
+        .iter()
+        .any(|id| artifact_needs_rewrite(id, current_owner, owner_idx))
+        || spec
+            .hidden_projections
+            .iter()
+            .any(|proj| id_remap.contains_key(proj.root_id.as_str()))
+}
+
+fn provider_needs_rewrite(
+    value: &ProviderValue,
+    current_owner: &ConfiguredLabel,
+    owner_idx: &BTreeMap<String, u32>,
+    id_remap: &BTreeMap<String, String>,
+) -> bool {
+    match value {
+        ProviderValue::Artifact(id) => artifact_needs_rewrite(id, current_owner, owner_idx),
+        ProviderValue::CmdArgs(spec) => cmd_needs_rewrite(spec, current_owner, owner_idx, id_remap),
+        ProviderValue::TSet(tset) => id_remap.contains_key(&tset.root_id),
+        ProviderValue::List(items) | ProviderValue::Tuple(items) => items
+            .iter()
+            .any(|item| provider_needs_rewrite(item, current_owner, owner_idx, id_remap)),
+        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => entries
+            .values()
+            .any(|item| provider_needs_rewrite(item, current_owner, owner_idx, id_remap)),
+        ProviderValue::Provider { fields, .. } => fields
+            .values()
+            .any(|item| provider_needs_rewrite(item, current_owner, owner_idx, id_remap)),
+        _ => false,
+    }
 }
 
 fn retain_reachable_tset_nodes(
@@ -285,28 +374,29 @@ fn retain_reachable_from_roots(
     mut stack: Vec<String>,
     tset_nodes: &mut Vec<(String, Arc<TSetNode>)>,
 ) {
-    let pending: BTreeMap<String, &TSetNode> = tset_nodes
+    let pending: HashMap<&str, &TSetNode> = tset_nodes
         .iter()
-        .map(|(id, node)| (id.clone(), node.as_ref()))
+        .map(|(id, node)| (id.as_str(), node.as_ref()))
         .collect();
-    let mut keep = BTreeSet::new();
+    let mut keep = HashSet::new();
     while let Some(id) = stack.pop() {
-        if !keep.insert(id.clone()) {
+        let Some(&node) = pending.get(id.as_str()) else {
+            continue;
+        };
+        if !keep.insert(id) {
             continue;
         }
-        if let Some(node) = pending.get(&id) {
-            for dep in &node.deps {
-                stack.push(dep.clone());
-            }
-            if let Some(val) = node.value.as_deref() {
-                collect_provider_tset_roots(val, &mut stack);
-            }
-            for spec in node.args_projections.values() {
-                collect_cmd_tset_roots(spec, &mut stack);
-            }
+        for dep in &node.deps {
+            stack.push(dep.clone());
+        }
+        if let Some(val) = node.value.as_deref() {
+            collect_provider_tset_roots(val, &mut stack);
+        }
+        for spec in node.args_projections.values() {
+            collect_cmd_tset_roots(spec, &mut stack);
         }
     }
-    tset_nodes.retain(|(id, _)| keep.contains(id));
+    tset_nodes.retain(|(id, _)| keep.contains(id.as_str()));
 }
 
 fn collect_action_tset_roots(kind: &ActionKind, out: &mut Vec<String>) {

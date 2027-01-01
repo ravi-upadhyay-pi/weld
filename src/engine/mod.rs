@@ -171,6 +171,7 @@ pub struct WorkspaceRuntime {
     pub change_source: Arc<dyn ChangeSource>,
     pub persistence_trigger: Arc<dyn PersistenceTrigger>,
     pub bzl_cache: DashMap<(RepoId, String), (String, CachedBzlModule)>,
+    bzl_load_locks: DashMap<(RepoId, String), Arc<Mutex<()>>>,
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub pruned_dirs: DashMap<PathBuf, (u64, FileStamp)>,
     repo_graph_cache: Mutex<Option<CachedRepoGraph>>,
@@ -260,25 +261,8 @@ pub fn prepare_run_with_progress_in_root(
     progress: &ProgressReporter,
 ) -> Result<(CommandOutput, Option<PreparedRun>)> {
     let start = Instant::now();
-    let Command::Run {
-        target,
-        args: run_args,
-        ..
-    } = &args.command
-    else {
-        unreachable!("prepare_run_with_progress requires Command::Run");
-    };
     let runtime = WorkspaceRuntime::open(repo_root, false, args.jobs)?;
-    progress.set_phase(BuildPhase::Resolving);
-    let session = runtime.begin_command(args, progress.clone())?;
-    let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
-    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg, run_args) {
-        Ok((prepared, output)) => (output, Some(prepared)),
-        Err(err) => (failed_output_from_error("run", &err), None),
-    };
-    commit_session_state_with_policy(&session, &args.command, &output, true)?;
-    session.finalize_stats(&mut output.stats, start);
-    Ok((output, run_exec))
+    prepare_run_on_runtime_with_policy(&runtime, args, cwd, progress, start, true)
 }
 
 /// Executes a single command against a live `WorkspaceRuntime`, committing valid state.
@@ -292,19 +276,52 @@ pub fn execute_on_runtime(
     execute_on_runtime_with_policy(runtime, args, cwd, progress, start, false)
 }
 
-fn resolve_build_materialize(
-    no_materialize: bool,
-    materialize: bool,
-    requires_outputs: bool,
-    config_materialize: Option<bool>,
-) -> bool {
-    if no_materialize {
-        return false;
-    }
-    if materialize || requires_outputs {
-        return true;
-    }
-    config_materialize.unwrap_or(true)
+/// Builds and materializes a `weld run` target against a live `WorkspaceRuntime`.
+pub fn prepare_run_on_runtime(
+    runtime: &WorkspaceRuntime,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+    start: Instant,
+) -> Result<(CommandOutput, Option<PreparedRun>)> {
+    prepare_run_on_runtime_with_policy(runtime, args, cwd, progress, start, false)
+}
+
+/// Flushes ignored inputs into the overlay and persists to SQLite per `session.persistence_trigger`.
+pub fn commit_session_state(
+    session: &CommandSession<'_>,
+    command: &Command,
+    output: &CommandOutput,
+) -> Result<()> {
+    commit_session_state_with_policy(session, command, output, false)
+}
+
+fn prepare_run_on_runtime_with_policy(
+    runtime: &WorkspaceRuntime,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+    start: Instant,
+    force_persist: bool,
+) -> Result<(CommandOutput, Option<PreparedRun>)> {
+    let Command::Run {
+        target,
+        args: run_args,
+        ..
+    } = &args.command
+    else {
+        unreachable!("prepare_run_on_runtime requires Command::Run");
+    };
+    progress.set_phase(BuildPhase::Resolving);
+    let session = runtime.begin_command(args, progress.clone())?;
+    let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
+    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg, run_args) {
+        Ok((prepared, output)) => (output, Some(prepared)),
+        Err(err) => (failed_output_from_error("run", &err), None),
+    };
+    commit_session_state_with_policy(&session, &args.command, &output, force_persist)?;
+    session.finalize_stats(&mut output.stats, start);
+    Ok((output, run_exec))
 }
 
 fn execute_on_runtime_with_policy(
@@ -384,13 +401,19 @@ fn execute_on_runtime_with_policy(
     Ok(output)
 }
 
-/// Flushes ignored inputs into the overlay and persists to SQLite per `session.persistence_trigger`.
-pub fn commit_session_state(
-    session: &CommandSession<'_>,
-    command: &Command,
-    output: &CommandOutput,
-) -> Result<()> {
-    commit_session_state_with_policy(session, command, output, false)
+fn resolve_build_materialize(
+    no_materialize: bool,
+    materialize: bool,
+    requires_outputs: bool,
+    config_materialize: Option<bool>,
+) -> bool {
+    if no_materialize {
+        return false;
+    }
+    if materialize || requires_outputs {
+        return true;
+    }
+    config_materialize.unwrap_or(true)
 }
 
 fn commit_session_state_with_policy(
@@ -399,9 +422,7 @@ fn commit_session_state_with_policy(
     output: &CommandOutput,
     force_persist: bool,
 ) -> Result<()> {
-    if !should_commit(command, output) {
-        return Ok(());
-    }
+    // Keep the change-source baseline aligned with newly cached SourceFile overlay nodes even for queries.
     let mut by_repo: BTreeMap<RepoId, Vec<String>> = BTreeMap::new();
     for entry in session.new_source_paths.iter() {
         by_repo
@@ -418,6 +439,9 @@ fn commit_session_state_with_policy(
                 session.store.as_ref(),
             );
         }
+    }
+    if !should_commit(command) {
+        return Ok(());
     }
     let event = PersistenceEvent {
         command_ok: output.ok,
@@ -475,7 +499,7 @@ impl WorkspaceRuntime {
                 .map(usize::from)
                 .unwrap_or(4)
         });
-        let scheduler = Arc::new(Scheduler::new(thread_count)?);
+        let scheduler = Arc::new(Scheduler::new(thread_count));
         Ok(Self {
             root_repo_dir: canonical_root,
             out_dir,
@@ -486,6 +510,7 @@ impl WorkspaceRuntime {
             change_source,
             persistence_trigger,
             bzl_cache: DashMap::new(),
+            bzl_load_locks: DashMap::new(),
             materialize_locks: DashMap::new(),
             pruned_dirs: DashMap::new(),
             repo_graph_cache: Mutex::new(None),
@@ -586,7 +611,7 @@ impl WorkspaceRuntime {
         let cache = self.layered_cache(&repo_graph, args)?;
         let scheduler = match args.jobs {
             Some(requested) if requested.max(1) != self.scheduler.jobs() => {
-                Arc::new(Scheduler::new(requested)?)
+                Arc::new(Scheduler::new(requested))
             }
             _ => Arc::clone(&self.scheduler),
         };
@@ -677,16 +702,6 @@ impl WorkspaceRuntime {
         Ok(graph)
     }
 
-    fn current_config_snapshot(session: &CommandSession<'_>) -> ConfigSnapshot {
-        let repo_configs = session
-            .repo_graph
-            .repos
-            .iter()
-            .map(|(repo_id, entry)| (repo_id.clone(), entry.manifest.config.clone()))
-            .collect();
-        (repo_configs, session.config.values.clone())
-    }
-
     fn reconcile_session_inputs(
         &self,
         session: &CommandSession<'_>,
@@ -721,11 +736,7 @@ impl WorkspaceRuntime {
             if outcome.mode == "rehash_fallback" {
                 session.rechecked_ignore_repos.insert(repo_id);
             }
-            if !outcome.changed_keys.is_empty() {
-                session
-                    .store
-                    .mark_downstream_suspect(&outcome.changed_keys)?;
-            }
+            mark_suspect_if_non_empty(session.store.as_ref(), &outcome.changed_keys)?;
             session
                 .counters
                 .files_hashed
@@ -748,24 +759,27 @@ impl WorkspaceRuntime {
                 .is_some_and(|prev| *prev == config_snapshot);
         if !config_unchanged {
             let changed_configs = session.reconcile_config_values()?;
-            if !changed_configs.is_empty() {
-                session.store.mark_downstream_suspect(&changed_configs)?;
-            }
+            mark_suspect_if_non_empty(session.store.as_ref(), &changed_configs)?;
             *self.last_config_snapshot.lock() = Some(config_snapshot);
         }
-        let changed_toolchains = session.reconcile_repo_toolchains()?;
-        if !changed_toolchains.is_empty() {
-            session.store.mark_downstream_suspect(&changed_toolchains)?;
-        }
-        let changed_aliases = session.reconcile_repo_aliases()?;
-        if !changed_aliases.is_empty() {
-            session.store.mark_downstream_suspect(&changed_aliases)?;
-        }
-        let changed_host_files = session.reconcile_host_files()?;
-        if !changed_host_files.is_empty() {
-            session.store.mark_downstream_suspect(&changed_host_files)?;
+        for changed in [
+            session.reconcile_repo_toolchains()?,
+            session.reconcile_repo_aliases()?,
+            session.reconcile_host_files()?,
+        ] {
+            mark_suspect_if_non_empty(session.store.as_ref(), &changed)?;
         }
         Ok(mode)
+    }
+
+    fn current_config_snapshot(session: &CommandSession<'_>) -> ConfigSnapshot {
+        let repo_configs = session
+            .repo_graph
+            .repos
+            .iter()
+            .map(|(repo_id, entry)| (repo_id.clone(), entry.manifest.config.clone()))
+            .collect();
+        (repo_configs, session.config.values.clone())
     }
 
     fn layered_cache(&self, repo_graph: &RepoGraph, args: &CliArgs) -> Result<LayeredCache> {
@@ -785,10 +799,11 @@ impl WorkspaceRuntime {
             .or_else(|| repo_remote.map(|cfg| cfg.address.as_str()));
         let Some(addr) = address else {
             if let Some((client, upload)) = &self.default_remote {
+                client.clear_known_remote_blobs();
                 return Ok(LayeredCache::from_shared_local(
                     Arc::clone(&self.local_cache),
                     Some(Arc::clone(client)),
-                    *upload,
+                    *upload || args.remote_cache_upload,
                 ));
             }
             return Ok(LayeredCache::from_shared_local(
@@ -836,27 +851,6 @@ impl CommandSession<'_> {
             .get(&self.repo_graph.root)
             .map(|entry| entry.manifest.name.as_str())
             .unwrap_or("")
-    }
-
-    pub(super) fn ensure_source_not_gitignored(&self, repo_id: &RepoId, path: &str) -> Result<()> {
-        let key = (repo_id.clone(), path.to_string());
-        let ignored = if let Some(cached) = self.git_ignored_checks.get(&key) {
-            *cached
-        } else {
-            let root = self.repo_root_of(repo_id)?;
-            let found = self
-                .change_source
-                .filter_ignored_paths(&root, &[path.to_string()])
-                .contains(path);
-            self.git_ignored_checks.insert(key, found);
-            found
-        };
-        if ignored {
-            bail!(
-                "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
-            );
-        }
-        Ok(())
     }
 
     /// Reads a config value scoped to `Some(repo)` or root-only when `repo` is `None`.
@@ -934,6 +928,27 @@ impl CommandSession<'_> {
             .recompute(self.store.as_ref(), &key, stack, |next_stack| {
                 self.compute_action_exec(owner, action_idx, true, next_stack)
             })
+    }
+
+    pub(super) fn ensure_source_not_gitignored(&self, repo_id: &RepoId, path: &str) -> Result<()> {
+        let key = (repo_id.clone(), path.to_string());
+        let ignored = if let Some(cached) = self.git_ignored_checks.get(&key) {
+            *cached
+        } else {
+            let root = self.repo_root_of(repo_id)?;
+            let found = self
+                .change_source
+                .filter_ignored_paths(&root, &[path.to_string()])
+                .contains(path);
+            self.git_ignored_checks.insert(key, found);
+            found
+        };
+        if ignored {
+            bail!(
+                "source input '{path}' is ignored by .gitignore; remove it from .gitignore or BUILD inputs"
+            );
+        }
+        Ok(())
     }
 
     /// Resolves a repository alias relative to `repo`, returning `None` when undefined.
@@ -1026,6 +1041,13 @@ impl CommandSession<'_> {
             Key::MapItem { .. } => bail!("MapItem must be computed via test execution"),
         }
     }
+}
+
+fn mark_suspect_if_non_empty(store: &dyn GraphStore, changed: &[Vec<u8>]) -> Result<()> {
+    if !changed.is_empty() {
+        store.mark_downstream_suspect(changed)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

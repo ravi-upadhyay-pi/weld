@@ -4,6 +4,7 @@ pub mod normalize;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,20 +18,23 @@ use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::config::select::resolve_attr_value;
 use crate::engine::CommandSession;
-use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO as VIRTUAL_REPO;
 use crate::engine::analysis::config_eval::collect_compat_labels;
 use crate::engine::analysis::config_eval::config_setting_from_analysis;
+use crate::engine::analysis::config_eval::constraint_value_label;
 use crate::engine::analysis::config_eval::gather_config_prereqs;
 use crate::engine::analysis::config_eval::resolve_missing_toolchain_deps;
+use crate::engine::analysis::config_eval::virtual_weld_target;
 use crate::engine::analysis::hydrate::ResolvedDepMap;
 use crate::engine::analysis::hydrate::build_attrs_struct;
 use crate::engine::analysis::hydrate::collect_dep_refs_for_attr;
 use crate::engine::analysis::normalize::normalize_declared_action_indices;
 use crate::engine::loading::SessionEvalHost;
 use crate::engine::scheduler::CallStack;
+use crate::engine::scheduler::DemandStatus;
 use crate::engine::scheduler::InFlightGuard;
 use crate::engine::scheduler::SlotAcquire;
 use crate::engine::scheduler::SlotError;
+use crate::engine::scheduler::commit_computed_node;
 use crate::engine::scheduler::format_encoded_cycle;
 use crate::engine::scheduler::make_edge;
 use crate::model::AnalysisResult;
@@ -51,10 +55,8 @@ use crate::model::TargetDecl;
 use crate::model::Value;
 use crate::starlark::RuleValue;
 use crate::starlark::eval_rule_impl;
-use crate::store::collect_dropped_prune_seeds;
 
 pub use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO;
-pub use crate::engine::analysis::config_eval::virtual_weld_target;
 
 impl CommandSession<'_> {
     /// Returns the cached `ConfigId` for target-configured analysis.
@@ -83,6 +85,32 @@ impl CommandSession<'_> {
         Ok((analysis.clone(), rec))
     }
 
+    /// Selects providers for `label` (or a named `subtarget`) from `analysis`.
+    pub fn select_subtarget_providers(
+        &self,
+        label: &CanonicalLabel,
+        subtarget: Option<&str>,
+        analysis: &AnalysisResult,
+    ) -> Result<ProviderMap> {
+        let Some(sub) = subtarget else {
+            return Ok(analysis.providers.clone());
+        };
+        let Some(default_info) = analysis.providers.get(&CanonicalProviderId::default_info())
+        else {
+            bail!(
+                "target '{}' has no DefaultInfo for subtarget '{sub}'",
+                label.canonical()
+            );
+        };
+        let Some(ProviderValue::Dict(sub_targets)) = default_info.get("sub_targets") else {
+            bail!("target '{}' has no subtarget '{sub}'", label.canonical());
+        };
+        let Some(entry) = sub_targets.get(sub) else {
+            bail!("target '{}' has no subtarget '{sub}'", label.canonical());
+        };
+        extract_subtarget_provider_map(entry)
+    }
+
     /// Evaluates `Key::TargetAnalysis` using an explicit heap stack and single-flight slots.
     pub(super) fn demand_target_analysis_iterative(
         &self,
@@ -104,6 +132,45 @@ impl CommandSession<'_> {
         outcome
     }
 
+    pub(super) fn resolve_dep_label(&self, owner: &CanonicalLabel, raw: &str) -> Result<LabelRef> {
+        let mut ignored = BTreeSet::new();
+        self.resolve_dep_label_tracked(owner, raw, &mut ignored)
+    }
+
+    pub(super) fn resolve_dep_label_tracked(
+        &self,
+        owner: &CanonicalLabel,
+        raw: &str,
+        alias_reads: &mut BTreeSet<(RepoId, String)>,
+    ) -> Result<LabelRef> {
+        let parsed = LabelRef::parse(raw, &owner.repo, &owner.package)?;
+        if parsed.target.repo == owner.repo || parsed.target.repo.as_str() == WELD_VIRTUAL_REPO {
+            return Ok(parsed);
+        }
+        let raw_alias = parsed.target.repo.as_str();
+        let resolved_repo = match self.repo_graph.resolve_alias(&owner.repo, raw_alias) {
+            Ok(resolved) => {
+                alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
+                resolved
+            }
+            Err(err) => {
+                if self.repo_graph.get(&parsed.target.repo).is_some() {
+                    alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
+                    parsed.target.repo
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        Ok(LabelRef {
+            target: CanonicalLabel {
+                repo: resolved_repo,
+                ..parsed.target
+            },
+            subtarget: parsed.subtarget,
+        })
+    }
+
     fn run_analysis_loop<'a>(
         &'a self,
         root: &ConfiguredLabel,
@@ -114,7 +181,7 @@ impl CommandSession<'_> {
         let mut state = AnalysisLoopState {
             root_key,
             active_order: outer_stack.stack.clone(),
-            active_set: outer_stack.active.iter().cloned().collect(),
+            active_set: outer_stack.active.clone(),
             owned_slots,
             work: vec![AnalysisFrame::inspect(root.clone())],
             last_result: None,
@@ -136,59 +203,36 @@ impl CommandSession<'_> {
                     edge_idx,
                     &mut state,
                 )?,
-                FramePhase::AfterSelects {
-                    decl,
-                    rule,
-                    bzl_module,
-                    select_conds,
-                    edges,
-                } => self.step_after_selects(
+                FramePhase::AfterSelects { ctx, select_conds } => self.step_after_selects(
                     frame.configured,
                     frame.encoded,
-                    decl,
-                    rule,
-                    bzl_module,
+                    ctx,
                     select_conds,
-                    edges,
                     &mut state,
                 )?,
                 FramePhase::CheckCompat {
-                    decl,
-                    rule,
-                    bzl_module,
+                    ctx,
                     resolved_attrs,
-                    target_compat_labels,
-                    exec_compat_labels,
-                    edges,
+                    compat,
                 } => self.step_check_compat(
                     frame.configured,
                     frame.encoded,
-                    decl,
-                    rule,
-                    bzl_module,
+                    ctx,
                     resolved_attrs,
-                    target_compat_labels,
-                    exec_compat_labels,
-                    edges,
+                    compat,
                     &mut state,
                 )?,
                 FramePhase::Ready {
-                    decl,
-                    rule,
-                    bzl_module,
+                    ctx,
                     resolved_attrs,
                     dep_checks,
-                    edges,
                 } => {
                     self.step_ready(
                         frame.configured,
                         frame.encoded,
-                        decl,
-                        rule,
-                        bzl_module,
+                        ctx,
                         resolved_attrs,
                         dep_checks,
-                        edges,
                         &mut state,
                     )?;
                     None
@@ -213,27 +257,16 @@ impl CommandSession<'_> {
             && existing.state == NodeState::Valid
             && existing.value.is_some()
         {
-            self.record_clean_skip(&encoded);
-            if encoded.as_slice() == state.root_key {
-                return Ok(Some(existing));
+            if existing.updated_run_id < self.store.run_id() {
+                self.record_clean_skip(&encoded);
             }
-            state.last_result = Some(existing);
-            return Ok(None);
+            return Ok(state.yield_node(&encoded, existing));
         }
-        if state.active_set.contains(&encoded) {
-            bail!(
-                "dependency cycle detected: {}",
-                format_encoded_cycle(&state.active_order, &encoded)
-            );
-        }
+        check_cycle(&state.active_order, &state.active_set, &encoded)?;
         match self.scheduler.acquire_slot(&encoded, &state.active_order)? {
-            SlotAcquire::Wait(slot, caller) => {
-                let rec = self.scheduler.wait_for_target(slot, &encoded, caller)?;
-                if encoded.as_slice() == state.root_key {
-                    return Ok(Some(rec));
-                }
-                state.last_result = Some(rec);
-                return Ok(None);
+            SlotAcquire::Wait(wait) => {
+                let rec = self.scheduler.wait_for_slot(wait, &encoded)?;
+                return Ok(state.yield_node(&encoded, rec));
             }
             SlotAcquire::Own(guard) => {
                 state.owned_slots.insert(encoded.clone(), guard);
@@ -241,13 +274,11 @@ impl CommandSession<'_> {
         }
         if let Some(existing) = self.store.get_node(&encoded)? {
             if existing.state == NodeState::Valid && existing.value.is_some() {
-                self.record_clean_skip(&encoded);
-                state.finish(&encoded, existing.clone());
-                if encoded.as_slice() == state.root_key {
-                    return Ok(Some(existing));
+                if existing.updated_run_id < self.store.run_id() {
+                    self.record_clean_skip(&encoded);
                 }
-                state.last_result = Some(existing);
-                return Ok(None);
+                state.finish(&encoded, existing.clone());
+                return Ok(state.yield_node(&encoded, existing));
             }
             if existing.state == NodeState::Suspect && existing.value.is_some() {
                 state.active_order.push(encoded.clone());
@@ -290,8 +321,7 @@ impl CommandSession<'_> {
                 ..existing
             };
             self.record_clean_skip(&encoded);
-            state.finish(&encoded, promoted.clone());
-            state.last_result = Some(promoted);
+            state.finish(&encoded, promoted);
             return Ok(None);
         }
         let dep_edge = edges[edge_idx].clone();
@@ -299,12 +329,7 @@ impl CommandSession<'_> {
         if let Key::TargetAnalysis { label } = &dep_key
             && self.needs_target_work(&dep_edge.dep_key)?
         {
-            if state.active_set.contains(&dep_edge.dep_key) {
-                bail!(
-                    "dependency cycle detected: {}",
-                    format_encoded_cycle(&state.active_order, &dep_edge.dep_key)
-                );
-            }
+            check_cycle(&state.active_order, &state.active_set, &dep_edge.dep_key)?;
             state.work.push(AnalysisFrame {
                 configured,
                 encoded,
@@ -317,10 +342,12 @@ impl CommandSession<'_> {
             state.work.push(AnalysisFrame::inspect(label.clone()));
             return Ok(None);
         }
-        let step_stack = make_stack(&state.active_order, &state.active_set);
         let dep_rec = match dep_key {
             Key::TargetAnalysis { .. } => self.store.get_node(&dep_edge.dep_key)?,
-            other => Some(self.demand_node(&other, &step_stack)?),
+            other => {
+                let step_stack = make_stack(&state.active_order, &state.active_set);
+                Some(self.demand_node(&other, &step_stack)?)
+            }
         };
         if let Some(rec) = dep_rec
             && rec.value_rev <= dep_edge.observed_rev
@@ -340,54 +367,55 @@ impl CommandSession<'_> {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_after_selects<'a>(
         &'a self,
         configured: ConfiguredLabel,
         encoded: Vec<u8>,
-        decl: TargetDecl,
-        rule: RuleValue,
-        bzl_module: Option<FrozenModule>,
+        mut ctx: TargetFrameContext,
         select_conds: Vec<(String, CanonicalLabel)>,
-        mut edges: Vec<Edge>,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
         let mut settings = BTreeMap::new();
         for (raw_cond, cond_label) in select_conds {
-            let (analysis, rec) = self.read_ready_analysis(&ConfiguredLabel {
+            let rec = self.read_ready_analysis(&ConfiguredLabel {
                 target: cond_label.clone(),
                 config: configured.config.clone(),
             })?;
-            edges.push(make_edge(edges.len(), &rec));
-            let spec = config_setting_from_analysis(&raw_cond, &cond_label, &analysis)?;
+            let analysis = analysis_ref(&rec, &cond_label)?;
+            ctx.edges.push(make_edge(ctx.edges.len(), &rec));
+            let spec = config_setting_from_analysis(&raw_cond, &cond_label, analysis)?;
             settings.insert(raw_cond, spec);
         }
         let effective_config = self.config_for(&configured.config);
-        let step_stack = make_stack(&state.active_order, &state.active_set);
+        let mut lazy_stack = None;
         let mut seen_config_keys = BTreeSet::new();
         for spec in settings.values() {
             for (section, entries) in &spec.config_values {
                 for key in entries.keys() {
                     if seen_config_keys.insert((section.clone(), key.clone())) {
+                        let step_stack =
+                            ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
                         let rec = self.demand_node(
                             &Key::ConfigValue {
                                 repo: None,
                                 section: section.clone(),
                                 key: key.clone(),
                             },
-                            &step_stack,
+                            step_stack,
                         )?;
-                        edges.push(make_edge(edges.len(), &rec));
+                        ctx.edges.push(make_edge(ctx.edges.len(), &rec));
                     }
                 }
             }
         }
-        let target_compat_raw = decl
+        let target_compat_raw = ctx
+            .decl
             .target_compatible_with
             .as_ref()
             .map(|raw| resolve_attr_value(raw, &settings, &effective_config))
             .transpose()?;
-        let exec_compat_raw = decl
+        let exec_compat_raw = ctx
+            .decl
             .exec_compatible_with
             .as_ref()
             .map(|raw| resolve_attr_value(raw, &settings, &effective_config))
@@ -395,23 +423,26 @@ impl CommandSession<'_> {
         let mut alias_reads = BTreeSet::new();
         let target_compat_labels = collect_compat_labels(
             self,
-            &decl.label,
+            &ctx.decl.label,
             target_compat_raw.as_ref(),
             &mut alias_reads,
         )?;
         let mut exec_compat_labels = collect_compat_labels(
             self,
-            &decl.label,
+            &ctx.decl.label,
             exec_compat_raw.as_ref(),
             &mut alias_reads,
         )?;
-        for raw_rule_exec in &rule.exec_compatible_with {
+        for raw_rule_exec in &ctx.rule.exec_compatible_with {
             exec_compat_labels.push(
-                self.resolve_dep_label_tracked(&decl.label, raw_rule_exec, &mut alias_reads)?
+                self.resolve_dep_label_tracked(&ctx.decl.label, raw_rule_exec, &mut alias_reads)?
                     .target,
             );
         }
-        self.record_alias_edges(&alias_reads, &step_stack, &mut edges)?;
+        if !alias_reads.is_empty() {
+            let step_stack = ensure_stack(&mut lazy_stack, &state.active_order, &state.active_set);
+            self.record_alias_edges(&alias_reads, step_stack, &mut ctx.edges)?;
+        }
         let needed: Vec<ConfiguredLabel> = target_compat_labels
             .iter()
             .chain(exec_compat_labels.iter())
@@ -421,7 +452,7 @@ impl CommandSession<'_> {
             })
             .collect();
         let mut resolved_attrs = BTreeMap::new();
-        for (attr_name, raw_val) in &decl.attrs {
+        for (attr_name, raw_val) in &ctx.decl.attrs {
             resolved_attrs.insert(
                 attr_name.clone(),
                 resolve_attr_value(raw_val, &settings, &effective_config)?,
@@ -431,13 +462,12 @@ impl CommandSession<'_> {
             configured,
             encoded,
             phase: FramePhase::CheckCompat {
-                decl,
-                rule,
-                bzl_module,
+                ctx,
                 resolved_attrs,
-                target_compat_labels,
-                exec_compat_labels,
-                edges,
+                compat: CompatLabels {
+                    target: target_compat_labels,
+                    exec: exec_compat_labels,
+                },
             },
         });
         push_missing_targets(
@@ -450,58 +480,52 @@ impl CommandSession<'_> {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_check_compat<'a>(
         &'a self,
         configured: ConfiguredLabel,
         encoded: Vec<u8>,
-        decl: TargetDecl,
-        rule: RuleValue,
-        bzl_module: Option<FrozenModule>,
+        mut ctx: TargetFrameContext,
         mut resolved_attrs: BTreeMap<String, RawAttrValue>,
-        target_compat_labels: Vec<CanonicalLabel>,
-        exec_compat_labels: Vec<CanonicalLabel>,
-        mut edges: Vec<Edge>,
+        compat: CompatLabels,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
         let effective_config = self.config_for(&configured.config);
         let target_ok = self.check_constraints(
-            &target_compat_labels,
+            &compat.target,
             &configured.config,
             &effective_config.target_platform.constraints,
             "target_compatible_with",
-            &mut edges,
+            &mut ctx.edges,
         )?;
         let exec_ok = self.check_constraints(
-            &exec_compat_labels,
+            &compat.exec,
             &configured.config,
             &effective_config.exec_platform.constraints,
             "exec_compatible_with",
-            &mut edges,
+            &mut ctx.edges,
         )?;
         if !target_ok || !exec_ok {
-            let rec = self.store_incompatible(&encoded, edges)?;
-            state.finish(&encoded, rec.clone());
-            state.last_result = Some(rec);
+            let rec = self.store_incompatible(&encoded, ctx.edges)?;
+            state.finish(&encoded, rec);
             return Ok(None);
         }
         let step_stack = make_stack(&state.active_order, &state.active_set);
         let mut alias_reads = BTreeSet::new();
         resolve_missing_toolchain_deps(
             self,
-            &decl,
-            &rule,
+            &ctx.decl,
+            &ctx.rule,
             &mut resolved_attrs,
-            &mut edges,
+            &mut ctx.edges,
             &mut alias_reads,
             &step_stack,
         )?;
         let mut dep_refs: BTreeMap<String, (LabelRef, bool)> = BTreeMap::new();
         for (attr_name, val) in &resolved_attrs {
-            let attr_kind = rule.attrs.get(attr_name).map(|spec| &spec.kind);
+            let attr_kind = ctx.rule.attrs.get(attr_name).map(|spec| &spec.kind);
             collect_dep_refs_for_attr(
                 self,
-                &decl.label,
+                &ctx.decl.label,
                 attr_name,
                 val,
                 attr_kind,
@@ -509,7 +533,9 @@ impl CommandSession<'_> {
                 &mut dep_refs,
             )?;
         }
-        self.record_alias_edges(&alias_reads, &step_stack, &mut edges)?;
+        if !alias_reads.is_empty() {
+            self.record_alias_edges(&alias_reads, &step_stack, &mut ctx.edges)?;
+        }
         let exec_cfg = self.exec_config_id();
         let dep_entries: Vec<(String, LabelRef, bool)> = dep_refs
             .into_iter()
@@ -539,11 +565,11 @@ impl CommandSession<'_> {
         {
             if !dep_decl
                 .visibility
-                .is_visible_to(&decl.label, &label_ref.target)
+                .is_visible_to(&ctx.decl.label, &label_ref.target)
             {
                 bail!(
                     "visibility error: '{}' cannot depend on '{}'",
-                    decl.label.canonical(),
+                    ctx.decl.label.canonical(),
                     label_ref.target.canonical()
                 );
             }
@@ -562,12 +588,9 @@ impl CommandSession<'_> {
             configured,
             encoded,
             phase: FramePhase::Ready {
-                decl,
-                rule,
-                bzl_module,
+                ctx,
                 resolved_attrs,
                 dep_checks,
-                edges,
             },
         });
         push_missing_targets(
@@ -580,29 +603,26 @@ impl CommandSession<'_> {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn step_ready<'a>(
         &'a self,
         configured: ConfiguredLabel,
         encoded: Vec<u8>,
-        decl: TargetDecl,
-        rule: RuleValue,
-        bzl_module: Option<FrozenModule>,
+        mut ctx: TargetFrameContext,
         resolved_attrs: BTreeMap<String, RawAttrValue>,
         dep_checks: Vec<(String, LabelRef, ConfigId, NodeRecord)>,
-        mut edges: Vec<Edge>,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<()> {
         let mut dep_cache: ResolvedDepMap = BTreeMap::new();
         let mut dep_incompatible = false;
         let mut dep_has_validations = false;
         for (raw, label_ref, dep_cfg, dep_decl_rec) in dep_checks {
-            let (dep_analysis, dep_rec) = self.read_ready_analysis(&ConfiguredLabel {
+            let dep_rec = self.read_ready_analysis(&ConfiguredLabel {
                 target: label_ref.target.clone(),
                 config: dep_cfg,
             })?;
-            edges.push(make_edge(edges.len(), &dep_decl_rec));
-            edges.push(make_edge(edges.len(), &dep_rec));
+            let dep_analysis = analysis_ref(&dep_rec, &label_ref.target)?;
+            ctx.edges.push(make_edge(ctx.edges.len(), &dep_decl_rec));
+            ctx.edges.push(make_edge(ctx.edges.len(), &dep_rec));
             if dep_analysis.incompatible {
                 dep_incompatible = true;
                 continue;
@@ -611,14 +631,13 @@ impl CommandSession<'_> {
             let providers = self.select_subtarget_providers(
                 &label_ref.target,
                 label_ref.subtarget.as_deref(),
-                &dep_analysis,
+                dep_analysis,
             )?;
             dep_cache.insert(raw, (label_ref.target, label_ref.subtarget, providers));
         }
         if dep_incompatible {
-            let rec = self.store_incompatible(&encoded, edges)?;
-            state.finish(&encoded, rec.clone());
-            state.last_result = Some(rec);
+            let rec = self.store_incompatible(&encoded, ctx.edges)?;
+            state.finish(&encoded, rec);
             return Ok(());
         }
         let host = SessionEvalHost::new(self);
@@ -626,13 +645,13 @@ impl CommandSession<'_> {
             .targets_analyzed
             .fetch_add(1, Ordering::Relaxed);
         let eval_out = eval_rule_impl(
-            &rule,
+            &ctx.rule,
             &configured,
-            bzl_module,
+            ctx.bzl_module,
             |heap| {
                 build_attrs_struct(
-                    &decl,
-                    &rule,
+                    &ctx.decl,
+                    &ctx.rule,
                     &resolved_attrs,
                     &dep_cache,
                     self.root_repo_name(),
@@ -649,24 +668,17 @@ impl CommandSession<'_> {
                 .contains(&CanonicalProviderId::validation_info());
         normalize_declared_action_indices(&mut analysis, &mut tset_nodes, &configured);
         analysis.actions.sort_by_key(|action| action.idx);
-        for (node_id, node) in tset_nodes {
-            self.store
-                .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
-        }
-        let step_stack = make_stack(&state.active_order, &state.active_set);
         let alias_reads = host.take_alias_reads();
-        self.record_alias_edges(&alias_reads, &step_stack, &mut edges)?;
-        for host_path in eval_out.host_files {
-            let rec = self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
-            edges.push(make_edge(edges.len(), &rec));
-        }
-        for (repo, section, key) in eval_out.config_reads {
-            let rec = self.demand_node(&Key::ConfigValue { repo, section, key }, &step_stack)?;
-            edges.push(make_edge(edges.len(), &rec));
-        }
-        let rec = self.store_analysis_node(&encoded, analysis, edges)?;
-        state.finish(&encoded, rec.clone());
-        state.last_result = Some(rec);
+        self.record_eval_observations(
+            tset_nodes,
+            &alias_reads,
+            eval_out.host_files,
+            eval_out.config_reads,
+            || make_stack(&state.active_order, &state.active_set),
+            &mut ctx.edges,
+        )?;
+        let rec = self.store_analysis_node(&encoded, analysis, ctx.edges)?;
+        state.finish(&encoded, rec);
         Ok(())
     }
 
@@ -677,8 +689,7 @@ impl CommandSession<'_> {
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<()> {
         if let Some(rec) = self.try_finish_virtual(&configured, &encoded)? {
-            state.finish(&encoded, rec.clone());
-            state.last_result = Some(rec);
+            state.finish(&encoded, rec);
             return Ok(());
         }
         let step_stack = make_stack(&state.active_order, &state.active_set);
@@ -704,71 +715,6 @@ impl CommandSession<'_> {
         self.config.clone()
     }
 
-    /// Selects providers for `label` (or a named `subtarget`) from `analysis`.
-    pub fn select_subtarget_providers(
-        &self,
-        label: &CanonicalLabel,
-        subtarget: Option<&str>,
-        analysis: &AnalysisResult,
-    ) -> Result<ProviderMap> {
-        let Some(sub) = subtarget else {
-            return Ok(analysis.providers.clone());
-        };
-        let Some(default_info) = analysis.providers.get(&CanonicalProviderId::default_info())
-        else {
-            bail!(
-                "target '{}' has no DefaultInfo for subtarget '{sub}'",
-                label.canonical()
-            );
-        };
-        let Some(ProviderValue::Dict(sub_targets)) = default_info.get("sub_targets") else {
-            bail!("target '{}' has no subtarget '{sub}'", label.canonical());
-        };
-        let Some(entry) = sub_targets.get(sub) else {
-            bail!("target '{}' has no subtarget '{sub}'", label.canonical());
-        };
-        extract_subtarget_provider_map(entry)
-    }
-
-    pub(super) fn resolve_dep_label(&self, owner: &CanonicalLabel, raw: &str) -> Result<LabelRef> {
-        let mut ignored = BTreeSet::new();
-        self.resolve_dep_label_tracked(owner, raw, &mut ignored)
-    }
-
-    pub(super) fn resolve_dep_label_tracked(
-        &self,
-        owner: &CanonicalLabel,
-        raw: &str,
-        alias_reads: &mut BTreeSet<(RepoId, String)>,
-    ) -> Result<LabelRef> {
-        let parsed = LabelRef::parse(raw, &owner.repo, &owner.package)?;
-        if parsed.target.repo == owner.repo || parsed.target.repo.as_str() == VIRTUAL_REPO {
-            return Ok(parsed);
-        }
-        let raw_alias = parsed.target.repo.as_str();
-        let resolved_repo = match self.repo_graph.resolve_alias(&owner.repo, raw_alias) {
-            Ok(resolved) => {
-                alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
-                resolved
-            }
-            Err(err) => {
-                if self.repo_graph.get(&parsed.target.repo).is_some() {
-                    alias_reads.insert((owner.repo.clone(), raw_alias.to_string()));
-                    parsed.target.repo
-                } else {
-                    return Err(err);
-                }
-            }
-        };
-        Ok(LabelRef {
-            target: CanonicalLabel {
-                repo: resolved_repo,
-                ..parsed.target
-            },
-            subtarget: parsed.subtarget,
-        })
-    }
-
     fn begin_recompute(
         &self,
         configured: &ConfiguredLabel,
@@ -781,8 +727,10 @@ impl CommandSession<'_> {
             edges.push(make_edge(edges.len(), &rec));
         }
         let mut alias_reads = BTreeSet::new();
-        let select_conds = gather_config_prereqs(self, &decl, &rule, &mut alias_reads)?;
-        self.record_alias_edges(&alias_reads, step_stack, &mut edges)?;
+        let select_conds = gather_config_prereqs(self, &decl, &mut alias_reads)?;
+        if !alias_reads.is_empty() {
+            self.record_alias_edges(&alias_reads, step_stack, &mut edges)?;
+        }
         let needed: Vec<ConfiguredLabel> = select_conds
             .iter()
             .map(|(_, cond_label)| ConfiguredLabel {
@@ -792,11 +740,13 @@ impl CommandSession<'_> {
             .collect();
         Ok((
             FramePhase::AfterSelects {
-                decl,
-                rule,
-                bzl_module,
+                ctx: TargetFrameContext {
+                    decl,
+                    rule,
+                    bzl_module,
+                    edges,
+                },
                 select_conds,
-                edges,
             },
             needed,
         ))
@@ -827,22 +777,14 @@ impl CommandSession<'_> {
     ) -> Result<bool> {
         let mut compatible = true;
         for compat_label in labels {
-            let (analysis, rec) = self.read_ready_analysis(&ConfiguredLabel {
+            let rec = self.read_ready_analysis(&ConfiguredLabel {
                 target: compat_label.clone(),
                 config: config_id.clone(),
             })?;
+            let analysis = analysis_ref(&rec, compat_label)?;
             edges.push(make_edge(edges.len(), &rec));
-            let Some(fields) = analysis
-                .providers
-                .get(&CanonicalProviderId::constraint_value_info())
-            else {
-                bail!(
-                    "{attr_name} entry '{}' does not provide ConstraintValueInfo",
-                    compat_label.canonical()
-                );
-            };
-            if let Some(ProviderValue::Label { label, .. }) = fields.get("label")
-                && !active_constraints.contains(label)
+            if let Some(label) = constraint_value_label(analysis, compat_label, attr_name)?
+                && !active_constraints.contains(&label)
             {
                 compatible = false;
             }
@@ -877,10 +819,7 @@ impl CommandSession<'_> {
         Ok(self.store.get_node_state(encoded)? != Some(NodeState::Valid))
     }
 
-    fn read_ready_analysis(
-        &self,
-        configured: &ConfiguredLabel,
-    ) -> Result<(AnalysisResult, NodeRecord)> {
+    fn read_ready_analysis(&self, configured: &ConfiguredLabel) -> Result<NodeRecord> {
         let encoded = Key::TargetAnalysis {
             label: configured.clone(),
         }
@@ -891,13 +830,8 @@ impl CommandSession<'_> {
                 configured.target.canonical()
             )
         })?;
-        let Some(Value::TargetAnalysis(analysis)) = rec.value.as_deref() else {
-            bail!(
-                "invalid TargetAnalysis value for '{}'",
-                configured.target.canonical()
-            );
-        };
-        Ok((analysis.clone(), rec))
+        let _ = analysis_ref(&rec, &configured.target)?;
+        Ok(rec)
     }
 
     fn store_analysis_node(
@@ -906,54 +840,55 @@ impl CommandSession<'_> {
         analysis: AnalysisResult,
         edges: Vec<Edge>,
     ) -> Result<NodeRecord> {
-        let new_val = Value::TargetAnalysis(analysis);
         let prev = self.store.get_node(encoded)?;
-        let value_rev = match prev
-            .as_ref()
-            .and_then(|rec| rec.value.as_deref().map(|val| (rec.value_rev, val)))
-        {
-            Some((old_rev, old_val)) if old_val.semantic_eq(&new_val) => {
-                self.counters
-                    .targets_early_cutoff
-                    .fetch_add(1, Ordering::Relaxed);
-                old_rev
-            }
-            _ => self.store.alloc_rev(),
-        };
-        let dropped_seeds = match prev.as_ref().and_then(|rec| rec.value.as_deref()) {
-            Some(old_val) => {
-                let key = Key::decode(encoded)?;
-                collect_dropped_prune_seeds(&key, old_val, &new_val)
-            }
-            None => Vec::new(),
-        };
-        let rec = NodeRecord {
-            key: encoded.to_vec(),
-            kind: KeyKind::TargetAnalysis,
-            state: NodeState::Valid,
-            value_rev,
-            value: Some(Arc::new(new_val)),
-            error: None,
-            updated_run_id: self.store.run_id(),
-        };
-        self.store.put_node(rec.clone(), Some(edges.into()))?;
-        if !dropped_seeds.is_empty() {
-            self.store.mark_prune_seeds(&dropped_seeds);
+        let (rec, status) = commit_computed_node(
+            self.store.as_ref(),
+            KeyKind::TargetAnalysis,
+            encoded,
+            prev.as_ref(),
+            Value::TargetAnalysis(analysis),
+            edges,
+            || Key::decode(encoded),
+        )?;
+        if status == DemandStatus::RecomputedCutoff {
+            self.counters
+                .targets_early_cutoff
+                .fetch_add(1, Ordering::Relaxed);
         }
         Ok(rec)
     }
 }
 
+struct CompatLabels {
+    target: Vec<CanonicalLabel>,
+    exec: Vec<CanonicalLabel>,
+}
+
+struct TargetFrameContext {
+    decl: TargetDecl,
+    rule: RuleValue,
+    bzl_module: Option<FrozenModule>,
+    edges: Vec<Edge>,
+}
+
 struct AnalysisLoopState<'a, 'b> {
     root_key: &'b [u8],
     active_order: Vec<Vec<u8>>,
-    active_set: BTreeSet<Vec<u8>>,
+    active_set: HashSet<Vec<u8>>,
     owned_slots: &'b mut BTreeMap<Vec<u8>, InFlightGuard<'a>>,
     work: Vec<AnalysisFrame>,
     last_result: Option<NodeRecord>,
 }
 
 impl<'a> AnalysisLoopState<'a, '_> {
+    fn yield_node(&mut self, encoded: &[u8], record: NodeRecord) -> Option<NodeRecord> {
+        if encoded == self.root_key {
+            return Some(record);
+        }
+        self.last_result = Some(record);
+        None
+    }
+
     fn finish(&mut self, encoded: &[u8], record: NodeRecord) {
         self.active_set.remove(encoded);
         if self
@@ -963,6 +898,7 @@ impl<'a> AnalysisLoopState<'a, '_> {
         {
             self.active_order.pop();
         }
+        self.last_result = Some(record.clone());
         if let Some(guard) = self.owned_slots.remove(encoded) {
             guard.complete(Ok(record));
         }
@@ -997,35 +933,54 @@ enum FramePhase {
         edge_idx: usize,
     },
     AfterSelects {
-        decl: TargetDecl,
-        rule: RuleValue,
-        bzl_module: Option<FrozenModule>,
+        ctx: TargetFrameContext,
         select_conds: Vec<(String, CanonicalLabel)>,
-        edges: Vec<Edge>,
     },
     CheckCompat {
-        decl: TargetDecl,
-        rule: RuleValue,
-        bzl_module: Option<FrozenModule>,
+        ctx: TargetFrameContext,
         resolved_attrs: BTreeMap<String, RawAttrValue>,
-        target_compat_labels: Vec<CanonicalLabel>,
-        exec_compat_labels: Vec<CanonicalLabel>,
-        edges: Vec<Edge>,
+        compat: CompatLabels,
     },
     Ready {
-        decl: TargetDecl,
-        rule: RuleValue,
-        bzl_module: Option<FrozenModule>,
+        ctx: TargetFrameContext,
         resolved_attrs: BTreeMap<String, RawAttrValue>,
         dep_checks: Vec<(String, LabelRef, ConfigId, NodeRecord)>,
-        edges: Vec<Edge>,
     },
 }
 
-fn make_stack(active_order: &[Vec<u8>], active_set: &BTreeSet<Vec<u8>>) -> CallStack {
+fn analysis_ref<'a>(rec: &'a NodeRecord, target: &CanonicalLabel) -> Result<&'a AnalysisResult> {
+    match rec.value.as_deref() {
+        Some(Value::TargetAnalysis(analysis)) => Ok(analysis),
+        _ => bail!("invalid TargetAnalysis value for '{}'", target.canonical()),
+    }
+}
+
+fn check_cycle(
+    active_order: &[Vec<u8>],
+    active_set: &HashSet<Vec<u8>>,
+    encoded: &[u8],
+) -> Result<()> {
+    if active_set.contains(encoded) {
+        bail!(
+            "dependency cycle detected: {}",
+            format_encoded_cycle(active_order, encoded)
+        );
+    }
+    Ok(())
+}
+
+fn ensure_stack<'a>(
+    slot: &'a mut Option<CallStack>,
+    active_order: &[Vec<u8>],
+    active_set: &HashSet<Vec<u8>>,
+) -> &'a CallStack {
+    slot.get_or_insert_with(|| make_stack(active_order, active_set))
+}
+
+fn make_stack(active_order: &[Vec<u8>], active_set: &HashSet<Vec<u8>>) -> CallStack {
     CallStack {
         stack: active_order.to_vec(),
-        active: active_set.iter().cloned().collect(),
+        active: active_set.clone(),
     }
 }
 
@@ -1033,7 +988,7 @@ fn push_missing_targets(
     session: &CommandSession<'_>,
     work: &mut Vec<AnalysisFrame>,
     active_order: &[Vec<u8>],
-    active_set: &BTreeSet<Vec<u8>>,
+    active_set: &HashSet<Vec<u8>>,
     needed: Vec<ConfiguredLabel>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
@@ -1049,12 +1004,7 @@ fn push_missing_targets(
         if !session.needs_target_work(&encoded)? {
             continue;
         }
-        if active_set.contains(&encoded) {
-            bail!(
-                "dependency cycle detected: {}",
-                format_encoded_cycle(active_order, &encoded)
-            );
-        }
+        check_cycle(active_order, active_set, &encoded)?;
         missing.push(label);
     }
     if missing.len() > 1 && session.scheduler.has_idle_workers() {

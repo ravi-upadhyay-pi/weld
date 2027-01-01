@@ -1,9 +1,12 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -13,6 +16,7 @@ use crate::cache::CacheHitSource;
 use crate::cache::CasStore;
 use crate::engine::CommandSession;
 use crate::engine::action_dag::artifact_action_node;
+use crate::engine::action_dag::collect_kind_inputs;
 use crate::engine::analysis::normalize::normalize_dynamic_tset_nodes;
 use crate::engine::loading::SessionEvalHost;
 use crate::engine::materialize::project_tree_subpath;
@@ -24,17 +28,21 @@ use crate::exec::LocalExecutor;
 use crate::exec::compute_action_digest_with_tsets;
 use crate::exec::staging::ExecSandbox;
 use crate::fs_util::sha256_bytes;
+use crate::fs_util::sha256_file;
 use crate::model::ActionKind;
+use crate::model::ActionResultValue;
 use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
+use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
 use crate::model::Digest;
 use crate::model::DynamicSpec;
 use crate::model::Edge;
 use crate::model::FileObservation;
 use crate::model::Key;
+use crate::model::RepoId;
 use crate::model::RuleId;
 use crate::model::TSetNode;
 use crate::model::Value;
@@ -45,6 +53,13 @@ use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::eval_dynamic_callback;
 use crate::starlark::lookup_bzl_callable;
+
+// Partition intermediate dynamic action indices above static/declared indices so multiple
+// dynamic_output callbacks on the same target never collide.
+const DYNAMIC_INTERMEDIATE_FLAG: u32 = 1 << 31;
+const DYNAMIC_IDX_SHIFT: u32 = 16;
+const DYNAMIC_LOCAL_MASK: u32 = (1 << DYNAMIC_IDX_SHIFT) - 1;
+const MAX_DYNAMIC_IDX: u32 = (1 << (31 - DYNAMIC_IDX_SHIFT)) - 1;
 
 impl CommandSession<'_> {
     /// Computes `Key::ActionExec` for `(owner, action_idx)`, resolving static or dynamic actions.
@@ -57,34 +72,16 @@ impl CommandSession<'_> {
     ) -> Result<ComputedNode> {
         let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
         let mut edges = vec![make_edge(0, &analysis_rec)];
-        let action = if let Ok(pos) = analysis
-            .actions
-            .binary_search_by_key(&action_idx, |item| item.idx)
-        {
-            analysis.actions[pos].clone()
-        } else {
-            self.find_dynamic_action(&analysis, owner, action_idx, false, stack, Some(&mut edges))?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "action #{action_idx} not found on '{}'",
-                        owner.target.canonical()
-                    )
-                })?
-        };
+        let action = self
+            .lookup_action_spec(&analysis, owner, action_idx, false, stack, Some(&mut edges))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "action #{action_idx} not found on '{}'",
+                    owner.target.canonical()
+                )
+            })?;
         let (inputs, host_paths) = self.collect_action_inputs(&action.kind, stack, &mut edges)?;
-        let mut host_obs = BTreeMap::new();
-        for host_path in host_paths {
-            let rec = self.demand_node(
-                &Key::HostFile {
-                    path: host_path.clone(),
-                },
-                stack,
-            )?;
-            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
-                host_obs.insert(host_path, obs.clone());
-            }
-            edges.push(make_edge(edges.len(), &rec));
-        }
+        let host_obs = self.collect_host_observations(host_paths, stack, &mut edges)?;
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         let base_digest = compute_action_digest_with_tsets(
             &action,
@@ -92,14 +89,7 @@ impl CommandSession<'_> {
             &self.config.exec_platform,
             &resolve_tset,
         )?;
-        let digest = if host_obs.is_empty() {
-            base_digest
-        } else {
-            sha256_bytes(&serde_json::to_vec(&json!({
-                "base": base_digest,
-                "host": host_obs,
-            }))?)
-        };
+        let digest = fold_host_digest(base_digest, &host_obs)?;
         let (local_only, allow_cache_upload) = match &action.kind {
             ActionKind::Run {
                 local_only,
@@ -119,79 +109,34 @@ impl CommandSession<'_> {
             sha256: digest.clone(),
             size_bytes: 0,
         };
-        let cached = if uses_cache && !bypass_action_cache {
-            self.counters
-                .action_cache_lookups
-                .fetch_add(1, Ordering::Relaxed);
-            self.cache.get_action_result_canonical(
-                &digest_obj,
-                &owner_prefix,
-                &expected_short_paths,
-            )?
-        } else {
-            None
-        };
-        let action_result = if let Some((hit, source)) = cached {
-            self.counters
-                .action_cache_hits
-                .fetch_add(1, Ordering::Relaxed);
-            match source {
-                CacheHitSource::Local => {
-                    self.counters
-                        .action_cache_local_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                CacheHitSource::Remote => {
-                    self.counters
-                        .action_cache_remote_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            hit
-        } else {
-            if action.kind.needs_input_bytes()
-                || (bypass_action_cache && action.kind.forwards_input_blobs())
-            {
-                self.ensure_inputs_local_or_recover(&inputs, stack)?;
-            }
-            let sandbox = if action.kind.needs_sandbox() {
-                Some(ExecSandbox::new_in(&self.runtime.exec_tmp_root)?)
-            } else {
-                None
-            };
-            let exec_root = sandbox
-                .as_ref()
-                .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::root);
-            let tmp_dir = sandbox
-                .as_ref()
-                .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::tmp_dir);
-            let executed = LocalExecutor.execute_uncached_with_tsets(
-                &ActionContext {
-                    owner,
-                    action: &action,
-                    inputs: &inputs,
-                    exec_root,
-                    tmp_dir,
-                    cache: &self.cache,
-                    platform: &self.config.exec_platform,
-                    offline: self.offline,
-                    sandbox_mode: self.sandbox_mode,
-                    workspace_roots: &self.workspace_roots,
-                },
-                digest,
-                &resolve_tset,
-            )?;
-            if uses_cache && allow_cache_upload {
-                self.cache
-                    .put_action_result_canonical(&digest_obj, &owner_prefix, &executed)?;
-            }
-            self.counters
-                .actions_executed
-                .fetch_add(1, Ordering::Relaxed);
-            executed
-        };
+        if uses_cache
+            && !bypass_action_cache
+            && let Some(hit) =
+                self.lookup_cached_action(&digest_obj, &owner_prefix, &expected_short_paths)?
+        {
+            return Ok(ComputedNode {
+                value: Value::ActionExec(hit),
+                edges,
+            });
+        }
+        let executed = self.execute_action_uncached(
+            owner,
+            &action,
+            &inputs,
+            digest,
+            bypass_action_cache,
+            stack,
+            &resolve_tset,
+        )?;
+        if uses_cache && allow_cache_upload {
+            self.cache
+                .put_action_result_canonical(&digest_obj, &owner_prefix, &executed)?;
+        }
+        self.counters
+            .actions_executed
+            .fetch_add(1, Ordering::Relaxed);
         Ok(ComputedNode {
-            value: Value::ActionExec(action_result),
+            value: Value::ActionExec(executed),
             edges,
         })
     }
@@ -215,6 +160,13 @@ impl CommandSession<'_> {
                 )
             })?
             .clone();
+        if dynamic_next_action_idx(&analysis) >= DYNAMIC_INTERMEDIATE_FLAG {
+            bail!(
+                "declared action indices exhausted dynamic namespace on '{}'",
+                owner.target.canonical()
+            );
+        }
+        let base_idx = encode_dynamic_intermediate_base(dynamic_idx, owner)?;
         let mut edges = vec![make_edge(0, &analysis_rec)];
         let export_rec = self.demand_node(
             &Key::BzlExport {
@@ -233,47 +185,7 @@ impl CommandSession<'_> {
                 spec.bzl_path
             )
         })?;
-        let mut resolved = BTreeMap::new();
-        let mut visited = BTreeSet::new();
-        let mut direct_inputs = Vec::with_capacity(spec.inputs.len());
-        for id in &spec.inputs {
-            let val = self.resolve_artifact_value_deferred(id, stack, &mut edges)?;
-            if !matches!(val, ArtifactValue::File { .. }) {
-                bail!(
-                    "dynamic_output input '{}' must be a file artifact",
-                    id.canonical_rel_path()
-                );
-            }
-            direct_inputs.push((id.clone(), val.clone()));
-            resolved.insert(id.clone(), val);
-            self.collect_transitive_written_inputs_deferred(
-                id,
-                stack,
-                &mut visited,
-                &mut edges,
-                &mut resolved,
-            )?;
-        }
-        self.ensure_inputs_local_or_recover(&resolved, stack)?;
-        let mut input_handles = Vec::with_capacity(direct_inputs.len());
-        for (id, val) in direct_inputs {
-            let ArtifactValue::File { digest, .. } = val else {
-                unreachable!("validated file artifact above");
-            };
-            let bytes = self.cache.get_bytes(&digest)?.ok_or_else(|| {
-                anyhow!(
-                    "missing CAS blob '{}' for dynamic_output input",
-                    digest.sha256
-                )
-            })?;
-            let content = String::from_utf8(bytes).map_err(|err| {
-                anyhow!(
-                    "dynamic_output input '{}' is not valid UTF-8: {err}",
-                    id.canonical_rel_path()
-                )
-            })?;
-            input_handles.push((id, content));
-        }
+        let input_handles = self.materialize_dynamic_inputs(&spec, stack, &mut edges)?;
         let outputs: Vec<ArtifactId> = spec
             .outputs
             .iter()
@@ -287,7 +199,6 @@ impl CommandSession<'_> {
                 })
             })
             .collect();
-        let next_idx = dynamic_next_action_idx(&analysis);
         let rule_id = RuleId {
             repo: spec.repo.clone(),
             bzl_path: spec.bzl_path.clone(),
@@ -302,27 +213,28 @@ impl CommandSession<'_> {
             &input_handles,
             &outputs,
             &spec.captured_args,
-            next_idx,
+            base_idx,
             &host,
         )?;
-        let alias_reads = host.take_alias_reads();
-        self.record_alias_edges(&alias_reads, stack, &mut edges)?;
         let mut actions = eval_out.actions;
         let mut tset_nodes = eval_out.tset_nodes;
-        remap_dynamic_action_indices(&mut actions, &spec.output_action_indices, next_idx, owner)?;
+        remap_dynamic_action_indices(
+            &mut actions,
+            &spec.output_action_indices,
+            dynamic_idx,
+            base_idx,
+            owner,
+        )?;
         normalize_dynamic_tset_nodes(&mut actions, &mut tset_nodes, owner);
-        for (node_id, node) in tset_nodes {
-            self.store
-                .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
-        }
-        for host_path in eval_out.host_files {
-            let rec = self.demand_node(&Key::HostFile { path: host_path }, stack)?;
-            edges.push(make_edge(edges.len(), &rec));
-        }
-        for (repo, section, key) in eval_out.config_reads {
-            let rec = self.demand_node(&Key::ConfigValue { repo, section, key }, stack)?;
-            edges.push(make_edge(edges.len(), &rec));
-        }
+        let alias_reads = host.take_alias_reads();
+        self.record_eval_observations(
+            tset_nodes,
+            &alias_reads,
+            eval_out.host_files,
+            eval_out.config_reads,
+            || stack.clone(),
+            &mut edges,
+        )?;
         Ok(ComputedNode {
             value: Value::DynamicPlan { actions },
             edges,
@@ -366,6 +278,76 @@ impl CommandSession<'_> {
         })
     }
 
+    /// Looks up a static or dynamic `ActionSpec` by `(owner, action_idx)` without cloning static specs.
+    pub(super) fn lookup_action_spec<'a>(
+        &self,
+        analysis: &'a AnalysisResult,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        require_ready_inputs: bool,
+        stack: &CallStack,
+        edges: Option<&mut Vec<Edge>>,
+    ) -> Result<Option<Cow<'a, ActionSpec>>> {
+        if let Ok(pos) = analysis
+            .actions
+            .binary_search_by_key(&action_idx, |item| item.idx)
+        {
+            return Ok(Some(Cow::Borrowed(&analysis.actions[pos])));
+        }
+        Ok(self
+            .find_dynamic_action(
+                analysis,
+                owner,
+                action_idx,
+                require_ready_inputs,
+                stack,
+                edges,
+            )?
+            .map(Cow::Owned))
+    }
+
+    /// Looks up a dynamic action by declared output or encoded intermediate `action_idx`.
+    pub(super) fn find_dynamic_action(
+        &self,
+        analysis: &AnalysisResult,
+        owner: &ConfiguredLabel,
+        action_idx: u32,
+        require_ready_inputs: bool,
+        stack: &CallStack,
+        edges: Option<&mut Vec<Edge>>,
+    ) -> Result<Option<ActionSpec>> {
+        let Some(dyn_spec) = find_dynamic_spec_for_action(analysis, action_idx) else {
+            return Ok(None);
+        };
+        if require_ready_inputs && !self.dynamic_inputs_ready(dyn_spec)? {
+            return Ok(None);
+        }
+        let plan_rec = self.demand_node(
+            &Key::DynamicPlan {
+                owner: owner.clone(),
+                dynamic_idx: dyn_spec.dynamic_idx,
+            },
+            stack,
+        )?;
+        if let Some(edge_list) = edges {
+            edge_list.push(make_edge(edge_list.len(), &plan_rec));
+        }
+        let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref() else {
+            if require_ready_inputs {
+                return Ok(None);
+            }
+            bail!(
+                "missing DynamicPlan #{} on '{}'",
+                dyn_spec.dynamic_idx,
+                owner.target.canonical()
+            );
+        };
+        Ok(actions
+            .iter()
+            .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
+            .cloned())
+    }
+
     /// Resolves an `ArtifactId` metadata value without probing remote blob presence.
     pub(super) fn resolve_artifact_value_deferred(
         &self,
@@ -373,6 +355,27 @@ impl CommandSession<'_> {
         stack: &CallStack,
         edges: &mut Vec<Edge>,
     ) -> Result<ArtifactValue> {
+        if let Some((owner, action_idx, short_path, combined_sub_path)) =
+            id.base_declared_with_subpath()
+        {
+            let proj_rec = self.demand_node(
+                &Key::ArtifactProjection {
+                    owner: owner.clone(),
+                    action_idx,
+                    output_short_path: short_path.to_string(),
+                    sub_path: combined_sub_path.clone(),
+                },
+                stack,
+            )?;
+            edges.push(make_edge(edges.len(), &proj_rec));
+            let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
+                if combined_sub_path.is_empty() {
+                    bail!("missing ArtifactProjection for '{short_path}'");
+                }
+                bail!("missing projected artifact '{short_path}/{combined_sub_path}'");
+            };
+            return Ok(value.clone());
+        }
         match id {
             ArtifactId::Source { repo, path, .. } => {
                 let rec = self.demand_node(
@@ -404,155 +407,22 @@ impl CommandSession<'_> {
                     executable: *executable,
                 })
             }
-            ArtifactId::Declared {
-                owner,
-                action_idx,
-                short_path,
-                ..
-            } => {
-                let proj_rec = self.demand_node(
-                    &Key::ArtifactProjection {
-                        owner: owner.clone(),
-                        action_idx: *action_idx,
-                        output_short_path: short_path.clone(),
-                        sub_path: String::new(),
-                    },
-                    stack,
-                )?;
-                edges.push(make_edge(edges.len(), &proj_rec));
-                let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
-                    bail!("missing ArtifactProjection for '{short_path}'");
-                };
-                Ok(value.clone())
-            }
             ArtifactId::Projected { base, sub_path } => {
-                if let Some((owner, action_idx, short_path, combined_sub_path)) =
-                    id.base_declared_with_subpath()
-                {
-                    let proj_rec = self.demand_node(
-                        &Key::ArtifactProjection {
-                            owner: owner.clone(),
-                            action_idx,
-                            output_short_path: short_path.to_string(),
-                            sub_path: combined_sub_path.clone(),
-                        },
-                        stack,
-                    )?;
-                    edges.push(make_edge(edges.len(), &proj_rec));
-                    let Some(Value::ArtifactProjection(value)) = proj_rec.value.as_deref() else {
-                        bail!("missing projected artifact '{short_path}/{combined_sub_path}'");
-                    };
-                    Ok(value.clone())
-                } else {
-                    let base_val = self.resolve_artifact_value_deferred(base, stack, edges)?;
-                    project_tree_subpath(&base_val, sub_path)
-                }
+                let base_val = self.resolve_artifact_value_deferred(base, stack, edges)?;
+                project_tree_subpath(&base_val, sub_path)
             }
+            ArtifactId::Declared { .. } => unreachable!("handled by base_declared_with_subpath"),
         }
     }
 
-    /// Recursively resolves transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)` without probing remote blob presence.
-    pub(super) fn collect_transitive_written_inputs_deferred(
+    /// Deduplicates `needed`, resolves artifacts in parallel, and expands transitive `with_inputs`.
+    pub(super) fn resolve_inputs_deferred(
         &self,
-        id: &ArtifactId,
-        stack: &CallStack,
-        visited: &mut BTreeSet<ArtifactId>,
-        edges: &mut Vec<Edge>,
-        resolved: &mut BTreeMap<ArtifactId, ArtifactValue>,
-    ) -> Result<()> {
-        let mut declared = id;
-        while let ArtifactId::Projected { base, .. } = declared {
-            declared = base.as_ref();
-        }
-        let ArtifactId::Declared {
-            owner, action_idx, ..
-        } = declared
-        else {
-            return Ok(());
-        };
-        if !visited.insert(declared.clone()) {
-            return Ok(());
-        }
-        let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
-        let action = match analysis
-            .actions
-            .binary_search_by_key(action_idx, |item| item.idx)
-        {
-            Ok(pos) => analysis.actions[pos].clone(),
-            Err(_) => {
-                let Some(found) = self.find_dynamic_action(
-                    &analysis,
-                    owner,
-                    *action_idx,
-                    false,
-                    stack,
-                    Some(edges),
-                )?
-                else {
-                    return Ok(());
-                };
-                found
-            }
-        };
-        let mut extra_inputs = Vec::new();
-        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
-        if !collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut extra_inputs) {
-            return Ok(());
-        }
-        edges.push(make_edge(edges.len(), &analysis_rec));
-        for dep_id in extra_inputs {
-            if !resolved.contains_key(&dep_id) {
-                let val = self.resolve_artifact_value_deferred(&dep_id, stack, edges)?;
-                resolved.insert(dep_id.clone(), val);
-            }
-            self.collect_transitive_written_inputs_deferred(
-                &dep_id, stack, visited, edges, resolved,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn collect_action_inputs(
-        &self,
-        kind: &ActionKind,
+        needed: Vec<ArtifactId>,
         stack: &CallStack,
         edges: &mut Vec<Edge>,
-    ) -> Result<(BTreeMap<ArtifactId, ArtifactValue>, Vec<String>)> {
-        let mut needed = Vec::new();
-        let mut host_paths = Vec::new();
-        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
-        match kind {
-            ActionKind::Run { cmd, env, cwd, .. } => {
-                collect_cmd_inputs_with_tsets(cmd, &resolve_tset, &mut needed);
-                collect_cmd_host_paths_with_tsets(cmd, &resolve_tset, &mut host_paths);
-                for (env_key, spec) in env {
-                    collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut needed);
-                    if is_host_env_tracked(env_key) {
-                        collect_cmd_host_paths_with_tsets(spec, &resolve_tset, &mut host_paths);
-                    }
-                }
-                if let Some(dir) = cwd {
-                    needed.push(dir.clone());
-                }
-            }
-            ActionKind::CopyFile { src, .. } => needed.push(src.clone()),
-            ActionKind::SymlinkedDir { entries, .. } | ActionKind::CopiedDir { entries, .. } => {
-                needed.extend(entries.values().cloned());
-            }
-            ActionKind::FilteredDir { src_dir, .. } => needed.push(src_dir.clone()),
-            ActionKind::MergedDir { dirs, .. } => needed.extend(dirs.iter().cloned()),
-            ActionKind::ExtractArchive { archive, .. } => needed.push(archive.clone()),
-            ActionKind::Write { .. }
-            | ActionKind::WriteJson { .. }
-            | ActionKind::DownloadFile { .. } => {}
-        }
-        let mut unique_needed = Vec::new();
-        let mut seen = BTreeSet::new();
-        for id in needed {
-            if seen.insert(id.clone()) {
-                unique_needed.push(id);
-            }
-        }
+    ) -> Result<BTreeMap<ArtifactId, ArtifactValue>> {
+        let unique_needed: Vec<ArtifactId> = BTreeSet::from_iter(needed).into_iter().collect();
         let parallel_results = self.scheduler.map_parallel(unique_needed, |id| {
             let mut local_edges = Vec::new();
             let val = self.resolve_artifact_value_deferred(&id, stack, &mut local_edges)?;
@@ -579,74 +449,255 @@ impl CommandSession<'_> {
                 &mut resolved,
             )?;
         }
-        Ok((resolved, host_paths))
+        Ok(resolved)
     }
 
-    /// Looks up a dynamic action by index or declared output; optionally skips specs with dirty inputs.
-    pub(super) fn find_dynamic_action(
+    /// Recursively resolves transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)` without probing remote blob presence.
+    pub(super) fn collect_transitive_written_inputs_deferred(
         &self,
-        analysis: &AnalysisResult,
-        owner: &ConfiguredLabel,
-        action_idx: u32,
-        require_ready_inputs: bool,
+        id: &ArtifactId,
         stack: &CallStack,
-        mut edges: Option<&mut Vec<Edge>>,
-    ) -> Result<Option<ActionSpec>> {
-        if let Some(dyn_spec) = find_dynamic_spec(analysis, action_idx) {
-            if require_ready_inputs && !self.dynamic_inputs_ready(dyn_spec)? {
-                return Ok(None);
+        visited: &mut BTreeSet<ArtifactId>,
+        edges: &mut Vec<Edge>,
+        resolved: &mut BTreeMap<ArtifactId, ArtifactValue>,
+    ) -> Result<()> {
+        let mut declared = id;
+        while let ArtifactId::Projected { base, .. } = declared {
+            declared = base.as_ref();
+        }
+        let ArtifactId::Declared {
+            owner, action_idx, ..
+        } = declared
+        else {
+            return Ok(());
+        };
+        if !visited.insert(declared.clone()) {
+            return Ok(());
+        }
+        let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
+        let Some(action) =
+            self.lookup_action_spec(&analysis, owner, *action_idx, false, stack, Some(edges))?
+        else {
+            return Ok(());
+        };
+        let mut extra_inputs = Vec::new();
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        if !collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut extra_inputs) {
+            return Ok(());
+        }
+        edges.push(make_edge(edges.len(), &analysis_rec));
+        for dep_id in extra_inputs {
+            if !resolved.contains_key(&dep_id) {
+                let val = self.resolve_artifact_value_deferred(&dep_id, stack, edges)?;
+                resolved.insert(dep_id.clone(), val);
             }
-            let plan_rec = self.demand_node(
-                &Key::DynamicPlan {
-                    owner: owner.clone(),
-                    dynamic_idx: dyn_spec.dynamic_idx,
+            self.collect_transitive_written_inputs_deferred(
+                &dep_id, stack, visited, edges, resolved,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Demands deduplicated `Key::HostFile` observations and records their edges.
+    pub(super) fn collect_host_observations(
+        &self,
+        host_paths: Vec<String>,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<BTreeMap<String, FileObservation>> {
+        let mut host_obs = BTreeMap::new();
+        for host_path in BTreeSet::from_iter(host_paths) {
+            let rec = self.demand_node(
+                &Key::HostFile {
+                    path: host_path.clone(),
                 },
                 stack,
             )?;
-            if let Some(edge_list) = edges.as_deref_mut() {
-                edge_list.push(make_edge(edge_list.len(), &plan_rec));
+            if let Some(Value::HostFile(obs)) = rec.value.as_deref() {
+                host_obs.insert(host_path, obs.clone());
             }
-            let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref() else {
-                if require_ready_inputs {
-                    return Ok(None);
-                }
-                bail!(
-                    "missing DynamicPlan #{} on '{}'",
-                    dyn_spec.dynamic_idx,
-                    owner.target.canonical()
-                );
-            };
-            return Ok(actions
-                .iter()
-                .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
-                .cloned());
+            edges.push(make_edge(edges.len(), &rec));
         }
-        if action_idx < dynamic_next_action_idx(analysis) {
+        Ok(host_obs)
+    }
+
+    /// Persists emitted `TSetNode`s and records alias, host-file, and config dependency edges.
+    pub(super) fn record_eval_observations(
+        &self,
+        tset_nodes: Vec<(String, Arc<TSetNode>)>,
+        alias_reads: &BTreeSet<(RepoId, String)>,
+        host_files: Vec<String>,
+        config_reads: Vec<(Option<RepoId>, String, String)>,
+        build_stack: impl FnOnce() -> CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<()> {
+        for (node_id, node) in tset_nodes {
+            self.store
+                .put_tset_node(node_id, Arc::unwrap_or_clone(node))?;
+        }
+        if alias_reads.is_empty() && host_files.is_empty() && config_reads.is_empty() {
+            return Ok(());
+        }
+        let step_stack = build_stack();
+        if !alias_reads.is_empty() {
+            self.record_alias_edges(alias_reads, &step_stack, edges)?;
+        }
+        for host_path in host_files {
+            let rec = self.demand_node(&Key::HostFile { path: host_path }, &step_stack)?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        for (repo, section, key) in config_reads {
+            let rec = self.demand_node(&Key::ConfigValue { repo, section, key }, &step_stack)?;
+            edges.push(make_edge(edges.len(), &rec));
+        }
+        Ok(())
+    }
+
+    fn lookup_cached_action(
+        &self,
+        digest_obj: &Digest,
+        owner_prefix: &str,
+        expected_short_paths: &[String],
+    ) -> Result<Option<ActionResultValue>> {
+        self.counters
+            .action_cache_lookups
+            .fetch_add(1, Ordering::Relaxed);
+        let Some((hit, source)) = self.cache.get_action_result_canonical(
+            digest_obj,
+            owner_prefix,
+            expected_short_paths,
+        )?
+        else {
             return Ok(None);
-        }
-        for dyn_spec in &analysis.dynamics {
-            if require_ready_inputs && !self.dynamic_inputs_ready(dyn_spec)? {
-                continue;
+        };
+        self.counters
+            .action_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
+        match source {
+            CacheHitSource::Local => {
+                self.counters
+                    .action_cache_local_hits
+                    .fetch_add(1, Ordering::Relaxed);
             }
-            let plan_rec = self.demand_node(
-                &Key::DynamicPlan {
-                    owner: owner.clone(),
-                    dynamic_idx: dyn_spec.dynamic_idx,
-                },
+            CacheHitSource::Remote => {
+                self.counters
+                    .action_cache_remote_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(Some(hit))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_action_uncached(
+        &self,
+        owner: &ConfiguredLabel,
+        action: &ActionSpec,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        digest: String,
+        bypass_action_cache: bool,
+        stack: &CallStack,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<ActionResultValue> {
+        if action.kind.needs_input_bytes()
+            || (bypass_action_cache && action.kind.forwards_input_blobs())
+        {
+            self.ensure_inputs_local_or_recover(inputs, stack)?;
+        }
+        let sandbox = if action.kind.needs_sandbox() {
+            Some(ExecSandbox::new_in(&self.runtime.exec_tmp_root)?)
+        } else {
+            None
+        };
+        let exec_root = sandbox
+            .as_ref()
+            .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::root);
+        let tmp_dir = sandbox
+            .as_ref()
+            .map_or(self.runtime.exec_tmp_root.as_path(), ExecSandbox::tmp_dir);
+        LocalExecutor.execute_uncached_with_tsets(
+            &ActionContext {
+                owner,
+                action,
+                inputs,
+                exec_root,
+                tmp_dir,
+                cache: &self.cache,
+                platform: &self.config.exec_platform,
+                offline: self.offline,
+                sandbox_mode: self.sandbox_mode,
+                workspace_roots: &self.workspace_roots,
+            },
+            digest,
+            resolve_tset,
+        )
+    }
+
+    fn materialize_dynamic_inputs(
+        &self,
+        spec: &DynamicSpec,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<Vec<(ArtifactId, String)>> {
+        let mut resolved = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        let mut direct_inputs = Vec::with_capacity(spec.inputs.len());
+        for id in &spec.inputs {
+            let val = self.resolve_artifact_value_deferred(id, stack, edges)?;
+            if !matches!(val, ArtifactValue::File { .. }) {
+                bail!(
+                    "dynamic_output input '{}' must be a file artifact",
+                    id.canonical_rel_path()
+                );
+            }
+            direct_inputs.push((id.clone(), val.clone()));
+            resolved.insert(id.clone(), val);
+            self.collect_transitive_written_inputs_deferred(
+                id,
                 stack,
+                &mut visited,
+                edges,
+                &mut resolved,
             )?;
-            if let Some(edge_list) = edges.as_deref_mut() {
-                edge_list.push(make_edge(edge_list.len(), &plan_rec));
-            }
-            if let Some(Value::DynamicPlan { actions }) = plan_rec.value.as_deref()
-                && let Some(found) = actions
-                    .iter()
-                    .find(|item| dynamic_action_matches(item, dyn_spec, action_idx))
-            {
-                return Ok(Some(found.clone()));
-            }
         }
-        Ok(None)
+        self.ensure_inputs_local_or_recover(&resolved, stack)?;
+        let mut input_handles = Vec::with_capacity(direct_inputs.len());
+        for (id, val) in direct_inputs {
+            let ArtifactValue::File { digest, .. } = val else {
+                unreachable!("validated file artifact above");
+            };
+            let bytes = self.cache.get_bytes(&digest)?.ok_or_else(|| {
+                anyhow!(
+                    "missing CAS blob '{}' for dynamic_output input",
+                    digest.sha256
+                )
+            })?;
+            let content = String::from_utf8(bytes).map_err(|err| {
+                anyhow!(
+                    "dynamic_output input '{}' is not valid UTF-8: {err}",
+                    id.canonical_rel_path()
+                )
+            })?;
+            input_handles.push((id, content));
+        }
+        Ok(input_handles)
+    }
+
+    fn collect_action_inputs(
+        &self,
+        kind: &ActionKind,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+    ) -> Result<(BTreeMap<ArtifactId, ArtifactValue>, Vec<String>)> {
+        let mut needed = Vec::new();
+        let mut host_paths = Vec::new();
+        let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        collect_kind_inputs(kind, &resolve_tset, &mut needed);
+        if let ActionKind::Run { cmd, env, .. } = kind {
+            collect_cmd_env_host_paths(cmd, env, &resolve_tset, &mut host_paths);
+        }
+        let resolved = self.resolve_inputs_deferred(needed, stack, edges)?;
+        Ok((resolved, host_paths))
     }
 
     fn dynamic_inputs_ready(&self, dyn_spec: &DynamicSpec) -> Result<bool> {
@@ -668,20 +719,72 @@ impl CommandSession<'_> {
         else {
             return self.cache.put_file(full_path);
         };
-        self.cache
-            .put_file_with_known_digest(full_path, expected_sha256, meta.len())
+        if let Ok(src_meta) = fs::metadata(full_path)
+            && src_meta.is_file()
+            && src_meta.len() == meta.len()
+        {
+            let (actual_sha256, actual_size) = sha256_file(full_path)
+                .with_context(|| format!("hash {} for known-digest check", full_path.display()))?;
+            if actual_sha256 == expected_sha256 && actual_size == meta.len() {
+                return Ok(Digest {
+                    sha256: actual_sha256,
+                    size_bytes: actual_size,
+                });
+            }
+        }
+        self.cache.put_file(full_path)
     }
 }
 
-pub(super) fn find_dynamic_spec(
+/// Collects artifact inputs and tracked host paths from a command and its environment map.
+pub(super) fn collect_cmd_env_inputs(
+    cmd: &CmdArgsSpec,
+    env: &BTreeMap<String, CmdArgsSpec>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    needed: &mut Vec<ArtifactId>,
+    host_paths: &mut Vec<String>,
+) {
+    collect_cmd_inputs_with_tsets(cmd, resolve_tset, needed);
+    collect_cmd_host_paths_with_tsets(cmd, resolve_tset, host_paths);
+    for (env_key, spec) in env {
+        collect_cmd_inputs_with_tsets(spec, resolve_tset, needed);
+        if is_host_env_tracked(env_key) {
+            collect_cmd_host_paths_with_tsets(spec, resolve_tset, host_paths);
+        }
+    }
+}
+
+/// Folds observed host-file metadata into `base_digest` when any host paths were tracked.
+pub(super) fn fold_host_digest(
+    base_digest: String,
+    host_obs: &BTreeMap<String, FileObservation>,
+) -> Result<String> {
+    if host_obs.is_empty() {
+        return Ok(base_digest);
+    }
+    Ok(sha256_bytes(&serde_json::to_vec(&json!({
+        "base": base_digest,
+        "host": host_obs,
+    }))?))
+}
+
+/// Finds the `DynamicSpec` owning either a declared output index or an encoded intermediate index.
+pub(super) fn find_dynamic_spec_for_action(
     analysis: &AnalysisResult,
     action_idx: u32,
 ) -> Option<&DynamicSpec> {
-    analysis.dynamics.iter().find(|spec| {
+    if let Some(spec) = analysis.dynamics.iter().find(|spec| {
         spec.output_action_indices
             .values()
             .any(|idx| *idx == action_idx)
-    })
+    }) {
+        return Some(spec);
+    }
+    let owner_dynamic_idx = decode_dynamic_intermediate_owner(action_idx)?;
+    analysis
+        .dynamics
+        .iter()
+        .find(|spec| spec.dynamic_idx == owner_dynamic_idx)
 }
 
 /// Appends transitive inputs referenced by `write(with_inputs=True)` or `write_json(inputs=...)`.
@@ -707,7 +810,36 @@ pub(super) fn collect_with_inputs_artifacts(
     }
 }
 
-pub(super) fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
+fn collect_cmd_env_host_paths(
+    cmd: &CmdArgsSpec,
+    env: &BTreeMap<String, CmdArgsSpec>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    host_paths: &mut Vec<String>,
+) {
+    collect_cmd_host_paths_with_tsets(cmd, resolve_tset, host_paths);
+    for (env_key, spec) in env {
+        if is_host_env_tracked(env_key) {
+            collect_cmd_host_paths_with_tsets(spec, resolve_tset, host_paths);
+        }
+    }
+}
+
+fn encode_dynamic_intermediate_base(dynamic_idx: u32, owner: &ConfiguredLabel) -> Result<u32> {
+    if dynamic_idx > MAX_DYNAMIC_IDX {
+        bail!(
+            "target '{}' exceeded maximum dynamic_output count ({MAX_DYNAMIC_IDX})",
+            owner.target.canonical()
+        );
+    }
+    Ok(DYNAMIC_INTERMEDIATE_FLAG | (dynamic_idx << DYNAMIC_IDX_SHIFT))
+}
+
+fn decode_dynamic_intermediate_owner(action_idx: u32) -> Option<u32> {
+    (action_idx & DYNAMIC_INTERMEDIATE_FLAG != 0)
+        .then_some((action_idx & !DYNAMIC_INTERMEDIATE_FLAG) >> DYNAMIC_IDX_SHIFT)
+}
+
+fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
     analysis
         .actions
         .iter()
@@ -722,11 +854,7 @@ pub(super) fn dynamic_next_action_idx(analysis: &AnalysisResult) -> u32 {
         .map_or(0, |max_idx| max_idx + 1)
 }
 
-pub(super) fn dynamic_action_matches(
-    item: &ActionSpec,
-    dyn_spec: &DynamicSpec,
-    action_idx: u32,
-) -> bool {
+fn dynamic_action_matches(item: &ActionSpec, dyn_spec: &DynamicSpec, action_idx: u32) -> bool {
     item.idx == action_idx
         || item
             .outputs
@@ -737,7 +865,8 @@ pub(super) fn dynamic_action_matches(
 fn remap_dynamic_action_indices(
     actions: &mut [ActionSpec],
     expected_indices: &BTreeMap<String, u32>,
-    next_idx: u32,
+    dynamic_idx: u32,
+    base_idx: u32,
     owner: &ConfiguredLabel,
 ) -> Result<()> {
     for action in actions {
@@ -749,8 +878,16 @@ fn remap_dynamic_action_indices(
                 .outputs
                 .iter()
                 .any(|out| expected_indices.contains_key(&out.short_path));
-            if action.idx >= next_idx && !has_declared_out {
+            if !has_declared_out
+                && decode_dynamic_intermediate_owner(action.idx) == Some(dynamic_idx)
+            {
                 continue;
+            }
+            if !has_declared_out && action.idx >= base_idx {
+                bail!(
+                    "dynamic_output #{dynamic_idx} exceeded maximum action count ({DYNAMIC_LOCAL_MASK}) on '{}'",
+                    owner.target.canonical()
+                );
             }
             bail!(
                 "dynamic_output callback bound undeclared output '{}' on '{}'",

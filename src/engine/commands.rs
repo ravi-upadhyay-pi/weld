@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -33,6 +32,7 @@ use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
 use crate::exec::local::render_cmd_args_with_tsets;
+use crate::fs_util::atomic_write_bytes;
 use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::remove_if_exists;
 use crate::model::ActionFailure;
@@ -92,8 +92,7 @@ impl CommandSession<'_> {
             })
             .collect();
         self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_targets(&prefetch_targets, &stack)?;
-            Ok(((), false))
+            self.prefetch_actions_for_targets(&prefetch_targets, &stack)
         })?;
         let results = self
             .scheduler
@@ -129,17 +128,9 @@ impl CommandSession<'_> {
             }
         }
         Ok(CommandOutput {
-            command: "build".to_string(),
-            ok: true,
-            error: None,
-            failure: None,
             targets: built_targets,
-            aquery_actions: Vec::new(),
             materialized,
-            test_reports: Vec::new(),
-            clean_report: None,
-            run_exit_code: None,
-            stats: Stats::default(),
+            ..ok_output("build")
         })
     }
 
@@ -152,7 +143,6 @@ impl CommandSession<'_> {
         let stack = CallStack::default();
         let expanded = self.expand_targets_with_wildcard(raw_targets, current_pkg, &stack)?;
         let mut candidates = Vec::new();
-        let mut seen = BTreeSet::new();
         let mut wildcard_by_label = BTreeMap::new();
         for (label, _, is_wildcard) in expanded {
             if is_wildcard {
@@ -161,28 +151,21 @@ impl CommandSession<'_> {
                     continue;
                 }
             }
-            let key = label.canonical();
-            wildcard_by_label
-                .entry(key.clone())
-                .and_modify(|flag: &mut bool| *flag &= is_wildcard)
-                .or_insert(is_wildcard);
-            if seen.insert(key) {
-                candidates.push(label);
+            match wildcard_by_label.get_mut(&label) {
+                Some(flag) => *flag &= is_wildcard,
+                None => {
+                    wildcard_by_label.insert(label.clone(), is_wildcard);
+                    candidates.push(label);
+                }
             }
         }
         let test_labels = self.expand_test_targets(&candidates, &stack)?;
-        self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_tests(&test_labels, &stack)?;
-            Ok(((), false))
-        })?;
+        self.run_with_eviction_retry(|| self.prefetch_actions_for_tests(&test_labels, &stack))?;
         let work_items: Vec<_> = test_labels
-            .iter()
+            .into_iter()
             .map(|label| {
-                let is_wildcard = wildcard_by_label
-                    .get(&label.canonical())
-                    .copied()
-                    .unwrap_or(false);
-                (label.clone(), is_wildcard)
+                let is_wildcard = wildcard_by_label.get(&label).copied().unwrap_or(false);
+                (label, is_wildcard)
             })
             .collect();
         self.progress.set_phase(BuildPhase::Testing);
@@ -221,17 +204,10 @@ impl CommandSession<'_> {
             }
         }
         Ok(CommandOutput {
-            command: "test".to_string(),
             ok: all_ok,
-            error: None,
-            failure: None,
             targets: reported_labels,
-            aquery_actions: Vec::new(),
-            materialized: Vec::new(),
             test_reports: reports,
-            clean_report: None,
-            run_exit_code: None,
-            stats: Stats::default(),
+            ..ok_output("test")
         })
     }
 
@@ -311,17 +287,18 @@ impl CommandSession<'_> {
         self.collect_transitive_validation_artifacts(&configured, &mut prefetch_roots)?;
         collect_default_artifacts(&providers, &mut prefetch_roots);
         self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)?;
-            Ok(((), false))
+            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)
         })?;
-        let (materialized, _) = self.run_with_eviction_retry(|| {
+        let materialized = self.run_with_eviction_retry(|| {
             let (mut built, _) =
                 self.build_target(&configured, subtarget.as_deref(), true, &stack)?;
             let mut extra = self.materialize_artifact_list(&label, &run_inputs, &stack)?;
             built.append(&mut extra);
-            Ok((built, false))
+            Ok(built)
         })?;
-        let resolved_cmd = self.rewrite_external_sources(cmd_spec)?.with_absolute();
+        let resolved_cmd = self
+            .rewrite_external_sources(cmd_spec, None)?
+            .with_absolute();
         let argv =
             render_cmd_args_with_tsets(&resolved_cmd, &self.runtime.root_repo_dir, &resolve_tset)?;
         let (program, fixed_args) = argv.split_first().ok_or_else(|| {
@@ -343,17 +320,9 @@ impl CommandSession<'_> {
                 watch_notify,
             },
             CommandOutput {
-                command: "run".to_string(),
-                ok: true,
-                error: None,
-                failure: None,
                 targets: vec![label.canonical()],
-                aquery_actions: Vec::new(),
                 materialized,
-                test_reports: Vec::new(),
-                clean_report: None,
-                run_exit_code: None,
-                stats: Stats::default(),
+                ..ok_output("run")
             },
         ))
     }
@@ -362,17 +331,8 @@ impl CommandSession<'_> {
         let stack = CallStack::default();
         let results = eval_uquery(self, expr, &self.repo_graph.root, current_pkg, &stack)?;
         Ok(CommandOutput {
-            command: "uquery".to_string(),
-            ok: true,
-            error: None,
-            failure: None,
             targets: results,
-            aquery_actions: Vec::new(),
-            materialized: Vec::new(),
-            test_reports: Vec::new(),
-            clean_report: None,
-            run_exit_code: None,
-            stats: Stats::default(),
+            ..ok_output("uquery")
         })
     }
 
@@ -380,17 +340,8 @@ impl CommandSession<'_> {
         let stack = CallStack::default();
         let results = eval_cquery(self, expr, &self.repo_graph.root, current_pkg, &stack)?;
         Ok(CommandOutput {
-            command: "cquery".to_string(),
-            ok: true,
-            error: None,
-            failure: None,
             targets: results,
-            aquery_actions: Vec::new(),
-            materialized: Vec::new(),
-            test_reports: Vec::new(),
-            clean_report: None,
-            run_exit_code: None,
-            stats: Stats::default(),
+            ..ok_output("cquery")
         })
     }
 
@@ -402,17 +353,9 @@ impl CommandSession<'_> {
                 AqueryResult::Paths(paths) => (paths, Vec::new()),
             };
         Ok(CommandOutput {
-            command: "aquery".to_string(),
-            ok: true,
-            error: None,
-            failure: None,
             targets,
             aquery_actions,
-            materialized: Vec::new(),
-            test_reports: Vec::new(),
-            clean_report: None,
-            run_exit_code: None,
-            stats: Stats::default(),
+            ..ok_output("aquery")
         })
     }
 
@@ -465,44 +408,6 @@ impl CommandSession<'_> {
         Ok(changed)
     }
 
-    fn reconcile_nodes_by_kind(
-        &self,
-        kind: KeyKind,
-        mut compute_current: impl FnMut(Key) -> Result<Option<Value>>,
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut changed = Vec::new();
-        for record in self.store.list_nodes_by_kind(kind)? {
-            let Ok(key) = Key::decode(&record.key) else {
-                continue;
-            };
-            let Some(current) = compute_current(key)? else {
-                continue;
-            };
-            if record
-                .value
-                .as_deref()
-                .is_some_and(|prev| prev.semantic_eq(&current))
-            {
-                if record.state != NodeState::Valid {
-                    self.store
-                        .promote_node_valid(&record.key, self.store.run_id())?;
-                }
-                continue;
-            }
-            let updated = NodeRecord {
-                state: NodeState::Valid,
-                value_rev: self.store.alloc_rev(),
-                value: Some(Arc::new(current)),
-                error: None,
-                updated_run_id: self.store.run_id(),
-                ..record
-            };
-            changed.push(updated.key.clone());
-            self.store.put_node(updated, None)?;
-        }
-        Ok(changed)
-    }
-
     pub(crate) fn finalize_stats(&self, stats: &mut Stats, start: Instant) {
         stats.schema_version = SCHEMA_VERSION;
         stats.semantics_version = SEMANTICS_VERSION;
@@ -541,6 +446,44 @@ impl CommandSession<'_> {
         self.store.apply_stats(stats);
     }
 
+    fn reconcile_nodes_by_kind(
+        &self,
+        kind: KeyKind,
+        mut compute_current: impl FnMut(Key) -> Result<Option<Value>>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut changed = Vec::new();
+        for record in self.store.list_nodes_by_kind(kind)? {
+            let Ok(key) = Key::decode(&record.key) else {
+                continue;
+            };
+            let Some(current) = compute_current(key)? else {
+                continue;
+            };
+            if record
+                .value
+                .as_deref()
+                .is_some_and(|prev| prev.semantic_eq(&current))
+            {
+                if record.state != NodeState::Valid {
+                    self.store
+                        .promote_node_valid(&record.key, self.store.run_id())?;
+                }
+                continue;
+            }
+            let updated = NodeRecord {
+                state: NodeState::Valid,
+                value_rev: self.store.alloc_rev(),
+                value: Some(Arc::new(current)),
+                error: None,
+                updated_run_id: self.store.run_id(),
+                ..record
+            };
+            changed.push(updated.key.clone());
+            self.store.put_node(updated, None)?;
+        }
+        Ok(changed)
+    }
+
     fn expand_targets_with_wildcard(
         &self,
         raw_targets: &[String],
@@ -558,7 +501,7 @@ impl CommandSession<'_> {
                 stack,
             )?;
             for (label, subtarget) in expanded {
-                let key = (label.canonical(), subtarget.clone());
+                let key = (label.clone(), subtarget.clone());
                 if let Some(idx) = seen.get(&key) {
                     let entry: &mut (_, _, bool) = &mut out[*idx];
                     entry.2 &= is_wildcard;
@@ -571,18 +514,32 @@ impl CommandSession<'_> {
         Ok(out)
     }
 
-    fn rewrite_external_sources(&self, spec: &CmdArgsSpec) -> Result<CmdArgsSpec> {
+    fn rewrite_external_sources(
+        &self,
+        spec: &CmdArgsSpec,
+        inherited_absolute_suffix: Option<&str>,
+    ) -> Result<CmdArgsSpec> {
+        // Apply inherited absolute_suffix here because Literal bypasses path transforms downstream.
+        let absolute_suffix = spec
+            .absolute_suffix
+            .as_deref()
+            .or(inherited_absolute_suffix);
         let mut parts = Vec::with_capacity(spec.parts.len());
         for part in &spec.parts {
             parts.push(match part {
                 CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
                     match self.external_source_abs_path(id)? {
-                        Some(abs) => CmdArgPart::Literal(abs),
+                        Some(mut abs) => {
+                            if let Some(suffix) = absolute_suffix {
+                                abs.push_str(suffix);
+                            }
+                            CmdArgPart::Literal(abs)
+                        }
                         None => part.clone(),
                     }
                 }
                 CmdArgPart::Nested(inner) => {
-                    CmdArgPart::Nested(self.rewrite_external_sources(inner)?)
+                    CmdArgPart::Nested(self.rewrite_external_sources(inner, absolute_suffix)?)
                 }
                 CmdArgPart::TSetProjection {
                     root_id,
@@ -598,7 +555,7 @@ impl CommandSession<'_> {
                     {
                         if let Some(projected) = node.args_projections.get(name) {
                             expanded.push(CmdArgPart::Nested(
-                                self.rewrite_external_sources(projected)?,
+                                self.rewrite_external_sources(projected, absolute_suffix)?,
                             ));
                         }
                     }
@@ -612,7 +569,14 @@ impl CommandSession<'_> {
         }
         Ok(CmdArgsSpec {
             parts,
-            ..spec.clone()
+            delimiter: spec.delimiter.clone(),
+            format: spec.format.clone(),
+            prepend: spec.prepend.clone(),
+            hidden: spec.hidden.clone(),
+            hidden_projections: spec.hidden_projections.clone(),
+            absolute: spec.absolute,
+            relative_to: spec.relative_to.clone(),
+            absolute_suffix: spec.absolute_suffix.clone(),
         })
     }
 
@@ -670,31 +634,11 @@ pub(super) fn parse_repo_overrides(raw: &[String]) -> Result<BTreeMap<String, Pa
 }
 
 pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutput> {
-    let out_dir = repo_root.join("weld-out");
-    if fs::symlink_metadata(&out_dir).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
-        bail!(
-            "refusing to remove symlinked output dir {}",
-            out_dir.display()
-        );
-    }
+    let out_dir = checked_out_dir(repo_root, "remove")?;
     remove_if_exists(&out_dir)?;
     Ok(CommandOutput {
-        command: "clean".to_string(),
-        ok: true,
-        error: None,
-        failure: None,
-        targets: Vec::new(),
-        aquery_actions: Vec::new(),
-        materialized: Vec::new(),
-        test_reports: Vec::new(),
-        clean_report: None,
-        run_exit_code: None,
-        stats: Stats {
-            schema_version: SCHEMA_VERSION,
-            semantics_version: SEMANTICS_VERSION,
-            duration_ms: start.elapsed().as_millis() as u64,
-            ..Stats::default()
-        },
+        stats: timed_stats(start),
+        ..ok_output("clean")
     })
 }
 
@@ -704,13 +648,7 @@ pub(super) fn run_clean_stale(
     start: Instant,
 ) -> Result<CommandOutput> {
     let days = resolve_stale_clean_days(repo_root, stale_arg)?;
-    let out_dir = repo_root.join("weld-out");
-    if fs::symlink_metadata(&out_dir).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
-        bail!(
-            "refusing to clean symlinked output dir {}",
-            out_dir.display()
-        );
-    }
+    let out_dir = checked_out_dir(repo_root, "clean")?;
     if !out_dir.is_dir() {
         return Ok(clean_stale_output(SweepStats::default(), start));
     }
@@ -746,30 +684,6 @@ pub(super) fn resolve_stale_clean_days(repo_root: &Path, stale_arg: StaleCleanAr
             user_config_path().as_deref(),
         )?
         .stale_cas_days),
-    }
-}
-
-fn clean_stale_output(swept: SweepStats, start: Instant) -> CommandOutput {
-    CommandOutput {
-        command: "clean".to_string(),
-        ok: true,
-        error: None,
-        failure: None,
-        targets: Vec::new(),
-        aquery_actions: Vec::new(),
-        materialized: Vec::new(),
-        test_reports: Vec::new(),
-        clean_report: Some(CleanReport {
-            entries_removed: swept.entries_removed,
-            bytes_removed: swept.bytes_removed,
-        }),
-        run_exit_code: None,
-        stats: Stats {
-            schema_version: SCHEMA_VERSION,
-            semantics_version: SEMANTICS_VERSION,
-            duration_ms: start.elapsed().as_millis() as u64,
-            ..Stats::default()
-        },
     }
 }
 
@@ -811,24 +725,10 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
         version: LOCK_VERSION,
         repos: locked,
     });
-    fs::write(repo_root.join(LOCK_FILE_NAME), formatted)?;
+    atomic_write_bytes(&repo_root.join(LOCK_FILE_NAME), formatted.as_bytes(), false)?;
     Ok(CommandOutput {
-        command: "lock".to_string(),
-        ok: true,
-        error: None,
-        failure: None,
-        targets: Vec::new(),
-        aquery_actions: Vec::new(),
-        materialized: Vec::new(),
-        test_reports: Vec::new(),
-        clean_report: None,
-        run_exit_code: None,
-        stats: Stats {
-            schema_version: SCHEMA_VERSION,
-            semantics_version: SEMANTICS_VERSION,
-            duration_ms: start.elapsed().as_millis() as u64,
-            ..Stats::default()
-        },
+        stats: timed_stats(start),
+        ..ok_output("lock")
     })
 }
 
@@ -849,7 +749,7 @@ pub(crate) fn command_name(cmd: &Command) -> &'static str {
     }
 }
 
-pub(crate) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
+pub(crate) fn should_commit(cmd: &Command) -> bool {
     match cmd {
         Command::Build { .. } | Command::Run { .. } | Command::Test { .. } => true,
         Command::Uquery { .. }
@@ -866,9 +766,46 @@ pub(crate) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
 
 pub(crate) fn failed_output(command: &str, error: String) -> CommandOutput {
     CommandOutput {
-        command: command.to_string(),
         ok: false,
         error: Some(error),
+        ..ok_output(command)
+    }
+}
+
+pub(crate) fn failed_output_from_error(command: &str, err: &Error) -> CommandOutput {
+    CommandOutput {
+        failure: err.downcast_ref::<ActionFailure>().cloned(),
+        ..failed_output(command, format!("{err:#}"))
+    }
+}
+
+fn checked_out_dir(repo_root: &Path, action: &str) -> Result<PathBuf> {
+    let out_dir = repo_root.join("weld-out");
+    if fs::symlink_metadata(&out_dir).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
+        bail!(
+            "refusing to {action} symlinked output dir {}",
+            out_dir.display()
+        );
+    }
+    Ok(out_dir)
+}
+
+fn clean_stale_output(swept: SweepStats, start: Instant) -> CommandOutput {
+    CommandOutput {
+        clean_report: Some(CleanReport {
+            entries_removed: swept.entries_removed,
+            bytes_removed: swept.bytes_removed,
+        }),
+        stats: timed_stats(start),
+        ..ok_output("clean")
+    }
+}
+
+fn ok_output(command: &str) -> CommandOutput {
+    CommandOutput {
+        command: command.to_string(),
+        ok: true,
+        error: None,
         failure: None,
         targets: Vec::new(),
         aquery_actions: Vec::new(),
@@ -880,9 +817,11 @@ pub(crate) fn failed_output(command: &str, error: String) -> CommandOutput {
     }
 }
 
-pub(crate) fn failed_output_from_error(command: &str, err: &Error) -> CommandOutput {
-    CommandOutput {
-        failure: err.downcast_ref::<ActionFailure>().cloned(),
-        ..failed_output(command, format!("{err:#}"))
+fn timed_stats(start: Instant) -> Stats {
+    Stats {
+        schema_version: SCHEMA_VERSION,
+        semantics_version: SEMANTICS_VERSION,
+        duration_ms: start.elapsed().as_millis() as u64,
+        ..Stats::default()
     }
 }

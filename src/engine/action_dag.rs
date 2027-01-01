@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
@@ -17,13 +16,12 @@ use crate::cli::progress::ProgressReporter;
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::exec_action::collect_with_inputs_artifacts;
-use crate::engine::exec_action::find_dynamic_spec;
+use crate::engine::exec_action::find_dynamic_spec_for_action;
 use crate::engine::materialize::collect_default_artifacts;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::extract_env_specs;
 use crate::model::ActionKind;
 use crate::model::ActionSpec;
-use crate::model::AnalysisResult;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
@@ -191,36 +189,45 @@ impl CommandSession<'_> {
     ) -> Result<()> {
         self.progress.set_phase(BuildPhase::Analyzing);
         let config_id = self.target_config_id();
-        let mut roots = Vec::new();
-        for label in labels {
+        let analyzed = self.scheduler.map_parallel(labels.to_vec(), |label| {
             let configured = ConfiguredLabel {
-                target: label.clone(),
+                target: label,
                 config: config_id.clone(),
             };
             let (analysis, _) = self.demand_target_analysis(&configured, stack)?;
             if analysis.incompatible {
-                continue;
+                return Ok(Vec::new());
             }
-            self.collect_transitive_validation_artifacts(&configured, &mut roots)?;
+            let mut local_roots = Vec::new();
+            self.collect_transitive_validation_artifacts(&configured, &mut local_roots)?;
             let Some(test_info) = analysis.providers.get(&CanonicalProviderId::test_info()) else {
-                continue;
+                return Ok(local_roots);
             };
             let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
             if let Some(map_spec) = analysis.maps.iter().find(|spec| spec.is_test) {
-                collect_cmd_inputs_with_tsets(&map_spec.discover_cmd, &resolve_tset, &mut roots);
-                collect_cmd_inputs_with_tsets(&map_spec.run_cmd, &resolve_tset, &mut roots);
-                roots.extend(map_spec.inputs.iter().cloned());
+                collect_cmd_inputs_with_tsets(
+                    &map_spec.discover_cmd,
+                    &resolve_tset,
+                    &mut local_roots,
+                );
+                collect_cmd_inputs_with_tsets(&map_spec.run_cmd, &resolve_tset, &mut local_roots);
+                local_roots.extend(map_spec.inputs.iter().cloned());
                 for spec in map_spec.env.values() {
-                    collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut roots);
+                    collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut local_roots);
                 }
-                continue;
+                return Ok(local_roots);
             }
             if let Some(ProviderValue::CmdArgs(cmd_spec)) = test_info.get("command") {
-                collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut roots);
+                collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut local_roots);
             }
             for spec in extract_env_specs(test_info).values() {
-                collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut roots);
+                collect_cmd_inputs_with_tsets(spec, &resolve_tset, &mut local_roots);
             }
+            Ok(local_roots)
+        });
+        let mut roots = Vec::new();
+        for item in analyzed {
+            roots.extend(item?);
         }
         self.prefetch_actions_for_artifacts(&roots, stack)
     }
@@ -261,41 +268,42 @@ impl CommandSession<'_> {
         let mut discovery_order: HashMap<ActionNode, usize> = HashMap::new();
         let mut next_order = 0usize;
         let mut visited: HashSet<ActionNode> = HashSet::new();
+        let mut deferred_dynamics: HashSet<ActionNode> = HashSet::new();
         let mut queue: VecDeque<ActionNode> = VecDeque::new();
         let mut has_dynamic_wave = false;
-        let mut analysis_cache: HashMap<ConfiguredLabel, Arc<Value>> = HashMap::new();
-        for artifact in roots {
-            if let Some(node) = artifact_action_node(artifact)
-                && self.is_action_dirty(&node)?
-                && visited.insert(node.clone())
-            {
-                discovery_order.insert(node.clone(), next_order);
-                next_order += 1;
-                in_degree.entry(node.clone()).or_insert(0);
-                queue.push_back(node);
-            }
-        }
+        let mut caches = DiscoveryCaches::default();
+        self.enqueue_dirty_from_artifacts(
+            roots,
+            stack,
+            &mut caches,
+            &mut visited,
+            &mut discovery_order,
+            &mut next_order,
+            &mut in_degree,
+            &mut queue,
+        )?;
         while let Some(node) = queue.pop_front() {
-            let analysis_val = self.cached_analysis(&node.0, stack, &mut analysis_cache)?;
+            let analysis_val = self.cached_analysis(&node.0, stack, &mut caches.analyses)?;
             let Value::TargetAnalysis(analysis) = analysis_val.as_ref() else {
                 continue;
             };
-            let action_opt = self.lookup_planned_action(analysis, &node.0, node.1, stack)?;
+            let action_opt =
+                self.lookup_action_spec(analysis, &node.0, node.1, true, stack, None)?;
             let Some(action) = action_opt else {
-                if let Some(dyn_spec) = find_dynamic_spec(analysis, node.1) {
+                if let Some(dyn_spec) = find_dynamic_spec_for_action(analysis, node.1) {
                     has_dynamic_wave = true;
+                    deferred_dynamics.insert(node.clone());
                     in_degree.remove(&node);
-                    for input_id in &dyn_spec.inputs {
-                        if let Some(dep_node) = artifact_action_node(input_id)
-                            && self.is_action_dirty(&dep_node)?
-                            && visited.insert(dep_node.clone())
-                        {
-                            discovery_order.insert(dep_node.clone(), next_order);
-                            next_order += 1;
-                            in_degree.entry(dep_node.clone()).or_insert(0);
-                            queue.push_back(dep_node);
-                        }
-                    }
+                    self.enqueue_dirty_from_artifacts(
+                        &dyn_spec.inputs,
+                        stack,
+                        &mut caches,
+                        &mut visited,
+                        &mut discovery_order,
+                        &mut next_order,
+                        &mut in_degree,
+                        &mut queue,
+                    )?;
                 }
                 continue;
             };
@@ -306,29 +314,28 @@ impl CommandSession<'_> {
                 action.identifier.clone()
             };
             labels.insert(node.clone(), (action.category.clone(), identifier));
-            let mut dep_nodes = HashSet::new();
-            let mut visited_written = HashSet::new();
-            self.collect_action_dep_nodes(
-                &action.kind,
-                stack,
-                &mut analysis_cache,
-                &mut visited_written,
-                &mut dep_nodes,
-            )?;
+            let dep_nodes = self.collect_action_dep_nodes(&action.kind, stack, &mut caches)?;
+            let mut added_deps = 0usize;
             for dep_node in dep_nodes {
-                if dep_node == node || !self.is_action_dirty(&dep_node)? {
+                if dep_node == node || !caches.is_dirty(self, &dep_node)? {
                     continue;
                 }
-                if visited.insert(dep_node.clone()) {
-                    discovery_order.insert(dep_node.clone(), next_order);
-                    next_order += 1;
-                    in_degree.entry(dep_node.clone()).or_insert(0);
-                    queue.push_back(dep_node.clone());
-                }
+                register_dirty_node(
+                    &dep_node,
+                    &mut visited,
+                    &mut discovery_order,
+                    &mut next_order,
+                    &mut in_degree,
+                    &mut queue,
+                );
                 dependents.entry(dep_node).or_default().push(node.clone());
-                *in_degree.entry(node.clone()).or_insert(0) += 1;
+                added_deps += 1;
+            }
+            if added_deps > 0 {
+                *in_degree.entry(node).or_insert(0) += added_deps;
             }
         }
+        prune_blocked_downstream(&deferred_dynamics, &mut dependents, &mut in_degree);
         let priorities = compute_critical_path_priorities(&in_degree, &dependents, &weights);
         Ok(ActionDagPlan {
             dependents,
@@ -338,6 +345,44 @@ impl CommandSession<'_> {
             labels,
             has_dynamic_wave,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_dirty_from_artifacts(
+        &self,
+        artifacts: &[ArtifactId],
+        stack: &CallStack,
+        caches: &mut DiscoveryCaches,
+        visited: &mut HashSet<ActionNode>,
+        discovery_order: &mut HashMap<ActionNode, usize>,
+        next_order: &mut usize,
+        in_degree: &mut HashMap<ActionNode, usize>,
+        queue: &mut VecDeque<ActionNode>,
+    ) -> Result<()> {
+        let mut stack_ids: VecDeque<ArtifactId> = artifacts.iter().cloned().collect();
+        let mut walked = HashSet::new();
+        while let Some(id) = stack_ids.pop_front() {
+            let Some(node) = artifact_action_node(&id) else {
+                continue;
+            };
+            if caches.is_dirty(self, &node)? {
+                register_dirty_node(
+                    &node,
+                    visited,
+                    discovery_order,
+                    next_order,
+                    in_degree,
+                    queue,
+                );
+            }
+            // Walk Write(with_inputs=True)/WriteJson even when the write node itself is Valid.
+            if !walked.insert(node.clone()) {
+                continue;
+            }
+            let extra = self.cached_written_inputs(&node, stack, caches)?;
+            stack_ids.extend(extra);
+        }
+        Ok(())
     }
 
     fn execute_action_dag(
@@ -452,14 +497,13 @@ impl CommandSession<'_> {
         &self,
         kind: &ActionKind,
         stack: &CallStack,
-        analysis_cache: &mut HashMap<ConfiguredLabel, Arc<Value>>,
-        visited_written: &mut HashSet<ActionNode>,
-        out: &mut HashSet<ActionNode>,
-    ) -> Result<()> {
-        let mut inputs = Vec::new();
+        caches: &mut DiscoveryCaches,
+    ) -> Result<HashSet<ActionNode>> {
+        let mut stack_ids = Vec::new();
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
-        collect_kind_inputs(kind, &resolve_tset, &mut inputs);
-        let mut stack_ids = inputs;
+        collect_kind_inputs(kind, &resolve_tset, &mut stack_ids);
+        let mut out = HashSet::new();
+        let mut visited_written = HashSet::new();
         while let Some(id) = stack_ids.pop() {
             let Some(dep_node) = artifact_action_node(&id) else {
                 continue;
@@ -468,36 +512,32 @@ impl CommandSession<'_> {
             if !visited_written.insert(dep_node.clone()) {
                 continue;
             }
-            let analysis_val = self.cached_analysis(&dep_node.0, stack, analysis_cache)?;
-            let Value::TargetAnalysis(analysis) = analysis_val.as_ref() else {
-                continue;
-            };
-            let Some(action) =
-                self.lookup_planned_action(analysis, &dep_node.0, dep_node.1, stack)?
-            else {
-                continue;
-            };
-            collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut stack_ids);
+            let extra = self.cached_written_inputs(&dep_node, stack, caches)?;
+            stack_ids.extend(extra);
         }
-        Ok(())
+        Ok(out)
     }
 
-    fn lookup_planned_action<'a>(
+    fn cached_written_inputs(
         &self,
-        analysis: &'a AnalysisResult,
-        owner: &ConfiguredLabel,
-        action_idx: u32,
+        node: &ActionNode,
         stack: &CallStack,
-    ) -> Result<Option<Cow<'a, ActionSpec>>> {
-        if let Ok(pos) = analysis
-            .actions
-            .binary_search_by_key(&action_idx, |item| item.idx)
-        {
-            return Ok(Some(Cow::Borrowed(&analysis.actions[pos])));
+        caches: &mut DiscoveryCaches,
+    ) -> Result<Vec<ArtifactId>> {
+        if let Some(existing) = caches.written_inputs.get(node) {
+            return Ok(existing.clone());
         }
-        Ok(self
-            .find_dynamic_action(analysis, owner, action_idx, true, stack, None)?
-            .map(Cow::Owned))
+        let analysis_val = self.cached_analysis(&node.0, stack, &mut caches.analyses)?;
+        let mut extra = Vec::new();
+        if let Value::TargetAnalysis(analysis) = analysis_val.as_ref()
+            && let Some(action) =
+                self.lookup_action_spec(analysis, &node.0, node.1, true, stack, None)?
+        {
+            let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+            collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut extra);
+        }
+        caches.written_inputs.insert(node.clone(), extra.clone());
+        Ok(extra)
     }
 
     fn cached_analysis(
@@ -562,6 +602,67 @@ pub(super) fn collect_kind_inputs(
         ActionKind::Write { .. }
         | ActionKind::WriteJson { .. }
         | ActionKind::DownloadFile { .. } => {}
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryCaches {
+    analyses: HashMap<ConfiguredLabel, Arc<Value>>,
+    dirty: HashMap<ActionNode, bool>,
+    written_inputs: HashMap<ActionNode, Vec<ArtifactId>>,
+}
+
+impl DiscoveryCaches {
+    fn is_dirty(&mut self, session: &CommandSession<'_>, node: &ActionNode) -> Result<bool> {
+        if let Some(&cached) = self.dirty.get(node) {
+            return Ok(cached);
+        }
+        let dirty = session.is_action_dirty(node)?;
+        self.dirty.insert(node.clone(), dirty);
+        Ok(dirty)
+    }
+}
+
+fn register_dirty_node(
+    node: &ActionNode,
+    visited: &mut HashSet<ActionNode>,
+    discovery_order: &mut HashMap<ActionNode, usize>,
+    next_order: &mut usize,
+    in_degree: &mut HashMap<ActionNode, usize>,
+    queue: &mut VecDeque<ActionNode>,
+) {
+    if !visited.insert(node.clone()) {
+        return;
+    }
+    discovery_order.insert(node.clone(), *next_order);
+    *next_order += 1;
+    in_degree.entry(node.clone()).or_insert(0);
+    queue.push_back(node.clone());
+}
+
+fn prune_blocked_downstream(
+    deferred_dynamics: &HashSet<ActionNode>,
+    dependents: &mut HashMap<ActionNode, Vec<ActionNode>>,
+    in_degree: &mut HashMap<ActionNode, usize>,
+) {
+    if deferred_dynamics.is_empty() {
+        return;
+    }
+    // Remove actions transitively waiting on deferred dynamic plans so wave progress totals stay exact.
+    let mut blocked = HashSet::new();
+    let mut queue: VecDeque<ActionNode> = deferred_dynamics.iter().cloned().collect();
+    while let Some(node) = queue.pop_front() {
+        if let Some(downstreams) = dependents.remove(&node) {
+            for dep in downstreams {
+                in_degree.remove(&dep);
+                if blocked.insert(dep.clone()) {
+                    queue.push_back(dep);
+                }
+            }
+        }
+    }
+    for downstreams in dependents.values_mut() {
+        downstreams.retain(|node| !blocked.contains(node) && !deferred_dynamics.contains(node));
     }
 }
 

@@ -7,6 +7,7 @@ use std::process::Command;
 use std::slice;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -27,6 +28,8 @@ use crate::config::HostInfo;
 use crate::config::Os;
 use crate::engine::action_dag::PrioritizedAction;
 use crate::engine::action_dag::compute_critical_path_priorities;
+use crate::engine::analysis::hydrate::collect_dep_refs_for_attr;
+use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::Scheduler;
@@ -37,9 +40,12 @@ use crate::model::Key;
 use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
+use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::Value;
 use crate::store::GraphSession;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 fn file_url(path: &Path) -> String {
     Url::from_directory_path(path)
@@ -78,7 +84,7 @@ fn scheduler_concurrent_demand_deduplicates_single_flight() {
     // Arrange: a shared scheduler and graph store with an atomic execution counter.
     let dir = tempdir().unwrap();
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
-    let scheduler = Arc::new(Scheduler::new(4).unwrap());
+    let scheduler = Arc::new(Scheduler::new(4));
     let runs = Arc::new(AtomicUsize::new(0));
     let key = Key::ConfigValue {
         repo: None,
@@ -121,7 +127,7 @@ fn scheduler_cycle_detection_reports_cycle_path() {
     // Arrange: an active call stack already visiting the requested key.
     let dir = tempdir().unwrap();
     let store = GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap();
-    let scheduler = Scheduler::new(2).unwrap();
+    let scheduler = Scheduler::new(2);
     let key = Key::ConfigValue {
         repo: None,
         section: "a".to_string(),
@@ -349,7 +355,7 @@ fn scheduler_two_hop_cross_thread_cycle_returns_error_without_deadlock() {
     // Arrange: two threads owning A and B respectively, then waiting across each other via map_parallel.
     let dir = tempdir().unwrap();
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
-    let scheduler = Arc::new(Scheduler::new(4).unwrap());
+    let scheduler = Arc::new(Scheduler::new(4));
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let key_a = Key::ConfigValue {
         repo: None,
@@ -421,7 +427,7 @@ fn scheduler_panic_in_owner_wakes_waiter_with_error() {
     // Arrange: an owner thread that panics while a waiter thread waits on the same key.
     let dir = tempdir().unwrap();
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
-    let scheduler = Arc::new(Scheduler::new(2).unwrap());
+    let scheduler = Arc::new(Scheduler::new(2));
     let key = Key::ConfigValue {
         repo: None,
         section: "p".to_string(),
@@ -963,7 +969,7 @@ fn scheduler_nested_map_parallel_with_inflight_guard_completes_without_deadlock(
     // Arrange: a 2-thread scheduler where outer map_parallel tasks nest map_parallel sharing a slot.
     let dir = tempdir().unwrap();
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
-    let scheduler = Arc::new(Scheduler::new(2).unwrap());
+    let scheduler = Arc::new(Scheduler::new(2));
     let shared_key = Key::ConfigValue {
         repo: None,
         section: "s".to_string(),
@@ -3244,7 +3250,7 @@ export_file(name = "plain", src = "plain.txt")
     assert_eq!(unrelated.stats.starlark_build_evals, 0);
     assert!(repointed.ok, "{:?}", repointed.error);
     assert_eq!(repointed.stats.targets_analyzed, 2);
-    assert_eq!(repointed.stats.targets_skipped_clean, 2);
+    assert_eq!(repointed.stats.targets_skipped_clean, 1);
     assert_eq!(repointed.stats.actions_executed, 0);
     let repointed_consumer = repointed
         .materialized
@@ -3475,7 +3481,7 @@ rule_b = rule(impl = _b_impl, attrs = {})
 #[test]
 fn scheduler_nested_map_parallel_fans_out_across_idle_workers() {
     // Arrange: a 4-worker scheduler where a single outer task nests 2 parallel subtasks.
-    let scheduler = Scheduler::new(4).unwrap();
+    let scheduler = Scheduler::new(4);
     let barrier = Arc::new(Barrier::new(2));
 
     // Act: nest map_parallel inside an outer worker and synchronize both inner items on a Barrier(2).
@@ -3508,7 +3514,7 @@ fn scheduler_nested_diamond_shared_slot_never_deadlocks() {
     // Arrange: 4-worker scheduler running 16 targets that nest map_parallel over overlapping diamond slots.
     let dir = tempdir().unwrap();
     let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
-    let scheduler = Arc::new(Scheduler::new(4).unwrap());
+    let scheduler = Arc::new(Scheduler::new(4));
     let targets: Vec<usize> = (0..16).collect();
     let (done_tx, done_rx) = mpsc::channel();
     let worker_store = Arc::clone(&store);
@@ -3668,7 +3674,7 @@ my_rule(name = "t2", src = "in.txt")
 #[test]
 fn scheduler_shared_caller_preserves_wait_edge_until_all_subtasks_complete() {
     // Arrange: caller owns slot `caller`, subtask 1 owns `target`, and subtask 2 shares the wait edge.
-    let scheduler = Scheduler::new(2).unwrap();
+    let scheduler = Scheduler::new(2);
     let caller_key = Key::ConfigValue {
         repo: None,
         section: "s".to_string(),
@@ -3690,7 +3696,7 @@ fn scheduler_shared_caller_preserves_wait_edge_until_all_subtasks_complete() {
     else {
         panic!("expected owner guard for target");
     };
-    let SlotAcquire::Wait(shared_slot, waiter_caller) = scheduler
+    let SlotAcquire::Wait(shared_wait) = scheduler
         .acquire_slot(&target_key, slice::from_ref(&caller_key))
         .unwrap()
     else {
@@ -3711,9 +3717,7 @@ fn scheduler_shared_caller_preserves_wait_edge_until_all_subtasks_complete() {
     // Act: complete subtask 1 while subtask 2 has not yet released its wait edge, then release subtask 2.
     target_guard.complete(Ok(record));
     let cycle_while_waiting = scheduler.acquire_slot(&caller_key, slice::from_ref(&target_key));
-    let _ = scheduler
-        .wait_for_slot(&shared_slot, &target_key, waiter_caller)
-        .unwrap();
+    let _ = scheduler.wait_for_slot(shared_wait, &target_key).unwrap();
     let after_all_complete = scheduler.acquire_slot(&caller_key, slice::from_ref(&target_key));
 
     // Assert: wait edge stays active until the final waiter releases it, then disappears cleanly.
@@ -3808,5 +3812,398 @@ consumer(name = "cons", proj = ":prod")
     assert_eq!(
         fs::read_to_string(&cons_v2.materialized[0].path).unwrap(),
         "v2"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn build_two_dynamic_outputs_same_target_with_intermediates_stay_isolated() {
+    // Arrange: one rule with two dynamic_output callbacks each emitting intermediate actions (same and distinct short paths).
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"twodyn\")\n");
+    write_text(&repo.join("a.in"), "alpha");
+    write_text(&repo.join("b.in"), "beta");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _cb_a(ctx, artifacts, outputs, dyn_in, out_ref):
+    val = artifacts[dyn_in].read_string()
+    shared = ctx.actions.write("shared.tmp", "A:" + val)
+    only_a = ctx.actions.write("only_a.tmp", "only-a")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf '%s|%s' \"$(cat \"$1\")\" \"$(cat \"$2\")\" > \"$3\"", "_", shared, only_a, outputs[out_ref].as_output()],
+    )
+
+def _cb_b(ctx, artifacts, outputs, dyn_in, out_ref):
+    val = artifacts[dyn_in].read_string()
+    shared = ctx.actions.write("shared.tmp", "B:" + val)
+    only_b = ctx.actions.write("only_b.tmp", "only-b")
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf '%s|%s' \"$(cat \"$1\")\" \"$(cat \"$2\")\" > \"$3\"", "_", shared, only_b, outputs[out_ref].as_output()],
+    )
+
+def _dual_impl(ctx):
+    out_a = ctx.actions.declare_output("out_a.txt")
+    out_b = ctx.actions.declare_output("out_b.txt")
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.in_a],
+        outputs = [out_a],
+        args = {"dyn_in": ctx.attrs.in_a, "out_ref": out_a},
+        f = _cb_a,
+    )
+    ctx.actions.dynamic_output(
+        dynamic = [ctx.attrs.in_b],
+        outputs = [out_b],
+        args = {"dyn_in": ctx.attrs.in_b, "out_ref": out_b},
+        f = _cb_b,
+    )
+    return [DefaultInfo(default_outputs = [out_a, out_b])]
+
+dual = rule(impl = _dual_impl, attrs = {"in_a": attrs.source(), "in_b": attrs.source()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "dual")
+dual(name = "pair", in_a = "a.in", in_b = "b.in")
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:pair"])
+            .unwrap();
+
+    // Act: build the target containing both dynamic_output callbacks.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: each callback reads its own intermediate actions without collision or corruption.
+    assert!(res.ok, "{:?}", res.error);
+    let out_a = res
+        .materialized
+        .iter()
+        .find(|item| path_ends_with(&item.path, "out_a.txt"))
+        .unwrap();
+    let out_b = res
+        .materialized
+        .iter()
+        .find(|item| path_ends_with(&item.path, "out_b.txt"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&out_a.path).unwrap(), "A:alpha|only-a");
+    assert_eq!(fs::read_to_string(&out_b.path).unwrap(), "B:beta|only-b");
+}
+
+#[test]
+fn hydrate_dep_refs_cmd_and_embedded_location_preserves_exec_flag() {
+    // Arrange: a session and a target where :tool appears in cmd[0], $(location :tool), and a later dep attr.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"execflag\")\n");
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//..."])
+            .unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
+    let owner = CanonicalLabel::new(RepoId::root(), "", "consumer").unwrap();
+    let mut alias_reads = BTreeSet::new();
+    let mut dep_refs = BTreeMap::new();
+    let cmd = RawAttrValue::List(vec![
+        RawAttrValue::Str(":tool".to_string()),
+        RawAttrValue::Str("$(location :tool)".to_string()),
+    ]);
+    let deps = RawAttrValue::List(vec![RawAttrValue::Str(":tool".to_string())]);
+
+    // Act: collect cmd (exec) followed by embedded location and later deps (target).
+    collect_dep_refs_for_attr(
+        &session,
+        &owner,
+        "cmd",
+        &cmd,
+        None,
+        &mut alias_reads,
+        &mut dep_refs,
+    )
+    .unwrap();
+    collect_dep_refs_for_attr(
+        &session,
+        &owner,
+        "deps",
+        &deps,
+        None,
+        &mut alias_reads,
+        &mut dep_refs,
+    )
+    .unwrap();
+
+    // Assert: is_exec remains true once any exec reference was recorded for :tool.
+    assert!(dep_refs.get(":tool").unwrap().1);
+}
+
+#[test]
+fn build_diamond_shared_dep_does_not_double_count_clean_skips() {
+    // Arrange: diamond graph top -> {left, right} -> shared built cold.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"diamond\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _node_impl(ctx):
+    out = ctx.actions.write(ctx.attrs.name + ".txt", ctx.attrs.name)
+    return [DefaultInfo(default_output = out)]
+
+node = rule(impl = _node_impl, attrs = {"deps": attrs.list(attrs.dep(), default = [])})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "node")
+node(name = "shared")
+node(name = "left", deps = [":shared"])
+node(name = "right", deps = [":shared"])
+node(name = "top", deps = [":left", ":right"])
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:top"])
+            .unwrap();
+
+    // Act: perform cold build, then a clean rebuild.
+    let cold = execute(&args, repo).unwrap();
+    let warm = execute(&args, repo).unwrap();
+
+    // Assert: cold build reports zero clean skips; warm build skips the root target clean in O(1).
+    assert!(cold.ok, "{:?}", cold.error);
+    assert_eq!(cold.stats.targets_skipped_clean, 0);
+    assert!(warm.ok, "{:?}", warm.error);
+    assert_eq!(warm.stats.targets_skipped_clean, 1);
+}
+
+#[test]
+fn build_target_dropping_all_outputs_prunes_stale_output_dir() {
+    // Arrange: a target that first produces a.txt and then changes to produce zero default outputs.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"pruneempty\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _maybe_impl(ctx):
+    if ctx.attrs.emit:
+        out = ctx.actions.write("a.txt", "hello")
+        return [DefaultInfo(default_output = out)]
+    return [DefaultInfo()]
+
+maybe = rule(impl = _maybe_impl, attrs = {"emit": attrs.bool()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"maybe\")\nmaybe(name = \"item\", emit = True)\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:item"])
+            .unwrap();
+    let first = execute(&args, repo).unwrap();
+    let old_file = first.materialized[0].path.clone();
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"maybe\")\nmaybe(name = \"item\", emit = False)\n",
+    );
+
+    // Act: rebuild after dropping all outputs.
+    let second = execute(&args, repo).unwrap();
+
+    // Assert: stale a.txt was pruned from disk.
+    assert!(first.ok, "{:?}", first.error);
+    assert!(second.ok, "{:?}", second.error);
+    assert!(second.materialized.is_empty());
+    assert!(!Path::new(&old_file).exists(), "stale output remained");
+}
+
+#[test]
+fn uquery_tight_operators_quoted_tokens_and_malformed_queries_behave_correctly() {
+    // Arrange: minimal repo with targets a, b, and c (a -> b, b -> c).
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"qparse\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _node_impl(ctx):
+    return [DefaultInfo()]
+
+node = rule(impl = _node_impl, attrs = {"deps": attrs.list(attrs.dep(), default = [])})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "node")
+node(name = "c")
+node(name = "b", deps = [":c"])
+node(name = "a", deps = [":b"])
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//..."])
+            .unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
+    let stack = CallStack::default();
+
+    // Act: evaluate valid tight-operator expressions, non-root kind query, and invalid tokens.
+    let tight_union = eval_uquery(
+        &session,
+        "deps(//:b)+deps(//:c)",
+        &RepoId::root(),
+        "",
+        &stack,
+    )
+    .unwrap();
+    let spaced_union =
+        eval_uquery(&session, "deps(//:a) +//:c", &RepoId::root(), "", &stack).unwrap();
+    let quoted_union =
+        eval_uquery(&session, "'//:a'+deps(//:c)", &RepoId::root(), "", &stack).unwrap();
+    let non_root_kind = eval_uquery(
+        &session,
+        "kind(node, //:a)",
+        &RepoId::parse("other").unwrap(),
+        "",
+        &stack,
+    );
+    let malformed = [
+        eval_uquery(&session, "deps())", &RepoId::root(), "", &stack),
+        eval_uquery(&session, ")", &RepoId::root(), "", &stack),
+        eval_uquery(&session, ",", &RepoId::root(), "", &stack),
+        eval_uquery(&session, "+", &RepoId::root(), "", &stack),
+        eval_uquery(&session, "deps(, 1)", &RepoId::root(), "", &stack),
+    ];
+
+    // Assert: tight operators succeed, non-root kind query fails only on unknown alias or preserves root, and malformed fail.
+    assert_eq!(tight_union, vec!["//:b", "//:c"]);
+    assert_eq!(spaced_union, vec!["//:a", "//:b", "//:c"]);
+    assert_eq!(quoted_union, vec!["//:a", "//:c"]);
+    assert!(non_root_kind.is_err());
+    for err in malformed {
+        assert!(err.is_err(), "expected parse error, got {err:?}");
+    }
+}
+
+#[test]
+fn uquery_kind_from_non_root_repo_preserves_root_repo_labels() {
+    // Arrange: root repo with //:a (kind node) and external repo @ext.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let ext = repo.join("ext");
+    write_text(
+        &repo.join("WELD"),
+        "repo(name = \"root\")\ngit_dep(name = \"ext\", url = \"https://example.invalid/ext.git\", rev = \"0000\")\n",
+    );
+    write_text(
+        &repo.join("defs.bzl"),
+        "def _node_impl(ctx):\n    return [DefaultInfo()]\nnode = rule(impl = _node_impl, attrs = {})\n",
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"node\")\nnode(name = \"a\")\n",
+    );
+    write_text(&ext.join("WELD"), "repo(name = \"ext\")\n");
+    write_text(
+        &ext.join("defs.bzl"),
+        "def _node_impl(ctx):\n    return [DefaultInfo()]\nnode = rule(impl = _node_impl, attrs = {})\n",
+    );
+    write_text(
+        &ext.join("BUILD"),
+        "load(\":defs.bzl\", \"node\")\nnode(name = \"b\")\n",
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--override",
+        &format!("ext={}", ext.display()),
+        "build",
+        "//...",
+    ])
+    .unwrap();
+    let runtime = WorkspaceRuntime::open(repo, false, args.jobs).unwrap();
+    let session = runtime
+        .begin_command(&args, ProgressReporter::disabled())
+        .unwrap();
+
+    // Act: evaluate kind() over a root-repo label and an external-repo label from current_repo = ext.
+    let res = eval_uquery(
+        &session,
+        "kind(node, set(//:b, @ext//:b))",
+        &RepoId::parse("ext").unwrap(),
+        "",
+        &CallStack::default(),
+    )
+    .unwrap();
+
+    // Assert: label remains bound to @ext without re-parsing canonical strings.
+    assert_eq!(res, vec!["@ext//:b"]);
+}
+
+#[test]
+fn scheduler_scope_workers_single_worker_tracks_active_slot() {
+    // Arrange: a scheduler with jobs = 1.
+    let scheduler = Scheduler::new(1);
+    let saw_in_pool = AtomicBool::new(false);
+    let saw_idle = AtomicBool::new(true);
+
+    // Act: execute a single worker via scope_workers(1, ...).
+    scheduler.scope_workers(1, || {
+        saw_in_pool.store(scheduler.in_worker_pool(), Ordering::Relaxed);
+        saw_idle.store(scheduler.has_idle_workers(), Ordering::Relaxed);
+    });
+
+    // Assert: worker sees itself inside the pool with zero idle slots remaining.
+    assert!(saw_in_pool.load(Ordering::Relaxed));
+    assert!(!saw_idle.load(Ordering::Relaxed));
+    assert!(scheduler.has_idle_workers());
+}
+
+#[test]
+fn config_eval_invalid_toolchain_type_and_non_list_compat_fail() {
+    // Arrange: repo with a toolchain rule missing toolchain_type resolution and a target with non-list target_compatible_with.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"badcfg\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _noop_impl(ctx):
+    return [DefaultInfo()]
+
+noop = rule(impl = _noop_impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"noop\")\nnoop(name = \"bad\", target_compatible_with = \"@weld//os:linux\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:bad"])
+            .unwrap();
+
+    // Act: build target with non-list target_compatible_with.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: build fails loudly instead of silently treating the target as unconstrained.
+    assert!(!res.ok);
+    assert!(
+        res.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("must be a list of labels"),
+        "{:?}",
+        res.error
     );
 }
