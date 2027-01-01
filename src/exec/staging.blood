@@ -43,9 +43,8 @@ pub fn output_path(root: str, owner: weld.model.label.ConfiguredLabel, short: st
 /// Check after resolving symlinks, including links created by the child.
 pub fn within(root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
     let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
-    let base = if std.os.target() is .Windows { root.replace("\\", "/") } else { root.clone() }
-    let check = if std.os.target() is .Windows { resolved.replace("\\", "/") } else { resolved.clone() }
-    if check != base && !check.starts_with("$base/") { fail weld.error.msg("'$path' escapes execution root") }
+    let base = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
+    if resolved != base && !std.path.is_under_in(std.path.host_flavor(), resolved, base) { fail weld.error.msg("'$path' escapes execution root") }
     resolved
 }
 

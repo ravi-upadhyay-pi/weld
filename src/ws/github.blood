@@ -64,7 +64,7 @@ priv fn github(root: str, config: Config, cmd: GhCommand) -> str needs { std.sys
             let local = !gh.template.is_empty() && std.sys.Fs.exists(src)?
             if local {
                 let resolved = std.sys.Fs.resolve(src)?
-                if !(std.sys.Fs.stat(src)?.kind is .Dir) || std.sys.Fs.resolve(dir)?.starts_with("$resolved/") {
+                if !(std.sys.Fs.stat(src)?.kind is .Dir) || std.path.is_under_in(std.path.host_flavor(), std.sys.Fs.resolve(dir)?, resolved) {
                     fail weld.error.msg("invalid template directory '$src'")
                 }
             } else if !gh.template.is_empty() { args.push("--template=${gh.template}") }

@@ -50,8 +50,7 @@ priv fn bind(mut g: Graph, name: str, path: str) fails { weld.error.WeldError } 
 }
 
 priv fn within(root: str, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
-    if resolved != root && !resolved.starts_with("$root/") { fail weld.error.msg("local_repo escapes checkout: $path") }
+    let _ = weld.exec.staging.within(root, path) catch { _ => fail weld.error.msg("local_repo escapes checkout: $path") }
 }
 
 priv fn manifest_at(dir: str) -> Manifest needs { std.sys.Fs } fails { weld.error.WeldError } {

@@ -59,7 +59,7 @@ pub fn reconcile(roots: Map<str, str>, baseline: str) -> Delta
 priv fn inspect(root: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     // Porcelain paths are relative to the Git root, not necessarily the Weld root.
     if (std.sys.Fs.exists("$root/.git") ?? false) {
-        if git(root, ["--no-optional-locks", "-c", "core.fileMode=true", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none", "-z", "--", "."]) is .Some(raw) {
+        if git(root, ["--no-optional-locks", "-c", if std.os.target() is .Windows { "core.fileMode=false" } else { "core.fileMode=true" }, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none", "-z", "--", "."]) is .Some(raw) {
             if porcelain(root, raw) is .Some(state) { return state }
         }
     }
@@ -146,7 +146,7 @@ priv fn git(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } 
 }
 
 priv fn diff(root: str, revisions: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let args: Vec<str> = ["-c", "core.fileMode=true", "diff", "--relative", "--name-only", "--no-renames", "--ignore-submodules=none", "-z"]
+    let args: Vec<str> = ["-c", if std.os.target() is .Windows { "core.fileMode=false" } else { "core.fileMode=true" }, "diff", "--relative", "--name-only", "--no-renames", "--ignore-submodules=none", "-z"]
     for rev in revisions { args.push(rev.clone()) }
     args.push("--")
     args.push(".")
@@ -176,7 +176,7 @@ priv fn scan(root: str, prefix: str, mut files: Map<str, str>) needs { std.sys.F
     let skip = excluded()
     for entry in std.sys.Fs.list(std.path.join(root, prefix))? {
         if skip.contains(entry.name) { continue }
-        let rel = std.path.join(prefix, entry.name)
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
         let path = std.path.join(root, rel)
         let info = std.sys.Fs.stat(path)?
         let stamp = match info.kind {

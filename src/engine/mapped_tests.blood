@@ -181,3 +181,18 @@ test "run_failed_batch_without_report_preserves_runner_diagnostic" {
         assert result is .Err(e) && weld.error.format_error(e).contains("child-crashed")
     }
 }
+
+test "run_rejects_discovery_symlink_outside_scratch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-map-link")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.write_text("$root/private", r#"{"cases":[]}"#)?
+        let spec = mapped_action("true")
+        spec.kind = .Map { discover_cmd: shell("/bin/ln -s '$root/private' \"$$WELD_MANIFEST\""), batch_cmd: shell("true"), inputs: [] }
+
+        let result = try run(test_owner(), spec, root, root, weld.cli.Options {})
+
+        assert result is .Err(e) && weld.error.format_error(e).contains("escapes execution root")
+    }
+}

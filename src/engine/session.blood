@@ -130,13 +130,13 @@ priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, id: wel
         let src = weld.exec.staging.within(dir, "$dir/$rel_path")?
         if !(std.sys.Fs.exists(src) catch { e => fail weld.error.from_io(src, e) }) { fail weld.error.msg("missing source $src") }
         if !repo.is_root() {
-            let _ = weld.exec.staging.within(root, path)?
+            let _ = weld.exec.staging.within("$root/weld-out", path)?
             weld.cache.local.materialize(s.cas, weld.cache.local.capture(s.cas, src)?, path)?
         }
     } else {
         ensure_bytes(mut s, id)?
         let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
-        let _ = weld.exec.staging.within(root, path)?
+        let _ = weld.exec.staging.within("$root/weld-out", path)?
         if !current_output(value, path) { weld.cache.local.materialize(s.cas, value, path)? }
     }
     s.build.outputs.push(move path)
@@ -147,7 +147,7 @@ priv fn current_output(value: weld.model.action.ArtifactValue, path: str) -> boo
     let .File { digest, executable } = value else { return false }
     let info = std.sys.Fs.stat(path) ?? return false
     let mode: u32 = if executable { 0o755 } else { 0o644 }
-    if info.kind != .File || info.len != digest.size_bytes || (info.mode & 0o7777) != mode { return false }
+    if info.kind != .File || info.len != digest.size_bytes || (!(std.os.target() is .Windows) && (info.mode & 0o7777) != mode) { return false }
     weld.model.digest.digest_bytes(std.sys.Fs.read(path) ?? return false) == digest
 }
 
@@ -179,7 +179,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
             let path = "$root/$rel_path"
             let resolved = weld.exec.staging.within(root, path)?
             // Git reports changes to a symlink's destination under its real name.
-            if resolved == path && old is .Some(record) && record.state is .Valid && !s.delta.affects(repo.name, rel_path)
+            if resolved == std.path.normalize(path) && old is .Some(record) && record.state is .Valid && !s.delta.affects(repo.name, rel_path)
                 && (try std.json.decode<weld.model.action.ArtifactValue>(record.value_json)) is .Ok(hit) {
                 s.sources.insert(id.clone(), path)
                 s.revisions.insert(id.clone(), weld.model.key.Edge { dep_key: record.key.clone(), ordinal: 0, observed_rev: record.value_rev })

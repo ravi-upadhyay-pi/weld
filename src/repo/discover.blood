@@ -26,7 +26,7 @@ pub fn discover(cwd: str) -> Discovery needs { std.sys.Fs } fails { weld.error.W
         let selected = h.repo && d.repo_root.is_empty()
         if selected {
             d.repo_root = dir.clone()
-            if dir != std.path.normalize(cwd) { d.current_pkg = std.path.relative(dir, cwd) }
+            if dir != std.path.normalize(cwd) { d.current_pkg = std.path.relative(dir, cwd).replace("\\", "/") }
             repo = h.clone()
         }
         if h.workspace {

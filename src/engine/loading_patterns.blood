@@ -44,7 +44,7 @@ priv fn walk_paths(root: str, prefix: str, search: Search) -> Vec<str> needs { s
         }
         let entries = std.sys.Fs.list(dir) catch { e => fail weld.error.from_io(dir, e) }
         for entry in entries {
-            let path = std.path.join(rel, entry.name)
+            let path = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
             if entry.kind is .Dir {
                 if entry.name == ".git" || entry.name == ".weld" || entry.name == "weld-out" { continue }
                 pending.push(move path)

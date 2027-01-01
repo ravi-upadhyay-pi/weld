@@ -40,7 +40,7 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
     let scratch = temp.path()
     let path = "$scratch/discover/manifest.json"
     let _ = invoke(cwd, "$scratch/discover", discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, spec.strict)?
-    let manifest = read_json<Manifest>(path)?
+    let manifest = read_json<Manifest>(weld.exec.staging.within(scratch, path)?)?
     let known: Set<str> = Set.new()
     for input in inputs { let _ = known.insert(weld.exec.staging.relative(input)?) }
     let digests: Map<str, str> = Map.new()
@@ -136,7 +136,7 @@ priv fn execute_batch(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, re
     let report = "$scratch/report.json"
     std.sys.write_text(path, std.json.encode(request)) catch { e => fail weld.error.from_io(path, e) }
     let failed = invoke(cwd, scratch, cmd, [weld.model.action.EnvVar { name: "WELD_REQUEST", value: literal(path) }, weld.model.action.EnvVar { name: "WELD_REPORT", value: literal(report) }], true, strict)?
-    let batch = read_json<Batch>(report)?
+    let batch = read_json<Batch>(weld.exec.staging.within(scratch, report)?)?
     let results: Map<str, Entry> = Map.new()
     let any_failed = false
     for entry in batch.results {
