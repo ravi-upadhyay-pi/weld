@@ -142,3 +142,38 @@ test "dispatch_config_switch_changes_dependencies_actions_and_outputs" {
         assert dispatch(["--repo", root.clone(), "--no-daemon", "aquery", "outputs(deps(:result))"])? == "l\no\n"
     }
 }
+
+test "dispatch_empty_test_wildcard_succeeds_but_explicit_nontest_fails" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("weld-empty")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.write_text("$root/BUILD", "repo(\"app\")\ngenrule(name: \"app\", cmd: \"true\")")?
+
+        let report = successful_report(session_args(root, "test", "//..."))?
+
+        assert report.ok && report.tests.is_empty()
+        assert (try dispatch(session_args(root, "test", ":app"))).is_err()
+    }
+}
+
+test "dispatch_export_preserves_executable_and_clean_keeps_state_lock" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("weld-out")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            rule script() { ctx.actions.write(out: "tool", content: "tool", executable: true) }
+            script(name: "tool")
+            """)?
+        let _ = dispatch(["--repo", root.clone(), "build", ":tool", "--out", "$root/tool"])?
+        let before = std.sys.Fs.stat("$root/weld-out/state.lock")?
+        let _ = dispatch(["--repo", root.clone(), "clean"])?
+
+        assert std.sys.Fs.read_text("$root/tool")? == "tool"
+        assert (std.sys.Fs.stat("$root/tool")?.mode & 0o111) != 0
+        assert std.sys.Fs.stat("$root/weld-out/state.lock")?.inode == before.inode
+        assert !std.sys.Fs.exists("$root/weld-out/graph.db")?
+    }
+}

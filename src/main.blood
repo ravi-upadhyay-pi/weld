@@ -76,6 +76,11 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options) -> str
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
     fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
+    // A command observes one checkout baseline and publishes one graph checkpoint.
+    // The lock survives clean so waiters never end up holding different inodes.
+    let output = "${d.repo_root}/weld-out"
+    let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
+    defer std.sys.Fs.close_quiet(move lock)
     match opt.command {
         "state" if opt.args[0] == "flush" => return "Graph writes are synchronous.\n"
         "state" => return state(d.repo_root, opt.args[0], opt.args[1])?
@@ -85,9 +90,11 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options) -> str
             return prune(d, .Some(days))?
         }
         "clean" => {
-            let dir = "${d.repo_root}/weld-out"
-            if std.sys.Fs.exists(dir) catch { e => fail weld.error.from_io(dir, e) } {
-                std.sys.Fs.remove_tree(dir) catch { e => fail weld.error.from_io(dir, e) }
+            let entries = std.sys.Fs.list(output) catch { e => fail weld.error.from_io(output, e) }
+            for entry in entries {
+                if entry.name == "state.lock" { continue }
+                let path = "$output/${entry.name}"
+                std.sys.Fs.remove_tree(path) catch { e => fail weld.error.from_io(path, e) }
             }
             return ""
         }
@@ -100,15 +107,34 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options) -> str
     let built = weld.engine.session.execute(d, roots, opt, config)?
     if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
     if built.runnable is .Some(target) {
-        if opt.command == "run" { return weld.install.run(d.repo_root, target, opt.passthrough)? }
+        if opt.command == "run" {
+            std.sys.Fs.lock(lock, .Unlock) catch { e => fail weld.error.from_io(output, e) }
+            return weld.install.run(d.repo_root, target, opt.passthrough)?
+        }
         return weld.install.install(d.repo_root, target, opt)?
     }
     if !opt.out.is_empty() {
         if built.outputs.len() != 1 { fail weld.error.msg("--out requires one output file") }
-        let bytes = std.sys.Fs.read(built.outputs[0]) catch { e => fail weld.error.from_io(built.outputs[0], e) }
-        std.sys.Fs.write_atomic(opt.out, bytes) catch { e => fail weld.error.from_io(opt.out, e) }
+        export_file(built.outputs[0], opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
     }
     weld.cli.render(built, opt)?
+}
+
+priv fn acquire(output: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(output)?
+    if !(std.sys.Fs.stat(output)?.kind is .Dir) { fail std.sys.IoError { kind: .Invalid, path: output.clone() } }
+    let lock = std.sys.Fs.open("$output/state.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    move lock
+}
+
+priv fn export_file(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode: u32 = if (std.sys.Fs.stat(src)?.mode & 0o111) != 0 { 0o755 } else { 0o644 }
+    let bytes = std.sys.Fs.read(src)?
+    let file = std.sys.AtomicFile.create(dest, mode)?
+    file.write_all(bytes) catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+    std.sys.AtomicFile.commit(move file)?
 }
 
 priv fn repositories(d: weld.repo.Discovery, globals: weld.cli.Globals) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {

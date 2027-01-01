@@ -29,6 +29,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
     let labels = selected(roots, d.current_pkg, options)?
+    if labels.is_empty() { return Build {} }
     let output = "${d.repo_root}/weld-out"
     std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
     let db = weld.store.graph.open("$output/graph.db") catch { e => fail weld.error.msg("open build graph: $e") }
@@ -99,7 +100,7 @@ priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options) -> V
             let _ = labels.insert(label.clone())
         }
     }
-    if labels.len() == 0 { fail weld.error.msg("no targets selected") }
+    if labels.len() == 0 && options.command != "test" { fail weld.error.msg("no targets selected") }
     labels.items()
 }
 
