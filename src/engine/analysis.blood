@@ -57,6 +57,7 @@ priv fn resolve(owner: weld.model.label.ConfiguredLabel, ty: weld.lang.ast.TypeR
         let outputs: Vec<weld.model.provider.ProviderValue> = []
         for output in dep.default_outputs { outputs.push(.Artifact(output.clone())) }
         providers.push(("outputs", .List(move outputs)))
+        providers.push(("label", weld.lang.eval.label_value(dep.label.target)))
         return .Map(move providers)
     }
     value.clone()
@@ -149,7 +150,7 @@ priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
     let fields = match call.name {
         "genrule" | "test" => "0 name deps visibility target_compatible_with exec_compatible_with toolchain_type $run"
         "ctx.actions.run" => run.clone()
-        "ctx.actions.write" => "content executable"
+        "ctx.actions.write" | "ctx.actions.write_json" => "content executable with_inputs"
         "ctx.actions.copied_dir" | "ctx.actions.symlinked_dir" => "entries"
         "ctx.actions.filtered_dir" => "src subdir include exclude"
         "ctx.actions.merged_dir" => "srcs"
@@ -160,7 +161,7 @@ priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
         "ctx.actions.map" => "inputs srcs discover_cmd batch_cmd"
         _ => fail unknown("action", call.name, ["ctx.actions.run", "ctx.actions.write", "ctx.actions.copy", "ctx.actions.download", "ctx.actions.extract", "ctx.actions.dynamic", "ctx.actions.map", "genrule", "test"])
     }
-    let allowed = "category identifier local_only out outs outputs $fields".split(" ")
+    let allowed = "category identifier hidden local_only out outs outputs $fields".split(" ")
     for (key, _) in call.args {
         if !allowed.contains(key) { fail unknown("argument to ${call.name}", key, allowed) }
     }
@@ -191,9 +192,16 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
             refs.insert("$$(exe $label)", dep.default_outputs[0].clone())
         }
     }
+    let hidden: Set<weld.model.action.ArtifactId> = Set.new()
+    for id in files(owner, a, ["hidden"], deps)? { let _ = hidden.insert(id.clone()) }
+    for (key, value) in call.args {
+        let track = (key == "content" && a.flag("with_inputs")?) || key == "cmd" || key == "env"
+        if track { references(mut hidden, value) }
+    }
     let kind: weld.model.action.ActionKind = match name {
         "copied_dir" | "symlinked_dir" | "filtered_dir" | "merged_dir" => tree(owner, a, deps)?
-        "write" => .Write { content: a.required("content")?, executable }
+        "write" => .Write { content: write_content(a.get("content"), refs)?, executable }
+        "write_json" => .Write { content: weld.lang.eval.encode_json(a.get("content"))?, executable }
         "copy" => .Copy { src: artifact(owner, a.get("src"), deps)?, executable }
         "download" => {
             let sha256 = a.required("sha256")?
@@ -213,7 +221,7 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
         _ => fail weld.error.msg("unknown action '${call.name}'")
     }
     if !(kind is .Run { .. } || kind is .Map { .. } || kind is .Dynamic { .. }) && outputs.len() != 1 { fail weld.error.msg("$name requires one output") }
-    weld.model.action.ActionSpec { category: a.text("category", name)?, identifier: a.text("identifier", "${owner.target.name}-$index")?, kind, outputs, local_only: a.flag("local_only")? }
+    weld.model.action.ActionSpec { category: a.text("category", name)?, identifier: a.text("identifier", "${owner.target.name}-$index")?, kind, outputs, hidden: hidden.items(), local_only: a.flag("local_only")? }
 }
 
 priv fn files(owner: weld.model.label.ConfiguredLabel, a: Args, keys: [str], deps: Map<str, weld.model.provider.AnalysisResult>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
@@ -260,6 +268,11 @@ priv fn run_action(owner: weld.model.label.ConfiguredLabel, a: Args, refs: Map<s
 priv fn command(value: weld.model.provider.ProviderValue, refs: Map<str, weld.model.action.ArtifactId>) -> weld.model.action.CmdSpec fails { weld.error.WeldError } {
     let parts: Vec<weld.model.action.CmdArgPart> = []
     for item in items(value) {
+        if item is .List(_) || item is .Map(_) {
+            let group = arguments(item, refs)?
+            for part in group.parts { parts.push(part.clone()) }
+            continue
+        }
         if item is .Artifact(id) { parts.push(.Artifact(id.clone())); continue }
         let .Str(s) = item else { fail weld.error.msg("expected command argument") }
         if refs.lookup(s) is .Some(id) { parts.push(.Artifact(move id)); continue }
@@ -295,4 +308,45 @@ priv fn globs(raw: weld.model.provider.ProviderValue) -> Vec<str> fails { weld.e
         patterns.push(pattern.clone())
     }
     patterns
+}
+
+priv fn references(mut ids: Set<weld.model.action.ArtifactId>, value: weld.model.provider.ProviderValue) {
+    match value {
+        .Artifact(id) => { let _ = ids.insert(id.clone()) }
+        .List(items) => { for item in items { references(mut ids, item) } }
+        .Map(fields) => { for pair in fields { references(mut ids, pair.1) } }
+        _ => {}
+    }
+}
+
+priv fn arguments(value: weld.model.provider.ProviderValue, refs: Map<str, weld.model.action.ArtifactId>) -> weld.model.action.CmdSpec fails { weld.error.WeldError } {
+    let .Map(fields) = value else { return command(value, refs)? }
+    let group = Args { fields: fields.clone() }
+    let args = if group.get("args") is .Null { group.get("0") } else { group.get("args") }
+    let input = command(args, refs)?
+    if group.get("format") is .Null && group.get("delimiter") is .Null { return input }
+    let format = group.text("format", "{}")?
+    let words: Vec<str> = []
+    for part in input.parts { words.push(format.replace("{}", word(part)?)) }
+    let parts: Vec<weld.model.action.CmdArgPart> = []
+    if group.get("delimiter") is .Null {
+        for text in words { parts.push(.Literal(text.clone())) }
+    } else { parts.push(.Literal(std.text.join(words, group.required("delimiter")?))) }
+    weld.model.action.CmdSpec { parts }
+}
+
+priv fn word(part: weld.model.action.CmdArgPart) -> str fails { weld.error.WeldError } {
+    match part {
+        .Literal(s) => s.clone()
+        .Artifact(id) => id.canonical_rel_path()
+        .TSetRef(_) => fail weld.error.msg("expected a concrete argument")
+    }
+}
+
+priv fn write_content(value: weld.model.provider.ProviderValue, refs: Map<str, weld.model.action.ArtifactId>) -> str fails { weld.error.WeldError } {
+    if value is .Str(text) { return text.clone() }
+    let cmd = command(value, refs)?
+    let result = ""
+    for part in cmd.parts { result.push(word(part)?) }
+    result
 }

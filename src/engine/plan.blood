@@ -138,6 +138,7 @@ pub fn action_inputs(result: weld.model.provider.AnalysisResult, index: u64) -> 
 /// Collect referenced artifacts without treating the action's own outputs as inputs.
 pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: weld.model.action.ActionSpec, sets: Vec<weld.model.action.TSetNode>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
     let ids: Set<weld.model.action.ArtifactId> = Set.new()
+    for id in spec.hidden { let _ = ids.insert(id.clone()) }
     match spec.kind {
         .Run { cmd, env, .. } => {
             collect(mut ids, cmd, sets)?

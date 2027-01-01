@@ -16,6 +16,21 @@ priv fn unknown(file: str, span: weld.lang.diag.Span, name: str, names: [str]) -
 }
 
 priv fn member(file: str, span: weld.lang.diag.Span, value: weld.model.provider.ProviderValue, name: str) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    if value is .Artifact(id) {
+        let path = match id {
+            .Source { rel_path, .. } => rel_path.clone()
+            .Declared { short_path, .. } => short_path.clone()
+            .Projected { short_path, sub_path, .. } => "$short_path/$sub_path"
+        }
+        let basename = if (try std.text.rsplit_once(path, "/")) is .Ok(pair) { pair.after } else { path.clone() }
+        match name {
+            "short_path" => return .Str(path)
+            "basename" => return .Str(basename)
+            "dirname" => return .Str(std.path.parent(path) ?? "")
+            "extension" => return .Str(if (try std.text.rsplit_once(basename, ".")) is .Ok(pair) { ".${pair.after}" } else { "" })
+            _ => fail weld.lang.diag.diag(file, span, "unknown artifact field '$name'")
+        }
+    }
     let .Map(fields) = value else { fail weld.lang.diag.diag(file, span, "expected a record or map") }
     if field(fields, name) is .Some(v) { return v }
     let names: Vec<str> = []

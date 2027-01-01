@@ -85,6 +85,7 @@ pub struct ActionSpec {
     pub outputs: Vec<DeclaredOutput>
     pub local_only: bool = false
     pub strict: bool = false
+    pub hidden: Vec<ArtifactId> = []
 }
 
 @derive(std.Json)
