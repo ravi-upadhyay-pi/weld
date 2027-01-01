@@ -1,11 +1,12 @@
 namespace weld.daemon
 
-/// Only a failed connection may fall back to local execution. Never replay a sent request.
+/// Fall back only before connection or after an explicit refusal to start work.
 pub fn request(root: str, cwd: str, args: Vec<str>) -> Option<str>
-    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { weld.error.WeldError } {
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
     if runtime_dir().is_empty() { return .None }
-    let message = Request { operation: "run", cwd: cwd.clone(), args: args.clone() }
+    let message = Request { operation: "run", binary: binary_id()?, cwd: cwd.clone(), args: args.clone() }
     let .Some(response) = exchange(root, message)? else { return .None }
+    if response.stale { return .None }
     .Some(render(move response)?)
 }
 

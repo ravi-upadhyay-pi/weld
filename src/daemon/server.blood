@@ -2,15 +2,25 @@ namespace weld.daemon
 
 /// Serialize commands per repository. A broken client must not take down the listener.
 pub fn serve(root: str, run: (str, Vec<str>) -> Response) -> str needs {
-    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.os.Libc
+    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc
 } fails { weld.error.WeldError } {
+    let binary = binary_id()?
     let path = socket(root)
     let lock = acquire(path) catch { e => fail weld.error.from_io(path, e) }
     defer std.sys.Fs.close_quiet(move lock)
     let listener = std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { e => fail weld.error.from_io(path, e) }
     defer { let _ = (try std.sys.Fs.remove(path)).ok() }
     defer close(move listener)
+    let poller = std.sys.Poll.open() catch { e => fail weld.error.from_io(path, e) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail weld.error.from_io(path, e) }
+    let events: Vec<std.sys.PollEvent> = []
     loop {
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(900000000000)) catch { e => fail weld.error.from_io(path, e) }
+        if count == 0 {
+            if poller.was_interrupted() { continue }
+            return ""
+        }
         let fd = std.sys.Unix.accept(listener) catch { e => fail weld.error.from_io(path, e) }
         defer close(move fd)
         if (try check_peer(fd)).is_err() { continue }
@@ -18,11 +28,12 @@ pub fn serve(root: str, run: (str, Vec<str>) -> Response) -> str needs {
         let reply = match message.operation {
             "status" => Response { output: "daemon running (pid ${std.sys.Process.pid()})\n" }
             "stop" => Response { output: "daemon stopped\n" }
+            "run" if message.binary != binary => Response { output: "daemon binary changed", stale: true }
             "run" => run(message.cwd, message.args)
             _ => Response { output: "unknown daemon operation", failed: true }
         }
         let _ = (try send(fd, reply)).ok()
-        if message.operation == "stop" { return "" }
+        if reply.stale || message.operation == "stop" { return "" }
     }
 }
 

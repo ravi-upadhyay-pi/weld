@@ -3,6 +3,7 @@ namespace weld.daemon
 @derive(std.Json)
 priv struct Request {
     operation: str
+    binary: str = ""
     cwd: str = ""
     args: Vec<str> = []
 }
@@ -11,7 +12,16 @@ priv struct Request {
 pub struct Response {
     output: str
     failed: bool = false
+    stale: bool = false
     report: str = ""
+}
+
+// Compare the client's executable to the one the listener started with, not
+// the possibly replaced file at the server's path at request time.
+priv fn binary_id() -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let path = std.sys.Process.self_path() catch { e => fail weld.error.from_io("executable", e) }
+    let info = std.sys.Fs.stat(path) catch { e => fail weld.error.from_io(path, e) }
+    "${info.dev}:${info.inode}:${info.len}:${info.modified.ns}:${info.changed.ns}"
 }
 
 priv fn runtime_dir() -> str {
