@@ -77,6 +77,10 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
     fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
+    if opt.command.ends_with("query") {
+        let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
+        return weld.engine.query.run(repositories(d, opt.globals)?, d.current_pkg, opt.command, opt.args[0], config)?
+    }
     // A command observes one checkout baseline and publishes one graph checkpoint.
     // The lock survives clean so waiters never end up holding different inodes.
     let output = "${d.repo_root}/weld-out"
@@ -99,12 +103,11 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
             }
             return ""
         }
-        "uquery" | "cquery" | "aquery" | "build" | "test" | "run" | "install" => {}
+        "build" | "test" | "run" | "install" => {}
         _ => fail weld.error.msg("unsupported command: ${opt.command}")
     }
     let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
     let roots = repositories(d, opt.globals)?
-    if opt.command.ends_with("query") { return weld.engine.query.run(roots, d.current_pkg, opt.command, opt.args[0], config)? }
     let built = weld.engine.session.execute(d, roots, opt, config, mut memo)?
     if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
     if built.runnable is .Some(target) {

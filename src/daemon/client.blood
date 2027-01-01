@@ -19,19 +19,19 @@ priv fn render(move response: Response) -> str needs { std.sys.Stdio } fails { w
 }
 
 pub fn control(root: str, command: str) -> str
-    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } fails { weld.error.WeldError } {
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { weld.error.WeldError } {
     if command != "start" && command != "stop" && command != "status" {
         fail weld.error.msg("expected daemon start, status, stop or serve")
     }
     let operation = if command == "stop" { "stop" } else { "status" }
-    let probe = Request { operation }
+    let probe = Request { operation, binary: binary_id()? }
     if runtime_dir().is_empty() { fail weld.error.msg("daemon requires Unix") }
-    if exchange(root, probe)? is .Some(reply) { return reply.output }
+    if exchange(root, probe)? is .Some(reply) && !reply.stale { return reply.output }
     if command != "start" { return "daemon not running\n" }
     spawn(root) catch { e => fail weld.error.from_io("daemon start", e) }
     for _ in 0..100 {
         std.sys.Clock.sleep(std.time.millis(20))
-        if exchange(root, probe)? is .Some(reply) { return reply.output }
+        if exchange(root, probe)? is .Some(reply) && !reply.stale { return reply.output }
     }
     fail weld.error.msg("daemon did not start; try 'weld daemon serve' for details")
 }
@@ -49,6 +49,11 @@ priv fn exchange(root: str, message: Request) -> Option<Response>
     defer close(move fd)
     try {
         check_peer(fd)?
+        // A queued connection can be reset during shutdown. Only fall back
+        // before sending any command bytes, never after an ambiguous failure.
+        let ready = std.bytes.Bytes.new()
+        if (std.sys.Net.recv_upto(fd, mut ready, 1) ?? 0) != 1 { return .None }
+        if ready.view_of()[0] != '+' { fail invalid() }
         send(fd, message)?
         .Some(receive<Response>(fd, 67108864)?)
     } catch { e => fail weld.error.from_io(path, e) }

@@ -20,7 +20,8 @@ pub struct Response {
 // the possibly replaced file at the server's path at request time.
 priv fn binary_id() -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     let path = std.sys.Process.self_path() catch { e => fail weld.error.from_io("executable", e) }
-    let info = std.sys.Fs.stat(path) catch { e => fail weld.error.from_io(path, e) }
+    let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
+    let info = std.sys.Fs.stat(resolved) catch { e => fail weld.error.from_io(path, e) }
     "${info.dev}:${info.inode}:${info.len}:${info.modified.ns}:${info.changed.ns}"
 }
 
@@ -32,7 +33,7 @@ priv fn runtime_dir() -> str {
 
 priv fn socket(root: str) -> str {
     let hash = weld.model.digest.sha256_hex(root)
-    "${runtime_dir()}/${hash[0..32]}.sock"
+    "${runtime_dir()}/${hash[0..32]}-v2.sock"
 }
 
 /// One JSON document per direction, delimited by a write shutdown.

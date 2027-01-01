@@ -24,11 +24,12 @@ pub fn serve(root: str, run: (str, Vec<str>) -> Response) -> str needs {
         let fd = std.sys.Unix.accept(listener) catch { e => fail weld.error.from_io(path, e) }
         defer close(move fd)
         if (try check_peer(fd)).is_err() { continue }
+        if (try std.sys.Net.send(fd, "+")).is_err() { continue }
         let .Ok(message) = try receive<Request>(fd, 4194304) else { continue }
         let reply = match message.operation {
+            "status" | "run" if message.binary != binary => Response { output: "daemon binary changed", stale: true }
             "status" => Response { output: "daemon running (pid ${std.sys.Process.pid()})\n" }
             "stop" => Response { output: "daemon stopped\n" }
-            "run" if message.binary != binary => Response { output: "daemon binary changed", stale: true }
             "run" => run(message.cwd, message.args)
             _ => Response { output: "unknown daemon operation", failed: true }
         }
