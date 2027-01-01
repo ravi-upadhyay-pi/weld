@@ -1,6 +1,6 @@
 namespace weld.install
 
-/// Empty name and bin_dir select the target name and ~/.local/bin respectively.
+/// Use the target name and the platform user bin directory by default.
 pub fn install(root: str, target: weld.model.provider.AnalysisResult, opt: weld.cli.Options) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
     let tool = if opt.name.is_empty() { target.label.target.name.clone() } else { opt.name.clone() }
     // Bind to the Git origin rather than a temporary checkout or a particular revision.
@@ -21,12 +21,13 @@ pub fn list(bin_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.
     let bin = directory(bin_dir)?
     let records = load("$bin/.weld/manifest.json")?
     let lines: Vec<str> = []
-    records.for_each { name, record => lines.push("$name\t${record.label}\t$bin/$name\n") }
+    records.for_each { name, record => lines.push("$name\t${record.label}\t${bin}/${filename(name, !record.bundle.is_empty())}\n") }
     lines.sort()
     std.text.join(lines, "")
 }
 
 priv fn directory(raw: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    if raw.is_empty() && std.os.target() is .Windows && std.sys.Env.var("LOCALAPPDATA") is .Some(local) { return "$local/weld/bin" }
     let path = if raw.is_empty() { "~/.local/bin" } else { raw.clone() }
     if path == "~" || path.starts_with("~/") {
         let .Some(home) = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) else { fail weld.error.msg("set a home directory or pass --bin-dir") }
@@ -68,11 +69,16 @@ priv fn validate(name: str) fails { weld.error.WeldError } {
 
 priv fn update(bin: str, name: str, request: Option<Request>, force: bool) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
     validate(name)?
-    let file = if std.os.target() is .Windows && !name.ends_with(".exe") { "$name.exe" } else { name.clone() }
-    commit(bin, file, request, force) catch {
+    commit(bin, name, request, force) catch {
         std.sys.IoError { kind, path } => fail weld.error.from_io(path, std.sys.IoError { kind, path: path.clone() })
         _ => ?
     }
+}
+
+priv fn filename(name: str, bundled: bool) -> str {
+    if !(std.os.target() is .Windows) { return name.clone() }
+    let ext = if bundled { ".cmd" } else { ".exe" }
+    if name.ends_with(ext) { name.clone() } else { "$name$ext" }
 }
 
 priv fn commit(bin: str, name: str, request: Option<Request>, force: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, weld.error.WeldError } {
@@ -84,7 +90,14 @@ priv fn commit(bin: str, name: str, request: Option<Request>, force: bool) -> st
     let manifest = "$state/manifest.json"
     let records = load(manifest)?
     let old = records.remove(name)
-    let dest = "$bin/$name"
+    let bundled = if request is .Some(req) {
+        !(req.plan.parts.len() == 1 && req.plan.files.len() == 1 && req.plan.parts[0] is .Artifact(_))
+    } else { old is .Some(record) && !record.bundle.is_empty() }
+    let file = filename(name, bundled)
+    if old is .Some(record) && filename(name, !record.bundle.is_empty()) != file {
+        fail weld.error.msg("uninstall '$name' before changing the launcher type")
+    }
+    let dest = "$bin/$file"
     let exists = std.sys.Fs.exists(dest)?
     if exists {
         let kind = std.sys.Fs.stat(dest)?.kind
@@ -147,7 +160,6 @@ priv fn prepare(stage: str, bundles: str, root: str, plan: Launch) -> (str, str)
             return ("", digest.sha256.clone())
         }
     }
-    if std.os.target() is .Windows { fail weld.error.msg("Windows installation requires a standalone .exe artifact") }
     let hash = weld.model.digest.sha256_hex(std.json.encode(files))
     let bundle = "$bundles/$hash"
     if !std.sys.Fs.exists(bundle)? {
@@ -159,10 +171,27 @@ priv fn prepare(stage: str, bundles: str, root: str, plan: Launch) -> (str, str)
         }
         std.sys.Fs.rename("$stage/tree", bundle)?
     }
-    let launcher = "#!/bin/sh\nexec"
-    for arg in render(plan, bundle)? { launcher.push(" '${arg.replace("'", "'\\''")}'") }
-    launcher.push(" \"$$@\"\n")
+    let args = render(plan, bundle)?
+    let launcher = if std.os.target() is .Windows { windows_launcher(args)? } else { shell_launcher(args) }
     let digest = weld.cache.local.put_bytes(cas, launcher)?
     weld.cache.local.materialize(cas, .File { digest: digest.clone(), executable: true }, "$stage/bin")?
     (hash, digest.sha256.clone())
+}
+
+priv fn shell_launcher(args: Vec<str>) -> str {
+    let launcher = "#!/bin/sh\nexec"
+    for arg in args { launcher.push(" '${arg.replace("'", "'\\''")}'") }
+    launcher.push(" \"$$@\"\n")
+    launcher
+}
+
+priv fn windows_launcher(args: Vec<str>) -> str fails { weld.error.WeldError } {
+    let words: Vec<str> = []
+    for arg in args {
+        if arg.contains("\"") || arg.contains("\r") || arg.contains("\n") || arg.contains("\0") {
+            fail weld.error.msg("unsafe Windows launcher argument")
+        }
+        words.push("\"${arg.replace("%", "%%")}\"")
+    }
+    "@echo off\r\nsetlocal DisableDelayedExpansion\r\n${std.text.join(words, " ")} %*\r\n"
 }

@@ -117,6 +117,10 @@ jobs:
           if ((& ./bin/tool.exe --version) -ne $version) { throw 'Install failed' }
           & $binary uninstall tool --bin-dir bin
           if (Test-Path ./bin/tool.exe) { throw 'Uninstall failed' }
+          & $binary install :version_tool --bin-dir bin
+          if ((& ./bin/version_tool.cmd) -ne $version) { throw 'Bundle failed' }
+          & $binary uninstall version_tool --bin-dir bin
+          if (Test-Path ./bin/version_tool.cmd) { throw 'Bundle uninstall failed' }
           $hash = (Get-FileHash $binary).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$binary.sha256", "$hash  $asset`n")
       - uses: actions/upload-artifact@v4

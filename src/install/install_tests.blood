@@ -139,3 +139,10 @@ test "git installation identity follows origin and normalized subdirectory acros
         assert (try install("/checkout4", target, opt)).is_err()
     }
 }
+
+test "windows_launcher_escapes_percent_and_rejects_command_delimiters" {
+    let launcher = windows_launcher(["C:/Program Files/tool.exe", "%NAME%", "a & b"])?
+    assert launcher.contains("\"C:/Program Files/tool.exe\" \"%%NAME%%\" \"a & b\" %*")
+    assert (try windows_launcher(["tool.exe", "a\" & command"])).is_err()
+    assert (try windows_launcher(["tool.exe", "a\ncommand"])).is_err()
+}
