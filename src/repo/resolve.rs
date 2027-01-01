@@ -22,6 +22,7 @@ use crate::model::UiMode;
 use crate::model::format_cycle;
 use crate::model::label::RepoId;
 use crate::model::label::normalize_rel_path;
+use crate::repo::RefreshDeps;
 use crate::repo::RepoEntry;
 use crate::repo::RepoGraph;
 use crate::repo::RepoResolver;
@@ -127,6 +128,8 @@ impl DefaultRepoResolver {
             Some(&mut stamped),
         )?;
         let locked_revs = build_locked_revs(&lock_file)?;
+        let refresh_origins =
+            collect_refresh_origins(&root_manifest, &lock_file, &options.refresh_deps)?;
         let branch_cell = OnceLock::new();
         if let Some(explicit) = &options.current_branch {
             let _ = branch_cell.set(Some(explicit.clone()));
@@ -142,6 +145,7 @@ impl DefaultRepoResolver {
             workspace,
             local_cfg,
             locked_revs,
+            refresh_origins,
             root_override_origins,
             repos: BTreeMap::new(),
             origin_to_id: BTreeMap::new(),
@@ -222,6 +226,7 @@ struct ResolverState<'a> {
     workspace: WorkspaceManifest,
     local_cfg: LocalConfig,
     locked_revs: BTreeMap<(String, Option<String>), String>,
+    refresh_origins: HashSet<(String, Option<String>)>,
     root_override_origins: BTreeMap<String, String>,
     repos: BTreeMap<RepoId, RepoEntry>,
     origin_to_id: BTreeMap<String, RepoId>,
@@ -569,7 +574,12 @@ impl ResolverState<'_> {
         if let Some(rev) = pinned_rev {
             return Ok(rev.to_string());
         }
-        if let Some(locked_rev) = locked {
+        let should_refresh = matches!(self.options.refresh_deps, RefreshDeps::All)
+            || self
+                .refresh_origins
+                .contains(&(base_origin.to_string(), normalize_opt_subdir(subdir)?));
+        let refresh_branch = should_refresh && (branch.is_some() || branches.is_some());
+        if !refresh_branch && let Some(locked_rev) = locked {
             return Ok(locked_rev.to_string());
         }
         let candidates = self.branch_candidates(branch, branches)?;
@@ -726,7 +736,9 @@ fn git_origin_of(dep_spec: &DepSpec) -> Result<Option<String>> {
     }
 }
 
-fn build_locked_revs(lock_file: &LockFile) -> Result<BTreeMap<(String, Option<String>), String>> {
+pub(crate) fn build_locked_revs(
+    lock_file: &LockFile,
+) -> Result<BTreeMap<(String, Option<String>), String>> {
     let mut locked_revs = BTreeMap::new();
     for entry in &lock_file.repos {
         let key = (
@@ -736,6 +748,36 @@ fn build_locked_revs(lock_file: &LockFile) -> Result<BTreeMap<(String, Option<St
         locked_revs.entry(key).or_insert_with(|| entry.rev.clone());
     }
     Ok(locked_revs)
+}
+
+fn collect_refresh_origins(
+    root_manifest: &RepoManifest,
+    lock_file: &LockFile,
+    refresh_deps: &RefreshDeps,
+) -> Result<HashSet<(String, Option<String>)>> {
+    let RefreshDeps::Only(selected) = refresh_deps else {
+        return Ok(HashSet::new());
+    };
+    let mut origins = HashSet::new();
+    for (alias, dep_spec) in &root_manifest.deps {
+        if selected.contains(alias)
+            && let DepSpec::Git { url, subdir, .. } = dep_spec
+        {
+            origins.insert((
+                normalize_git_origin(url),
+                normalize_opt_subdir(subdir.as_deref())?,
+            ));
+        }
+    }
+    for entry in &lock_file.repos {
+        if selected.contains(&entry.name) {
+            origins.insert((
+                normalize_git_origin(&entry.origin),
+                normalize_opt_subdir(entry.subdir.as_deref())?,
+            ));
+        }
+    }
+    Ok(origins)
 }
 
 fn resolve_within_root(

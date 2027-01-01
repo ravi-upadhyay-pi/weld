@@ -8,6 +8,8 @@ use std::io::BufRead;
 use std::io::BufReader;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -142,7 +144,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
             #[cfg(unix)]
             {
                 let target = fs::read_link(&src_path).unwrap();
-                std::os::unix::fs::symlink(target, &dst_path).unwrap();
+                symlink(target, &dst_path).unwrap();
             }
             #[cfg(not(unix))]
             if src_path.is_dir() {
@@ -3698,4 +3700,106 @@ fn install_local_via_daemon_respects_xdg_data_home_and_rebuilds_incrementally() 
     assert!(r3.status.success(), "{j3}");
     assert_eq!(j3["stats"]["actions_executed"], 1);
     assert_eq!(String::from_utf8_lossy(&out_v2.stdout).trim(), "daemon-v2");
+}
+
+#[test]
+fn lock_pins_branch_dep_and_update_refreshes_lockfile_reproducibly() {
+    // Arrange: a branch-tracked remote git dependency locked at v1, then advanced to v2.
+    let remote_dir = tempdir().unwrap();
+    let remote = remote_dir.path();
+    init_git_repo(remote);
+    write_file(&remote.join("WELD"), "repo(name = \"lib\")\n");
+    write_file(&remote.join("msg.txt"), "v1");
+    write_file(
+        &remote.join("BUILD"),
+        "export_file(name = \"msg\", src = \"msg.txt\", visibility = [\"PUBLIC\"])\n",
+    );
+    git_commit_all(remote, "v1");
+    let v1_sha = String::from_utf8(
+        Command::new("git")
+            .args(["-C", remote.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let repo_dir = create_weld_repo();
+    let repo = repo_dir.path();
+    let cache_dir = tempdir().unwrap();
+    let fixture = fixture_arg();
+    write_file(
+        &repo.join("WELD"),
+        &format!(
+            "repo(name = \"app\")\ngit_dep(\"lib\", \"{}\", branch = \"main\")\n",
+            remote.to_string_lossy().replace('\\', "/")
+        ),
+    );
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"genrule(name = "app", srcs = ["@lib//:msg"], outs = ["out.txt"], cmd = [{fixture}, "copy", "$(location @lib//:msg)", "$(OUT out.txt)"])"#
+        ),
+    );
+    let run_with_cache = |args: &[&str]| {
+        let output = Command::new(weld_bin())
+            .args(args)
+            .arg("--json")
+            .arg("--repo")
+            .arg(repo)
+            .env("WELD_NO_DAEMON", "1")
+            .env("WELD_CONFIG", "")
+            .env("WELD_CACHE_DIR", cache_dir.path())
+            .output()
+            .expect("spawn weld");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+            panic!(
+                "invalid json stdout ({err}):\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output, json)
+    };
+
+    // Act: lock at v1, advance remote to v2, verify build stays pinned to v1, then run `weld update`.
+    let (lock_res, lock_json) = run_with_cache(&["lock"]);
+    write_file(&remote.join("msg.txt"), "v2");
+    git_commit_all(remote, "v2");
+    let v2_sha = String::from_utf8(
+        Command::new("git")
+            .args(["-C", remote.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let (build_v1_res, build_v1_json) = run_with_cache(&["build", "//:app"]);
+    let content_v1 = fs::read_to_string(first_materialized_path(&build_v1_json)).unwrap();
+    let (bad_res, bad_json) = run_with_cache(&["update", "no_such_dep"]);
+    let (upd_res, upd_json) = run_with_cache(&["update", "lib"]);
+    let (noop_res, noop_json) = run_with_cache(&["update"]);
+    let (build_v2_res, build_v2_json) = run_with_cache(&["build", "//:app"]);
+    let content_v2 = fs::read_to_string(first_materialized_path(&build_v2_json)).unwrap();
+
+    // Assert: build stays reproducible at v1 until `weld update`, unknown dep fails fast, and v2 builds cleanly.
+    assert!(lock_res.status.success(), "{lock_json}");
+    assert!(build_v1_res.status.success(), "{build_v1_json}");
+    assert_eq!(content_v1, "v1");
+    assert!(!bad_res.status.success(), "{bad_json}");
+    assert!(upd_res.status.success(), "{upd_json}");
+    assert_eq!(upd_json["lock_report"]["total"], 1);
+    assert_eq!(upd_json["lock_report"]["updated"][0]["name"], "lib");
+    assert_eq!(
+        upd_json["lock_report"]["updated"][0]["previous_rev"],
+        v1_sha
+    );
+    assert_eq!(upd_json["lock_report"]["updated"][0]["new_rev"], v2_sha);
+    assert!(noop_res.status.success(), "{noop_json}");
+    assert!(noop_json["lock_report"]["updated"].is_null());
+    assert!(build_v2_res.status.success(), "{build_v2_json}");
+    assert_eq!(content_v2, "v2");
 }

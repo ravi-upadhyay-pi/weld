@@ -45,6 +45,7 @@ use super::parse_porcelain_z;
 use super::reconcile_repo;
 use super::record_ignored_inputs_delta;
 use crate::cache::local::LocalCache;
+use crate::fs_util::canonicalize_clean;
 use crate::model::Baseline;
 use crate::model::FileObservation;
 use crate::model::Key;
@@ -116,7 +117,7 @@ fn record_repo_packages(repo: &Path, store: &dyn GraphStore) -> Vec<u8> {
 fn find_repo_root_nested_package_with_repo_weld_selects_root() {
     // Arrange: create a root containing WELD and a nested package directory.
     let dir = tempdir().unwrap();
-    let root = crate::fs_util::canonicalize_clean(dir.path()).unwrap();
+    let root = canonicalize_clean(dir.path()).unwrap();
     fs::write(root.join("WELD"), "repo(name = \"demo\")\n").unwrap();
     let nested = root.join("a/b/c");
     fs::create_dir_all(&nested).unwrap();
@@ -803,7 +804,7 @@ fn find_repo_root_skips_enclosing_workspace_only_weld_manifest() {
     let dir = tempdir_in("/tmp").unwrap();
     #[cfg(not(unix))]
     let dir = tempdir().unwrap();
-    let ws = crate::fs_util::canonicalize_clean(dir.path()).unwrap();
+    let ws = canonicalize_clean(dir.path()).unwrap();
     let app = ws.join("app");
     let nested = app.join("sub/pkg");
     fs::create_dir_all(&nested).unwrap();

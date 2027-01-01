@@ -18,7 +18,15 @@ jobs:
             asset: weld-linux-aarch64
           - runner: macos-15
             asset: weld-macos-aarch64
+          - runner: windows-latest
+            asset: weld-windows-x86_64.exe
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS_NO_PATHCONV: "1"
+      MSYS2_ARG_CONV_EXCL: "*"
     steps:
       - uses: actions/checkout@v4
         with:

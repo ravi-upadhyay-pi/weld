@@ -1035,7 +1035,7 @@ fn put_file_with_mode_executable_stores_only_in_exec_shard_without_duplicating()
     let bytes = local.get_bytes(&digest).unwrap();
     let materialized = local.get_to_file(&digest, &dest, true).unwrap();
 
-    // Assert: blob lives exclusively in cas/exec (0o555) and hardlinks directly to executable dest.
+    // Assert: blob lives exclusively in cas/exec (0o555) and materializes cleanly to executable dest.
     assert!(exec_path.is_file());
     assert!(!ro_path.exists());
     assert_eq!(

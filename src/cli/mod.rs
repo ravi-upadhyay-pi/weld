@@ -190,6 +190,11 @@ pub enum Command {
     },
     /// Resolve external repositories and write deterministic JSON `WELD.lock`.
     Lock,
+    /// Re-resolve branch-tracked remote repositories and update `WELD.lock`.
+    Update {
+        /// Optional dependency names to update (refreshes all branch-tracked deps when omitted).
+        deps: Vec<String>,
+    },
     /// Inspect repository metadata declared in `WELD`.
     #[command(subcommand)]
     Repo(RepoCommand),

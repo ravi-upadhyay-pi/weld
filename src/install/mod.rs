@@ -543,16 +543,9 @@ fn check_install_destination(
                 existing.bin_path.display()
             );
         }
-        if !same_path_normalized(&existing.bin_path, bin_path)
-            && fs::symlink_metadata(bin_path).is_ok()
-            && !req.force
-        {
-            bail!(
-                "unmanaged file already exists at '{}'; pass --force to replace it",
-                bin_path.display()
-            );
+        if same_dir && same_file_name(&existing.bin_path, bin_path) {
+            return Ok(());
         }
-        return Ok(());
     }
     if fs::symlink_metadata(bin_path).is_ok() && !req.force {
         bail!(
@@ -561,6 +554,23 @@ fn check_install_destination(
         );
     }
     Ok(())
+}
+
+fn same_file_name(left: &Path, right: &Path) -> bool {
+    match (left.file_name(), right.file_name()) {
+        (Some(a), Some(b)) => {
+            #[cfg(windows)]
+            {
+                a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                a == b
+            }
+        }
+        _ => false,
+    }
 }
 
 fn cleanup_replaced_install(

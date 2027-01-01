@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 
 use crate::cache::hpack::HpackDecoder;
 use crate::cache::hpack::encode_request_headers;
+use crate::fs_util::percent_decode;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const FRAME_DATA: u8 = 0x0;
@@ -725,40 +726,6 @@ fn strip_header_framing(flags: u8, payload: &[u8]) -> Result<&[u8]> {
         slice = &slice[5..];
     }
     Ok(slice)
-}
-
-/// Percent-decodes a gRPC `grpc-message` trailer value.
-pub(crate) fn percent_decode(raw: &str) -> String {
-    if !raw.contains('%') {
-        return raw.to_owned();
-    }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let Some(high) = hex_nibble(bytes[idx + 1])
-            && let Some(low) = hex_nibble(bytes[idx + 2])
-        {
-            out.push((high << 4) | low);
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    String::from_utf8(out)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn drain_grpc_messages(

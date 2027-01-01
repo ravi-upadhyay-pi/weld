@@ -24,6 +24,7 @@ use super::is_dir_on_path_value;
 use super::list_installs;
 use super::load_manifest;
 use super::resolve_bin_dir_from;
+use super::save_manifest;
 use super::uninstall_tool;
 use super::validate_install_name;
 use crate::cache::local::LocalCache;
@@ -124,12 +125,8 @@ fn resolve_bin_dir_cli_config_and_default_honors_precedence_and_tilde() {
     };
 
     // Act: resolve bin_dir across CLI, tilde config, and default tiers.
-    let from_cli = resolve_bin_dir_from(
-        Some(Path::new(cli_bin)),
-        Some("~/custom-bin"),
-        &env_lookup,
-    )
-    .unwrap();
+    let from_cli =
+        resolve_bin_dir_from(Some(Path::new(cli_bin)), Some("~/custom-bin"), &env_lookup).unwrap();
     let from_cfg = resolve_bin_dir_from(None, Some("~/custom-bin"), &env_lookup).unwrap();
     let from_default = resolve_bin_dir_from(None, None, &env_lookup).unwrap();
 
@@ -453,4 +450,41 @@ fn commit_install_reinstall_via_symlinked_install_root_preserves_bundle() {
         fs::canonicalize(&first_bundle).unwrap(),
         fs::canonicalize(&second_bundle).unwrap()
     );
+}
+
+#[test]
+fn commit_install_path_change_rejects_existing_unmanaged_file_without_force() {
+    // Arrange: install a tool at a manifest-recorded path, then place an unmanaged file/symlink at the new path.
+    let tmp = TempDir::new().unwrap();
+    let cache = LocalCache::open(&tmp.path().join("state")).unwrap();
+    let install_root = tmp.path().join("installs");
+    let bin_dir = tmp.path().join("bin");
+    let repo = tmp.path().join("repo");
+    let (id, val) = store_blob(&cache, b"#!/bin/sh\necho ok\n", true);
+    let ArtifactValue::File { digest, executable } = val else {
+        panic!("expected file");
+    };
+    let prepared = PreparedInstall::File {
+        rel_path: id.canonical_rel_path(),
+        digest,
+        executable,
+    };
+    let req = local_request(&install_root, &bin_dir, "switchable", &repo, false);
+    let (first, _) = commit_install(&req, prepared.clone(), &cache, &no_tset).unwrap();
+    let alt_bin = bin_dir.join("switchable.alt");
+    fs::rename(&first.bin_path, &alt_bin).unwrap();
+    let mut manifest = load_manifest(&install_root).unwrap();
+    manifest.installs.get_mut("switchable").unwrap().bin_path = alt_bin.clone();
+    save_manifest(&install_root, &manifest).unwrap();
+    #[cfg(unix)]
+    symlink(&alt_bin, &first.bin_path).unwrap();
+    #[cfg(not(unix))]
+    fs::write(&first.bin_path, b"unmanaged").unwrap();
+
+    // Act: attempt to reinstall onto the occupied destination without --force.
+    let err = commit_install(&req, prepared, &cache, &no_tset).unwrap_err();
+
+    // Assert: unmanaged file/symlink at the new leaf path is rejected rather than overwritten.
+    assert!(err.to_string().contains("unmanaged file already exists"));
+    assert!(alt_bin.is_file());
 }

@@ -87,6 +87,8 @@ pub use report::InstallKind;
 pub use report::InstallReport;
 pub use report::InstallSource;
 pub use report::InstalledTool;
+pub use report::LockChange;
+pub use report::LockReport;
 pub use report::Stats;
 pub use report::TargetTestReport;
 pub use report::TestCaseReport;

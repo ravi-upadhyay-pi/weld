@@ -4,6 +4,7 @@ pub mod manifest;
 pub mod resolve;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
@@ -45,6 +46,15 @@ pub use crate::repo::resolve::load_effective_install_config;
 pub use crate::repo::resolve::load_effective_storage_config;
 pub use crate::repo::resolve::load_effective_ui_mode;
 
+/// Controls which branch-tracked dependencies bypass `WELD.lock` to fetch fresh remote tips.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RefreshDeps {
+    #[default]
+    None,
+    All,
+    Only(BTreeSet<String>),
+}
+
 /// Options controlling repository resolution precedence and remote fetching.
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
@@ -54,6 +64,7 @@ pub struct ResolveOptions {
     pub current_branch: Option<String>,
     pub overrides: BTreeMap<String, PathBuf>,
     pub user_config_path: Option<PathBuf>,
+    pub refresh_deps: RefreshDeps,
 }
 
 /// Resolved repository node inside a `RepoGraph`.

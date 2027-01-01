@@ -60,6 +60,7 @@ use crate::engine::commands::run_clean;
 use crate::engine::commands::run_clean_stale;
 use crate::engine::commands::run_clean_stale_locked;
 use crate::engine::commands::run_lock;
+use crate::engine::commands::run_update;
 use crate::engine::commands::should_commit;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
@@ -240,10 +241,11 @@ pub fn execute_with_progress_in_root(
     progress: &ProgressReporter,
 ) -> Result<CommandOutput> {
     let start = Instant::now();
-    match args.command {
+    match &args.command {
         Command::Clean { stale: None } => return run_clean(repo_root, start),
-        Command::Clean { stale: Some(stale) } => return run_clean_stale(repo_root, stale, start),
+        Command::Clean { stale: Some(stale) } => return run_clean_stale(repo_root, *stale, start),
         Command::Lock => return run_lock(repo_root, args, start),
+        Command::Update { deps } => return run_update(repo_root, deps, args, start),
         _ => {}
     }
     let runtime = WorkspaceRuntime::open(repo_root, false, args.jobs)?;
@@ -461,6 +463,7 @@ fn execute_on_runtime_with_install_source(
                 | Command::Uninstall { .. }
                 | Command::Clean { .. }
                 | Command::Lock
+                | Command::Update { .. }
                 | Command::Repo(_)
                 | Command::Workspace(_)
                 | Command::State(_)
@@ -864,6 +867,7 @@ impl WorkspaceRuntime {
                 current_branch: None,
                 overrides: overrides.clone(),
                 user_config_path: user_cfg.clone(),
+                ..ResolveOptions::default()
             },
         )?;
         *self.repo_graph_cache.lock() = Some(CachedRepoGraph {

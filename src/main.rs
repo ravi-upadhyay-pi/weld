@@ -263,6 +263,7 @@ fn simple_install_output(command: &str, report: InstallReport) -> CommandOutput 
         materialized: Vec::new(),
         test_reports: Vec::new(),
         clean_report: None,
+        lock_report: None,
         install_report: Some(report),
         run_exit_code: None,
         stats: Stats::default(),

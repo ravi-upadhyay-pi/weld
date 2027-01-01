@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -57,8 +58,11 @@ pub struct ComputedNode {
     pub edges: Vec<Edge>,
 }
 
+const ACTIVE_WORKERS_MASK: u64 = 0xffff_ffff;
+const TOTAL_WORKERS_SHIFT: u32 = 32;
+
 thread_local! {
-    static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE_SCHEDULER: Cell<usize> = const { Cell::new(0) };
 }
 
 struct SlotState {
@@ -69,7 +73,9 @@ struct SlotState {
 /// Parallel demand-driven DAG scheduler with single-flight deduplication and exact DICE verification.
 pub struct Scheduler {
     jobs: usize,
-    active_workers: AtomicUsize,
+    max_total_workers: usize,
+    /// Low 32 bits: active (unparked) workers; high 32 bits: total live worker permits.
+    worker_counts: AtomicU64,
     slots: Mutex<SlotState>,
 }
 
@@ -170,14 +176,20 @@ impl Drop for InFlightGuard<'_> {
 impl Scheduler {
     /// Creates a scheduler bounding concurrent scoped worker threads to `jobs`.
     pub fn new(jobs: usize) -> Self {
+        let jobs = jobs.max(1);
         Self {
-            jobs: jobs.max(1),
-            active_workers: AtomicUsize::new(0),
+            jobs,
+            max_total_workers: jobs.saturating_mul(2),
+            worker_counts: AtomicU64::new(0),
             slots: Mutex::new(SlotState {
                 in_flight: HashMap::new(),
                 wait_graph: HashMap::new(),
             }),
         }
+    }
+
+    fn scheduler_id(&self) -> usize {
+        (self as *const Self) as usize
     }
 
     /// Returns the configured maximum worker concurrency for this scheduler.
@@ -187,12 +199,15 @@ impl Scheduler {
 
     /// Returns true when called from a thread already executing inside a scoped worker frame.
     pub fn in_worker_pool(&self) -> bool {
-        IN_WORKER.with(Cell::get)
+        ACTIVE_SCHEDULER.with(Cell::get) == self.scheduler_id()
     }
 
-    /// Returns true when at least one worker slot below `jobs` is currently idle.
+    /// Returns true when at least one worker slot below `jobs` and `max_total_workers` is idle.
     pub fn has_idle_workers(&self) -> bool {
-        self.active_workers.load(Ordering::Acquire) < self.jobs
+        let current = self.worker_counts.load(Ordering::Acquire);
+        let active = (current & ACTIVE_WORKERS_MASK) as usize;
+        let total = (current >> TOTAL_WORKERS_SHIFT) as usize;
+        active < self.jobs && total < self.max_total_workers
     }
 
     /// Runs `worker_count` concurrent worker invocations on dedicated scoped OS threads.
@@ -211,8 +226,12 @@ impl Scheduler {
     /// Temporarily yields this worker's concurrency permit while blocked waiting for other work.
     pub fn while_parked<R>(&self, wait: impl FnOnce() -> R) -> R {
         let _guard = self.in_worker_pool().then(|| {
-            self.active_workers.fetch_sub(1, Ordering::AcqRel);
-            ParkedWorkerGuard { scheduler: self }
+            let prev = ACTIVE_SCHEDULER.replace(0);
+            self.worker_counts.fetch_sub(1, Ordering::AcqRel);
+            ParkedWorkerGuard {
+                scheduler: self,
+                prev,
+            }
         });
         wait()
     }
@@ -433,7 +452,8 @@ impl Scheduler {
         } else {
             reserved.count.saturating_sub(1)
         };
-        let flag = (!in_worker && reserved.count > 0).then(WorkerFlagGuard::enter);
+        let flag =
+            (!in_worker && reserved.count > 0).then(|| WorkerFlagGuard::enter(self.scheduler_id()));
         (reserved, extra, flag)
     }
 
@@ -445,12 +465,24 @@ impl Scheduler {
             };
         }
         let mut count = 0;
-        let mut current = self.active_workers.load(Ordering::Acquire);
-        while current < self.jobs {
-            let grant = (self.jobs - current).min(max);
-            match self.active_workers.compare_exchange_weak(
+        let mut current = self.worker_counts.load(Ordering::Acquire);
+        loop {
+            let active = (current & ACTIVE_WORKERS_MASK) as usize;
+            let total = (current >> TOTAL_WORKERS_SHIFT) as usize;
+            if active >= self.jobs || total >= self.max_total_workers {
+                break;
+            }
+            let grant = (self.jobs - active)
+                .min(self.max_total_workers - total)
+                .min(max);
+            if grant == 0 {
+                break;
+            }
+            let next =
+                (((total + grant) as u64) << TOTAL_WORKERS_SHIFT) | ((active + grant) as u64);
+            match self.worker_counts.compare_exchange_weak(
                 current,
-                current + grant,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -473,16 +505,18 @@ impl Scheduler {
         extra: usize,
         worker: impl Fn() + Sync,
     ) {
+        let scheduler_id = self.scheduler_id();
+        let worker_ref = &worker;
         thread::scope(|s| {
             for _ in 0..extra {
                 let permit = reserved.take_one();
-                s.spawn(|| {
+                s.spawn(move || {
                     let _permit = permit;
-                    let _worker_flag = WorkerFlagGuard::enter();
-                    worker();
+                    let _worker_flag = WorkerFlagGuard::enter(scheduler_id);
+                    worker_ref();
                 });
             }
-            worker();
+            worker_ref();
         });
     }
 
@@ -589,20 +623,20 @@ impl Drop for WaitEdgeGuard<'_> {
 }
 
 struct WorkerFlagGuard {
-    prev: bool,
+    prev: usize,
 }
 
 impl WorkerFlagGuard {
-    fn enter() -> Self {
+    fn enter(scheduler_id: usize) -> Self {
         Self {
-            prev: IN_WORKER.replace(true),
+            prev: ACTIVE_SCHEDULER.replace(scheduler_id),
         }
     }
 }
 
 impl Drop for WorkerFlagGuard {
     fn drop(&mut self) {
-        IN_WORKER.set(self.prev);
+        ACTIVE_SCHEDULER.set(self.prev);
     }
 }
 
@@ -624,20 +658,23 @@ impl<'a> WorkerPermit<'a> {
 impl Drop for WorkerPermit<'_> {
     fn drop(&mut self) {
         if self.count > 0 {
+            let delta = ((self.count as u64) << TOTAL_WORKERS_SHIFT) | (self.count as u64);
             self.scheduler
-                .active_workers
-                .fetch_sub(self.count, Ordering::AcqRel);
+                .worker_counts
+                .fetch_sub(delta, Ordering::AcqRel);
         }
     }
 }
 
 struct ParkedWorkerGuard<'a> {
     scheduler: &'a Scheduler,
+    prev: usize,
 }
 
 impl Drop for ParkedWorkerGuard<'_> {
     fn drop(&mut self) {
-        self.scheduler.active_workers.fetch_add(1, Ordering::AcqRel);
+        self.scheduler.worker_counts.fetch_add(1, Ordering::AcqRel);
+        ACTIVE_SCHEDULER.set(self.prev);
     }
 }
 

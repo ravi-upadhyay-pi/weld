@@ -17,6 +17,7 @@ use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use anyhow::ensure;
 
 use crate::cache::SweepStats;
 use crate::cache::TMP_STALE_ZERO_AGE;
@@ -59,6 +60,9 @@ use crate::model::InstallReport;
 use crate::model::InstallSource;
 use crate::model::Key;
 use crate::model::KeyKind;
+use crate::model::LockChange;
+use crate::model::LockReport;
+use crate::model::MANIFEST_FILE;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderMap;
@@ -72,10 +76,12 @@ use crate::model::TSetNode;
 use crate::model::Value;
 use crate::model::label::normalize_rel_path;
 use crate::repo::DefaultRepoResolver;
+use crate::repo::RefreshDeps;
 use crate::repo::RepoGraph;
 use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
+use crate::repo::git_fetch::normalize_git_origin;
 use crate::repo::load_effective_install_config;
 use crate::repo::load_effective_storage_config;
 use crate::repo::manifest::LOCK_FILE_NAME;
@@ -83,6 +89,8 @@ use crate::repo::manifest::LOCK_VERSION;
 use crate::repo::manifest::LockFile;
 use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
+use crate::repo::manifest::parse_lock_file;
+use crate::repo::resolve::build_locked_revs;
 use crate::repo::user_config_path;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::store::collect_frontier_cas_refs_from_db;
@@ -852,6 +860,33 @@ pub(super) fn collect_immutable_repos(graph: &RepoGraph) -> HashSet<RepoId> {
 }
 
 pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Result<CommandOutput> {
+    resolve_and_write_lock(repo_root, args, RefreshDeps::None, "lock", start)
+}
+
+pub(super) fn run_update(
+    repo_root: &Path,
+    deps: &[String],
+    args: &CliArgs,
+    start: Instant,
+) -> Result<CommandOutput> {
+    ensure!(!args.locked, "cannot combine --locked with 'weld update'");
+    let refresh_deps = if deps.is_empty() {
+        RefreshDeps::All
+    } else {
+        RefreshDeps::Only(deps.iter().cloned().collect())
+    };
+    resolve_and_write_lock(repo_root, args, refresh_deps, "update", start)
+}
+
+fn resolve_and_write_lock(
+    repo_root: &Path,
+    args: &CliArgs,
+    refresh_deps: RefreshDeps,
+    command: &'static str,
+    start: Instant,
+) -> Result<CommandOutput> {
+    let lock_path = repo_root.join(LOCK_FILE_NAME);
+    let previous_revs = read_previous_lock_revs(&lock_path)?;
     let git_cache = GitCache::default_location()?;
     let resolver = DefaultRepoResolver::new(git_cache);
     let overrides = parse_repo_overrides(&args.repo_overrides)?;
@@ -864,9 +899,12 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
             current_branch: None,
             overrides,
             user_config_path: user_config_path(),
+            refresh_deps: refresh_deps.clone(),
         },
     )?;
+    validate_requested_update_deps(&refresh_deps, &graph)?;
     let mut locked = Vec::new();
+    let mut updated = Vec::new();
     for (id, entry) in &graph.repos {
         if id.is_root() {
             continue;
@@ -878,6 +916,15 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
             Some((base, sub)) => (base.to_string(), Some(sub.to_string())),
             None => (entry.canonical_origin.clone(), None),
         };
+        let key = (normalize_git_origin(&origin), subdir.clone());
+        let previous_rev = previous_revs.get(&key).cloned();
+        if previous_rev.as_deref() != Some(rev.as_str()) {
+            updated.push(LockChange {
+                name: id.as_str().to_string(),
+                previous_rev,
+                new_rev: rev.clone(),
+            });
+        }
         locked.push(LockedRepo {
             name: id.as_str().to_string(),
             origin,
@@ -885,15 +932,44 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
             rev: rev.clone(),
         });
     }
+    let total = locked.len();
     let formatted = format_lock_file(&LockFile {
         version: LOCK_VERSION,
         repos: locked,
     });
-    atomic_write_bytes(&repo_root.join(LOCK_FILE_NAME), formatted.as_bytes(), false)?;
+    atomic_write_bytes(&lock_path, formatted.as_bytes(), false)?;
     Ok(CommandOutput {
+        lock_report: Some(LockReport { total, updated }),
         stats: timed_stats(start),
-        ..ok_output("lock")
+        ..ok_output(command)
     })
+}
+
+fn read_previous_lock_revs(lock_path: &Path) -> Result<BTreeMap<(String, Option<String>), String>> {
+    if !lock_path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let content = fs::read_to_string(lock_path)?;
+    let parsed = parse_lock_file(&content)?;
+    build_locked_revs(&parsed)
+}
+
+fn validate_requested_update_deps(refresh_deps: &RefreshDeps, graph: &RepoGraph) -> Result<()> {
+    let RefreshDeps::Only(selected) = refresh_deps else {
+        return Ok(());
+    };
+    let root_aliases = graph.get(&graph.root).map(|entry| &entry.manifest.deps);
+    for dep in selected {
+        let known_alias = root_aliases.is_some_and(|deps| deps.contains_key(dep));
+        let known_repo = graph
+            .repos
+            .keys()
+            .any(|id| !id.is_root() && id.as_str() == dep);
+        if !known_alias && !known_repo {
+            bail!("unknown dependency '{dep}' in {MANIFEST_FILE}");
+        }
+    }
+    Ok(())
 }
 
 fn classify_install(
@@ -955,6 +1031,7 @@ pub(crate) fn command_name(cmd: &Command) -> &'static str {
         Command::Aquery { .. } => "aquery",
         Command::Clean { .. } => "clean",
         Command::Lock => "lock",
+        Command::Update { .. } => "update",
         Command::Repo(_) => "repo",
         Command::Workspace(_) => "workspace",
         Command::State(_) => "state",
@@ -979,6 +1056,7 @@ pub(crate) fn should_commit(cmd: &Command) -> bool {
         | Command::Aquery { .. }
         | Command::Clean { .. }
         | Command::Lock
+        | Command::Update { .. }
         | Command::Repo(_)
         | Command::Workspace(_)
         | Command::State(_)
@@ -1034,6 +1112,7 @@ fn ok_output(command: &str) -> CommandOutput {
         materialized: Vec::new(),
         test_reports: Vec::new(),
         clean_report: None,
+        lock_report: None,
         install_report: None,
         run_exit_code: None,
         stats: Stats::default(),

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
@@ -11,6 +12,8 @@ use tempfile::TempDir;
 use url::Url;
 
 use super::DefaultRepoResolver;
+use super::RefreshDeps;
+use super::RepoGraph;
 use super::RepoResolver;
 use super::ResolveOptions;
 use super::find_repo_root;
@@ -21,6 +24,7 @@ use super::inspect_workspace;
 use super::load_effective_install_config;
 use super::load_effective_ui_mode;
 use super::manifest::DepSpec;
+use super::manifest::LOCK_FILE_NAME;
 use super::manifest::LOCK_VERSION;
 use super::manifest::LockFile;
 use super::manifest::LockedRepo;
@@ -768,7 +772,7 @@ config(build = {"profile": "release"}, extra = {"flag": "on"})
 fn user_config_precedence_cli_beats_local_beats_user_beats_manifest() {
     // Arrange: WELD, config.weld, .weld.local, and CLI override layering partial storage fields.
     let tmp = TempDir::new().unwrap();
-    let base = crate::fs_util::canonicalize_clean(tmp.path()).unwrap();
+    let base = canonicalize_clean(tmp.path()).unwrap();
     let root = base.join("app");
     let user_cfg_path = base.join("config.weld");
     let cli_dep = base.join("cli_dep");
@@ -1365,4 +1369,204 @@ fn resolve_git_rev_head_branch_annotated_tag_and_offline_sha() {
     assert_eq!(resolved_offline_sha, first_sha);
     assert!(offline_ref_err.is_err());
     assert!(offline_head_err.is_err());
+}
+
+#[test]
+fn resolve_refresh_deps_updates_selected_or_all_branch_deps_preserving_pinned_rev() {
+    // Arrange: two remote git repos (dep_a branch-tracked, dep_b branch-tracked, dep_c rev-pinned), locked at v1, then advanced to v2.
+    let tmp = TempDir::new().unwrap();
+    let base = canonicalize_clean(tmp.path()).unwrap();
+    let remote_a = base.join("remote_a");
+    let remote_b = base.join("remote_b");
+    let remote_c = base.join("remote_c");
+    let root = base.join("root");
+    let a_v1 = init_git_repo(
+        &remote_a,
+        &[("WELD", "repo(name = \"dep_a\")\n"), ("ver.txt", "v1\n")],
+    );
+    let b_v1 = init_git_repo(
+        &remote_b,
+        &[("WELD", "repo(name = \"dep_b\")\n"), ("ver.txt", "v1\n")],
+    );
+    let c_v1 = init_git_repo(
+        &remote_c,
+        &[("WELD", "repo(name = \"dep_c\")\n"), ("ver.txt", "v1\n")],
+    );
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("WELD"),
+        format!(
+            "repo(name = \"app\")\ngit_dep(\"dep_a\", \"{}\", branch = \"main\")\ngit_dep(\"dep_b\", \"{}\", branch = \"main\")\ngit_dep(\"dep_c\", \"{}\", rev = \"{c_v1}\")\n",
+            starlark_path(&remote_a),
+            starlark_path(&remote_b),
+            starlark_path(&remote_c),
+        ),
+    )
+    .unwrap();
+    let lock = LockFile {
+        version: LOCK_VERSION,
+        repos: vec![
+            LockedRepo {
+                name: "dep_a".to_string(),
+                origin: starlark_path(&remote_a),
+                subdir: None,
+                rev: a_v1.clone(),
+            },
+            LockedRepo {
+                name: "dep_b".to_string(),
+                origin: starlark_path(&remote_b),
+                subdir: None,
+                rev: b_v1.clone(),
+            },
+            LockedRepo {
+                name: "dep_c".to_string(),
+                origin: starlark_path(&remote_c),
+                subdir: None,
+                rev: c_v1.clone(),
+            },
+        ],
+    };
+    fs::write(root.join(LOCK_FILE_NAME), format_lock_file(&lock)).unwrap();
+    for dir in [&remote_a, &remote_b, &remote_c] {
+        fs::write(dir.join("ver.txt"), "v2\n").unwrap();
+        run_git(dir, &["add", "."]);
+        run_git(dir, &["commit", "-m", "v2"]);
+    }
+    let a_v2 = run_git(&remote_a, &["rev-parse", "HEAD"]);
+    let b_v2 = run_git(&remote_b, &["rev-parse", "HEAD"]);
+    let resolver = DefaultRepoResolver::new(GitCache::new(base.join("cache")));
+    let base_opts = ResolveOptions {
+        trusted_branch_fetch: true,
+        ..ResolveOptions::default()
+    };
+
+    // Act: resolve with RefreshDeps::None, RefreshDeps::Only(dep_a), and RefreshDeps::All.
+    let kept = resolver.resolve(&root, &base_opts).unwrap();
+    let only_a = resolver
+        .resolve(
+            &root,
+            &ResolveOptions {
+                refresh_deps: RefreshDeps::Only(BTreeSet::from(["dep_a".to_string()])),
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+    let all = resolver
+        .resolve(
+            &root,
+            &ResolveOptions {
+                refresh_deps: RefreshDeps::All,
+                ..base_opts
+            },
+        )
+        .unwrap();
+
+    // Assert: None preserves lock, Only updates dep_a only, All updates branch deps while keeping pinned dep_c.
+    let rev_of = |graph: &RepoGraph, name: &str| {
+        graph
+            .get(&RepoId::parse(name).unwrap())
+            .unwrap()
+            .rev
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(rev_of(&kept, "dep_a"), a_v1);
+    assert_eq!(rev_of(&kept, "dep_b"), b_v1);
+    assert_eq!(rev_of(&kept, "dep_c"), c_v1);
+    assert_eq!(rev_of(&only_a, "dep_a"), a_v2);
+    assert_eq!(rev_of(&only_a, "dep_b"), b_v1);
+    assert_eq!(rev_of(&only_a, "dep_c"), c_v1);
+    assert_eq!(rev_of(&all, "dep_a"), a_v2);
+    assert_eq!(rev_of(&all, "dep_b"), b_v2);
+    assert_eq!(rev_of(&all, "dep_c"), c_v1);
+}
+
+#[test]
+fn resolve_refresh_deps_handles_diamond_order_and_repo_name_alias_mismatch() {
+    // Arrange: diamond graph where `aaa` depends on `shared_repo` under alias `common` and root depends on it under `zzz`.
+    let tmp = TempDir::new().unwrap();
+    let base = canonicalize_clean(tmp.path()).unwrap();
+    let remote_shared = base.join("remote_shared");
+    let remote_aaa = base.join("remote_aaa");
+    let root = base.join("root");
+    let shared_v1 = init_git_repo(
+        &remote_shared,
+        &[
+            ("WELD", "repo(name = \"shared_repo\")\n"),
+            ("v.txt", "v1\n"),
+        ],
+    );
+    let aaa_manifest = format!(
+        "repo(name = \"aaa\")\ngit_dep(\"common\", \"{}\", branch = \"main\")\n",
+        starlark_path(&remote_shared)
+    );
+    let aaa_v1 = init_git_repo(&remote_aaa, &[("WELD", &aaa_manifest)]);
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("WELD"),
+        format!(
+            "repo(name = \"app\")\ngit_dep(\"aaa\", \"{}\", branch = \"main\")\ngit_dep(\"zzz\", \"{}\", branch = \"main\")\n",
+            starlark_path(&remote_aaa),
+            starlark_path(&remote_shared),
+        ),
+    )
+    .unwrap();
+    let lock = LockFile {
+        version: LOCK_VERSION,
+        repos: vec![
+            LockedRepo {
+                name: "aaa".to_string(),
+                origin: starlark_path(&remote_aaa),
+                subdir: None,
+                rev: aaa_v1,
+            },
+            LockedRepo {
+                name: "shared_repo".to_string(),
+                origin: starlark_path(&remote_shared),
+                subdir: None,
+                rev: shared_v1,
+            },
+        ],
+    };
+    fs::write(root.join(LOCK_FILE_NAME), format_lock_file(&lock)).unwrap();
+    fs::write(remote_shared.join("v.txt"), "v2\n").unwrap();
+    run_git(&remote_shared, &["add", "."]);
+    run_git(&remote_shared, &["commit", "-m", "v2"]);
+    let shared_v2 = run_git(&remote_shared, &["rev-parse", "HEAD"]);
+    let resolver = DefaultRepoResolver::new(GitCache::new(base.join("cache")));
+    let base_opts = ResolveOptions {
+        trusted_branch_fetch: true,
+        ..ResolveOptions::default()
+    };
+
+    // Act: refresh by root alias `zzz` (visited after `aaa -> common`) and by canonical repo name `shared_repo`.
+    let by_alias = resolver
+        .resolve(
+            &root,
+            &ResolveOptions {
+                refresh_deps: RefreshDeps::Only(BTreeSet::from(["zzz".to_string()])),
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+    let by_name = resolver
+        .resolve(
+            &root,
+            &ResolveOptions {
+                refresh_deps: RefreshDeps::Only(BTreeSet::from(["shared_repo".to_string()])),
+                ..base_opts
+            },
+        )
+        .unwrap();
+
+    // Assert: both selectors refresh `shared_repo` to v2 despite alphabetical DFS visiting `aaa -> common` first.
+    let shared_id = RepoId::parse("shared_repo").unwrap();
+    assert_eq!(
+        by_alias.get(&shared_id).unwrap().rev.as_deref(),
+        Some(shared_v2.as_str())
+    );
+    assert_eq!(
+        by_name.get(&shared_id).unwrap().rev.as_deref(),
+        Some(shared_v2.as_str())
+    );
 }

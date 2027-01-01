@@ -18,6 +18,7 @@ use crate::model::ActionFailure;
 use crate::model::CleanReport;
 use crate::model::CommandOutput;
 use crate::model::InstallKind;
+use crate::model::LockReport;
 use crate::model::TestOutcome;
 use crate::repo::RepoInspectReport;
 use crate::repo::WorkspaceStatusReport;
@@ -266,7 +267,13 @@ fn write_interactive(
             write_install_or_uninstall(output, ctx, false, err);
         }
         other => {
-            write_clean_or_lock(other, output.clean_report, false, err);
+            write_clean_or_lock(
+                other,
+                output.clean_report,
+                output.lock_report.as_ref(),
+                false,
+                err,
+            );
         }
     }
 }
@@ -403,7 +410,13 @@ fn write_agent(
             write_install_or_uninstall(output, ctx, true, err);
         }
         other => {
-            write_clean_or_lock(other, output.clean_report, true, err);
+            write_clean_or_lock(
+                other,
+                output.clean_report,
+                output.lock_report.as_ref(),
+                true,
+                err,
+            );
         }
     }
 }
@@ -518,7 +531,13 @@ fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &
             write_install_or_uninstall(output, ctx, false, err);
         }
         other => {
-            write_clean_or_lock(other, output.clean_report, false, err);
+            write_clean_or_lock(
+                other,
+                output.clean_report,
+                output.lock_report.as_ref(),
+                false,
+                err,
+            );
         }
     }
 }
@@ -526,6 +545,7 @@ fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &
 fn write_clean_or_lock(
     command: &str,
     report: Option<CleanReport>,
+    lock_report: Option<&LockReport>,
     agent: bool,
     err: &mut impl Write,
 ) {
@@ -537,7 +557,58 @@ fn write_clean_or_lock(
             let message = if agent { "ok: lock" } else { "Wrote WELD.lock" };
             let _ = writeln!(err, "{message}");
         }
+        "update" => write_update_report(lock_report, agent, err),
         _ => {}
+    }
+}
+
+fn write_update_report(report: Option<&LockReport>, agent: bool, err: &mut impl Write) {
+    let Some(report) = report else {
+        let message = if agent {
+            "ok: update"
+        } else {
+            "Updated WELD.lock"
+        };
+        let _ = writeln!(err, "{message}");
+        return;
+    };
+    if report.updated.is_empty() {
+        if agent {
+            let _ = writeln!(err, "ok: update (up to date, {} locked)", report.total);
+        } else {
+            let _ = writeln!(
+                err,
+                "WELD.lock already up to date ({} locked)",
+                report.total
+            );
+        }
+        return;
+    }
+    let unchanged = report.total.saturating_sub(report.updated.len());
+    if agent {
+        let _ = writeln!(
+            err,
+            "ok: update ({} updated, {unchanged} unchanged)",
+            report.updated.len()
+        );
+    } else {
+        let _ = writeln!(
+            err,
+            "Updated WELD.lock ({} updated, {unchanged} unchanged)",
+            report.updated.len()
+        );
+    }
+    for change in &report.updated {
+        let new_short = floor_char_slice(&change.new_rev, 12);
+        match change.previous_rev.as_deref() {
+            Some(prev) => {
+                let prev_short = floor_char_slice(prev, 12);
+                let _ = writeln!(err, "  {}: {prev_short} -> {new_short}", change.name);
+            }
+            None => {
+                let _ = writeln!(err, "  {}: locked {new_short}", change.name);
+            }
+        }
     }
 }
 

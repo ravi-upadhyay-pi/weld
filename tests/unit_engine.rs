@@ -4778,15 +4778,15 @@ bare = rule(impl = _impl, attrs = {})
 fn scheduler_while_parked_yields_permit_for_nested_parallel_work() {
     // Arrange: saturate a 2-worker scheduler where one worker parks and the other runs nested work.
     let scheduler = Scheduler::new(2);
-    let gate = (parking_lot::Mutex::new(false), parking_lot::Condvar::new());
-    let parked_ready = std::sync::Barrier::new(2);
-    let worker_id = std::sync::atomic::AtomicUsize::new(0);
-    let nested_barrier = std::sync::Barrier::new(2);
-    let ran_concurrently = std::sync::atomic::AtomicBool::new(false);
+    let gate = (Mutex::new(false), Condvar::new());
+    let parked_ready = Barrier::new(2);
+    let worker_id = AtomicUsize::new(0);
+    let nested_barrier = Barrier::new(2);
+    let ran_concurrently = AtomicBool::new(false);
 
-    // Act: park worker 0 inside `while_parked` so worker 1 can execute 2 nested items concurrently.
+    // Act: hold `gate.0` across `map_parallel` so worker 0 cannot exit `while_parked` early.
     scheduler.scope_workers(2, || {
-        let id = worker_id.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = worker_id.fetch_add(1, Ordering::AcqRel);
         if id == 0 {
             let mut done = gate.0.lock();
             parked_ready.wait();
@@ -4795,20 +4795,42 @@ fn scheduler_while_parked_yields_permit_for_nested_parallel_work() {
             }
         } else {
             parked_ready.wait();
-            // Acquiring `gate.0` happens-after worker 0 enters `while_parked` and yields its permit.
-            drop(gate.0.lock());
+            let mut done = gate.0.lock();
             let nested = scheduler.map_parallel(vec![0usize, 1], |_| {
                 nested_barrier.wait();
                 Ok(true)
             });
             if nested.iter().all(|item| matches!(item, Ok(true))) {
-                ran_concurrently.store(true, std::sync::atomic::Ordering::Release);
+                ran_concurrently.store(true, Ordering::Release);
             }
-            *gate.0.lock() = true;
+            *done = true;
+            drop(done);
             gate.1.notify_all();
         }
     });
 
     // Assert: nested `map_parallel` acquired the yielded permit and executed concurrently.
-    assert!(ran_concurrently.load(std::sync::atomic::Ordering::Acquire));
+    assert!(ran_concurrently.load(Ordering::Acquire));
+}
+
+#[test]
+fn scheduler_while_parked_ignores_reentrancy_and_other_schedulers() {
+    // Arrange: two distinct 1-worker schedulers.
+    let sched_a = Scheduler::new(1);
+    let sched_b = Scheduler::new(1);
+    let inner_in_pool = AtomicBool::new(true);
+
+    // Act: nest `while_parked` on `sched_a` and invoke `sched_b.while_parked` from `sched_a`'s worker.
+    sched_a.scope_workers(1, || {
+        sched_a.while_parked(|| {
+            inner_in_pool.store(sched_a.in_worker_pool(), Ordering::Release);
+            sched_a.while_parked(|| {});
+        });
+        sched_b.while_parked(|| {});
+    });
+
+    // Assert: neither re-entrancy nor cross-scheduler calls underflow permits.
+    assert!(!inner_in_pool.load(Ordering::Acquire));
+    assert!(sched_a.has_idle_workers());
+    assert!(sched_b.has_idle_workers());
 }

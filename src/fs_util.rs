@@ -662,6 +662,31 @@ pub(crate) fn atomic_write_from(
     persist_atomic(tmp, dest)
 }
 
+/// Percent-decodes ASCII `%XX` sequences into UTF-8 text, preserving invalid sequences verbatim.
+pub fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let Some(high) = hex_nibble(bytes[idx + 1])
+            && let Some(low) = hex_nibble(bytes[idx + 2])
+        {
+            out.push((high << 4) | low);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
 #[cfg(unix)]
 pub(crate) fn is_same_inode_and_mode(
     src_meta: &Metadata,
@@ -1323,6 +1348,15 @@ fn build_mount_point_buffer(target: &Path) -> Result<Vec<u8>> {
 #[cfg(windows)]
 fn to_wide_null(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(iter::once(0)).collect()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

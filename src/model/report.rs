@@ -161,6 +161,23 @@ pub struct CleanReport {
     pub bytes_removed: u64,
 }
 
+/// One repository revision updated by `weld lock` or `weld update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockChange {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_rev: Option<String>,
+    pub new_rev: String,
+}
+
+/// Summary emitted by `weld lock` and `weld update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockReport {
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated: Vec<LockChange>,
+}
+
 /// Storage layout used by an installed tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -228,6 +245,8 @@ pub struct CommandOutput {
     pub test_reports: Vec<TargetTestReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_report: Option<CleanReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_report: Option<LockReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_report: Option<InstallReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
