@@ -15,9 +15,9 @@ pub struct Target {
 }
 
 /// Evaluate the package body after resolving its transitive rule definitions.
-pub fn load(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn load(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str, config: Map<str, str> = Map.new()) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
     let inputs = Inputs {}
-    load_observed(roots, repo, pkg, mut inputs)?
+    load_observed(roots, repo, pkg, mut inputs, config)?
 }
 
 @derive(std.Json)
@@ -39,7 +39,7 @@ pub fn Inputs.current(inputs: Inputs) -> bool needs { std.sys.Fs } {
     true
 }
 
-pub fn load_observed(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str, mut inputs: Inputs) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn load_observed(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str, mut inputs: Inputs, config: Map<str, str>) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
     let dir = weld.model.label.normalize_package(pkg)?
     let graph = Graph {}
     let file = visit(mut graph, roots, repo, std.path.join(dir, "BUILD"), true)?
@@ -51,7 +51,7 @@ pub fn load_observed(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: s
         inputs.globs.insert(path, weld.lang.cone.blake3_hex(std.json.encode(files)))
     }
     let build = graph.modules[graph.modules.len() - 1]
-    let calls = weld.lang.eval.package_calls(build, graph.modules, files) catch { e => fail diagnostic(graph, e) }
+    let calls = weld.lang.eval.package_calls(build, graph.modules, files, config) catch { e => fail diagnostic(graph, e) }
     let targets: Map<str, Target> = Map.new()
     for call in calls {
         let name = target_name(call, file)?

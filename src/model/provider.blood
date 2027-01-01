@@ -5,6 +5,7 @@ namespace weld.model.provider
 pub enum ProviderValue {
     // Deferred package expressions, resolved before analysis.
     Select(Vec<(str, ProviderValue)>)
+    Toolchain(str)
     Concat(Vec<ProviderValue>)
     Null
     Bool(bool)

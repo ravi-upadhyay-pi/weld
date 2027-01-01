@@ -177,3 +177,28 @@ test "dispatch_export_preserves_executable_and_clean_keeps_state_lock" {
         assert !std.sys.Fs.exists("$root/weld-out/graph.db")?
     }
 }
+
+test "dispatch_registered_toolchain_skips_incompatible_candidate_and_reads_overlays" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let foreign = if std.os.target() is .Linux { "macos" } else { "linux" }
+        std.sys.write_text("$root/BUILD", """
+            repo("app", toolchains: [":foreign", ":native"], config: {build: {mode: "release"}})
+            rule tool() { return [ToolInfo { name: ctx.name }] }
+            tool(name: "foreign", toolchain_type: "cc", exec_compatible_with: ["@weld//os:$foreign"])
+            tool(name: "native", toolchain_type: "cc")
+            rule use_tool(cc: ExecDep = toolchain_dep("cc")) {
+                ctx.actions.write(out: "name", content: cc.ToolInfo.name + read_config("build", "mode"))
+            }
+            use_tool(name: "use")
+            """)?
+        std.sys.write_text("$root/.weld.local", "config({build: {mode: \"debug\"}})")?
+        let result = successful_report(session_args(root, "build", "//..."))?
+
+        assert std.sys.Fs.read_text(result.outputs[0])? == "nativedebug"
+        assert (try dispatch(session_args(root, "build", ":foreign"))).is_err()
+        assert dispatch(["--repo", root.clone(), "--no-daemon", "cquery", "deps(:use)"])? == "//:native\n//:use\n"
+    }
+}

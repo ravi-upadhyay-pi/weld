@@ -97,3 +97,12 @@ test "select_host_constraint_and_default_resolve_nested_file_lists" {
         assert plan.actions[0].inputs[1].canonical_rel_path() == "selected"
     }
 }
+
+test "visibility_rejects_cross_package_private_dependency" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/lib/BUILD", "genrule(name: \"private\", visibility: [], cmd: \"true\")")?
+        let result = try fixture("test(name: \"check\", deps: [\"//lib:private\"], cmd: \"true\")", ["check"])
+        assert result is .Err(e) && weld.error.format_error(e).contains("visibility error")
+    }
+}

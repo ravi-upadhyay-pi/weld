@@ -76,13 +76,13 @@ priv fn load(mut q: Query, key: Key) needs { std.sys.Fs } fails { weld.error.Wel
     if q.graph.contains(key) { return }
     let label = key.label
     if q.command == "aquery" { fail weld.error.msg("missing action for ${label.format()}") }
-    if label.repo.name == "weld" && (label.pkg == "os" || label.pkg == "cpu") {
+    if label.repo.name == "weld" && (label.pkg == "os" || label.pkg == "cpu" || label.pkg == "platforms") {
         q.graph.insert(key.clone(), Node { kind: "constraint_value" })
         return
     }
     let path = "${label.repo.format()}//${label.pkg}"
     if !q.packages.contains(path) {
-        q.packages.insert(path.clone(), weld.engine.loading.load(q.roots, label.repo, label.pkg)?)
+        q.packages.insert(path.clone(), weld.engine.loading.load(q.roots, label.repo, label.pkg, q.config.values)?)
     }
     let .Some(package) = q.packages.get_view(path) else { fail weld.error.msg("missing package $path") }
     let target = package.targets.get(label.name) ?? fail weld.error.msg("unknown target ${label.format()}")
@@ -100,7 +100,7 @@ priv fn expand(mut q: Query, patterns: Vec<str>) -> Set<Key> needs { std.sys.Fs 
     let labels: Vec<weld.model.label.CanonicalLabel> = []
     for raw in patterns {
         let pattern = weld.model.label.parse_pattern(raw, weld.model.label.RepoId.root(), q.pkg)?
-        for label in weld.engine.loading.expand(q.roots, pattern)? { labels.push(label.clone()) }
+        for label in weld.engine.loading.expand(q.roots, pattern, q.config.values)? { labels.push(label.clone()) }
     }
     let keys: Set<Key> = Set.new()
     if q.command == "uquery" {

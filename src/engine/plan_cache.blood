@@ -5,7 +5,7 @@ pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, r
     needs { std.sys.Fs } fails { weld.error.WeldError } {
     if labels.is_empty() { return Plan {} }
     let request = weld.lang.cone.blake3_hex("${std.json.encode(roots)}:${std.json.encode(labels)}:${config.id}")
-    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v1:$request" } }
+    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v2:$request" } }
     let old = ledger.read(mut db, key) catch { e => fail weld.error.msg("read analysis: $e") }
     if old is .Some(node) && node.state is .Valid {
         if (try std.json.decode<Snapshot>(node.value_json)) is .Ok(saved) && saved.inputs.current() {

@@ -78,7 +78,7 @@ priv fn binary(file: str, span: weld.lang.diag.Span, op: weld.lang.ast.BinaryOp,
 }
 
 priv fn deferred(value: weld.model.provider.ProviderValue) -> bool {
-    value is .Select(_) || value is .Concat(_)
+    value is .Select(_) || value is .Concat(_) || value is .Toolchain(_)
 }
 
 priv fn matches_type(module: weld.lang.ast.Module, ty: weld.lang.ast.TypeRef, value: weld.model.provider.ProviderValue) -> bool {

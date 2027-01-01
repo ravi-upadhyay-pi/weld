@@ -39,7 +39,7 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
     }
     let tool = program(root, argv[0], vars.lookup("PATH") ?? "")?
     let cmd = if strict {
-        isolated(root, scratch, dir, tool, argv, vars)?
+        isolated(root, scratch, dir, argv, tool, vars)?
     } else {
         let entries: Vec<str> = []
         vars.for_each { key, value => entries.push("$key=$value") }
@@ -73,7 +73,7 @@ priv fn launcher() -> std.sys.Command {
 }
 
 // Keep action environment variables out of the host launcher's process.
-priv fn isolated(root: str, scratch: str, dir: str, tool: str, argv: Vec<str>, vars: Map<str, str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn isolated(root: str, scratch: str, dir: str, argv: Vec<str>, tool: str, vars: Map<str, str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
     if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") {
         fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
     }

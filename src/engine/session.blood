@@ -28,7 +28,8 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
-    let labels = selected(roots, d.current_pkg, options)?
+    let explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
+    let labels = selected(roots, d.current_pkg, options, config, mut explicit)?
     if labels.is_empty() { return Build {} }
     let output = "${d.repo_root}/weld-out"
     std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
@@ -38,6 +39,14 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let delta = weld.changes.reconcile(roots, baseline)?
     let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict: false }
     let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config)?
+    let active: Vec<weld.model.label.CanonicalLabel> = []
+    for label in labels {
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
+        let result = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
+        if result.compatible { active.push(label.clone()) }
+        else if explicit.contains(label) { fail weld.error.msg("${label.format()} is incompatible with the host platform") }
+    }
+    labels = move active
     for owner in plan.targets.keys_view() {
         let target = plan.targets.get_view(owner) ?? continue
         if (target.actions.any { action => action.kind is .Run { .. } || action.kind is .Map { .. } || action.kind is .Dynamic { .. } }) {
@@ -98,11 +107,12 @@ priv fn validate_tests(plan: weld.engine.plan.Plan, labels: Vec<weld.model.label
     }
 }
 
-priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options, config: weld.engine.plan.Config, mut explicit: Set<weld.model.label.CanonicalLabel>) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
     let labels: Set<weld.model.label.CanonicalLabel> = Set.new()
     for arg in options.args {
         let pattern = weld.model.label.parse_pattern(arg, weld.model.label.RepoId.root(), pkg)?
-        for label in weld.engine.loading.expand_matching(roots, pattern, options.command == "test")? {
+        if pattern is .Single(label) { let _ = explicit.insert(label.clone()) }
+        for label in weld.engine.loading.expand_matching(roots, pattern, options.command == "test", config.values)? {
             let _ = labels.insert(label.clone())
         }
     }

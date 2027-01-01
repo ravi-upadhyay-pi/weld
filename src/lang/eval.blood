@@ -20,8 +20,8 @@ pub fn calls(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>) -
 }
 
 /// Evaluate a BUILD body against a sorted snapshot of package-relative files.
-pub fn package_calls(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, files: Vec<str>) -> Vec<Call> fails { weld.lang.diag.Diagnostic } {
-    evaluate(module, modules, State { files: .Some(files.clone()) })?
+pub fn package_calls(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, files: Vec<str>, config: Map<str, str> = Map.new()) -> Vec<Call> fails { weld.lang.diag.Diagnostic } {
+    evaluate(module, modules, State { files: .Some(files.clone()), config: config.clone() })?
 }
 
 priv fn evaluate(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, move initial: State) -> Vec<Call> fails { weld.lang.diag.Diagnostic } {
@@ -38,8 +38,8 @@ priv fn evaluate(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module
 }
 
 /// Run the rule for one configured target, recording actions in declaration order.
-pub fn rule(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, owner: weld.model.label.ConfiguredLabel) -> Output fails { weld.lang.diag.Diagnostic } {
-    let state = State { owner: .Some(owner.clone()) }
+pub fn rule(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, owner: weld.model.label.ConfiguredLabel, config: Map<str, str> = Map.new()) -> Output fails { weld.lang.diag.Diagnostic } {
+    let state = State { owner: .Some(owner.clone()), config: config.clone() }
     for item in module.items {
         if item is .RuleDef { name: id, params, body, span, .. } && id == name {
             let bound = state.bind(modules, module, params, args, Site { file: module.file.clone(), span }, true)?
@@ -61,6 +61,7 @@ priv struct Site {
 }
 
 priv struct State {
+    config: Map<str, str> = Map.new()
     files: Option<Vec<str>> = .None
     owner: Option<weld.model.label.ConfiguredLabel> = .None
     calls: Vec<Call> = []
@@ -296,7 +297,7 @@ priv fn State.bind(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.a
         let span = site.args.get_cloned(i) ?? site.span
         let key = args[i].0
         let id = if key == "$i" && i < params.len() { params[i].name.clone() } else { key.clone() }
-        if !names.contains(id) && !(target && (id == "name" || id == "visibility")) {
+        if !names.contains(id) && !(target && (id == "name" || id == "visibility" || id == "target_compatible_with" || id == "exec_compatible_with" || id == "toolchain_type")) {
             fail unknown(site.file, span, id, names)
         }
         put(mut values, id, args[i].1.clone(), site.file, span)?
@@ -319,6 +320,18 @@ priv fn State.bind(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.a
 }
 
 priv fn State.invoke(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    if name == "read_config" || name == "read_root_config" {
+        if args.len() >= 2 && args.len() <= 3 && args[0].1 is .Str(section) && args[1].1 is .Str(key) {
+            if s.config.lookup("$section.$key") is .Some(value) { return .Str(move value) }
+            if args.len() == 3 { return args[2].1.clone() }
+            return .Null
+        }
+        fail weld.lang.diag.diag(site.file, site.span, "expected $name(section, key, default?)")
+    }
+    if name == "toolchain_dep" && s.files.is_some() {
+        if args.len() == 1 && args[0].1 is .Str(kind) { return .Toolchain(kind.clone()) }
+        fail weld.lang.diag.diag(site.file, site.span, "expected toolchain_dep(type)")
+    }
     if name == "select" {
         if s.files.is_none() || args.len() != 1 { fail weld.lang.diag.diag(site.file, site.span, "select requires one branch map during package evaluation") }
         let .Map(branches) = args[0].1 else { fail weld.lang.diag.diag(site.file, site.span, "expected select branch map") }

@@ -55,6 +55,7 @@ priv fn resolve(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabe
 priv struct Graph {
     config: Config
     query: bool
+    resolving: Set<str> = Set.new()
     declarations: Map<weld.model.label.CanonicalLabel, Declaration> = Map.new()
     inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}
     plan: Plan = Plan {}
@@ -65,7 +66,7 @@ priv struct Graph {
 priv fn lookup(mut graph: Graph, roots: Map<str, str>, label: weld.model.label.CanonicalLabel) -> weld.engine.loading.Target needs { std.sys.Fs } fails { weld.error.WeldError } {
     let key = "${label.repo.format()}//${label.pkg}"
     if !graph.packages.contains(key) {
-        graph.packages.insert(key.clone(), weld.engine.loading.load_observed(roots, label.repo, label.pkg, mut graph.inputs)?)
+        graph.packages.insert(key.clone(), weld.engine.loading.load_observed(roots, label.repo, label.pkg, mut graph.inputs, graph.config.values)?)
     }
     let .Some(package) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
     package.targets.get(label.name) ?? fail weld.error.msg("unknown target '${label.format()}'")
@@ -76,7 +77,15 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
     if !graph.active.insert(owner.clone()) { fail weld.error.msg("dependency cycle at ${owner.target.format()}") }
     let label = owner.target
     let key = "${label.repo.format()}//${label.pkg}"
+    if label.repo.name == "weld" {
+        let spec = Condition {}
+        constraint(mut spec, label.format())?
+        let _ = matches(spec, graph.config)?
+        graph.declarations.insert(label.clone(), Declaration { kind: "constraint_value", deps: [] })
+        return finish_empty(mut graph, owner, true)
+    }
     let target = lookup(mut graph, roots, label)?
+    if !compatible(mut graph, roots, label, target.call)? { return finish_empty(mut graph, owner, false) }
     if target.call.name == "config_setting" {
         let _ = setting(target.call)?
     } else {
@@ -92,13 +101,19 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
     let deps: Map<str, weld.model.provider.AnalysisResult> = Map.new()
     for raw in target.deps {
         let dep = weld.model.label.ConfiguredLabel { target: weld.model.label.parse_label(raw, label.repo, label.pkg)?, config_id: owner.config_id.clone() }
+        if dep.target.repo.name != "weld" && (label.repo != dep.target.repo || label.pkg != dep.target.pkg) {
+            let child = lookup(mut graph, roots, dep.target)?
+            check_visibility(child.call, dep.target, label)?
+        }
         visit(mut graph, roots, dep)?
-        deps.insert(raw.clone(), graph.plan.targets.get(dep) ?? fail weld.error.msg("missing dependency '${dep.format()}'"))
+        let result = graph.plan.targets.get(dep) ?? fail weld.error.msg("missing dependency '${dep.format()}'")
+        if !result.compatible { return finish_empty(mut graph, owner, false) }
+        deps.insert(raw.clone(), move result)
     }
     let .Some(loaded) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
     for module in loaded.modules {
         if module.file != target.module { continue }
-        let result = weld.engine.analysis.analyze(owner, target.call, module, loaded.modules, deps)?
+        let result = weld.engine.analysis.analyze(owner, target.call, module, loaded.modules, deps, graph.config.values)?
         for action in result.actions {
             if action.kind is .Dynamic { .. } {
                 graph.plan.modules.insert(owner.clone(), loaded.modules.clone())

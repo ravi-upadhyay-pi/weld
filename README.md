@@ -392,7 +392,7 @@ For stricter declared-input checking, use `sandbox(mode: "strict")` in
 fall back to direct execution. Run actions (including dynamic actions), map
 discovery and batch runners see the writable staged worktree and scratch,
 private `/tmp`, `/dev`, `/proc`, isolated networking and read-only system
-`/bin`, `/lib`, `/lib64`, `/usr/bin`, `/usr/lib`, `/usr/lib64`, and
+`/bin`, `/lib`, `/lib64`, `/usr/bin`, `/usr/lib`, `/usr/lib64`,
 `/usr/libexec`, `/usr/include`, `/usr/share`, `/usr/local/bin`, `/usr/local/lib`,
 `/etc/alternatives`, and `/etc/ld.so.cache` where present. This is not a boundary for hostile builds.
 It does not sandbox Weld itself, repository operations, downloads or the
@@ -416,9 +416,20 @@ matching condition wins; incomparable matches are an error. `DEFAULT` handles
 no match. `uquery` sees every branch and condition; `cquery` and `aquery` see
 only selected dependencies.
 
+`read_config("build", "mode", "debug")` reads an effective value with an
+optional fallback. Register provider targets in order with
+`repo("app", toolchains: [":linux_cc", ":generic_cc"])`, declare each with
+`toolchain_type: "cc"`, then use `cc: ExecDep = toolchain_dep("cc")` as a rule
+parameter. The first compatible target supplies its providers. Execution and
+target platforms both use the host. Set `exec_compatible_with` or
+`target_compatible_with` to a list of OS, CPU or combined constraints such as
+`@weld//platforms:linux_x86_64`. Wildcards skip incompatible targets; explicit
+builds fail. Use `visibility: []` for package-private targets or list allowed
+patterns, for example `visibility: ["//clients/..."]`.
+
 Use `BUILD` for shared settings. Keep personal overrides in an untracked
 `.weld.local` at the workspace or repository root. It accepts `local_repo`,
-`cache`, and `storage`, for example:
+`config`, `cache`, and `storage`, for example:
 
 ```text
 local_repo(name: "shared_ui", path: "../experimental-ui")

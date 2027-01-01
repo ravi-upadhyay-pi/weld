@@ -101,7 +101,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options) -> str
         "uquery" | "cquery" | "aquery" | "build" | "test" | "run" | "install" => {}
         _ => fail weld.error.msg("unsupported command: ${opt.command}")
     }
-    let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config)?
+    let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
     let roots = repositories(d, opt.globals)?
     if opt.command.ends_with("query") { return weld.engine.query.run(roots, d.current_pkg, opt.command, opt.args[0], config)? }
     let built = weld.engine.session.execute(d, roots, opt, config)?

@@ -28,7 +28,7 @@ priv fn apply(mut d: Discovery, dir: str, h: Header, local: bool) fails { weld.e
     d.manifest.header_hash = weld.model.digest.sha256_hex(hash)
     let configured = false
     for call in h.calls {
-        if local && call.name != "local_repo" && call.name != "cache" && call.name != "storage" {
+        if local && call.name != "config" && call.name != "local_repo" && call.name != "cache" && call.name != "storage" {
             fail weld.error.msg("$dir/.weld.local: ${call.name} is not a local override")
         }
         match call.name {
@@ -45,8 +45,12 @@ priv fn apply(mut d: Discovery, dir: str, h: Header, local: bool) fails { weld.e
                 d.manifest.name = required(call, "name", "0")?
                 for (key, value) in call.args {
                     if key == "toolchains" { d.manifest.toolchains = strings(key, value)? }
-                    if key == "config" { d.manifest.config = settings(value)? }
+                    if key == "config" { merge_settings(mut d.manifest, value)? }
                 }
+            }
+            "config" => {
+                if call.args.len() != 1 { fail weld.error.msg("config expects one section map") }
+                merge_settings(mut d.manifest, call.args[0].1)?
             }
             "local_repo" => {
                 let path = required(call, "path", "1")?
@@ -150,6 +154,15 @@ priv fn strings(key: str, value: weld.model.provider.ProviderValue) -> Vec<str> 
     let result: Vec<str> = []
     for entry in values { result.push(string(key, entry)?) }
     result
+}
+
+priv fn merge_settings(mut m: Manifest, value: weld.model.provider.ProviderValue) fails { weld.error.WeldError } {
+    let sections = settings(value)?
+    sections.for_each { section, values =>
+        let entries = m.config.remove(section) ?? Map.new()
+        values.for_each { key, v => entries.insert(key.clone(), v.clone()) }
+        m.config.insert(section.clone(), move entries)
+    }
 }
 
 priv fn settings(value: weld.model.provider.ProviderValue) -> Map<str, Map<str, str>> fails { weld.error.WeldError } {

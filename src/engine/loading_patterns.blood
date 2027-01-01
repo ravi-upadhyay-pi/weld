@@ -1,11 +1,11 @@
 namespace weld.engine.loading
 
 /// Expand wildcard patterns in label order, independently of directory iteration order.
-pub fn expand(roots: Map<str, str>, pattern: weld.model.label.TargetPattern) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    expand_matching(roots, pattern, false)?
+pub fn expand(roots: Map<str, str>, pattern: weld.model.label.TargetPattern, config: Map<str, str> = Map.new()) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    expand_matching(roots, pattern, false, config)?
 }
 
-pub fn expand_matching(roots: Map<str, str>, pattern: weld.model.label.TargetPattern, tests_only: bool) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn expand_matching(roots: Map<str, str>, pattern: weld.model.label.TargetPattern, tests_only: bool, config: Map<str, str>) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
     let pair: (weld.model.label.RepoId, Vec<str>) = match pattern {
         .Single(label) => return [label.clone()]
         .PackageAll { repo, pkg } => (repo.clone(), [pkg.clone()])
@@ -14,7 +14,7 @@ pub fn expand_matching(roots: Map<str, str>, pattern: weld.model.label.TargetPat
     let (repo, packages) = pair
     let labels: Vec<weld.model.label.CanonicalLabel> = []
     for pkg in packages {
-        let package = load(roots, repo, pkg)?
+        let package = load(roots, repo, pkg, config)?
         for name in package.targets.keys_view() {
             if tests_only && package.targets.get_view(name) is .Some(target) && !target.is_test { continue }
             labels.push(weld.model.label.CanonicalLabel.new(repo, pkg, name)?)

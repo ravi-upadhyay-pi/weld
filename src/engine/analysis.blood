@@ -1,10 +1,10 @@
 namespace weld.engine.analysis
 
 /// Evaluate the defining module with resolved attributes, keeping the evaluator's action indices.
-pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
+pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>, config: Map<str, str> = Map.new()) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
     let result = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: [] }
     if call.name == "config_setting" { return result }
-    let evaluated = evaluate(owner, call, module, modules, deps)?
+    let evaluated = evaluate(owner, call, module, modules, deps, config)?
     let paths: Set<str> = Set.new()
     for i in 0..evaluated.calls.len() {
         let action = lower(owner, i.to_u32(), evaluated.calls[i], module, deps)?
@@ -20,7 +20,7 @@ pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Cal
     result
 }
 
-priv fn evaluate(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.lang.eval.Output fails { weld.error.WeldError } {
+priv fn evaluate(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>, config: Map<str, str>) -> weld.lang.eval.Output fails { weld.error.WeldError } {
     let parts = call.name.split(".")
     let id = parts[parts.len() - 1]
     for item in module.items {
@@ -31,7 +31,7 @@ priv fn evaluate(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.C
                     if p.name == pair.0 { pair.1 = resolve(owner, p.ty, pair.1, deps)? }
                 }
             }
-            return weld.lang.eval.rule(module, modules, id, args, owner) catch { d => fail weld.error.from_diag(d, "") }
+            return weld.lang.eval.rule(module, modules, id, args, owner, config) catch { d => fail weld.error.from_diag(d, "") }
         }
     }
     if call.name == "genrule" || call.name == "test" { return weld.lang.eval.Output { calls: [call.clone()], value: .Null } }
@@ -147,7 +147,7 @@ priv fn unknown(kind: str, key: str, candidates: [str]) -> weld.error.WeldError 
 priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
     let run = "cmd env cwd timeout_ms inputs srcs tools data executable is_dir"
     let fields = match call.name {
-        "genrule" | "test" => "0 name deps visibility $run"
+        "genrule" | "test" => "0 name deps visibility target_compatible_with exec_compatible_with toolchain_type $run"
         "ctx.actions.run" => run.clone()
         "ctx.actions.write" => "content executable"
         "ctx.actions.copy" => "src executable is_dir"

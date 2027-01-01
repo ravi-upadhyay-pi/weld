@@ -9,6 +9,7 @@ pub fn is_manifest_call(name: str) -> bool {
         || name == "storage"
         || name == "sandbox"
         || name == "cache"
+        || name == "config"
         || name == "toolchain"
 }
 

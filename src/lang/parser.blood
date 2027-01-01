@@ -186,7 +186,7 @@ priv fn parse_type(mut p: Parser) -> weld.lang.ast.TypeRef fails { weld.lang.dia
         "int" => .Int
         "str" => .Str
         "File" => .File
-        "Dep" => .Dep
+        "Dep" | "ExecDep" => .Dep
         "Artifact" => .Artifact
         "Cmd" => .Cmd
         "Providers" => .Providers
