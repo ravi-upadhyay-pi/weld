@@ -41,6 +41,7 @@ use parking_lot::Mutex;
 use crate::changes::observe::is_ignored_repo_path;
 use crate::changes::watch::DirtySet;
 use crate::changes::watch::PlatformWatcher;
+use crate::changes::watch::mark_dirty_overflow;
 use crate::changes::watch::record_dirty_path;
 use crate::model::label::join_repo_rel;
 
@@ -188,7 +189,7 @@ impl WatcherCore {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if record_entries && name == ".gitignore" {
-                self.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut self.dirty.lock());
             }
             let Ok(entry_rel) = join_repo_rel(rel, &name) else {
                 continue;
@@ -231,7 +232,7 @@ impl WatcherCore {
             let name_bytes = &bytes[offset..name_end];
             offset = name_end;
             if header.mask & IN_Q_OVERFLOW != 0 {
-                self.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut self.dirty.lock());
                 continue;
             }
             let Some(dir_rel) = self.wd_to_rel.get(&header.wd).cloned() else {
@@ -247,7 +248,7 @@ impl WatcherCore {
                     self.rel_to_wd.remove(&dir_rel);
                 }
                 if dir_rel.is_empty() {
-                    self.dirty.lock().overflowed = true;
+                    mark_dirty_overflow(&mut self.dirty.lock());
                 } else {
                     self.record_path(&dir_rel);
                 }
@@ -258,7 +259,7 @@ impl WatcherCore {
                 if self.rel_to_wd.get(&dir_rel) == Some(&header.wd) {
                     self.rel_to_wd.remove(&dir_rel);
                 }
-                self.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut self.dirty.lock());
                 continue;
             }
             let Some(name) = entry_name else {
@@ -271,13 +272,13 @@ impl WatcherCore {
                 continue;
             }
             if name == ".gitignore" {
-                self.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut self.dirty.lock());
                 continue;
             }
             self.record_path(&rel_path);
             if header.mask & IN_ISDIR != 0 {
                 if header.mask & (IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE) != 0 {
-                    self.dirty.lock().overflowed = true;
+                    mark_dirty_overflow(&mut self.dirty.lock());
                 }
                 if header.mask & IN_CREATE != 0 {
                     if let Some(old_wd) = self.rel_to_wd.remove(&rel_path) {
@@ -285,7 +286,7 @@ impl WatcherCore {
                     }
                     let full = self.repo_root.join(&rel_path);
                     if self.register_tree(&full, &rel_path, true).is_err() {
-                        self.dirty.lock().overflowed = true;
+                        mark_dirty_overflow(&mut self.dirty.lock());
                     }
                 }
             }

@@ -42,6 +42,7 @@ fn test_exact_case_preserves_rerun_filter_and_json() {
         case_filter,
         filter,
         rerun,
+        watch,
     } = cli.command
     else {
         panic!("expected Test command");
@@ -50,6 +51,7 @@ fn test_exact_case_preserves_rerun_filter_and_json() {
     assert_eq!(case_filter.as_deref(), Some("tst1"));
     assert_eq!(filter.as_deref(), Some("tst"));
     assert!(rerun);
+    assert!(!watch);
 }
 
 #[test]
@@ -90,6 +92,7 @@ fn build_with_flags_captures_jobs_config_overrides_and_remote_cache() {
         out,
         no_materialize,
         materialize,
+        watch,
     } = cli.command
     else {
         panic!("expected Build command");
@@ -99,6 +102,7 @@ fn build_with_flags_captures_jobs_config_overrides_and_remote_cache() {
     assert!(out.is_none());
     assert!(!no_materialize);
     assert!(!materialize);
+    assert!(!watch);
 }
 
 #[test]
@@ -111,10 +115,18 @@ fn run_after_separator_passes_flags_verbatim() {
 
     // Assert: the program owns every token after the separator.
     assert!(!cli.json);
-    let Command::Run { target, args } = cli.command else {
+    let Command::Run {
+        target,
+        watch,
+        watch_notify,
+        args,
+    } = cli.command
+    else {
         panic!("expected Run command");
     };
     assert_eq!(target, "//:app");
+    assert!(!watch);
+    assert!(!watch_notify);
     assert_eq!(args, ["--json", "value"]);
 }
 

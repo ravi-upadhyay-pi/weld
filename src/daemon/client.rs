@@ -2,12 +2,16 @@ use std::env;
 use std::fs;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::process::Stdio;
+use std::ptr;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -15,12 +19,18 @@ use std::time::Instant;
 use anyhow::Context;
 use anyhow::Error;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
+use libc::POLLERR;
+use libc::POLLHUP;
+use libc::POLLIN;
 use libc::SIGTERM;
+use libc::pollfd;
 use serde_json::json;
 
 use crate::cli::DaemonCommand;
 use crate::cli::progress::ProgressReporter;
+use crate::daemon::DaemonWaitResult;
 use crate::daemon::paths::cleanup_stale_files;
 use crate::daemon::paths::compute_socket_path;
 use crate::daemon::paths::current_exe_meta;
@@ -38,6 +48,8 @@ use crate::daemon::protocol::write_frame;
 use crate::daemon::server::serve_daemon;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const WATCH_POLL_TIMEOUT_MS: i32 = 200;
+const WATCH_RETRY_BACKOFF_MS: i32 = 200;
 
 pub(super) fn handle_daemon_command(
     command: &DaemonCommand,
@@ -166,6 +178,96 @@ pub(super) fn flush_if_running(repo_root: &Path) -> Result<bool> {
         ),
         ServerFrame::Event(_) => Ok(true),
     }
+}
+
+pub(super) fn wait_for_changes_via_daemon(
+    repo_root: &Path,
+    debounce_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<DaemonWaitResult> {
+    let canonical = fs::canonicalize(repo_root)?;
+    let expected = current_exe_meta(Path::new(""))?;
+    let mut retried = false;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(DaemonWaitResult::Cancelled);
+        }
+        let sock_path = read_meta(&meta_path(&canonical))
+            .filter(|meta| meta_matches(meta, &expected))
+            .map(|meta| PathBuf::from(meta.socket_path));
+        let wait_result = match sock_path {
+            Some(path) => try_wait_once(&path, debounce_ms, cancel)?,
+            None => None,
+        };
+        match wait_result {
+            Some(result) => return Ok(result),
+            None if retried => return Ok(DaemonWaitResult::Changed),
+            None => {
+                retried = true;
+                if sleep_interruptible(WATCH_RETRY_BACKOFF_MS, cancel) {
+                    return Ok(DaemonWaitResult::Cancelled);
+                }
+            }
+        }
+    }
+}
+
+fn try_wait_once(
+    sock_path: &Path,
+    debounce_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<DaemonWaitResult>> {
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return Ok(None);
+    };
+    if write_frame(&mut stream, &ClientRequest::WaitChanges { debounce_ms }).is_err() {
+        return Ok(None);
+    }
+    let raw_fd = stream.as_raw_fd();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(Some(DaemonWaitResult::Cancelled));
+        }
+        let mut pfd = pollfd {
+            fd: raw_fd,
+            events: POLLIN | POLLHUP | POLLERR,
+            revents: 0,
+        };
+        // `poll` surfaces `EINTR` immediately when a signal handler omits `SA_RESTART`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, WATCH_POLL_TIMEOUT_MS) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            if IoError::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Ok(None);
+        }
+        match read_frame::<ServerFrame>(&mut stream) {
+            Ok(ServerFrame::Event(_)) => {}
+            Ok(ServerFrame::Finished(resp)) if resp.ok => {
+                if resp.output_json.as_deref() == Some("shutdown") {
+                    return Ok(None);
+                }
+                return Ok(Some(DaemonWaitResult::Changed));
+            }
+            Ok(ServerFrame::Finished(resp)) => {
+                return Err(anyhow!(
+                    "{}",
+                    resp.error
+                        .unwrap_or_else(|| "daemon watch failed".to_string())
+                ));
+            }
+            Err(err) if is_retryable_daemon_error(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn sleep_interruptible(duration_ms: i32, cancel: &AtomicBool) -> bool {
+    let _ = unsafe { libc::poll(ptr::null_mut(), 0, duration_ms) };
+    cancel.load(Ordering::Acquire)
 }
 
 fn try_run_once(

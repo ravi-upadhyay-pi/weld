@@ -5,6 +5,8 @@ pub mod watch;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -47,6 +49,15 @@ pub use crate::model::resolve_watcher_mode;
 pub struct ReconcileOutcome {
     pub mode: &'static str,
     pub changed_keys: Vec<Vec<u8>>,
+}
+
+/// Outcome of blocking until filesystem changes occur in watch mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchWaitStatus {
+    Changed,
+    Timeout,
+    Cancelled,
+    Unsupported,
 }
 
 /// Boundary trait observing workspace files, directories, and repository deltas.
@@ -92,6 +103,19 @@ pub trait ChangeSource: Send + Sync {
     }
     /// Marks any resident OS-watcher state as needing a full rescan on the next reconcile.
     fn invalidate_watch_state(&self) {}
+    /// Returns true when this change source can block for live filesystem edits.
+    fn supports_watch_wait(&self) -> bool {
+        false
+    }
+    /// Waits until a filesystem edit settles after `debounce`, `timeout` expires, or `cancel` is set.
+    fn wait_for_changes(
+        &self,
+        _debounce: Duration,
+        _timeout: Duration,
+        _cancel: &AtomicBool,
+    ) -> WatchWaitStatus {
+        WatchWaitStatus::Unsupported
+    }
 }
 
 /// Default Git-accelerated filesystem change source with optional stat-stamp caching.

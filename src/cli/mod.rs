@@ -191,6 +191,9 @@ pub enum Command {
         /// Materialize outputs under `weld-out/gen`, overriding `build(materialize = False)`.
         #[arg(long = "materialize")]
         materialize: bool,
+        /// Watch workspace files and rebuild incrementally when inputs change.
+        #[arg(long)]
+        watch: bool,
     },
     /// Run the selected tests and report cached and fresh results.
     Test {
@@ -205,10 +208,19 @@ pub enum Command {
         /// Ignore previously passing test results.
         #[arg(long)]
         rerun: bool,
+        /// Watch workspace files and rerun affected tests when inputs change.
+        #[arg(long)]
+        watch: bool,
     },
     /// Build and run an executable. Pass arguments after `--`.
     Run {
         target: String,
+        /// Rebuild and restart (or notify) the executable when workspace files change.
+        #[arg(long)]
+        watch: bool,
+        /// Stream JSON rebuild notifications to the running process stdin instead of restarting.
+        #[arg(long = "watch-notify", requires = "watch")]
+        watch_notify: bool,
         #[arg(last = true)]
         args: Vec<String>,
     },

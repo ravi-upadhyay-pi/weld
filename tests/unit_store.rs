@@ -1367,3 +1367,137 @@ fn graph_prune_with_prune_cas_reclaims_unreferenced_blobs_keeping_live_sources()
     assert!(!cache.blob_path(&dead_out.sha256).unwrap().exists());
     assert!(stray_tmp.is_file());
 }
+
+#[test]
+fn graph_session_clock_eviction_caps_clean_nodes_preserves_dirty_and_reloads_from_sqlite() {
+    // Arrange: a committed graph with 20 clean nodes, edges, and tsets, plus dirty overlay entries.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_1, _) = session.begin_run().unwrap();
+    let mut clean_keys = Vec::new();
+    let mut tset_ids = Vec::new();
+    for idx in 0..20usize {
+        let key = format!("clean:{idx:02}").into_bytes();
+        let dep_key = format!("clean:{:02}", (idx + 1) % 20).into_bytes();
+        let edges: Arc<[Edge]> = vec![Edge {
+            dep_key,
+            ordinal: 0,
+            observed_rev: 1,
+        }]
+        .into();
+        let node = valid_node(
+            key.clone(),
+            KeyKind::ConfigValue,
+            session.alloc_rev(),
+            run_1,
+        );
+        session.put_node(node, Some(edges)).unwrap();
+        let tset = TSetNode {
+            value: None,
+            deps: Vec::new(),
+            args_projections: Default::default(),
+            json_projections: [("idx".to_string(), JsonData::Int(idx as i64))]
+                .into_iter()
+                .collect(),
+            json_projection_inputs: Default::default(),
+        };
+        let tset_id = compute_tset_node_id(&tset);
+        session.put_tset_node(tset_id.clone(), tset).unwrap();
+        clean_keys.push(key);
+        tset_ids.push(tset_id);
+    }
+    session.commit().unwrap();
+    let dirty_new_key = b"dirty:new".to_vec();
+    let dirty_tset = TSetNode {
+        value: None,
+        deps: Vec::new(),
+        args_projections: Default::default(),
+        json_projections: [("idx".to_string(), JsonData::Int(-1))]
+            .into_iter()
+            .collect(),
+        json_projection_inputs: Default::default(),
+    };
+    let dirty_tset_id = compute_tset_node_id(&dirty_tset);
+    let dirty_edge_target = clean_keys[0].clone();
+    session
+        .put_node(
+            valid_node(
+                dirty_new_key.clone(),
+                KeyKind::ConfigValue,
+                session.alloc_rev(),
+                run_1,
+            ),
+            Some(
+                vec![Edge {
+                    dep_key: dirty_edge_target,
+                    ordinal: 0,
+                    observed_rev: 1,
+                }]
+                .into(),
+            ),
+        )
+        .unwrap();
+    session
+        .put_tset_node(dirty_tset_id.clone(), dirty_tset)
+        .unwrap();
+    let promoted_key = clean_keys[0].clone();
+    session
+        .promote_node_valid(&promoted_key, run_1 + 1)
+        .unwrap();
+    let suspect_key = clean_keys[1].clone();
+    session.mark_single_suspect(&suspect_key).unwrap();
+    session.set_max_cached_nodes(8);
+
+    // Act: trigger clock eviction on begin_run, reload evicted clean entries, then commit pinned writes.
+    let _ = session.begin_run().unwrap();
+    let cached_nodes_after_evict = session.nodes.len();
+    let cached_edges_after_evict = session.edges.len();
+    let cached_tsets_after_evict = session.tset_nodes.len();
+    let dirty_new_pinned = session.nodes.contains_key(&dirty_new_key);
+    let promoted_pinned = session.nodes.contains_key(&promoted_key);
+    let suspect_pinned = session.nodes.contains_key(&suspect_key);
+    let dirty_edge_pinned = session.edges.contains_key(&dirty_new_key);
+    let dirty_tset_pinned = session.tset_nodes.contains_key(&dirty_tset_id);
+    let reloaded_nodes_ok = clean_keys
+        .iter()
+        .all(|key| session.get_node(key).unwrap().is_some());
+    let reloaded_edges_ok = clean_keys
+        .iter()
+        .all(|key| session.get_forward_edges(key).unwrap().len() == 1);
+    let reloaded_tsets_ok = tset_ids
+        .iter()
+        .all(|id| session.get_tset_node(id).unwrap().is_some());
+    session.commit().unwrap();
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+
+    // Assert: clean entries are capped below max_nodes, dirty entries stay pinned and flush, and SQLite reloads cleanly.
+    assert!(cached_nodes_after_evict <= 8);
+    assert!(cached_edges_after_evict <= 8);
+    assert!(cached_tsets_after_evict <= 8);
+    assert!(dirty_new_pinned);
+    assert!(promoted_pinned);
+    assert!(suspect_pinned);
+    assert!(dirty_edge_pinned);
+    assert!(dirty_tset_pinned);
+    assert!(reloaded_nodes_ok);
+    assert!(reloaded_edges_ok);
+    assert!(reloaded_tsets_ok);
+    assert_eq!(
+        reopened.get_node_state(&dirty_new_key).unwrap(),
+        Some(NodeState::Valid)
+    );
+    assert_eq!(
+        reopened.get_node_state(&suspect_key).unwrap(),
+        Some(NodeState::Suspect)
+    );
+    assert_eq!(
+        reopened
+            .get_node(&promoted_key)
+            .unwrap()
+            .unwrap()
+            .updated_run_id,
+        run_1 + 1
+    );
+    assert!(reopened.get_tset_node(&dirty_tset_id).unwrap().is_some());
+}

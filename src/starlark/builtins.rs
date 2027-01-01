@@ -405,9 +405,15 @@ pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
             default_defaults,
         ),
     );
+    let mut run_defaults = BTreeMap::new();
+    run_defaults.insert("watch_notify".to_string(), ProviderValue::Bool(false));
     builder.set(
         "RunInfo",
-        ProviderType::builtin(CanonicalProviderId::run_info(), &["args"], BTreeMap::new()),
+        ProviderType::builtin(
+            CanonicalProviderId::run_info(),
+            &["args", "watch_notify"],
+            run_defaults,
+        ),
     );
     let mut test_defaults = BTreeMap::new();
     test_defaults.insert("command".to_string(), ProviderValue::None);

@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use crate::changes::observe::is_ignored_repo_path;
 use crate::changes::watch::DirtySet;
 use crate::changes::watch::PlatformWatcher;
+use crate::changes::watch::mark_dirty_overflow;
 use crate::changes::watch::record_dirty_path;
 
 type CFAllocatorRef = *const c_void;
@@ -301,7 +302,7 @@ impl PlatformWatcher for FSEventsWatcher {
         let seq = self.barrier_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let barrier_path = self.repo_root.join(format!("{BARRIER_PREFIX}{seq}"));
         if fs::write(&barrier_path, b"").is_err() {
-            self.dirty.lock().overflowed = true;
+            mark_dirty_overflow(&mut self.dirty.lock());
             return;
         }
         let _ = fs::remove_file(&barrier_path);
@@ -318,7 +319,7 @@ impl PlatformWatcher for FSEventsWatcher {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 drop(seen);
-                self.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut self.dirty.lock());
                 return;
             }
             if self
@@ -329,7 +330,7 @@ impl PlatformWatcher for FSEventsWatcher {
                 && *seen < seq
             {
                 drop(seen);
-                self.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut self.dirty.lock());
                 return;
             }
         }
@@ -381,8 +382,7 @@ extern "C" fn on_fs_event(
         let mut dirty = ctx.dirty.lock();
         for (raw_path, flag) in paths.iter().zip(flags.iter()) {
             if flag & OVERFLOW_FLAGS != 0 {
-                dirty.overflowed = true;
-                dirty.paths.clear();
+                mark_dirty_overflow(&mut dirty);
                 continue;
             }
             if raw_path.is_null() {
@@ -390,14 +390,12 @@ extern "C" fn on_fs_event(
             }
             // SAFETY: FSEvents provides valid NUL-terminated UTF-8 path strings.
             let Ok(path_str) = (unsafe { CStr::from_ptr(*raw_path) }).to_str() else {
-                dirty.overflowed = true;
-                dirty.paths.clear();
+                mark_dirty_overflow(&mut dirty);
                 continue;
             };
             let event_path = Path::new(path_str);
             if event_path == ctx.repo_root {
-                dirty.overflowed = true;
-                dirty.paths.clear();
+                mark_dirty_overflow(&mut dirty);
                 continue;
             }
             let Some(rel_path) = relativize_event_path(&ctx.repo_root, event_path) else {
@@ -417,8 +415,7 @@ extern "C" fn on_fs_event(
                 || (flag & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR != 0
                     && flag & DIR_TREE_INVALIDATION_FLAGS != 0)
             {
-                dirty.overflowed = true;
-                dirty.paths.clear();
+                mark_dirty_overflow(&mut dirty);
                 continue;
             }
             record_dirty_path(&mut dirty, rel_path);

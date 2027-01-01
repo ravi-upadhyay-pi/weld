@@ -45,6 +45,7 @@ use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
+use crate::daemon::PreparedRun;
 use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
 use crate::engine::commands::failed_output_from_error;
 use crate::engine::commands::parse_repo_overrides;
@@ -65,6 +66,7 @@ use crate::fs_util::canonicalize_clean;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
+use crate::model::DEFAULT_DAEMON_MAX_NODES;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::NodeRecord;
@@ -242,7 +244,7 @@ pub fn prepare_run_with_progress(
     args: &CliArgs,
     cwd: &Path,
     progress: &ProgressReporter,
-) -> Result<(CommandOutput, Option<(String, Vec<String>, Vec<String>)>)> {
+) -> Result<(CommandOutput, Option<PreparedRun>)> {
     let repo_root = find_repo_root(args.repo_override.as_deref(), cwd)?;
     prepare_run_with_progress_in_root(&repo_root, args, cwd, progress)
 }
@@ -253,11 +255,12 @@ pub fn prepare_run_with_progress_in_root(
     args: &CliArgs,
     cwd: &Path,
     progress: &ProgressReporter,
-) -> Result<(CommandOutput, Option<(String, Vec<String>, Vec<String>)>)> {
+) -> Result<(CommandOutput, Option<PreparedRun>)> {
     let start = Instant::now();
     let Command::Run {
         target,
         args: run_args,
+        ..
     } = &args.command
     else {
         unreachable!("prepare_run_with_progress requires Command::Run");
@@ -266,15 +269,8 @@ pub fn prepare_run_with_progress_in_root(
     progress.set_phase(BuildPhase::Resolving);
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
-    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg) {
-        Ok((prog_path, fixed_args, output)) => (
-            output,
-            Some((
-                prog_path.to_string_lossy().to_string(),
-                fixed_args,
-                run_args.clone(),
-            )),
-        ),
+    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg, run_args) {
+        Ok((prepared, output)) => (output, Some(prepared)),
         Err(err) => (failed_output_from_error("run", &err), None),
     };
     commit_session_state_with_policy(&session, &args.command, &output, true)?;
@@ -332,6 +328,7 @@ fn execute_on_runtime_with_policy(
             show_outputs,
             no_materialize,
             materialize,
+            ..
         } => {
             let config_materialize = session
                 .repo_graph
@@ -350,6 +347,7 @@ fn execute_on_runtime_with_policy(
             case_filter,
             filter,
             rerun,
+            ..
         } => session.run_test(
             targets,
             &current_pkg,
@@ -362,6 +360,7 @@ fn execute_on_runtime_with_policy(
         Command::Run {
             target,
             args: run_args,
+            ..
         } => session.run_executable(target, &current_pkg, run_args, cwd),
         Command::Uquery { expr } => session.run_uquery(expr, &current_pkg),
         Command::Cquery { expr } => session.run_cquery(expr, &current_pkg),
@@ -533,9 +532,14 @@ impl WorkspaceRuntime {
         let root_manifest = repo_graph
             .get(&repo_graph.root)
             .map(|entry| &entry.manifest);
-        if let Some(manifest) = root_manifest {
-            *self.storage_config.lock() = Some(manifest.storage.resolve());
+        let resolved_storage = root_manifest.map(|manifest| manifest.storage.resolve());
+        if let Some(storage) = resolved_storage {
+            *self.storage_config.lock() = Some(storage);
         }
+        let max_nodes = resolved_storage
+            .map(|storage| storage.daemon_max_nodes)
+            .unwrap_or(DEFAULT_DAEMON_MAX_NODES);
+        self.store.set_max_cached_nodes(max_nodes);
         let config_values = root_manifest
             .map(|manifest| manifest.config.clone())
             .unwrap_or_default();

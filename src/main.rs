@@ -10,6 +10,7 @@ pub mod model;
 pub mod repo;
 pub mod starlark;
 pub mod store;
+mod watch;
 
 use std::env;
 use std::fs;
@@ -44,6 +45,7 @@ use crate::cli::render::write_stats_json;
 use crate::cli::ui::ResolvedUi;
 use crate::cli::ui::detect_terminal_width;
 use crate::cli::ui::resolve_ui_context;
+use crate::daemon::PreparedRun;
 use crate::fs_util::atomic_write_from;
 use crate::fs_util::canonicalize_clean;
 use crate::model::BuiltOutput;
@@ -176,6 +178,10 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     let renderer = Arc::new(UiRenderer::new(ui_ctx));
     let progress = ProgressReporter::with_renderer(renderer);
     let stream_events = matches!(ui_ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci);
+    if watch::is_watch_command(&parsed.command) {
+        let watch_repo = repo_root.as_deref().expect("watch command has repo root");
+        return watch::run_watch_mode(parsed, watch_repo, &cwd, ui_ctx, stream_events, &progress);
+    }
     if matches!(parsed.command, Command::Clean { stale: None }) {
         let clean_repo = repo_root.as_deref().expect("clean command has repo root");
         daemon::stop_if_running(clean_repo)?;
@@ -283,13 +289,13 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     })
 }
 
-struct ProgressFinishGuard<'a> {
+pub(crate) struct ProgressFinishGuard<'a> {
     ticker: Option<TickGuard>,
     progress: &'a ProgressReporter,
 }
 
 impl<'a> ProgressFinishGuard<'a> {
-    fn start(progress: &'a ProgressReporter) -> Self {
+    pub(crate) fn start(progress: &'a ProgressReporter) -> Self {
         Self {
             ticker: progress.start_ticker(),
             progress,
@@ -308,17 +314,16 @@ fn exec_prepared_run(
     parsed: &CliArgs,
     cwd: &Path,
     decoded_output: Option<CommandOutput>,
-    run_exec: (String, Vec<String>, Vec<String>),
+    run_exec: PreparedRun,
 ) -> Result<ExitCode> {
-    let (prog, fixed_args, user_args) = run_exec;
     if let Some(output) = &decoded_output
         && let Some(stats_path) = &parsed.stats_json
     {
         write_stats_json(stats_path, output)?;
     }
-    let status = ProcessCommand::new(prog)
-        .args(fixed_args)
-        .args(user_args)
+    let status = ProcessCommand::new(run_exec.program)
+        .args(run_exec.fixed_args)
+        .args(run_exec.run_args)
         .current_dir(cwd)
         .status()?;
     let code = status.code().unwrap_or(1);
@@ -336,7 +341,7 @@ fn exec_prepared_run(
     })
 }
 
-fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
+pub(crate) fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
     if fs::metadata(dest).is_ok_and(|meta| meta.is_dir())
         || fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir())
     {

@@ -12,14 +12,26 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::Ordering;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::thread;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 
 use tempfile::tempdir;
 #[cfg(unix)]
 use tempfile::tempdir_in;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::ChangeSource;
 use super::DefaultChangeSource;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::WatchWaitStatus;
 use super::discover_repo_packages;
 use super::git::decode_git_baseline;
 use super::git::encode_git_baseline;
@@ -1053,4 +1065,73 @@ fn reconcile_non_git_repo_unchanged_files_skips_rehash_via_stat_stamp() {
     assert_eq!(outcome.mode, "rehash_fallback");
     assert_eq!(second_stats.files_hashed, 0);
     assert!(outcome.changed_keys.is_empty());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn watch_change_source_notifies_on_file_edit_and_overflow_with_debounce() {
+    // Arrange: git repo watched cleanly by WatchChangeSource.
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    init_git_repo(&root);
+    fs::write(root.join("a.txt"), "v1").unwrap();
+    commit_all(&root, "init");
+    let db_path = root.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &root.to_string_lossy()).unwrap();
+    let watcher = Arc::new(super::WatchChangeSource::new());
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+    let a_key = record_source_file(&root, &store, "a.txt");
+    store.commit().unwrap();
+    let clean = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+    assert_eq!(clean.mode, "watcher_clean");
+    let cancel = AtomicBool::new(false);
+
+    // Act: verify timeout, cancel, debounced file edits, and overflow notification.
+    let timed_out = watcher.wait_for_changes(
+        Duration::from_millis(40),
+        Duration::from_millis(80),
+        &cancel,
+    );
+    cancel.store(true, Ordering::Release);
+    let cancelled =
+        watcher.wait_for_changes(Duration::from_millis(40), Duration::from_secs(2), &cancel);
+    cancel.store(false, Ordering::Release);
+    let edit_root = root.clone();
+    let edit_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        fs::write(edit_root.join("a.txt"), "v2").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(edit_root.join("a.txt"), "v3").unwrap();
+    });
+    let edit_started = Instant::now();
+    let edit_status =
+        watcher.wait_for_changes(Duration::from_millis(60), Duration::from_secs(5), &cancel);
+    let edit_elapsed = edit_started.elapsed();
+    edit_thread.join().unwrap();
+    let edited = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+    let overflow_watcher = Arc::clone(&watcher);
+    let overflow_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        overflow_watcher.invalidate_watch_state();
+    });
+    let overflow_status =
+        watcher.wait_for_changes(Duration::from_millis(30), Duration::from_secs(5), &cancel);
+    overflow_thread.join().unwrap();
+
+    // Assert: timeout, cancel, debounced file edit, and overflow wake wait_for_changes accurately.
+    assert!(watcher.supports_watch_wait());
+    assert_eq!(timed_out, WatchWaitStatus::Timeout);
+    assert_eq!(cancelled, WatchWaitStatus::Cancelled);
+    assert_eq!(edit_status, WatchWaitStatus::Changed);
+    assert!(edit_elapsed >= Duration::from_millis(100));
+    assert_eq!(edited.mode, "watcher_delta");
+    assert!(edited.changed_keys.contains(&a_key));
+    assert_eq!(overflow_status, WatchWaitStatus::Changed);
 }

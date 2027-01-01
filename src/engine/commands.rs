@@ -22,6 +22,7 @@ use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::StaleCleanArg;
 use crate::cli::progress::BuildPhase;
+use crate::daemon::PreparedRun;
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
 use crate::engine::materialize::collect_default_artifacts;
@@ -241,10 +242,11 @@ impl CommandSession<'_> {
         run_args: &[String],
         caller_cwd: &Path,
     ) -> Result<CommandOutput> {
-        let (prog_path, fixed_args, mut output) =
-            self.prepare_executable(raw_target, current_pkg)?;
-        let mut cmd = ProcessCommand::new(&prog_path);
-        cmd.args(&fixed_args).args(run_args).current_dir(caller_cwd);
+        let (prepared, mut output) = self.prepare_executable(raw_target, current_pkg, run_args)?;
+        let mut cmd = ProcessCommand::new(&prepared.program);
+        cmd.args(&prepared.fixed_args)
+            .args(&prepared.run_args)
+            .current_dir(caller_cwd);
         let status = cmd.status()?;
         let code = status.code().unwrap_or(1);
         output.ok = code == 0;
@@ -252,12 +254,13 @@ impl CommandSession<'_> {
         Ok(output)
     }
 
-    /// Builds and materializes a runnable target, returning `(program, fixed_args, output)`.
+    /// Builds and materializes a runnable target, returning its prepared command and build report.
     pub fn prepare_executable(
         &self,
         raw_target: &str,
         current_pkg: &str,
-    ) -> Result<(PathBuf, Vec<String>, CommandOutput)> {
+        run_args: &[String],
+    ) -> Result<(PreparedRun, CommandOutput)> {
         let stack = CallStack::default();
         let expanded = self.expand_patterns(
             slice::from_ref(&raw_target.to_string()),
@@ -293,6 +296,14 @@ impl CommandSession<'_> {
         let Some(ProviderValue::CmdArgs(cmd_spec)) = run_info.get("args") else {
             bail!("target '{}' has invalid RunInfo.args", label.canonical());
         };
+        let watch_notify = match run_info.get("watch_notify") {
+            None | Some(ProviderValue::None) => false,
+            Some(ProviderValue::Bool(value)) => *value,
+            Some(_) => bail!(
+                "target '{}' has invalid RunInfo.watch_notify (expected bool)",
+                label.canonical()
+            ),
+        };
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
         let mut run_inputs = Vec::new();
         collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut run_inputs);
@@ -325,8 +336,12 @@ impl CommandSession<'_> {
             self.runtime.root_repo_dir.join(program)
         };
         Ok((
-            prog_path,
-            fixed_args.to_vec(),
+            PreparedRun {
+                program: prog_path.to_string_lossy().to_string(),
+                fixed_args: fixed_args.to_vec(),
+                run_args: run_args.to_vec(),
+                watch_notify,
+            },
             CommandOutput {
                 command: "run".to_string(),
                 ok: true,

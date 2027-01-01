@@ -2,13 +2,27 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::io;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::BufRead;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io::BufReader;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Child;
 use std::process::Command;
 use std::process::Output;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::process::Stdio;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::mpsc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::thread;
 use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 use std::time::SystemTime;
 
 use serde_json::Value;
@@ -2599,4 +2613,319 @@ genrule(
     assert!(live_blob.is_file());
     assert!(!orphan_blob.exists());
     assert!(!old_tmp.exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn spawn_watch_weld(repo: &Path, args: &[&str]) -> Child {
+    Command::new(weld_bin())
+        .arg("--repo")
+        .arg(repo)
+        .args(args)
+        .env("WELD_CONFIG", "")
+        .env_remove("WELD_NO_DAEMON")
+        .env("WELD_DAEMON_IDLE_SECS", "30")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn weld --watch")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn send_sigint(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(status.success(), "kill -INT {pid} failed");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn spawn_line_reader<R: io::Read + Send + 'static>(reader: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_file_pred(
+    path: &Path,
+    timeout: Duration,
+    mut pred: impl FnMut(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let content = fs::read_to_string(path).unwrap_or_default();
+        if pred(&content) {
+            return content;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for predicate on {} (content: {content:?})",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn daemon_build_watch_rebuilds_on_source_edit_skips_unrelated_and_exits_on_sigint() {
+    // Arrange: git repo with a genrule depending on a.txt and an unrelated file.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    let fixture = fixture_arg();
+    write_file(&repo.join("a.txt"), "v1");
+    write_file(&repo.join("unrelated.md"), "u1");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"genrule(
+    name = "out",
+    srcs = ["a.txt"],
+    outs = ["out.txt"],
+    cmd = [{fixture}, "copy", "$(location a.txt)", "$(OUT out.txt)"],
+)
+"#
+        ),
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: start build --watch --show-outputs, edit unrelated file, edit a.txt, then send SIGINT.
+    let mut child = spawn_watch_weld(repo, &["build", "--watch", "--show-outputs", "//:out"]);
+    let stdout_rx = spawn_line_reader(child.stdout.take().unwrap());
+    let stderr_rx = spawn_line_reader(child.stderr.take().unwrap());
+    let out_line = stdout_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("initial output path");
+    let out_path = PathBuf::from(out_line.split_whitespace().nth(1).unwrap());
+    let first_line = stderr_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("initial build summary");
+    write_file(&repo.join("unrelated.md"), "u2");
+    let unexpected = stderr_rx.recv_timeout(Duration::from_millis(500));
+    write_file(&repo.join("a.txt"), "v2");
+    let second_line = stderr_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("rebuilt summary");
+    let out_content = wait_for_file_pred(&out_path, Duration::from_secs(5), |text| {
+        text.trim() == "v2"
+    });
+    send_sigint(child.id());
+    let exit_status = child.wait().expect("wait watch exit");
+
+    // Assert: unrelated edit prints nothing, source edit rebuilds out.txt, SIGINT exits 130.
+    assert!(first_line.contains("ok: build 1 target"), "{first_line}");
+    assert!(
+        unexpected.is_err(),
+        "unexpected noop output: {unexpected:?}"
+    );
+    assert!(second_line.contains("ok: build 1 target"), "{second_line}");
+    assert_eq!(out_content.trim(), "v2");
+    assert_eq!(exit_status.code(), Some(130));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn daemon_run_watch_restarts_process_on_change_and_keeps_running_on_unrelated_edit() {
+    // Arrange: git repo with a runnable target built from tag.txt plus an unrelated file.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    let log_path = repo.join("events.log");
+    write_file(&repo.join("tag.txt"), "v1");
+    write_file(&repo.join("unrelated.md"), "u1");
+    write_file(
+        &repo.join("server_tmpl"),
+        r#"#!/bin/sh
+LOG="$1"
+TAG="__TAG__"
+printf 'start:%s:%s\n' "$TAG" "$$" >> "$LOG"
+trap 'printf "stop:%s:%s\n" "$TAG" "$$" >> "$LOG"; exit 0' TERM INT
+while :; do
+    sleep 0.05
+done
+"#,
+    );
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"def _server_impl(ctx):
+    out = ctx.actions.declare_output("server_bin")
+    cmd = cmd_args([
+        "/bin/sh",
+        "-c",
+        "TAG=$(cat \"$1\"); sed \"s/__TAG__/$TAG/g\" \"$2\" > \"$3\" && chmod +x \"$3\"",
+        "--",
+        ctx.attrs.tag,
+        ctx.attrs.tmpl,
+        out.as_output(),
+    ])
+    ctx.actions.run(cmd, category = "GenServer")
+    return [DefaultInfo(default_output = out), RunInfo(args = cmd_args(out))]
+
+server = rule(impl = _server_impl, attrs = {"tag": attrs.source(), "tmpl": attrs.source()})
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"load(":defs.bzl", "server")
+server(name = "server", tag = "tag.txt", tmpl = "server_tmpl")
+"#,
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: launch run --watch, edit unrelated file, edit tag.txt, then interrupt.
+    let log_arg = log_path.to_string_lossy().to_string();
+    let mut child = spawn_watch_weld(repo, &["run", "--watch", "//:server", "--", &log_arg]);
+    let after_start = wait_for_file_pred(&log_path, Duration::from_secs(10), |text| {
+        text.lines().any(|line| line.starts_with("start:v1:"))
+    });
+    let pid1 = after_start
+        .lines()
+        .find_map(|line| line.strip_prefix("start:v1:"))
+        .unwrap()
+        .to_string();
+    write_file(&repo.join("unrelated.md"), "u2");
+    thread::sleep(Duration::from_millis(500));
+    let after_unrelated = fs::read_to_string(&log_path).unwrap();
+    write_file(&repo.join("tag.txt"), "v2");
+    let after_rebuild = wait_for_file_pred(&log_path, Duration::from_secs(10), |text| {
+        text.contains(&format!("stop:v1:{pid1}"))
+            && text.lines().any(|line| line.starts_with("start:v2:"))
+    });
+    let pid2 = after_rebuild
+        .lines()
+        .find_map(|line| line.strip_prefix("start:v2:"))
+        .unwrap()
+        .to_string();
+    send_sigint(child.id());
+    let exit_status = child.wait().expect("wait watch exit");
+    let final_log = wait_for_file_pred(&log_path, Duration::from_secs(5), |text| {
+        text.contains(&format!("stop:v2:{pid2}"))
+    });
+
+    // Assert: unrelated edit keeps v1 running, tag edit stops v1 and starts v2, SIGINT stops v2.
+    assert_eq!(after_unrelated.lines().count(), 1, "{after_unrelated}");
+    assert_ne!(pid1, pid2);
+    assert!(
+        final_log.contains(&format!("stop:v1:{pid1}")),
+        "{final_log}"
+    );
+    assert!(
+        final_log.contains(&format!("stop:v2:{pid2}")),
+        "{final_log}"
+    );
+    assert_eq!(exit_status.code(), Some(130));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn daemon_run_watch_notify_streams_json_lines_to_persistent_worker_stdin() {
+    // Arrange: git repo with a RunInfo(watch_notify = True) worker depending on data.txt.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    let log_path = repo.join("worker.log");
+    write_file(&repo.join("data.txt"), "v1");
+    write_file(&repo.join("unrelated.md"), "u1");
+    write_exec_script(
+        &repo.join("worker_bin"),
+        r#"#!/bin/sh
+OUT="$1"
+LOG="$2"
+printf 'pid=%s watch=%s out=%s\n' "$$" "$WELD_WATCH" "$OUT" >> "$LOG"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$LOG"
+done
+printf 'eof\n' >> "$LOG"
+"#,
+    );
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"def _worker_impl(ctx):
+    out = ctx.actions.declare_output("data.out")
+    cmd = cmd_args([
+        "/bin/sh",
+        "-c",
+        "grep -q FAIL \"$1\" && exit 1; cat \"$1\" > \"$2\"",
+        "--",
+        ctx.attrs.data,
+        out.as_output(),
+    ])
+    ctx.actions.run(cmd, category = "BuildData")
+    return [
+        DefaultInfo(default_output = out),
+        RunInfo(args = cmd_args([ctx.attrs.worker, out]), watch_notify = True),
+    ]
+
+worker = rule(impl = _worker_impl, attrs = {"worker": attrs.source(), "data": attrs.source()})
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"load(":defs.bzl", "worker")
+worker(name = "worker", worker = "worker_bin", data = "data.txt")
+"#,
+    );
+    init_git_repo(repo);
+    git_commit_all(repo, "init");
+
+    // Act: launch persistent worker, edit unrelated file, trigger rebuild, trigger build failure, then SIGINT.
+    let log_arg = log_path.to_string_lossy().to_string();
+    let mut child = spawn_watch_weld(repo, &["run", "--watch", "//:worker", "--", &log_arg]);
+    let after_start = wait_for_file_pred(&log_path, Duration::from_secs(10), |text| {
+        text.lines().any(|line| line.starts_with("pid="))
+    });
+    write_file(&repo.join("unrelated.md"), "u2");
+    thread::sleep(Duration::from_millis(500));
+    let after_unrelated = fs::read_to_string(&log_path).unwrap();
+    write_file(&repo.join("data.txt"), "v2");
+    let after_rebuild = wait_for_file_pred(&log_path, Duration::from_secs(10), |text| {
+        text.contains("\"event\":\"rebuilt\"")
+    });
+    write_file(&repo.join("data.txt"), "FAIL");
+    let after_fail = wait_for_file_pred(&log_path, Duration::from_secs(10), |text| {
+        text.contains("\"event\":\"build_failed\"")
+    });
+    send_sigint(child.id());
+    let exit_status = child.wait().expect("wait watch exit");
+    let final_log = wait_for_file_pred(&log_path, Duration::from_secs(5), |text| {
+        text.lines().any(|line| line == "eof")
+    });
+
+    // Assert: single worker stays alive with WELD_WATCH=1, receives rebuilt and build_failed JSON lines, then EOF.
+    assert!(after_start.contains("watch=1"), "{after_start}");
+    assert_eq!(after_unrelated.lines().count(), 1, "{after_unrelated}");
+    let rebuilt_line = after_rebuild
+        .lines()
+        .find(|line| line.contains("\"event\":\"rebuilt\""))
+        .unwrap();
+    let rebuilt_json: Value = serde_json::from_str(rebuilt_line).unwrap();
+    assert_eq!(rebuilt_json["ok"], true);
+    assert_eq!(rebuilt_json["target"], "//:worker");
+    assert!(!rebuilt_json["outputs"].as_array().unwrap().is_empty());
+    let failed_line = after_fail
+        .lines()
+        .find(|line| line.contains("\"event\":\"build_failed\""))
+        .unwrap();
+    let failed_json: Value = serde_json::from_str(failed_line).unwrap();
+    assert_eq!(failed_json["ok"], false);
+    assert!(!failed_json["error"].as_str().unwrap().is_empty());
+    assert_eq!(
+        final_log
+            .lines()
+            .filter(|line| line.starts_with("pid="))
+            .count(),
+        1,
+        "{final_log}"
+    );
+    assert_eq!(exit_status.code(), Some(130));
 }

@@ -7,11 +7,13 @@ mod sqlite;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 
@@ -27,6 +29,7 @@ use rusqlite::Connection;
 
 use crate::model::ArtifactValue;
 use crate::model::Baseline;
+use crate::model::DEFAULT_DAEMON_MAX_NODES;
 use crate::model::Edge;
 use crate::model::Key;
 use crate::model::KeyKind;
@@ -83,6 +86,7 @@ pub trait GraphStore: Send + Sync {
     fn run_id(&self) -> u64;
     fn is_cold_start(&self) -> bool;
     fn is_rehomed(&self) -> bool;
+    fn set_max_cached_nodes(&self, max_nodes: usize);
     fn begin_run(&self) -> Result<(u64, bool)>;
     fn rollback_uncommitted(&self) -> Result<()>;
     fn get_node(&self, key: &[u8]) -> Result<Option<NodeRecord>>;
@@ -128,6 +132,26 @@ struct StoreCounters {
     checkpoint_written: AtomicBool,
 }
 
+struct CachedEntry<T> {
+    value: T,
+    referenced: AtomicBool,
+}
+
+impl<T> CachedEntry<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value,
+            referenced: AtomicBool::new(true),
+        }
+    }
+
+    fn touch(&self) {
+        if !self.referenced.load(Ordering::Relaxed) {
+            self.referenced.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Thread-safe dependency graph session buffering writes in a `DashMap` overlay.
 /// Holds `graph.lock` only during open and final atomic `BEGIN IMMEDIATE ... COMMIT`.
 pub struct GraphSession {
@@ -140,22 +164,23 @@ pub struct GraphSession {
     rehomed: bool,
     next_rev: AtomicU64,
     dirty: AtomicBool,
+    max_cached_nodes: AtomicUsize,
     // Serializes `commit()` against concurrent overlay mutations without blocking parallel workers.
     commit_lock: RwLock<()>,
     reader_pool: ReaderPool,
     monitor_conn: Mutex<Option<Connection>>,
     last_fingerprint: Mutex<Option<DbFingerprint>>,
     node_ids: DashMap<Vec<u8>, i64>,
-    nodes: DashMap<Vec<u8>, NodeRecord>,
+    nodes: DashMap<Vec<u8>, CachedEntry<NodeRecord>>,
     dirty_node_keys: DashMap<Vec<u8>, ()>,
     dirty_promoted_keys: DashMap<Vec<u8>, u64>,
-    edges: DashMap<Vec<u8>, Arc<[Edge]>>,
+    edges: DashMap<Vec<u8>, CachedEntry<Arc<[Edge]>>>,
     dirty_edge_keys: DashMap<Vec<u8>, ()>,
     dirty_suspect_keys: DashMap<Vec<u8>, ()>,
     pending_prune_seeds: DashSet<Vec<u8>>,
-    tree_manifests: DashMap<String, Arc<TreeManifest>>,
+    tree_manifests: DashMap<String, CachedEntry<Arc<TreeManifest>>>,
     dirty_tree_manifests: DashMap<String, ()>,
-    tset_nodes: DashMap<String, Arc<TSetNode>>,
+    tset_nodes: DashMap<String, CachedEntry<Arc<TSetNode>>>,
     dirty_tset_nodes: DashMap<String, ()>,
     baselines: DashMap<RepoId, Baseline>,
     dirty_baselines: DashMap<RepoId, ()>,
@@ -198,6 +223,7 @@ impl GraphSession {
             rehomed: opened.rehomed,
             next_rev: AtomicU64::new(opened.next_rev),
             dirty: AtomicBool::new(opened.cold_start),
+            max_cached_nodes: AtomicUsize::new(DEFAULT_DAEMON_MAX_NODES),
             commit_lock: RwLock::new(()),
             reader_pool,
             monitor_conn: Mutex::new(None),
@@ -224,6 +250,7 @@ impl GraphSession {
     /// Returns `(run_id, db_reloaded)`.
     pub fn begin_run(&self) -> Result<(u64, bool)> {
         let _guard = self.commit_lock.write();
+        self.evict_clean_if_over_cap_locked();
         self.counters.nodes_read.store(0, Ordering::Relaxed);
         self.counters.nodes_written.store(0, Ordering::Relaxed);
         self.counters
@@ -275,6 +302,7 @@ impl GraphSession {
         let _guard = self.commit_lock.write();
         if !self.dirty.load(Ordering::Acquire) {
             before_commit()?;
+            self.evict_clean_if_over_cap_locked();
             return Ok(false);
         }
         let _lock = lock_state(&self.state_dir)?;
@@ -308,6 +336,7 @@ impl GraphSession {
             *self.last_fingerprint.lock() = Some(fingerprint);
         }
         self.clear_dirty();
+        self.evict_clean_if_over_cap_locked();
         self.counters
             .checkpoint_written
             .store(true, Ordering::Relaxed);
@@ -375,7 +404,8 @@ impl GraphSession {
 
     fn get_node_unlocked(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
         if let Some(cached) = self.nodes.get(key) {
-            return Ok(Some(cached.clone()));
+            cached.touch();
+            return Ok(Some(cached.value.clone()));
         }
         let raw = {
             let reader = self.reader_pool.checkout()?;
@@ -408,9 +438,10 @@ impl GraphSession {
                 record.error = None;
                 record.updated_run_id = *run_id;
             }
-            record
+            CachedEntry::new(record)
         });
-        Ok(Some(entry.clone()))
+        entry.touch();
+        Ok(Some(entry.value.clone()))
     }
 
     fn alloc_rev_unlocked(&self) -> u64 {
@@ -430,12 +461,12 @@ impl GraphSession {
                 self.pending_prune_seeds.remove(&owned);
             }
         }
-        self.nodes.insert(key.clone(), record);
+        self.nodes.insert(key.clone(), CachedEntry::new(record));
         self.dirty_node_keys.insert(key.clone(), ());
         self.dirty_promoted_keys.remove(&key);
         self.dirty_suspect_keys.remove(&key);
         if let Some(edge_list) = edges {
-            self.edges.insert(key.clone(), edge_list);
+            self.edges.insert(key.clone(), CachedEntry::new(edge_list));
             self.dirty_edge_keys.insert(key, ());
         }
         self.counters.nodes_written.fetch_add(1, Ordering::Relaxed);
@@ -445,9 +476,10 @@ impl GraphSession {
     fn promote_node_valid_unlocked(&self, key: &[u8], updated_run_id: u64) {
         self.dirty_suspect_keys.remove(key);
         if let Some(mut cached) = self.nodes.get_mut(key) {
-            cached.state = NodeState::Valid;
-            cached.error = None;
-            cached.updated_run_id = updated_run_id;
+            cached.touch();
+            cached.value.state = NodeState::Valid;
+            cached.value.error = None;
+            cached.value.updated_run_id = updated_run_id;
         }
         if !self.dirty_node_keys.contains_key(key) {
             self.dirty_promoted_keys
@@ -478,7 +510,8 @@ impl GraphSession {
     fn cache_tree_manifest(&self, manifest: TreeManifest) {
         let sha = manifest.tree_digest.sha256.clone();
         if !self.tree_manifests.contains_key(&sha) {
-            self.tree_manifests.insert(sha.clone(), Arc::new(manifest));
+            self.tree_manifests
+                .insert(sha.clone(), CachedEntry::new(Arc::new(manifest)));
             self.dirty_tree_manifests.insert(sha, ());
         }
     }
@@ -501,7 +534,7 @@ impl GraphSession {
         for entry in self.dirty_edge_keys.iter() {
             let key = entry.key().clone();
             if let Some(edge_list) = self.edges.get(&key) {
-                for edge in edge_list.iter() {
+                for edge in edge_list.value.iter() {
                     overlay_reverse
                         .entry(edge.dep_key.clone())
                         .or_default()
@@ -567,10 +600,11 @@ impl GraphSession {
 
     fn mark_known_non_suspect(&self, key: &[u8]) -> bool {
         if let Some(mut cached) = self.nodes.get_mut(key) {
-            if cached.state == NodeState::Suspect {
+            cached.touch();
+            if cached.value.state == NodeState::Suspect {
                 return false;
             }
-            cached.state = NodeState::Suspect;
+            cached.value.state = NodeState::Suspect;
             self.dirty_promoted_keys.remove(key);
             self.dirty_suspect_keys.insert(key.to_vec(), ());
             return true;
@@ -578,10 +612,11 @@ impl GraphSession {
         self.dirty_promoted_keys.remove(key);
         let newly_marked = self.dirty_suspect_keys.insert(key.to_vec(), ()).is_none();
         if let Some(mut cached) = self.nodes.get_mut(key) {
-            if cached.state == NodeState::Suspect {
+            cached.touch();
+            if cached.value.state == NodeState::Suspect {
                 return false;
             }
-            cached.state = NodeState::Suspect;
+            cached.value.state = NodeState::Suspect;
             return true;
         }
         newly_marked
@@ -589,10 +624,11 @@ impl GraphSession {
 
     fn mark_single_suspect(&self, key: &[u8]) -> Result<bool> {
         if let Some(mut cached) = self.nodes.get_mut(key) {
-            if cached.state == NodeState::Suspect {
+            cached.touch();
+            if cached.value.state == NodeState::Suspect {
                 return Ok(false);
             }
-            cached.state = NodeState::Suspect;
+            cached.value.state = NodeState::Suspect;
             self.dirty_promoted_keys.remove(key);
             self.dirty_suspect_keys.insert(key.to_vec(), ());
             return Ok(true);
@@ -609,10 +645,11 @@ impl GraphSession {
         self.dirty_promoted_keys.remove(key);
         let newly_marked = self.dirty_suspect_keys.insert(key.to_vec(), ()).is_none();
         if let Some(mut cached) = self.nodes.get_mut(key) {
-            if cached.state == NodeState::Suspect {
+            cached.touch();
+            if cached.value.state == NodeState::Suspect {
                 return Ok(false);
             }
-            cached.state = NodeState::Suspect;
+            cached.value.state = NodeState::Suspect;
             return Ok(true);
         }
         Ok(newly_marked)
@@ -631,19 +668,19 @@ impl GraphSession {
     fn flush_to_db(&self, conn: &Connection, prune_cas: bool) -> Result<PruneOutcome> {
         for entry in self.dirty_tree_manifests.iter() {
             if let Some(manifest) = self.tree_manifests.get(entry.key()) {
-                upsert_tree_manifest(conn, manifest.as_ref())?;
+                upsert_tree_manifest(conn, manifest.value.as_ref())?;
             }
         }
         for entry in self.dirty_tset_nodes.iter() {
             if let Some(node) = self.tset_nodes.get(entry.key()) {
-                upsert_tset_node(conn, entry.key(), node.as_ref())?;
+                upsert_tset_node(conn, entry.key(), node.value.as_ref())?;
             }
         }
         let mut embedded_manifests = Vec::new();
         for entry in self.dirty_node_keys.iter() {
             if let Some(record) = self.nodes.get(entry.key()) {
-                let node_id = upsert_node(conn, &record, &mut embedded_manifests)?;
-                self.node_ids.insert(record.key.clone(), node_id);
+                let node_id = upsert_node(conn, &record.value, &mut embedded_manifests)?;
+                self.node_ids.insert(record.value.key.clone(), node_id);
             }
         }
         for manifest in embedded_manifests {
@@ -652,7 +689,7 @@ impl GraphSession {
         for entry in self.dirty_edge_keys.iter() {
             if let Some(edge_list) = self.edges.get(entry.key()) {
                 let owner_id = self.resolve_db_node_id(conn, entry.key())?;
-                replace_edges(conn, owner_id, &edge_list, &|dep_key| {
+                replace_edges(conn, owner_id, &edge_list.value, &|dep_key| {
                     self.resolve_db_node_id(conn, dep_key)
                 })?;
             }
@@ -673,7 +710,7 @@ impl GraphSession {
             let still_suspect = self
                 .nodes
                 .get(entry.key())
-                .is_none_or(|record| record.state == NodeState::Suspect);
+                .is_none_or(|record| record.value.state == NodeState::Suspect);
             if still_suspect && let Some(id) = self.node_ids.get(entry.key()) {
                 suspect_ids.push(*id);
             } else if still_suspect && let Some(id) = read_node_id(conn, entry.key())? {
@@ -732,7 +769,7 @@ impl GraphSession {
         };
         for entry in self.dirty_node_keys.iter() {
             if let Some(record) = self.nodes.get(entry.key())
-                && record.kind == kind
+                && record.value.kind == kind
             {
                 keys.insert(entry.key().clone());
             }
@@ -754,6 +791,103 @@ impl GraphSession {
         self.dirty_baselines.clear();
         self.dirty.store(false, Ordering::Release);
     }
+
+    fn is_node_pinned(&self, key: &[u8]) -> bool {
+        self.dirty_node_keys.contains_key(key)
+            || self.dirty_promoted_keys.contains_key(key)
+            || self.dirty_suspect_keys.contains_key(key)
+    }
+
+    fn evict_clean_if_over_cap_locked(&self) {
+        let max_nodes = self.max_cached_nodes.load(Ordering::Relaxed);
+        if max_nodes == 0 {
+            return;
+        }
+        let tree_cap = (max_nodes / 2).max(1024);
+        let node_id_cap = max_nodes.saturating_mul(2);
+        if self.nodes.len() <= max_nodes
+            && self.edges.len() <= max_nodes
+            && self.tree_manifests.len() <= tree_cap
+            && self.tset_nodes.len() <= max_nodes
+            && self.node_ids.len() <= node_id_cap
+        {
+            return;
+        }
+        evict_clock_map(&self.nodes, max_nodes, |key| self.is_node_pinned(key));
+        self.evict_edges_locked(max_nodes);
+        evict_clock_map(&self.tree_manifests, tree_cap, |key| {
+            self.dirty_tree_manifests.contains_key(key)
+        });
+        evict_clock_map(&self.tset_nodes, max_nodes, |key| {
+            self.dirty_tset_nodes.contains_key(key)
+        });
+        if self.node_ids.len() > node_id_cap {
+            self.node_ids
+                .retain(|key, _| self.nodes.contains_key(key) || self.is_node_pinned(key));
+        }
+    }
+
+    fn evict_edges_locked(&self, max_nodes: usize) {
+        if self.edges.len() <= max_nodes {
+            return;
+        }
+        let target = max_nodes.saturating_mul(3) / 4;
+        let mut to_evict = self.edges.len().saturating_sub(target);
+        self.edges.retain(|key, _| {
+            if to_evict == 0
+                || self.dirty_edge_keys.contains_key(key)
+                || self.nodes.contains_key(key)
+            {
+                return true;
+            }
+            to_evict -= 1;
+            false
+        });
+        evict_clock_to_target(&self.edges, target, |key| {
+            self.dirty_edge_keys.contains_key(key)
+        });
+    }
+}
+
+fn evict_clock_map<K, V, F>(map: &DashMap<K, CachedEntry<V>>, cap: usize, is_pinned: F)
+where
+    K: Eq + Hash,
+    F: Fn(&K) -> bool,
+{
+    if map.len() > cap {
+        evict_clock_to_target(map, cap.saturating_mul(3) / 4, is_pinned);
+    }
+}
+
+fn evict_clock_to_target<K, V, F>(map: &DashMap<K, CachedEntry<V>>, target: usize, is_pinned: F)
+where
+    K: Eq + Hash,
+    F: Fn(&K) -> bool,
+{
+    let mut to_evict = map.len().saturating_sub(target);
+    if to_evict == 0 {
+        return;
+    }
+    map.retain(|key, entry| {
+        if to_evict == 0 || is_pinned(key) {
+            return true;
+        }
+        if entry.referenced.swap(false, Ordering::Relaxed) {
+            return true;
+        }
+        to_evict -= 1;
+        false
+    });
+    if to_evict == 0 {
+        return;
+    }
+    map.retain(|key, _| {
+        if to_evict == 0 || is_pinned(key) {
+            return true;
+        }
+        to_evict -= 1;
+        false
+    });
 }
 
 impl GraphStore for GraphSession {
@@ -769,6 +903,10 @@ impl GraphStore for GraphSession {
         self.rehomed
     }
 
+    fn set_max_cached_nodes(&self, max_nodes: usize) {
+        self.max_cached_nodes.store(max_nodes, Ordering::Relaxed);
+    }
+
     fn begin_run(&self) -> Result<(u64, bool)> {
         GraphSession::begin_run(self)
     }
@@ -780,7 +918,8 @@ impl GraphStore for GraphSession {
     fn get_node(&self, key: &[u8]) -> Result<Option<NodeRecord>> {
         self.counters.nodes_read.fetch_add(1, Ordering::Relaxed);
         if let Some(cached) = self.nodes.get(key) {
-            return Ok(Some(cached.clone()));
+            cached.touch();
+            return Ok(Some(cached.value.clone()));
         }
         let _guard = self.commit_lock.read();
         self.get_node_unlocked(key)
@@ -789,7 +928,8 @@ impl GraphStore for GraphSession {
     fn get_node_state(&self, key: &[u8]) -> Result<Option<NodeState>> {
         let _guard = self.commit_lock.read();
         if let Some(cached) = self.nodes.get(key) {
-            return Ok(cached.value.is_some().then_some(cached.state));
+            cached.touch();
+            return Ok(cached.value.value.is_some().then_some(cached.value.state));
         }
         if self.dirty_suspect_keys.contains_key(key) {
             return Ok(Some(NodeState::Suspect));
@@ -805,10 +945,11 @@ impl GraphStore for GraphSession {
     fn get_forward_edges(&self, node_key: &[u8]) -> Result<Arc<[Edge]>> {
         let _guard = self.commit_lock.read();
         if let Some(cached) = self.edges.get(node_key) {
+            cached.touch();
             self.counters
                 .forward_edges_read
-                .fetch_add(cached.len() as u64, Ordering::Relaxed);
-            return Ok(Arc::clone(&cached));
+                .fetch_add(cached.value.len() as u64, Ordering::Relaxed);
+            return Ok(Arc::clone(&cached.value));
         }
         let loaded: Arc<[Edge]> = {
             let reader = self.reader_pool.checkout()?;
@@ -820,8 +961,9 @@ impl GraphStore for GraphSession {
         let entry = self
             .edges
             .entry(node_key.to_vec())
-            .or_insert_with(|| Arc::clone(&loaded));
-        Ok(Arc::clone(&entry))
+            .or_insert_with(|| CachedEntry::new(Arc::clone(&loaded)));
+        entry.touch();
+        Ok(Arc::clone(&entry.value))
     }
 
     fn list_keys_by_kind(&self, kind: KeyKind) -> Result<Vec<Vec<u8>>> {
@@ -838,7 +980,8 @@ impl GraphStore for GraphSession {
         let mut by_key = BTreeMap::new();
         for (key, row) in rows {
             if let Some(cached) = self.nodes.get(&key) {
-                by_key.insert(key, cached.clone());
+                cached.touch();
+                by_key.insert(key, cached.value.clone());
                 continue;
             }
             self.node_ids.insert(key.clone(), row.node_id);
@@ -863,14 +1006,18 @@ impl GraphStore for GraphSession {
                 record.error = None;
                 record.updated_run_id = *run_id;
             }
-            let entry = self.nodes.entry(key.clone()).or_insert(record);
-            by_key.insert(key, entry.clone());
+            let entry = self
+                .nodes
+                .entry(key.clone())
+                .or_insert_with(|| CachedEntry::new(record));
+            entry.touch();
+            by_key.insert(key, entry.value.clone());
         }
         for entry in self.dirty_node_keys.iter() {
             if let Some(record) = self.nodes.get(entry.key())
-                && record.kind == kind
+                && record.value.kind == kind
             {
-                by_key.insert(entry.key().clone(), record.clone());
+                by_key.insert(entry.key().clone(), record.value.clone());
             }
         }
         self.counters
@@ -899,7 +1046,8 @@ impl GraphStore for GraphSession {
     fn get_tree_manifest(&self, tree_sha256: &str) -> Result<Option<Arc<TreeManifest>>> {
         let _guard = self.commit_lock.read();
         if let Some(cached) = self.tree_manifests.get(tree_sha256) {
-            return Ok(Some(Arc::clone(&cached)));
+            cached.touch();
+            return Ok(Some(Arc::clone(&cached.value)));
         }
         let raw = {
             let reader = self.reader_pool.checkout()?;
@@ -913,15 +1061,17 @@ impl GraphStore for GraphSession {
         let entry = self
             .tree_manifests
             .entry(tree_sha256.to_string())
-            .or_insert_with(|| Arc::new(manifest));
-        Ok(Some(Arc::clone(&entry)))
+            .or_insert_with(|| CachedEntry::new(Arc::new(manifest)));
+        entry.touch();
+        Ok(Some(Arc::clone(&entry.value)))
     }
 
     fn put_tree_manifest(&self, manifest: TreeManifest) -> Result<()> {
         let _guard = self.commit_lock.read();
         let sha = manifest.tree_digest.sha256.clone();
         if !self.tree_manifests.contains_key(&sha) {
-            self.tree_manifests.insert(sha.clone(), Arc::new(manifest));
+            self.tree_manifests
+                .insert(sha.clone(), CachedEntry::new(Arc::new(manifest)));
             self.dirty_tree_manifests.insert(sha, ());
             self.dirty.store(true, Ordering::Release);
         }
@@ -931,7 +1081,8 @@ impl GraphStore for GraphSession {
     fn get_tset_node(&self, node_id: &str) -> Result<Option<Arc<TSetNode>>> {
         let _guard = self.commit_lock.read();
         if let Some(cached) = self.tset_nodes.get(node_id) {
-            return Ok(Some(Arc::clone(&cached)));
+            cached.touch();
+            return Ok(Some(Arc::clone(&cached.value)));
         }
         let raw = {
             let reader = self.reader_pool.checkout()?;
@@ -945,14 +1096,16 @@ impl GraphStore for GraphSession {
         let entry = self
             .tset_nodes
             .entry(node_id.to_string())
-            .or_insert_with(|| Arc::new(node));
-        Ok(Some(Arc::clone(&entry)))
+            .or_insert_with(|| CachedEntry::new(Arc::new(node)));
+        entry.touch();
+        Ok(Some(Arc::clone(&entry.value)))
     }
 
     fn put_tset_node(&self, node_id: String, node: TSetNode) -> Result<()> {
         let _guard = self.commit_lock.read();
         if !self.tset_nodes.contains_key(&node_id) {
-            self.tset_nodes.insert(node_id.clone(), Arc::new(node));
+            self.tset_nodes
+                .insert(node_id.clone(), CachedEntry::new(Arc::new(node)));
             self.dirty_tset_nodes.insert(node_id, ());
             self.dirty.store(true, Ordering::Release);
         }

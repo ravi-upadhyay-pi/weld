@@ -34,6 +34,16 @@ pub struct DaemonMeta {
     pub env_fingerprint: String,
 }
 
+/// Prepared executable invocation returned by `weld run` builds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedRun {
+    pub program: String,
+    pub fixed_args: Vec<String>,
+    pub run_args: Vec<String>,
+    #[serde(default)]
+    pub watch_notify: bool,
+}
+
 /// Request sent from the thin CLI client to the resident workspace daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientRequest {
@@ -41,6 +51,9 @@ pub enum ClientRequest {
         cli_args: Vec<String>,
         cwd: String,
         stream_events: bool,
+    },
+    WaitChanges {
+        debounce_ms: u64,
     },
     Status,
     Stop,
@@ -60,7 +73,7 @@ pub struct CommandResponse {
     pub ok: bool,
     pub exit_code: u8,
     pub output_json: Option<String>,
-    pub run_exec: Option<(String, Vec<String>, Vec<String>)>,
+    pub run_exec: Option<PreparedRun>,
     pub daemon_pid: u32,
     pub error: Option<String>,
 }
@@ -94,7 +107,7 @@ impl CommandResponse {
     pub fn from_output(
         daemon_pid: u32,
         output: CommandOutput,
-        run_exec: Option<(String, Vec<String>, Vec<String>)>,
+        run_exec: Option<PreparedRun>,
     ) -> Self {
         let exit_code = if output.ok {
             0

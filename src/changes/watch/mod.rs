@@ -10,16 +10,28 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::Ordering;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use dashmap::DashMap;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use parking_lot::Condvar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use parking_lot::Mutex;
 
 use crate::changes::ChangeSource;
 use crate::changes::DefaultChangeSource;
 use crate::changes::ReconcileOutcome;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::changes::WatchWaitStatus;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::changes::git::decode_git_baseline;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -44,6 +56,10 @@ use crate::store::GraphStore;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_TRACKED_DIRTY_PATHS: usize = 512;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const WAIT_POLL_SLICE: Duration = Duration::from_millis(200);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 trait PlatformWatcher: Send {
@@ -51,11 +67,50 @@ trait PlatformWatcher: Send {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Default)]
+pub(super) struct ChangeNotifier {
+    seq: Mutex<u64>,
+    ready: Condvar,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ChangeNotifier {
+    fn new() -> Self {
+        Self {
+            seq: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn current_seq(&self) -> u64 {
+        *self.seq.lock()
+    }
+
+    fn notify(&self) {
+        let mut seq = self.seq.lock();
+        *seq = seq.wrapping_add(1);
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct DirtySet {
     initialized: bool,
     overflowed: bool,
     paths: BTreeSet<String>,
+    // Lock order invariant: always acquire `DirtySet` before `ChangeNotifier::seq`.
+    notifier: Arc<ChangeNotifier>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl DirtySet {
+    fn new(notifier: Arc<ChangeNotifier>) -> Self {
+        Self {
+            initialized: false,
+            overflowed: false,
+            paths: BTreeSet::new(),
+            notifier,
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -69,6 +124,8 @@ struct RepoWatchState {
 /// Pluggable OS-watcher change source wrapping a fallback `ChangeSource`.
 pub struct WatchChangeSource {
     fallback: Arc<dyn ChangeSource>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    notifier: Arc<ChangeNotifier>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     repos: DashMap<RepoId, Arc<Mutex<RepoWatchState>>>,
 }
@@ -90,6 +147,8 @@ impl WatchChangeSource {
         Self {
             fallback,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            notifier: Arc::new(ChangeNotifier::new()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             repos: DashMap::new(),
         }
     }
@@ -101,12 +160,64 @@ impl WatchChangeSource {
             .or_insert_with(|| {
                 Arc::new(Mutex::new(RepoWatchState {
                     repo_root: repo_root.to_path_buf(),
-                    dirty: Arc::new(Mutex::new(DirtySet::default())),
+                    dirty: Arc::new(Mutex::new(DirtySet::new(Arc::clone(&self.notifier)))),
                     ignore_files: Vec::new(),
                     watcher: None,
                 }))
             })
             .clone()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn has_active_watcher(&self) -> bool {
+        self.repos
+            .iter()
+            .any(|entry| entry.value().lock().watcher.is_some())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn has_pending_dirty(&self) -> bool {
+        self.repos.iter().any(|entry| {
+            let state = entry.value().lock();
+            let dirty = state.dirty.lock();
+            dirty.overflowed || !dirty.paths.is_empty()
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn debounce_changes(
+        &self,
+        debounce: Duration,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> WatchWaitStatus {
+        if debounce.is_zero() {
+            return WatchWaitStatus::Changed;
+        }
+        let started = Instant::now();
+        let max_until = (started + MAX_DEBOUNCE_WINDOW.max(debounce)).min(deadline);
+        let mut quiet_until = (started + debounce).min(max_until);
+        let mut seen_seq = self.notifier.current_seq();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return WatchWaitStatus::Cancelled;
+            }
+            let now = Instant::now();
+            if now >= quiet_until || now >= max_until {
+                return WatchWaitStatus::Changed;
+            }
+            let wait_time = quiet_until
+                .saturating_duration_since(now)
+                .min(WAIT_POLL_SLICE);
+            let mut seq = self.notifier.seq.lock();
+            if *seq == seen_seq {
+                let _ = self.notifier.ready.wait_for(&mut seq, wait_time);
+            }
+            if *seq != seen_seq {
+                seen_seq = *seq;
+                quiet_until = (Instant::now() + debounce).min(max_until);
+            }
+        }
     }
 }
 
@@ -216,7 +327,7 @@ impl ChangeSource for WatchChangeSource {
                     state.watcher = Some(watcher);
                 }
                 Err(_) => {
-                    state.dirty.lock().overflowed = true;
+                    mark_dirty_overflow(&mut state.dirty.lock());
                 }
             }
             let outcome =
@@ -243,7 +354,7 @@ impl ChangeSource for WatchChangeSource {
         let mut changed = match recheck_candidate_paths(repo_id, repo_root, store, &paths, stats) {
             Ok(keys) => keys,
             Err(err) => {
-                state.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut state.dirty.lock());
                 return Err(err);
             }
         };
@@ -260,7 +371,7 @@ impl ChangeSource for WatchChangeSource {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    state.dirty.lock().overflowed = true;
+                    mark_dirty_overflow(&mut state.dirty.lock());
                     return Err(err);
                 }
             }
@@ -269,7 +380,7 @@ impl ChangeSource for WatchChangeSource {
             match recheck_dirs_and_packages(repo_id, repo_root, store, &direct_dirs, false) {
                 Ok(keys) => changed.extend(keys),
                 Err(err) => {
-                    state.dirty.lock().overflowed = true;
+                    mark_dirty_overflow(&mut state.dirty.lock());
                     return Err(err);
                 }
             }
@@ -295,7 +406,7 @@ impl ChangeSource for WatchChangeSource {
             if git_state.dirty_paths.len() > MAX_TRACKED_DIRTY_PATHS {
                 git_state.dirty_paths.clear();
                 git_state.git_head = None;
-                state.dirty.lock().overflowed = true;
+                mark_dirty_overflow(&mut state.dirty.lock());
             }
             store.set_baseline(
                 repo_id.clone(),
@@ -355,21 +466,70 @@ impl ChangeSource for WatchChangeSource {
     fn invalidate_watch_state(&self) {
         for entry in self.repos.iter() {
             let state = entry.value().lock();
-            state.dirty.lock().overflowed = true;
+            mark_dirty_overflow(&mut state.dirty.lock());
+        }
+    }
+
+    fn supports_watch_wait(&self) -> bool {
+        self.has_active_watcher()
+    }
+
+    fn wait_for_changes(
+        &self,
+        debounce: Duration,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> WatchWaitStatus {
+        if !self.has_active_watcher() {
+            return WatchWaitStatus::Unsupported;
+        }
+        let deadline = Instant::now() + timeout;
+        let observed_seq = self.notifier.current_seq();
+        if self.has_pending_dirty() {
+            return self.debounce_changes(debounce, deadline, cancel);
+        }
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return WatchWaitStatus::Cancelled;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return WatchWaitStatus::Timeout;
+            }
+            let slice = deadline.saturating_duration_since(now).min(WAIT_POLL_SLICE);
+            let changed = {
+                let mut seq = self.notifier.seq.lock();
+                if *seq == observed_seq {
+                    let _ = self.notifier.ready.wait_for(&mut seq, slice);
+                }
+                *seq != observed_seq
+            };
+            if changed || self.has_pending_dirty() {
+                return self.debounce_changes(debounce, deadline, cancel);
+            }
         }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn mark_dirty_overflow(dirty: &mut DirtySet) {
+    dirty.overflowed = true;
+    dirty.paths.clear();
+    dirty.notifier.notify();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn record_dirty_path(dirty: &mut DirtySet, rel_path: String) {
     if dirty.overflowed {
+        dirty.notifier.notify();
         return;
     }
     dirty.paths.insert(rel_path);
     if dirty.paths.len() > MAX_TRACKED_DIRTY_PATHS {
-        dirty.overflowed = true;
-        dirty.paths.clear();
+        mark_dirty_overflow(dirty);
+        return;
     }
+    dirty.notifier.notify();
 }
 
 #[cfg(target_os = "linux")]

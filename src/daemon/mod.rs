@@ -8,6 +8,7 @@ mod server;
 
 use std::env;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 #[cfg(not(unix))]
@@ -22,7 +23,15 @@ use crate::fs_util::env_truthy;
 pub use crate::daemon::protocol::ClientRequest;
 pub use crate::daemon::protocol::CommandResponse;
 pub use crate::daemon::protocol::DaemonMeta;
+pub use crate::daemon::protocol::PreparedRun;
 pub use crate::daemon::protocol::ServerFrame;
+
+/// Outcome of waiting for workspace edits through the resident daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonWaitResult {
+    Changed,
+    Cancelled,
+}
 
 /// Returns true when this CLI invocation should execute through the resident workspace daemon.
 pub fn is_daemon_eligible(args: &CliArgs) -> bool {
@@ -103,6 +112,23 @@ pub fn flush_if_running(repo_root: &Path) -> Result<bool> {
     {
         let _ = repo_root;
         Ok(false)
+    }
+}
+
+/// Waits for debounced OS-watcher file edits via the repo's resident daemon.
+pub fn wait_for_changes_via_daemon(
+    repo_root: &Path,
+    debounce_ms: u64,
+    cancel: &AtomicBool,
+) -> Result<DaemonWaitResult> {
+    #[cfg(unix)]
+    {
+        client::wait_for_changes_via_daemon(repo_root, debounce_ms, cancel)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (repo_root, debounce_ms, cancel);
+        bail!("--watch is only supported on Unix platforms")
     }
 }
 

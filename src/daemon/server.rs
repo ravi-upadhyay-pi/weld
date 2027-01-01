@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::fs::Permissions;
+use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::mem;
 use std::os::unix::fs::PermissionsExt;
@@ -22,17 +23,21 @@ use std::time::Instant;
 use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
+use libc::MSG_DONTWAIT;
+use libc::MSG_PEEK;
+use libc::POLLERR;
+use libc::POLLHUP;
 use libc::POLLIN;
 use libc::SIGINT;
 use libc::SIGTERM;
 use libc::c_int;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 use libc::c_void;
 use libc::pollfd;
 use libc::sigaction;
 use libc::sigemptyset;
 use parking_lot::Mutex;
 
+use crate::changes::WatchWaitStatus;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::BuildPhase;
@@ -44,6 +49,7 @@ use crate::daemon::paths::try_lock_daemon;
 use crate::daemon::protocol::ClientRequest;
 use crate::daemon::protocol::CommandResponse;
 use crate::daemon::protocol::DaemonMeta;
+use crate::daemon::protocol::PreparedRun;
 use crate::daemon::protocol::ServerFrame;
 use crate::daemon::protocol::read_frame;
 use crate::daemon::protocol::write_frame;
@@ -65,8 +71,6 @@ const AUTO_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 
-type PreparedRunExec = Option<(String, Vec<String>, Vec<String>)>;
-
 struct ServerState {
     runtime: WorkspaceRuntime,
     meta: DaemonMeta,
@@ -74,6 +78,7 @@ struct ServerState {
     meta_path: PathBuf,
     command_lock: Mutex<()>,
     active_runs: AtomicUsize,
+    active_watchers: AtomicUsize,
     last_activity: Mutex<Instant>,
     last_sweep: Mutex<Option<Instant>>,
     sweep_running: AtomicBool,
@@ -94,6 +99,15 @@ struct SweepRunningGuard<'a>(&'a AtomicBool);
 impl Drop for SweepRunningGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ActiveWatcherGuard<'a>(&'a ServerState);
+
+impl Drop for ActiveWatcherGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.last_activity.lock() = Instant::now();
+        self.0.active_watchers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -126,6 +140,7 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
         meta_path: meta_file,
         command_lock: Mutex::new(()),
         active_runs: AtomicUsize::new(0),
+        active_watchers: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
         last_sweep: Mutex::new(None),
         sweep_running: AtomicBool::new(false),
@@ -139,6 +154,7 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
             break;
         }
         if state.active_runs.load(Ordering::Acquire) == 0
+            && state.active_watchers.load(Ordering::Acquire) == 0
             && state.last_activity.lock().elapsed() >= idle_timeout
         {
             break;
@@ -319,6 +335,9 @@ fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
             };
             let _ = write_frame(&mut stream, &ServerFrame::Finished(resp));
         }
+        ClientRequest::WaitChanges { debounce_ms } => {
+            handle_wait_changes(&state, &mut stream, debounce_ms);
+        }
         ClientRequest::Run {
             cli_args,
             cwd,
@@ -359,7 +378,7 @@ fn execute_daemon_request(
     } else {
         ProgressReporter::disabled()
     };
-    if let Command::Run { target, args } = &parsed.command {
+    if let Command::Run { target, args, .. } = &parsed.command {
         return match prepare_daemon_run(
             &state.runtime,
             &parsed,
@@ -389,6 +408,87 @@ fn execute_daemon_request(
     }
 }
 
+fn handle_wait_changes(state: &ServerState, stream: &mut UnixStream, debounce_ms: u64) {
+    state.active_watchers.fetch_add(1, Ordering::AcqRel);
+    let _guard = ActiveWatcherGuard(state);
+    let debounce = Duration::from_millis(debounce_ms);
+    let slice = Duration::from_millis(POLL_INTERVAL_MS as u64);
+    let cancel = AtomicBool::new(false);
+    loop {
+        if state.shutdown.load(Ordering::Acquire) || SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+            let _ = write_frame(
+                stream,
+                &ServerFrame::Finished(CommandResponse::ok(
+                    state.meta.pid,
+                    Some("shutdown".to_string()),
+                )),
+            );
+            return;
+        }
+        if client_disconnected(stream) {
+            return;
+        }
+        match state
+            .runtime
+            .change_source
+            .wait_for_changes(debounce, slice, &cancel)
+        {
+            WatchWaitStatus::Changed => {
+                let _ = write_frame(
+                    stream,
+                    &ServerFrame::Finished(CommandResponse::ok(
+                        state.meta.pid,
+                        Some("changed".to_string()),
+                    )),
+                );
+                return;
+            }
+            WatchWaitStatus::Unsupported => {
+                let _ = write_frame(
+                    stream,
+                    &ServerFrame::Finished(CommandResponse::err(
+                        state.meta.pid,
+                        1,
+                        "OS filesystem watcher is unavailable for --watch".to_string(),
+                    )),
+                );
+                return;
+            }
+            WatchWaitStatus::Cancelled => return,
+            WatchWaitStatus::Timeout => {}
+        }
+    }
+}
+
+fn client_disconnected(stream: &UnixStream) -> bool {
+    let mut pfd = pollfd {
+        fd: stream.as_raw_fd(),
+        events: POLLIN | POLLHUP | POLLERR,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready <= 0 {
+        return false;
+    }
+    if pfd.revents & (POLLHUP | POLLERR) != 0 {
+        return true;
+    }
+    if pfd.revents & POLLIN != 0 {
+        let mut byte = [0u8; 1];
+        let peeked = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                byte.as_mut_ptr().cast::<c_void>(),
+                1,
+                MSG_PEEK | MSG_DONTWAIT,
+            )
+        };
+        return peeked == 0
+            || (peeked < 0 && IoError::last_os_error().kind() != ErrorKind::WouldBlock);
+    }
+    false
+}
+
 fn prepare_daemon_run(
     runtime: &WorkspaceRuntime,
     args: &CliArgs,
@@ -397,19 +497,12 @@ fn prepare_daemon_run(
     cwd: &Path,
     progress: &ProgressReporter,
     start: Instant,
-) -> Result<(CommandOutput, PreparedRunExec)> {
+) -> Result<(CommandOutput, Option<PreparedRun>)> {
     progress.set_phase(BuildPhase::Resolving);
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
-    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg) {
-        Ok((prog_path, fixed_args, output)) => (
-            output,
-            Some((
-                prog_path.to_string_lossy().to_string(),
-                fixed_args,
-                run_args.to_vec(),
-            )),
-        ),
+    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg, run_args) {
+        Ok((prepared, output)) => (output, Some(prepared)),
         Err(err) => (failed_output_from_error("run", &err), None),
     };
     commit_session_state(&session, &args.command, &output)?;
