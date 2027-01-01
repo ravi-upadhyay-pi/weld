@@ -125,14 +125,21 @@ priv fn program(root: str, name: str, search: str) -> str needs { std.sys.Fs } f
     let staged = "$root/${weld.model.label.normalize_rel_path(name)?}"
     if executable(staged) { return staged }
     if std.os.target() is .Windows && executable("$staged.exe") { return "$staged.exe" }
+    if host_program(name, search) is .Some(path) { return path }
+    fail weld.error.msg("tool '$name' not executable in staged inputs or explicit PATH")
+}
+
+/// Use exactly the same explicit PATH lookup for execution and action keys.
+pub fn host_program(name: str, search: str) -> Option<str> needs { std.sys.Fs } {
+    if std.path.OsPath.from_str(name).is_absolute() { return .Some(name.clone()) }
     if !name.contains("/") && !name.contains("\\") {
         for dir in search.split(if std.os.target() is .Windows { ";" } else { ":" }) {
             if !std.path.OsPath.from_str(dir).is_absolute() { continue }
-            if executable("$dir/$name") { return "$dir/$name" }
-            if std.os.target() is .Windows && executable("$dir/$name.exe") { return "$dir/$name.exe" }
+            if executable("$dir/$name") { return .Some("$dir/$name") }
+            if std.os.target() is .Windows && executable("$dir/$name.exe") { return .Some("$dir/$name.exe") }
         }
     }
-    fail weld.error.msg("tool '$name' not executable in staged inputs or explicit PATH")
+    .None
 }
 
 priv fn executable(path: str) -> bool needs { std.sys.Fs } {

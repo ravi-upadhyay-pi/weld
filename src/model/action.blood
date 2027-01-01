@@ -93,6 +93,7 @@ pub struct ActionSpec {
     pub outputs: Vec<DeclaredOutput>
     pub local_only: bool = false
     pub runtime: Vec<str> = []
+    pub host_tools: Map<str, str> = Map.new()
     pub strict: bool = false
     pub hidden: Vec<ArtifactId> = []
     pub validation: bool = false

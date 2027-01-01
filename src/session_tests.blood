@@ -412,3 +412,23 @@ test "dispatch_validates_build_and_runs_test_provider_only_for_tests" {
         assert report.stats.actions_executed == 1 && report.stats.cache_local_hits == 2
     }
 }
+
+test "dispatch_replacing_a_path_tool_invalidates_a_passing_test" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("weld-host-tool")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.write_text("$root/BUILD", "repo(\"app\")\ntest(name: \"check\", cmd: [\"check-tool\"], env: {PATH: \"$root\"})")?
+        let args: Vec<str> = ["--repo", root.clone(), "--sandbox", "off", "--no-daemon", "--json", "test", ":check"]
+        let first = std.sys.AtomicFile.create("$root/check-tool", 0o755)?
+        first.write_all("#!/bin/sh\nexit 0\n") catch { e => { std.sys.AtomicFile.abort(move first); fail e } }
+        std.sys.AtomicFile.commit(move first)?
+        assert successful_report(args)?.tests[0].passed
+        assert successful_report(args)?.tests[0].cases[0].cached
+
+        std.sys.write_text("$root/check-tool", "#!/bin/sh\nexit 1\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert (try dispatch(args)).err() == .Some(weld.error.msg("tests failed"))
+        }
+    }
+}

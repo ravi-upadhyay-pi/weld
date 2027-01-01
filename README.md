@@ -141,8 +141,9 @@ Weld saves the build plan, observed inputs, and action results in
 `weld-out/graph.db`. A new process can reuse a plan after checking its build
 files and glob matches. Independent local actions run in parallel (`-j` sets
 the limit). A cached action must match its declaration, platform and declared
-inputs. If a tool is only named by a host path, Weld cannot tell when its
-contents change. Declare the tool as an input when that matters.
+inputs. Weld fingerprints host executables and the compiler binaries in
+runtime profiles. It does not infer all libraries, headers or helpers used by
+a process. Declare a complete toolchain as inputs for reproducible builds.
 With Git, it considers committed changes and both the old and current lists
 of dirty paths. If it cannot establish a reliable delta, it rechecks inputs.
 
@@ -447,8 +448,8 @@ For additional read-only system tools, declare `runtime: ["clang"]` (or
 or `ctx.actions.map`. These are [fixed profiles](src/model/runtime.blood), not
 arbitrary mount paths. They do not set `PATH` or inherit host variables. For
 example, set `env: { PATH: "/usr/bin", HOME: "$(scratch)" }` to give a tool a
-private writable home. Profiles affect the action key; declare compiler
-artifacts as inputs to track the actual compiler bytes.
+private writable home. Profiles and their executable hashes affect the action
+key. An executable started indirectly by a script must be declared separately.
 
 This is not a boundary for hostile builds.
 It does not sandbox Weld itself, repository operations, downloads or the

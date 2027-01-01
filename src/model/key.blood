@@ -17,6 +17,7 @@ pub enum KeyKind {
     TestRun
     ActionCache
     Published
+    HostTool
 }
 
 pub fn KeyKind.as_i64(kind: KeyKind) -> i64 {
@@ -35,6 +36,7 @@ pub fn KeyKind.as_i64(kind: KeyKind) -> i64 {
         .TestRun => 11
         .ActionCache => 12
         .Published => 13
+        .HostTool => 14
     }
 }
 
@@ -54,6 +56,7 @@ pub fn KeyKind.from_i64(raw: i64) -> Option<KeyKind> {
         11 => .Some(.TestRun)
         12 => .Some(.ActionCache)
         13 => .Some(.Published)
+        14 => .Some(.HostTool)
         _ => .None
     }
 }
@@ -74,6 +77,7 @@ pub enum Key {
     MapBatch { owner: weld.model.label.ConfiguredLabel, map_name: str, batch_id: str }
     ActionCache { digest: str }
     Published
+    HostTool { path: str }
     TestRun { label: weld.model.label.ConfiguredLabel, case_key: str }
 }
 
@@ -92,6 +96,7 @@ pub fn Key.kind(key: Key) -> KeyKind {
         .MapBatch { .. } => .MapBatch
         .ActionCache { .. } => .ActionCache
         .Published => .Published
+        .HostTool { .. } => .HostTool
         .TestRun { .. } => .TestRun
     }
 }
@@ -123,6 +128,7 @@ pub fn Key.display_short(key: Key) -> str {
         .MapBatch { owner, map_name, batch_id } => "map_batch:${owner.format()}:$map_name:$batch_id"
         .ActionCache { digest } => "ac:$digest"
         .Published => "published"
+        .HostTool { path } => "host-tool:$path"
         .TestRun { label, case_key } => "test:${label.format()}:$case_key"
     }
 }

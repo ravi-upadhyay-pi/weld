@@ -13,6 +13,7 @@ priv struct Session {
     offline: bool
     strict: Option<bool>
     aliases: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactId> = Map.new()
+    tools: Map<str, str> = Map.new()
     sources: Map<weld.model.action.ArtifactId, str> = Map.new()
     deferred: Map<weld.model.key.Key, Recipe> = Map.new()
     ready: Set<weld.model.action.ArtifactId> = Set.new()
@@ -230,6 +231,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         return s.run_callback(mut db, roots, step, declared, expansion, options)?
     }
     let spec = declared.clone()
+    spec.host_tools = host_tools(mut db, mut s.ledger, mut s.tools, spec, step.inputs)?
     if spec.kind is .Map { .. } {
         spec.strict = s.strict ?? true
         let key = weld.model.key.Key.MapDiscover { owner: step.owner.clone(), map_name: spec.identifier.clone() }

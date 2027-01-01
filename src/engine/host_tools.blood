@@ -1,0 +1,65 @@
+namespace weld.engine.session
+
+@derive(std.Json)
+priv struct ToolIdentity {
+    stamp: str
+    digest: str
+}
+
+// Track executable contents in action fingerprints, not machine-specific
+// inode identities. Stamps are only an optimization for local hashing.
+priv fn host_tools(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, mut memo: Map<str, str>, spec: weld.model.action.ActionSpec, inputs: [weld.model.action.ArtifactId]) -> Map<str, str> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let tools: Set<str> = Set.new()
+    match spec.kind {
+        .Run { cmd, env, .. } => executable(mut tools, cmd, env, inputs)
+        .Map { discover_cmd, batch_cmd, env, .. } => {
+            executable(mut tools, discover_cmd, env, inputs)
+            executable(mut tools, batch_cmd, env, inputs)
+        }
+        _ => return Map.new()
+    }
+    for runtime in spec.runtime {
+        for path in weld.model.policy.runtime_paths(runtime)? { let _ = tools.insert(path.clone()) }
+    }
+    let hashes: Map<str, str> = Map.new()
+    for path in tools.items_view() {
+        if !memo.contains(path) {
+            let digest = tool_digest(mut db, mut ledger, path)?
+            memo.insert(path.clone(), digest)
+        }
+        let digest = memo.get(path) ?? continue
+        if !digest.is_empty() { hashes.insert(path.clone(), digest) }
+    }
+    hashes
+}
+
+priv fn executable(mut tools: Set<str>, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], inputs: [weld.model.action.ArtifactId]) needs { std.sys.Fs } {
+    if cmd.parts.is_empty() { return }
+    let .Literal(name) = cmd.parts[0] else { return }
+    if !std.path.OsPath.from_str(name).is_absolute() {
+        for id in inputs { if id.canonical_rel_path() == name { return } }
+    }
+    let search = ""
+    for entry in env {
+        if entry.name == "PATH" && entry.value.parts.len() == 1 && entry.value.parts[0] is .Literal(path) { search = path.clone() }
+    }
+    if weld.exec.sandbox.host_program(name, search) is .Some(path) { let _ = tools.insert(path) }
+}
+
+priv fn tool_digest(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let resolved = std.sys.Fs.resolve(path) ?? return ""
+    let info = std.sys.Fs.stat(resolved) ?? return ""
+    if !weld.model.policy.executable(resolved, info) { return "" }
+    let stamp = "$resolved:${info.dev}:${info.inode}:${info.inode_hi}:${info.len}:${info.modified.ns}:${info.changed.ns}"
+    let key = weld.model.key.Key.HostTool { path: path.clone() }
+    let old = ledger.read(mut db, key) catch { e => fail weld.error.msg("read tool identity: $e") }
+    if info.changed.ns != 0 && info.dev != 0 && (info.inode != 0 || info.inode_hi != 0) && old is .Some(node) {
+        if (try std.json.decode<ToolIdentity>(node.value_json)) is .Ok(saved) && saved.stamp == stamp { return saved.digest }
+    }
+    let bytes = std.sys.Fs.read(resolved) catch { e => fail weld.error.from_io(path, e) }
+    let after = std.sys.Fs.stat(resolved) catch { e => fail weld.error.from_io(path, e) }
+    if after != info { fail weld.error.msg("tool changed while hashing '$path'") }
+    let digest = weld.model.digest.sha256_hex(bytes)
+    let _ = ledger.record(key, old, std.json.encode(ToolIdentity { stamp, digest: digest.clone() }), [])
+    digest
+}

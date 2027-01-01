@@ -2,7 +2,10 @@ namespace weld.store.graph
 
 /// Use a single zlib stream so corruption is detected before changing the graph.
 pub fn save_snapshot(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
-    let data = std.json.encode(snapshot(mut db)?)
+    let state = snapshot(mut db)?
+    // Device and inode stamps cannot authenticate another machine's tools.
+    state.entries = state.entries.filter { entry => entry.node.kind != .HostTool }
+    let data = std.json.encode(state)
     std.sys.Fs.write_atomic(path, std.compress.deflate.deflate_zlib(data))?
 }
 
