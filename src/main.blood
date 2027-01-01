@@ -59,6 +59,9 @@ priv fn dispatch(args: Vec<str>) -> str
     }
     if opt.watch {
         let roots = repositories(d, opt.globals)?
+        if opt.command == "run" {
+            return weld.daemon.watch_run(roots, opt.watch_notify) { try prepare_run(cwd, opt, mut memo) }?
+        }
         return weld.daemon.watch(roots) { try invoke(cwd, args, mut memo) }?
     }
     if opt.out.is_empty() && opt.globals.stats_json.is_empty() && opt.globals.overrides.is_empty() && !opt.globals.no_daemon && std.sys.Env.var("WELD_NO_DAEMON") != .Some("1") && (opt.command == "build" || opt.command == "test" || opt.command.ends_with("query")) {
@@ -106,10 +109,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
         "build" | "test" | "run" | "install" => {}
         _ => fail weld.error.msg("unsupported command: ${opt.command}")
     }
-    let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
-    let roots = repositories(d, opt.globals)?
-    let built = weld.engine.session.execute(d, roots, opt, config, mut memo)?
-    if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
+    let built = build(d, opt, mut memo)?
     if built.runnable is .Some(target) {
         if opt.command == "run" {
             std.sys.Fs.lock(lock, .Unlock) catch { e => fail weld.error.from_io(output, e) }
@@ -122,6 +122,30 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
         export_file(built.outputs[0].1, opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
     }
     weld.cli.render(built, opt)?
+}
+
+priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo) -> weld.engine.session.Build
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config, d.manifest.toolchains)?
+    let roots = repositories(d, opt.globals)?
+    let built = weld.engine.session.execute(d, roots, opt, config, mut memo)?
+    if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
+    built
+}
+
+priv fn prepare_run(cwd: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo) -> weld.daemon.Program
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let d = weld.repo.discover(cwd)?
+    if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
+    let output = "${d.repo_root}/weld-out"
+    let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let built = build(d, opt, mut memo)?
+    let .Some(target) = built.runnable else { fail weld.error.msg("missing runnable target") }
+    let command = weld.install.command(d.repo_root, target, opt.passthrough)?
+    weld.daemon.Program { command, target: target.label.target.format(), outputs: built.outputs.map { entry => entry.1.clone() } }
 }
 
 priv fn acquire(output: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {

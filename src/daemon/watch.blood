@@ -10,9 +10,75 @@ pub fn watch(roots: Map<str, str>, run: () -> Result<str, weld.error.WeldError>)
             .Ok(output) => std.sys.Stdio.write_out(output) catch { e => fail weld.error.from_io("stdout", e) }
             .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
         }
-        while !weld.changes.wait_batch(mut watcher, 60000)? {}
-        std.sys.Clock.sleep(std.time.millis(100))
-        let _ = weld.changes.wait_batch(mut watcher, 0)?
+        changed(mut watcher)?
     }
     ""
+}
+
+priv fn changed(mut watcher: watch.Watch) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { weld.error.WeldError } {
+    while !weld.changes.wait_batch(mut watcher, 60000)? {}
+    std.sys.Clock.sleep(std.time.millis(100))
+    let _ = weld.changes.wait_batch(mut watcher, 0)?
+}
+
+pub struct Program {
+    pub command: std.sys.Command
+    pub target: str
+    pub outputs: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Rebuilt {
+    event: str = "rebuilt"
+    ok: bool = true
+    target: str
+    outputs: Vec<str>
+}
+
+/// Keep the last successful executable alive while handling rebuild failures.
+pub fn watch_run(roots: Map<str, str>, notify: bool, prepare: () -> Result<Program, weld.error.WeldError>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } fails { weld.error.WeldError } {
+    let watcher = weld.changes.open(roots)?
+    defer watch.Watch.close(move watcher)
+    let program = loop {
+        match prepare() {
+            .Ok(next) => break next
+            .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
+        }
+        changed(mut watcher)?
+    }
+    while true {
+        if notify { program.command.env = .Some(watch_environment()) }
+        let child = std.sys.spawn_io(program.command, std.sys.SpawnOptions {
+            stdin: if notify { .Pipe } else { .Inherit }, stdout: .Inherit, stderr: .Inherit,
+            own_group: true, reset_sigpipe: true
+        }) catch { e => fail weld.error.from_io(program.command.program, e) }
+        defer std.sys.IoChild.abort(move child)
+        loop {
+            changed(mut watcher)?
+            match prepare() {
+                .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
+                .Ok(next) => {
+                    if notify {
+                        let event = Rebuilt { target: next.target.clone(), outputs: next.outputs.clone() }
+                        if (try child.write_all("${std.json.encode(event)}\n")).is_ok() { continue }
+                    }
+                    program = next
+                    break
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn watch_environment() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["WELD_WATCH=1"]
+    for pair in std.sys.Env.vars_bytes() {
+        let key = pair.key.to_str() ?? continue
+        if key == "WELD_WATCH" { continue }
+        let value = pair.value.to_str() ?? continue
+        env.push("$key=$value")
+    }
+    env
 }

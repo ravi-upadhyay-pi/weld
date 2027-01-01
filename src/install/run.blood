@@ -6,13 +6,7 @@ pub fn required(target: weld.model.provider.AnalysisResult) -> Vec<weld.model.ac
 }
 
 pub fn run(root: str, target: weld.model.provider.AnalysisResult, args: Vec<str>) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
-    let argv = render(launch(target)?, root)?
-    let cmd = std.sys.command(argv[0])
-    cmd.args = argv.slice(1, argv.len())
-    for arg in args { cmd.args.push(arg.clone()) }
-    cmd.cwd = root.clone()
-    cmd.stdout = .Inherit
-    cmd.stderr = .Inherit
+    let cmd = command(root, target, args)?
     let out = std.sys.Process.run_status(cmd) catch { e => fail weld.error.from_io(cmd.program, e) }
     match out.status {
         .Code(0) => ""
@@ -20,6 +14,17 @@ pub fn run(root: str, target: weld.model.provider.AnalysisResult, args: Vec<str>
         .Signal(n) => fail weld.error.msg("${cmd.program} terminated by signal $n")
         .Unknown => fail weld.error.msg("unknown exit status for ${cmd.program}")
     }
+}
+
+pub fn command(root: str, target: weld.model.provider.AnalysisResult, args: Vec<str>) -> std.sys.Command fails { weld.error.WeldError } {
+    let argv = render(launch(target)?, root)?
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = root.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd
 }
 
 priv struct Launch {
