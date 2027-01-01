@@ -43,6 +43,7 @@ use crate::model::label::normalize_rel_path;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::builtins::unpack_string_list;
 use crate::starlark::builtins::visit_str_dict;
+use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_cmd_json::any_projected_spec;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
@@ -224,7 +225,11 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         let extra = require_eval_extra(eval)?;
         let write_content = if let Some(text) = content.unpack_str() {
             WriteContent::Text(text.to_string())
-        } else if allow_args || with_inputs {
+        } else if allow_args
+            || with_inputs
+            || content.downcast_ref::<CmdArgsValue>().is_some()
+            || ListRef::from_value(content).is_some()
+        {
             let spec = value_to_cmd_args_spec(content).map_err(starlark::Error::new_other)?;
             if spec_uses_absolute(&spec, &|id| extra.resolve_tset_node(id)) {
                 return Err(starlark::Error::new_other(anyhow!(
@@ -234,7 +239,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             WriteContent::CmdArgs(spec)
         } else {
             return Err(starlark::Error::new_other(anyhow!(
-                "actions.write expects str (or cmd_args/list with allow_args=True or with_inputs=True)"
+                "actions.write expects str, cmd_args, or list"
             )));
         };
         push_single_output_action(

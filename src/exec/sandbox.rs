@@ -513,7 +513,10 @@ fn push_unique_ro(
 
 #[cfg(target_os = "linux")]
 fn handled_fs_for_abi(abi: u32) -> u64 {
-    let mut mask = LANDLOCK_ACCESS_FS_ABI1_MASK;
+    // Omit `LANDLOCK_ACCESS_FS_READ_DIR` so runtimes that preopen `/` as an `O_DIRECTORY`
+    // anchor (e.g. Node `node:wasi` / `uvwasi_init`) still start cleanly, while file reads,
+    // executions, and all mutations outside declared paths stay strictly denied.
+    let mut mask = LANDLOCK_ACCESS_FS_ABI1_MASK & !LANDLOCK_ACCESS_FS_READ_DIR;
     if abi >= 2 {
         mask |= LANDLOCK_ACCESS_FS_REFER;
     }

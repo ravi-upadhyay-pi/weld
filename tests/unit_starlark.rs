@@ -2157,7 +2157,7 @@ fn actions_write_dir_and_map_reject_invalid_calls_and_duplicates() {
     let write_bzl = r#"
 def _impl(ctx):
     out = ctx.actions.declare_output("out.txt")
-    ctx.actions.write(out, cmd_args("x"))
+    ctx.actions.write(out, 123)
     return [DefaultInfo(default_output = out)]
 r = rule(impl = _impl, attrs = {})
 "#;
@@ -2206,7 +2206,10 @@ r = rule(impl = _impl, attrs = {})
     let map_err = eval_case("m.bzl", map_bzl, false);
 
     // Assert: each invalid call returns an explicit error.
-    assert!(write_err.contains("allow_args=True"), "{write_err}");
+    assert!(
+        write_err.contains("actions.write expects str, cmd_args, or list"),
+        "{write_err}"
+    );
     assert!(dir_err.contains("duplicate dir entry path"), "{dir_err}");
     assert!(map_err.contains("duplicate actions.map name"), "{map_err}");
 }

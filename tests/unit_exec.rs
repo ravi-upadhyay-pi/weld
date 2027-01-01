@@ -1818,7 +1818,18 @@ fn landlock_action_blocks_repo_root_and_home_reads_on_linux() {
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home_path = Path::new(&home);
         if home_path.is_dir() && home_path != Path::new("/") && home_path != Path::new("/tmp") {
-            probes.push(("home", format!("ls '{}' >/dev/null", home_path.display())));
+            let home_file = fs::read_dir(home_path).ok().and_then(|entries| {
+                entries.flatten().find_map(|entry| {
+                    entry
+                        .file_type()
+                        .ok()
+                        .filter(|ft| ft.is_file())
+                        .map(|_| entry.path())
+                })
+            });
+            if let Some(file_path) = home_file {
+                probes.push(("home", format!("cat '{}'", file_path.display())));
+            }
         }
     }
     let roots = vec![repo_root];
