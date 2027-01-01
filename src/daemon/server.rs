@@ -55,9 +55,13 @@ use crate::engine::execute_on_runtime;
 use crate::fs_util::atomic_write_bytes;
 use crate::model::CommandOutput;
 use crate::model::label::infer_current_package;
+use crate::repo::load_effective_storage_config;
+use crate::repo::user_config_path;
 
 const DEFAULT_IDLE_SECS: u64 = 1800;
 const POLL_INTERVAL_MS: i32 = 200;
+const AUTO_SWEEP_IDLE: Duration = Duration::from_secs(60);
+const AUTO_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 
@@ -71,6 +75,8 @@ struct ServerState {
     command_lock: Mutex<()>,
     active_runs: AtomicUsize,
     last_activity: Mutex<Instant>,
+    last_sweep: Mutex<Option<Instant>>,
+    sweep_running: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -80,6 +86,14 @@ impl Drop for ActiveRunGuard<'_> {
     fn drop(&mut self) {
         *self.0.last_activity.lock() = Instant::now();
         self.0.active_runs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SweepRunningGuard<'a>(&'a AtomicBool);
+
+impl Drop for SweepRunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -113,6 +127,8 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
         command_lock: Mutex::new(()),
         active_runs: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
+        last_sweep: Mutex::new(None),
+        sweep_running: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
     });
     let raw_fd = listener.as_raw_fd();
@@ -127,6 +143,7 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
         {
             break;
         }
+        maybe_spawn_idle_sweep(&state, &mut workers);
         let mut pfd = pollfd {
             fd: raw_fd,
             events: POLLIN,
@@ -165,6 +182,47 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     let _ = fs::remove_file(&socket_to_remove);
     let _ = fs::remove_file(&meta_to_remove);
     Ok(())
+}
+
+fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle<()>>) {
+    if state.active_runs.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    if state.last_activity.lock().elapsed() < AUTO_SWEEP_IDLE {
+        return;
+    }
+    if state
+        .last_sweep
+        .lock()
+        .is_some_and(|prev| prev.elapsed() < AUTO_SWEEP_INTERVAL)
+    {
+        return;
+    }
+    let stale_days = state.runtime.resolved_storage_config().unwrap_or_else(|| {
+        load_effective_storage_config(&state.runtime.root_repo_dir, user_config_path().as_deref())
+            .map(|cfg| cfg.stale_cas_days)
+            .unwrap_or(0)
+    });
+    if stale_days == 0 {
+        return;
+    }
+    if state.sweep_running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *state.last_sweep.lock() = Some(Instant::now());
+    let sweep_state = Arc::clone(state);
+    workers.push(thread::spawn(move || {
+        let _guard = SweepRunningGuard(&sweep_state.sweep_running);
+        let max_age = Duration::from_secs(u64::from(stale_days) * 86_400);
+        let cancel = || {
+            sweep_state.shutdown.load(Ordering::Acquire)
+                || sweep_state.active_runs.load(Ordering::Acquire) > 0
+        };
+        let _ = sweep_state
+            .runtime
+            .local_cache
+            .sweep_stale(max_age, &cancel);
+    }));
 }
 
 fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {

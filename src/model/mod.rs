@@ -77,6 +77,7 @@ pub use provider::compute_tset_node_id;
 pub use report::ActionFailure;
 pub use report::AqueryAction;
 pub use report::BuiltOutput;
+pub use report::CleanReport;
 pub use report::CommandOutput;
 pub use report::Stats;
 pub use report::TargetTestReport;

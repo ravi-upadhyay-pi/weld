@@ -14,6 +14,7 @@ use crate::cli::ui::green_bold;
 use crate::cli::ui::red_bold;
 use crate::cli::ui::strip_ansi;
 use crate::model::ActionFailure;
+use crate::model::CleanReport;
 use crate::model::CommandOutput;
 use crate::model::TestOutcome;
 use crate::repo::RepoInspectReport;
@@ -226,7 +227,7 @@ fn write_interactive(
             );
         }
         "clean" => {
-            let _ = writeln!(err, "Cleaned weld-out/");
+            let _ = writeln!(err, "{}", format_clean_message(output.clean_report, false));
         }
         "lock" => {
             let _ = writeln!(err, "Wrote WELD.lock");
@@ -366,7 +367,7 @@ fn write_agent(
             );
         }
         "clean" => {
-            let _ = writeln!(err, "ok: clean");
+            let _ = writeln!(err, "{}", format_clean_message(output.clean_report, true));
         }
         "lock" => {
             let _ = writeln!(err, "ok: lock");
@@ -418,7 +419,7 @@ fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &
             );
         }
         "clean" => {
-            let _ = writeln!(err, "Cleaned weld-out/");
+            let _ = writeln!(err, "{}", format_clean_message(output.clean_report, false));
         }
         "lock" => {
             let _ = writeln!(err, "Wrote WELD.lock");
@@ -674,6 +675,41 @@ fn baseline_label(mode: &str) -> Option<&str> {
         "cold" | "rehash_fallback" | "git_delta" | "watcher_clean" | "watcher_delta"
     )
     .then_some(mode)
+}
+
+fn format_clean_message(report: Option<CleanReport>, agent: bool) -> String {
+    let Some(report) = report else {
+        return if agent {
+            "ok: clean".to_string()
+        } else {
+            "Cleaned weld-out/".to_string()
+        };
+    };
+    let word = pluralize(report.entries_removed as usize, "entry", "entries");
+    let size = format_bytes(report.bytes_removed);
+    if agent {
+        format!("ok: clean ({} {word}, {size})", report.entries_removed)
+    } else {
+        format!(
+            "Cleaned {} stale cache {word} ({size})",
+            report.entries_removed
+        )
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn capitalize_command(cmd: &str) -> String {

@@ -1,4 +1,5 @@
 mod pool;
+mod prune;
 mod schema;
 pub mod snapshot;
 mod sqlite;
@@ -19,6 +20,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use dashmap::DashMap;
+use dashmap::DashSet;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use rusqlite::Connection;
@@ -40,7 +42,10 @@ use crate::store::pool::ReaderPool;
 use crate::store::pool::fingerprints_match;
 use crate::store::pool::read_db_fingerprint;
 use crate::store::pool::read_initial_fingerprint;
-use crate::store::schema::lock_state;
+use crate::store::prune::PruneOutcome;
+use crate::store::prune::collect_owned_keys;
+use crate::store::prune::prune_dead_nodes_in_tx;
+use crate::store::schema::INCREMENTAL_VACUUM_PAGES;
 use crate::store::schema::maybe_checkpoint_and_vacuum;
 use crate::store::schema::open_or_init_db;
 use crate::store::schema::open_read_conn;
@@ -68,6 +73,10 @@ use crate::store::sqlite::upsert_tset_node;
 
 pub use crate::model::PersistencePolicy;
 pub use crate::model::parse_persistence_policy;
+pub use crate::store::prune::LiveCasRefs;
+pub use crate::store::prune::collect_dropped_prune_seeds;
+pub use crate::store::prune::collect_live_cas_refs_from_db;
+pub(crate) use crate::store::schema::lock_state;
 
 /// Boundary trait for reading, mutating, and committing the persisted dependency graph.
 pub trait GraphStore: Send + Sync {
@@ -92,6 +101,7 @@ pub trait GraphStore: Send + Sync {
     fn set_baseline(&self, repo: RepoId, baseline: Baseline);
     fn list_baselines(&self) -> BTreeMap<RepoId, Baseline>;
     fn mark_downstream_suspect(&self, seed_keys: &[Vec<u8>]) -> Result<u64>;
+    fn mark_prune_seeds(&self, seeds: &[Vec<u8>]);
     fn update_observation_if_changed(
         &self,
         key: &Key,
@@ -99,6 +109,12 @@ pub trait GraphStore: Send + Sync {
     ) -> Result<Option<NodeRecord>>;
     fn commit(&self) -> Result<bool>;
     fn commit_with_hook(&self, before_commit: &mut dyn FnMut() -> Result<()>) -> Result<bool>;
+    fn commit_with_prune(
+        &self,
+        before_commit: &mut dyn FnMut() -> Result<()>,
+        prune_cas: bool,
+        on_prune_cas: &mut dyn FnMut(&LiveCasRefs) -> Result<()>,
+    ) -> Result<bool>;
     fn apply_stats(&self, stats: &mut Stats);
 }
 
@@ -136,6 +152,7 @@ pub struct GraphSession {
     edges: DashMap<Vec<u8>, Arc<[Edge]>>,
     dirty_edge_keys: DashMap<Vec<u8>, ()>,
     dirty_suspect_keys: DashMap<Vec<u8>, ()>,
+    pending_prune_seeds: DashSet<Vec<u8>>,
     tree_manifests: DashMap<String, Arc<TreeManifest>>,
     dirty_tree_manifests: DashMap<String, ()>,
     tset_nodes: DashMap<String, Arc<TSetNode>>,
@@ -192,6 +209,7 @@ impl GraphSession {
             edges: DashMap::new(),
             dirty_edge_keys: DashMap::new(),
             dirty_suspect_keys: DashMap::new(),
+            pending_prune_seeds: DashSet::new(),
             tree_manifests: DashMap::new(),
             dirty_tree_manifests: DashMap::new(),
             tset_nodes: DashMap::new(),
@@ -239,6 +257,21 @@ impl GraphSession {
     where
         F: FnOnce() -> Result<()>,
     {
+        self.commit_with_prune(before_commit, false, |_| Ok(()))
+    }
+
+    /// Commits pending graph mutations, prunes dropped dead subgraphs, and optionally invokes
+    /// `on_prune_cas` with surviving CAS references while holding `commit_lock` and `graph.lock`.
+    pub fn commit_with_prune<F, P>(
+        &self,
+        before_commit: F,
+        prune_cas: bool,
+        on_prune_cas: P,
+    ) -> Result<bool>
+    where
+        F: FnOnce() -> Result<()>,
+        P: FnOnce(&LiveCasRefs) -> Result<()>,
+    {
         let _guard = self.commit_lock.write();
         if !self.dirty.load(Ordering::Acquire) {
             before_commit()?;
@@ -255,13 +288,21 @@ impl GraphSession {
         before_commit()?;
         let conn = open_write_conn(&self.db_path)?;
         conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let flush = self.flush_to_db(&conn);
-        if let Err(err) = flush {
-            let _ = conn.execute_batch("ROLLBACK;");
-            return Err(err);
-        }
+        let outcome = match self.flush_to_db(&conn, prune_cas) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        };
         conn.execute_batch("COMMIT;")
             .with_context(|| format!("commit graph {}", self.db_path.display()))?;
+        if !outcome.deleted_keys.is_empty() {
+            let _ = conn.execute_batch(&format!(
+                "PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES});"
+            ));
+            self.evict_pruned_overlay(&outcome);
+        }
         maybe_checkpoint_and_vacuum(&conn, &self.db_path)?;
         if let Ok(fingerprint) = self.refresh_monitor_fingerprint() {
             *self.last_fingerprint.lock() = Some(fingerprint);
@@ -270,6 +311,9 @@ impl GraphSession {
         self.counters
             .checkpoint_written
             .store(true, Ordering::Relaxed);
+        if let Some(live_refs) = outcome.cas_refs.as_ref() {
+            on_prune_cas(live_refs)?;
+        }
         Ok(true)
     }
 
@@ -377,6 +421,15 @@ impl GraphSession {
     fn put_node_unlocked(&self, record: NodeRecord, edges: Option<Arc<[Edge]>>) {
         let key = record.key.clone();
         self.cache_embedded_manifests(&record);
+        self.pending_prune_seeds.remove(&key);
+        if !self.pending_prune_seeds.is_empty()
+            && let Some(value) = record.value.as_deref()
+            && let Ok(parsed_key) = Key::decode(&key)
+        {
+            for owned in collect_owned_keys(&parsed_key, value) {
+                self.pending_prune_seeds.remove(&owned);
+            }
+        }
         self.nodes.insert(key.clone(), record);
         self.dirty_node_keys.insert(key.clone(), ());
         self.dirty_promoted_keys.remove(&key);
@@ -575,7 +628,7 @@ impl GraphSession {
         Ok(id)
     }
 
-    fn flush_to_db(&self, conn: &Connection) -> Result<()> {
+    fn flush_to_db(&self, conn: &Connection, prune_cas: bool) -> Result<PruneOutcome> {
         for entry in self.dirty_tree_manifests.iter() {
             if let Some(manifest) = self.tree_manifests.get(entry.key()) {
                 upsert_tree_manifest(conn, manifest.as_ref())?;
@@ -636,6 +689,12 @@ impl GraphSession {
                 upsert_baseline(conn, entry.key(), &baseline)?;
             }
         }
+        let seeds: Vec<Vec<u8>> = self
+            .pending_prune_seeds
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let prune_outcome = prune_dead_nodes_in_tx(conn, &seeds, prune_cas)?;
         let db_next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
         let next_rev = db_next_rev.max(self.next_rev.load(Ordering::Acquire));
         self.next_rev.fetch_max(next_rev, Ordering::AcqRel);
@@ -645,7 +704,23 @@ impl GraphSession {
         write_meta(conn, "next_rev", &next_rev.to_string())?;
         write_meta(conn, "next_run_id", &next_run_id.to_string())?;
         write_meta(conn, "checkpoint_complete", "1")?;
-        Ok(())
+        Ok(prune_outcome)
+    }
+
+    fn evict_pruned_overlay(&self, outcome: &PruneOutcome) {
+        for key in &outcome.deleted_keys {
+            self.nodes.remove(key);
+            self.node_ids.remove(key);
+            self.edges.remove(key);
+            self.dirty_promoted_keys.remove(key);
+            self.dirty_suspect_keys.remove(key);
+        }
+        for sha in &outcome.deleted_tree_shas {
+            self.tree_manifests.remove(sha);
+        }
+        for node_id in &outcome.deleted_tset_ids {
+            self.tset_nodes.remove(node_id);
+        }
     }
 
     fn load_keys_by_kind_unlocked(&self, kind: KeyKind) -> Result<BTreeSet<Vec<u8>>> {
@@ -673,6 +748,7 @@ impl GraphSession {
         self.dirty_promoted_keys.clear();
         self.dirty_edge_keys.clear();
         self.dirty_suspect_keys.clear();
+        self.pending_prune_seeds.clear();
         self.dirty_tree_manifests.clear();
         self.dirty_tset_nodes.clear();
         self.dirty_baselines.clear();
@@ -970,6 +1046,17 @@ impl GraphStore for GraphSession {
         Ok(marked)
     }
 
+    fn mark_prune_seeds(&self, seeds: &[Vec<u8>]) {
+        if seeds.is_empty() {
+            return;
+        }
+        let _guard = self.commit_lock.read();
+        for seed in seeds {
+            self.pending_prune_seeds.insert(seed.clone());
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
     fn update_observation_if_changed(
         &self,
         key: &Key,
@@ -1010,6 +1097,20 @@ impl GraphStore for GraphSession {
 
     fn commit_with_hook(&self, before_commit: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
         GraphSession::commit_with_hook(self, || before_commit())
+    }
+
+    fn commit_with_prune(
+        &self,
+        before_commit: &mut dyn FnMut() -> Result<()>,
+        prune_cas: bool,
+        on_prune_cas: &mut dyn FnMut(&LiveCasRefs) -> Result<()>,
+    ) -> Result<bool> {
+        GraphSession::commit_with_prune(
+            self,
+            || before_commit(),
+            prune_cas,
+            |refs| on_prune_cas(refs),
+        )
     }
 
     fn apply_stats(&self, stats: &mut Stats) {

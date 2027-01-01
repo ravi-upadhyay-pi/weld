@@ -48,7 +48,10 @@ use crate::config::ConfigId;
 use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
 use crate::engine::commands::failed_output_from_error;
 use crate::engine::commands::parse_repo_overrides;
+use crate::engine::commands::resolve_stale_clean_days;
 use crate::engine::commands::run_clean;
+use crate::engine::commands::run_clean_stale;
+use crate::engine::commands::run_clean_stale_locked;
 use crate::engine::commands::run_lock;
 use crate::engine::commands::should_commit;
 use crate::engine::scheduler::CallStack;
@@ -69,6 +72,7 @@ use crate::model::PersistenceEvent;
 use crate::model::PersistencePolicy;
 use crate::model::PersistenceTrigger;
 use crate::model::RepoId;
+use crate::model::ResolvedStorageConfig;
 use crate::model::Stats;
 use crate::model::Value;
 use crate::model::WatcherMode;
@@ -82,6 +86,7 @@ use crate::repo::git_fetch::GitCache;
 use crate::repo::user_config_path;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
+use crate::store::lock_state;
 
 /// Atomic counters incremented safely across parallel worker threads.
 #[derive(Default)]
@@ -166,6 +171,7 @@ pub struct WorkspaceRuntime {
     pub materialize_locks: DashMap<PathBuf, Arc<Mutex<()>>>,
     pub pruned_dirs: DashMap<PathBuf, (u64, FileStamp)>,
     repo_graph_cache: Mutex<Option<CachedRepoGraph>>,
+    storage_config: Mutex<Option<ResolvedStorageConfig>>,
     last_config_snapshot: Mutex<Option<ConfigSnapshot>>,
     remote_cache_slot: Mutex<Option<((String, bool), Arc<dyn RemoteCache>)>>,
     default_remote: Option<(Arc<dyn RemoteCache>, bool)>,
@@ -219,8 +225,10 @@ pub fn execute_with_progress_in_root(
     progress: &ProgressReporter,
 ) -> Result<CommandOutput> {
     let start = Instant::now();
-    if matches!(args.command, Command::Clean) {
-        return run_clean(repo_root, start);
+    match args.command {
+        Command::Clean { stale: None } => return run_clean(repo_root, start),
+        Command::Clean { stale: Some(stale) } => return run_clean_stale(repo_root, stale, start),
+        _ => {}
     }
     if matches!(args.command, Command::Lock) {
         return run_lock(repo_root, args, start);
@@ -309,6 +317,12 @@ fn execute_on_runtime_with_policy(
     force_persist: bool,
 ) -> Result<CommandOutput> {
     progress.set_phase(BuildPhase::Resolving);
+    if let Command::Clean { stale: Some(stale) } = &args.command {
+        let days = resolve_stale_clean_days(&runtime.root_repo_dir, *stale)?;
+        runtime.flush_state()?;
+        let _lock = lock_state(&runtime.out_dir)?;
+        return run_clean_stale_locked(&runtime.out_dir, &runtime.local_cache, days, start);
+    }
     let session = runtime.begin_command(args, progress.clone())?;
     let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
     let outcome = match &args.command {
@@ -352,7 +366,7 @@ fn execute_on_runtime_with_policy(
         Command::Uquery { expr } => session.run_uquery(expr, &current_pkg),
         Command::Cquery { expr } => session.run_cquery(expr, &current_pkg),
         Command::Aquery { expr } => session.run_aquery(expr, &current_pkg),
-        Command::Clean
+        Command::Clean { .. }
         | Command::Lock
         | Command::Repo(_)
         | Command::Workspace(_)
@@ -423,16 +437,17 @@ impl WorkspaceRuntime {
             &out_dir.join("graph.db"),
             &canonical_root.to_string_lossy(),
         )?);
-        let local_cache = LocalCache::open(&out_dir)?;
+        let local_cache = Arc::new(LocalCache::open(&out_dir)?);
+        let fallback = DefaultChangeSource::with_stamp_cache(Arc::clone(&local_cache));
         let change_source: Arc<dyn ChangeSource> = if use_watcher {
-            Arc::new(WatchChangeSource::new())
+            Arc::new(WatchChangeSource::with_fallback(Arc::new(fallback)))
         } else {
-            Arc::new(DefaultChangeSource)
+            Arc::new(fallback)
         };
         Self::with_components(
             canonical_root,
             store,
-            LayeredCache::local_only(local_cache),
+            LayeredCache::from_shared_local(local_cache, None, false),
             change_source,
             Arc::new(PersistencePolicy::Always),
             jobs,
@@ -472,16 +487,32 @@ impl WorkspaceRuntime {
             materialize_locks: DashMap::new(),
             pruned_dirs: DashMap::new(),
             repo_graph_cache: Mutex::new(None),
+            storage_config: Mutex::new(None),
             last_config_snapshot: Mutex::new(None),
             remote_cache_slot: Mutex::new(None),
             default_remote: remote.map(|client| (client, allow_upload)),
         })
     }
 
+    /// Returns the last resolved `storage(...)` `stale_cas_days`, if a command has resolved the manifest.
+    pub fn resolved_storage_config(&self) -> Option<u32> {
+        self.storage_config.lock().map(|cfg| cfg.stale_cas_days)
+    }
+
     /// Flushes any dirty graph overlay and CAS stamps to SQLite atomically.
     pub fn flush_state(&self) -> Result<bool> {
-        self.store
-            .commit_with_hook(&mut || self.local_cache.flush_stamps())
+        let prune_cas = self
+            .storage_config
+            .lock()
+            .is_some_and(|cfg| cfg.prune_cas_on_graph_prune);
+        self.store.commit_with_prune(
+            &mut || self.local_cache.flush_stamps(),
+            prune_cas,
+            &mut |live_refs| {
+                let _ = self.local_cache.prune_unreferenced(live_refs)?;
+                Ok(())
+            },
+        )
     }
 
     /// Starts a fresh per-command session reusing this runtime's hot store, caches, and watcher.
@@ -502,6 +533,9 @@ impl WorkspaceRuntime {
         let root_manifest = repo_graph
             .get(&repo_graph.root)
             .map(|entry| &entry.manifest);
+        if let Some(manifest) = root_manifest {
+            *self.storage_config.lock() = Some(manifest.storage.resolve());
+        }
         let config_values = root_manifest
             .map(|manifest| manifest.config.clone())
             .unwrap_or_default();
@@ -518,7 +552,9 @@ impl WorkspaceRuntime {
             root_manifest.and_then(|manifest| manifest.watcher),
         )?;
         let change_source: Arc<dyn ChangeSource> = if watcher_mode == WatcherMode::Vcs {
-            Arc::new(DefaultChangeSource)
+            Arc::new(DefaultChangeSource::with_stamp_cache(Arc::clone(
+                &self.local_cache,
+            )))
         } else {
             Arc::clone(&self.change_source)
         };

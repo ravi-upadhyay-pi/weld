@@ -148,6 +148,13 @@ pub struct Stats {
     pub duration_ms: u64,
 }
 
+/// Reclaimed entry and byte counts emitted by `weld clean --stale`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanReport {
+    pub entries_removed: u64,
+    pub bytes_removed: u64,
+}
+
 /// Top-level JSON response emitted when `--json` is requested.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {
@@ -165,6 +172,8 @@ pub struct CommandOutput {
     pub materialized: Vec<BuiltOutput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_reports: Vec<TargetTestReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_report: Option<CleanReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_exit_code: Option<i32>,
     pub stats: Stats,

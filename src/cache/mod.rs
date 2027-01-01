@@ -1,4 +1,5 @@
 mod action_cache;
+mod gc;
 mod h2c;
 mod hpack;
 pub mod local;
@@ -22,6 +23,9 @@ use crate::cache::local::LocalCache;
 use crate::model::ActionResultValue;
 use crate::model::Digest;
 use crate::model::TreeManifest;
+
+pub use crate::cache::gc::SweepStats;
+pub use crate::cache::gc::TMP_STALE_ZERO_AGE;
 
 /// Origin layer that satisfied an action-cache lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

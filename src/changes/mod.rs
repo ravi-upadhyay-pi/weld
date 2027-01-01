@@ -4,9 +4,11 @@ pub mod watch;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::cache::local::LocalCache;
 use crate::changes::git::GitBaseline;
 use crate::changes::git::build_baseline;
 use crate::changes::git::compute_git_candidates;
@@ -15,6 +17,8 @@ use crate::changes::git::encode_git_baseline;
 use crate::changes::git::inspect_git;
 #[cfg(test)]
 use crate::changes::git::parse_porcelain_z;
+use crate::changes::observe::observe_file_with_cache;
+use crate::fs_util::canonicalize_clean;
 use crate::model::DirObservation;
 use crate::model::FileObservation;
 use crate::model::Key;
@@ -90,9 +94,25 @@ pub trait ChangeSource: Send + Sync {
     fn invalidate_watch_state(&self) {}
 }
 
-/// Default Git-accelerated filesystem change source.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultChangeSource;
+/// Default Git-accelerated filesystem change source with optional stat-stamp caching.
+#[derive(Default, Clone)]
+pub struct DefaultChangeSource {
+    stamp_cache: Option<Arc<LocalCache>>,
+}
+
+impl DefaultChangeSource {
+    /// Creates a change source without persistent file stat stamps.
+    pub fn new() -> Self {
+        Self { stamp_cache: None }
+    }
+
+    /// Creates a change source reusing `stamp_cache` to skip re-hashing unchanged non-Git files.
+    pub fn with_stamp_cache(stamp_cache: Arc<LocalCache>) -> Self {
+        Self {
+            stamp_cache: Some(stamp_cache),
+        }
+    }
+}
 
 /// Reconciles changes for `repo_id` using the default Git-accelerated change source.
 pub fn reconcile_repo(
@@ -102,7 +122,7 @@ pub fn reconcile_repo(
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<ReconcileOutcome> {
-    DefaultChangeSource.reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
+    DefaultChangeSource::new().reconcile_repo(repo_id, repo_root, checkout_rev, store, stats)
 }
 
 /// Updates `GitBaseline::ignored_inputs` incrementally for newly observed `paths` without scanning the full graph.
@@ -226,12 +246,20 @@ impl ChangeSource for DefaultChangeSource {
                             repo_id,
                             repo_root,
                             git.is_some(),
+                            self.stamp_cache.as_deref(),
                             store,
                             stats,
                         )?,
                     }
                 }
-                None => reconcile_rehash_fallback(repo_id, repo_root, git.is_some(), store, stats)?,
+                None => reconcile_rehash_fallback(
+                    repo_id,
+                    repo_root,
+                    git.is_some(),
+                    self.stamp_cache.as_deref(),
+                    store,
+                    stats,
+                )?,
             },
         };
         store.set_baseline(
@@ -247,7 +275,16 @@ impl ChangeSource for DefaultChangeSource {
         rel_path: &str,
         stats: &mut Stats,
     ) -> Result<FileObservation> {
-        observe::observe_file(repo_root, rel_path, stats)
+        let canonical_root = match self.stamp_cache.as_deref() {
+            Some(_) => canonicalize_clean(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
+            None => repo_root.to_path_buf(),
+        };
+        observe_file_with_cache(
+            &canonical_root,
+            rel_path,
+            self.stamp_cache.as_deref(),
+            stats,
+        )
     }
 
     fn observe_dir(&self, repo_root: &Path, package: &str) -> Result<DirObservation> {
@@ -347,10 +384,12 @@ fn reconcile_rehash_fallback(
     repo_id: &RepoId,
     repo_root: &Path,
     has_git: bool,
+    stamp_cache: Option<&LocalCache>,
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(ReconcileOutcome, BTreeSet<String>)> {
-    let (changed, observed_files) = rehash_all_observations(repo_id, repo_root, store, stats)?;
+    let (changed, observed_files) =
+        rehash_all_observations(repo_id, repo_root, stamp_cache, store, stats)?;
     let ignored_inputs = if has_git {
         filter_git_ignored(repo_root, &observed_files)
     } else {
@@ -412,9 +451,14 @@ pub(crate) fn recheck_candidate_paths(
 fn rehash_all_observations(
     repo_id: &RepoId,
     repo_root: &Path,
+    stamp_cache: Option<&LocalCache>,
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(Vec<Vec<u8>>, Vec<String>)> {
+    let canonical_root = match stamp_cache {
+        Some(_) => canonicalize_clean(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
+        None => repo_root.to_path_buf(),
+    };
     let mut changed = Vec::new();
     let mut observed_files = Vec::new();
     for encoded in store.list_keys_by_kind(KeyKind::SourceFile)? {
@@ -429,7 +473,12 @@ fn rehash_all_observations(
             repo,
             path: path.clone(),
         };
-        let value = Value::SourceFile(observe_file(repo_root, &path, stats)?);
+        let value = Value::SourceFile(observe_file_with_cache(
+            &canonical_root,
+            &path,
+            stamp_cache,
+            stats,
+        )?);
         if store.update_observation_if_changed(&key, value)?.is_some() {
             changed.push(encoded);
         }

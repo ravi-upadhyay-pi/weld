@@ -51,6 +51,7 @@ use crate::model::TargetDecl;
 use crate::model::Value;
 use crate::starlark::RuleValue;
 use crate::starlark::eval_rule_impl;
+use crate::store::collect_dropped_prune_seeds;
 
 pub use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO;
 pub use crate::engine::analysis::config_eval::virtual_weld_target;
@@ -919,6 +920,13 @@ impl CommandSession<'_> {
             }
             _ => self.store.alloc_rev(),
         };
+        let dropped_seeds = match prev.as_ref().and_then(|rec| rec.value.as_deref()) {
+            Some(old_val) => {
+                let key = Key::decode(encoded)?;
+                collect_dropped_prune_seeds(&key, old_val, &new_val)
+            }
+            None => Vec::new(),
+        };
         let rec = NodeRecord {
             key: encoded.to_vec(),
             kind: KeyKind::TargetAnalysis,
@@ -929,6 +937,9 @@ impl CommandSession<'_> {
             updated_run_id: self.store.run_id(),
         };
         self.store.put_node(rec.clone(), Some(edges.into()))?;
+        if !dropped_seeds.is_empty() {
+            self.store.mark_prune_seeds(&dropped_seeds);
+        }
         Ok(rec)
     }
 }

@@ -15,6 +15,7 @@ use crate::fs_util::canonicalize_clean;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::short_hash;
 use crate::model::MANIFEST_FILE;
+use crate::model::ResolvedStorageConfig;
 use crate::model::UiMode;
 use crate::model::format_cycle;
 use crate::model::label::RepoId;
@@ -45,6 +46,22 @@ use crate::repo::manifest::parse_repo_manifest;
 use crate::repo::manifest::parse_user_config;
 use crate::repo::manifest::parse_workspace_manifest;
 use crate::repo::resolve_relative_dir;
+
+/// Resolves effective `storage(...)` settings layering `WELD`, optional `config.weld`, and `.weld.local`.
+pub fn load_effective_storage_config(
+    repo_root: &Path,
+    user_config_path: Option<&Path>,
+) -> Result<ResolvedStorageConfig> {
+    let mut storage =
+        load_optional_path(&repo_root.join(MANIFEST_FILE), parse_repo_manifest)?.storage;
+    if let Some(path) = user_config_path {
+        storage.merge(&load_optional_path(path, parse_user_config)?.storage);
+    }
+    storage.merge(
+        &load_optional_path(&repo_root.join(LOCAL_CONFIG_FILE), parse_local_config)?.storage,
+    );
+    Ok(storage.resolve())
+}
 
 /// Resolves effective `ui(mode = ...)` layering `WELD`, optional `config.weld`, and `.weld.local`.
 pub fn load_effective_ui_mode(

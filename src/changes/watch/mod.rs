@@ -82,7 +82,7 @@ impl Default for WatchChangeSource {
 impl WatchChangeSource {
     /// Creates a watcher registry falling back to `DefaultChangeSource`.
     pub fn new() -> Self {
-        Self::with_fallback(Arc::new(DefaultChangeSource))
+        Self::with_fallback(Arc::new(DefaultChangeSource::new()))
     }
 
     /// Creates a watcher registry delegating full reconciles, observations, and ignores to `fallback`.

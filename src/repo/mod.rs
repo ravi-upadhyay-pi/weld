@@ -40,6 +40,7 @@ pub use crate::repo::manifest::USER_CONFIG_FILE;
 pub use crate::repo::manifest::parse_user_config;
 pub use crate::repo::manifest::user_config_path;
 pub use crate::repo::resolve::DefaultRepoResolver;
+pub use crate::repo::resolve::load_effective_storage_config;
 pub use crate::repo::resolve::load_effective_ui_mode;
 
 /// Options controlling repository resolution precedence and remote fetching.

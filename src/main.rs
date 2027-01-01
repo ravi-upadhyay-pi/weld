@@ -176,7 +176,7 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     let renderer = Arc::new(UiRenderer::new(ui_ctx));
     let progress = ProgressReporter::with_renderer(renderer);
     let stream_events = matches!(ui_ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci);
-    if matches!(parsed.command, Command::Clean) {
+    if matches!(parsed.command, Command::Clean { stale: None }) {
         let clean_repo = repo_root.as_deref().expect("clean command has repo root");
         daemon::stop_if_running(clean_repo)?;
     }

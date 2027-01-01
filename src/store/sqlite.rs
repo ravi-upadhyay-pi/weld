@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -505,7 +506,63 @@ fn hydrate_artifact_value(
     }
 }
 
-fn sql_placeholders(count: usize) -> String {
+/// Extracts referenced file blob, tree manifest, and action digests directly from a persisted row
+/// without hydrating `tree_manifests`.
+pub(crate) fn extract_artifact_refs_from_blob(
+    key_blob: &[u8],
+    blob: &[u8],
+    blobs_out: &mut BTreeSet<String>,
+    trees_out: &mut BTreeSet<String>,
+    actions_out: &mut BTreeSet<String>,
+) -> Result<()> {
+    let Some((&tag, payload)) = blob.split_first() else {
+        return Ok(());
+    };
+    match tag {
+        TAG_ACTION_EXEC => {
+            let stored: StoredActionResult = postcard::from_bytes(payload).with_context(|| {
+                format!(
+                    "decode action result refs for '{}'",
+                    Key::display_encoded(key_blob)
+                )
+            })?;
+            if !stored.action_digest.is_empty() {
+                actions_out.insert(stored.action_digest);
+            }
+            for val in stored.outputs.into_values() {
+                record_stored_artifact_ref(val, blobs_out, trees_out);
+            }
+        }
+        TAG_ARTIFACT_PROJECTION => {
+            let stored: StoredArtifactValue = postcard::from_bytes(payload).with_context(|| {
+                format!(
+                    "decode artifact projection refs for '{}'",
+                    Key::display_encoded(key_blob)
+                )
+            })?;
+            record_stored_artifact_ref(stored, blobs_out, trees_out);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_stored_artifact_ref(
+    stored: StoredArtifactValue,
+    blobs_out: &mut BTreeSet<String>,
+    trees_out: &mut BTreeSet<String>,
+) {
+    match stored {
+        StoredArtifactValue::File { digest, .. } => {
+            blobs_out.insert(digest.sha256);
+        }
+        StoredArtifactValue::Directory { tree_digest } => {
+            trees_out.insert(tree_digest.sha256);
+        }
+    }
+}
+
+pub(crate) fn sql_placeholders(count: usize) -> String {
     let mut out = String::with_capacity(count * 2);
     for idx in 0..count {
         if idx > 0 {

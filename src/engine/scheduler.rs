@@ -24,6 +24,7 @@ use crate::model::NodeState;
 use crate::model::Value;
 use crate::model::format_cycle;
 use crate::store::GraphStore;
+use crate::store::collect_dropped_prune_seeds;
 
 /// Per-task active computation stack carried across parallel demands for cycle reporting.
 #[derive(Debug, Clone, Default)]
@@ -603,6 +604,11 @@ impl Scheduler {
             }
             _ => (store.alloc_rev(), DemandStatus::RecomputedChanged),
         };
+        let dropped_seeds = existing
+            .as_ref()
+            .and_then(|prev| prev.value.as_deref())
+            .map(|old_val| collect_dropped_prune_seeds(key, old_val, &computed.value))
+            .unwrap_or_default();
         let record = NodeRecord {
             key: encoded.to_vec(),
             kind: key.kind_id(),
@@ -613,6 +619,9 @@ impl Scheduler {
             updated_run_id: store.run_id(),
         };
         store.put_node(record.clone(), Some(computed.edges.into()))?;
+        if !dropped_seeds.is_empty() {
+            store.mark_prune_seeds(&dropped_seeds);
+        }
         Ok((record, status))
     }
 

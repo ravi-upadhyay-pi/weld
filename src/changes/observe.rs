@@ -3,6 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::cache::local::LocalCache;
 use crate::changes::git::filter_git_ignored_rules;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::is_executable;
@@ -31,15 +32,32 @@ pub fn observe_file(
     rel_path: &str,
     stats: &mut Stats,
 ) -> Result<FileObservation> {
+    observe_file_with_cache(repo_root, rel_path, None, stats)
+}
+
+/// Observes a single repo-relative file path, reusing `cache`'s persisted stat stamps when unchanged.
+/// Still walks every path component with `symlink_metadata` so symlinks are reported accurately.
+pub(crate) fn observe_file_with_cache(
+    repo_root: &Path,
+    rel_path: &str,
+    cache: Option<&LocalCache>,
+    stats: &mut Stats,
+) -> Result<FileObservation> {
     let norm = normalize_rel_path(rel_path)?;
     let mut cursor = repo_root.to_path_buf();
     let mut last_meta = None;
     for part in norm.split('/') {
         cursor.push(part);
         let Ok(meta) = fs::symlink_metadata(&cursor) else {
+            if let Some(local) = cache {
+                local.remove_source_stamp(&cursor);
+            }
             return Ok(FileObservation::Missing);
         };
         if is_symlink_or_reparse(&meta) {
+            if let Some(local) = cache {
+                local.remove_source_stamp(&cursor);
+            }
             let target = fs::read_link(&cursor)?;
             return Ok(FileObservation::Symlink {
                 target: target.to_string_lossy().to_string(),
@@ -50,18 +68,28 @@ pub fn observe_file(
     let Some(meta) = last_meta else {
         return Ok(FileObservation::Missing);
     };
-    if meta.is_dir() {
-        return Ok(FileObservation::Directory);
-    }
     if !meta.is_file() {
-        return Ok(FileObservation::Missing);
+        if let Some(local) = cache {
+            local.remove_source_stamp(&cursor);
+        }
+        return Ok(if meta.is_dir() {
+            FileObservation::Directory
+        } else {
+            FileObservation::Missing
+        });
+    }
+    if let Some(local) = cache
+        && let Some(obs) = local.lookup_source_stamp(&cursor, &meta)
+    {
+        return Ok(obs);
     }
     let (sha256, _size) = sha256_file(&cursor)?;
     stats.files_hashed += 1;
-    Ok(FileObservation::File {
-        sha256,
-        executable: is_executable(&meta),
-    })
+    let executable = is_executable(&meta);
+    if let Some(local) = cache {
+        local.record_source_stamp(&cursor, &meta, &sha256, executable);
+    }
+    Ok(FileObservation::File { sha256, executable })
 }
 
 /// Observes a single host file path by following symlinks so `/bin/cp` hashes its real target.

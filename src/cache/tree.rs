@@ -16,6 +16,7 @@ use anyhow::bail;
 use parking_lot::Mutex;
 use tempfile::tempdir_in;
 
+use crate::cache::gc::touch_mtime_if_stale;
 use crate::cache::local::LocalCache;
 use crate::cache::local::copy_and_hash;
 use crate::cache::local::validate_sha256;
@@ -46,6 +47,7 @@ impl LocalCache {
         if (meta.permissions().mode() & 0o222) != 0 {
             return Ok(None);
         }
+        let _ = touch_mtime_if_stale(&target_dir, meta);
         Ok(Some(target_dir))
     }
 

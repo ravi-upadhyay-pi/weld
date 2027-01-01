@@ -28,7 +28,7 @@ pub(crate) const SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
 const SQLITE_CACHE_KB: i64 = -32_768;
 const SQLITE_MMAP_BYTES: i64 = 67_108_864;
 const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
-const INCREMENTAL_VACUUM_PAGES: u32 = 256;
+pub(crate) const INCREMENTAL_VACUUM_PAGES: u32 = 256;
 
 pub(crate) struct OpenedState {
     pub(crate) next_rev: u64,

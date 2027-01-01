@@ -3,6 +3,7 @@ pub mod render;
 pub mod ui;
 
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::Parser;
 use clap::Subcommand;
@@ -87,6 +88,26 @@ impl From<UiArg> for UiMode {
             UiArg::Ci => Self::Ci,
             UiArg::Quiet => Self::Quiet,
         }
+    }
+}
+
+/// Parsed argument value for `weld clean --stale [DAYS]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleCleanArg {
+    ConfigDefault,
+    Days(u32),
+}
+
+impl FromStr for StaleCleanArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.eq_ignore_ascii_case("config") {
+            return Ok(Self::ConfigDefault);
+        }
+        raw.parse::<u32>().map(Self::Days).map_err(|_| {
+            format!("invalid --stale value '{raw}': expected non-negative integer days")
+        })
     }
 }
 
@@ -198,7 +219,16 @@ pub enum Command {
     /// Query declared actions (`deps`, `rdeps`, `kind`, `inputs`, `outputs`, `set`).
     Aquery { expr: String },
     /// Remove local build outputs and cached graph state under `weld-out/`.
-    Clean,
+    Clean {
+        /// Remove stale or unreferenced cache entries instead of wiping `weld-out/`.
+        #[arg(
+            long = "stale",
+            value_name = "DAYS",
+            num_args = 0..=1,
+            default_missing_value = "config"
+        )]
+        stale: Option<StaleCleanArg>,
+    },
     /// Resolve external repositories and write deterministic JSON `WELD.lock`.
     Lock,
     /// Inspect repository metadata declared in `WELD`.

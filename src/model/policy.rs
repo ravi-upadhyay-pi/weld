@@ -64,7 +64,7 @@ impl StorageConfig {
     pub fn resolve(&self) -> ResolvedStorageConfig {
         ResolvedStorageConfig {
             stale_cas_days: self.stale_cas_days.unwrap_or(DEFAULT_STALE_CAS_DAYS),
-            prune_cas_on_graph_prune: self.prune_cas_on_graph_prune.unwrap_or(true),
+            prune_cas_on_graph_prune: self.prune_cas_on_graph_prune.unwrap_or(false),
             daemon_max_nodes: self.daemon_max_nodes.unwrap_or(DEFAULT_DAEMON_MAX_NODES),
         }
     }

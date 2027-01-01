@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::fs::File;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -7,6 +8,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+use std::time::Duration;
+use std::time::SystemTime;
 
 use serde_json::Value;
 use serde_json::json;
@@ -2466,4 +2469,134 @@ wrap = rule(impl = _wrap_impl, attrs = {"leaf": attrs.source(), "extra": attrs.s
     assert!(res.status.success(), "{json}");
     let out_path = json["materialized"][0]["path"].as_str().unwrap();
     assert_eq!(fs::read_to_string(out_path).unwrap(), "alphabeta");
+}
+
+fn backdate_file_days(path: &Path, days: u64) {
+    let target_time = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let orig_perms = fs::symlink_metadata(path).unwrap().permissions();
+    if orig_perms.readonly() {
+        let mut writable = orig_perms.clone();
+        writable.set_readonly(false);
+        fs::set_permissions(path, writable).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let mut mode = fs::symlink_metadata(path).unwrap().permissions();
+        mode.set_mode(mode.mode() | 0o200);
+        fs::set_permissions(path, mode).unwrap();
+    }
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(target_time)
+        .unwrap();
+    fs::set_permissions(path, orig_perms).unwrap();
+}
+
+#[test]
+fn clean_stale_days_reclaims_old_blobs_and_recovers_on_next_build() {
+    // Arrange: build a target to populate CAS, then backdate its CAS blob by 20 days.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "hello\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "gen",
+    srcs = ["in.txt"],
+    outs = ["out.txt"],
+    cmd = [{fixture}, "copy", "--prefix", "OUT:", "$(location in.txt)", "$(OUT out.txt)"],
+)
+"#
+        ),
+    );
+    let (build1, json1) = run_weld(repo, &["build", "//:gen"]);
+    assert!(build1.status.success(), "{json1}");
+    let blob_sha = json1["materialized"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blob_path = repo
+        .join("weld-out/cas/sha256")
+        .join(&blob_sha[..2])
+        .join(&blob_sha);
+    assert!(blob_path.is_file());
+    backdate_file_days(&blob_path, 20);
+    let gen_out = PathBuf::from(first_materialized_path(&json1));
+    fs::remove_file(&gen_out).unwrap();
+
+    // Act: run `weld clean --stale 14`, check blob removal, then rebuild the target.
+    let (clean_res, clean_json) = run_weld(repo, &["clean", "--stale", "14"]);
+    let existed_after_clean = blob_path.exists();
+    let (build2, json2) = run_weld(repo, &["build", "//:gen"]);
+
+    // Assert: old blob was reclaimed by clean --stale 14 and rebuilt cleanly on next build.
+    assert!(clean_res.status.success(), "{clean_json}");
+    assert!(
+        clean_json["clean_report"]["entries_removed"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(!existed_after_clean);
+    assert!(build2.status.success(), "{json2}");
+    assert!(blob_path.is_file());
+    assert!(gen_out.is_file());
+    assert_eq!(fs::read_to_string(&gen_out).unwrap(), "OUT:hello\n");
+}
+
+#[test]
+fn clean_stale_zero_reclaims_unreferenced_only_keeping_live_graph_blobs() {
+    // Arrange: build a target to record a live blob, plus inject an unreferenced CAS blob and old tmp file.
+    let dir = create_weld_repo();
+    let repo = dir.path();
+    let fixture = fixture_arg();
+    write_file(&repo.join("in.txt"), "live\n");
+    write_file(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+genrule(
+    name = "gen",
+    srcs = ["in.txt"],
+    outs = ["out.txt"],
+    cmd = [{fixture}, "copy", "--prefix", "OUT:", "$(location in.txt)", "$(OUT out.txt)"],
+)
+"#
+        ),
+    );
+    let (build_res, build_json) = run_weld(repo, &["build", "//:gen"]);
+    assert!(build_res.status.success(), "{build_json}");
+    let live_sha = build_json["materialized"][0]["sha256"].as_str().unwrap();
+    let live_blob = repo
+        .join("weld-out/cas/sha256")
+        .join(&live_sha[..2])
+        .join(live_sha);
+    let orphan_sha = "f".repeat(64);
+    let orphan_dir = repo.join("weld-out/cas/sha256/ff");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    let orphan_blob = orphan_dir.join(&orphan_sha);
+    fs::write(&orphan_blob, b"orphan").unwrap();
+    let old_tmp = repo.join("weld-out/cas/tmp/stale-tmp");
+    fs::write(&old_tmp, b"stale").unwrap();
+    backdate_file_days(&old_tmp, 1);
+
+    // Act: run `weld clean --stale 0`.
+    let (clean_res, clean_json) = run_weld(repo, &["clean", "--stale", "0"]);
+
+    // Assert: unreferenced blob and old tmp file are removed while live graph blob survives.
+    assert!(clean_res.status.success(), "{clean_json}");
+    assert!(
+        clean_json["clean_report"]["entries_removed"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+    assert!(live_blob.is_file());
+    assert!(!orphan_blob.exists());
+    assert!(!old_tmp.exists());
 }

@@ -862,6 +862,18 @@ config(build = {{"mode": "local"}})
 }
 
 #[test]
+fn storage_config_resolve_defaults_prune_cas_on_graph_prune_to_false() {
+    // Arrange: default empty storage config.
+    let cfg = StorageConfig::default();
+
+    // Act: resolve defaults.
+    let resolved = cfg.resolve();
+
+    // Assert: prune_cas_on_graph_prune defaults to false (opt-in).
+    assert!(!resolved.prune_cas_on_graph_prune);
+}
+
+#[test]
 fn user_config_local_repo_rejected_in_config_weld() {
     // Arrange: config.weld snippets containing disallowed local_repo() and negative storage value.
     let bad_local_repo = r#"local_repo("dep", "../dep")"#;

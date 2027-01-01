@@ -44,6 +44,7 @@ pub fn is_daemon_eligible(args: &CliArgs) -> bool {
             | Command::Uquery { .. }
             | Command::Cquery { .. }
             | Command::Aquery { .. }
+            | Command::Clean { stale: Some(_) }
     )
 }
 

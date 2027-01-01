@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use tempfile::tempdir;
 #[cfg(unix)]
@@ -18,6 +19,7 @@ use tempfile::tempdir_in;
 
 #[cfg(target_os = "linux")]
 use super::ChangeSource;
+use super::DefaultChangeSource;
 use super::discover_repo_packages;
 use super::git::decode_git_baseline;
 use super::git::encode_git_baseline;
@@ -28,6 +30,7 @@ use super::parse_porcelain_z;
 use super::reconcile_repo;
 use super::record_ignored_inputs_delta;
 use super::refresh_ignored_inputs;
+use crate::cache::local::LocalCache;
 use crate::model::Baseline;
 use crate::model::FileObservation;
 use crate::model::Key;
@@ -992,4 +995,62 @@ fn watch_change_source_repo_with_existing_gitignore_uses_watcher_clean() {
     // Assert: pre-existing .gitignore does not overflow initial watch registration.
     assert_eq!(second.mode, "watcher_clean");
     assert!(second.changed_keys.is_empty());
+}
+
+#[test]
+fn reconcile_non_git_repo_unchanged_files_skips_rehash_via_stat_stamp() {
+    // Arrange: non-git local repo with one observed file and persisted stat stamp cache.
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("WELD"), r#"repo(name = "nongit")"#).unwrap();
+    fs::write(root.join("data.txt"), "hello world").unwrap();
+    let out_dir = root.join("weld-out");
+    let db_path = out_dir.join("graph.db");
+    let store = GraphSession::open(&db_path, &root.to_string_lossy()).unwrap();
+    let cache = Arc::new(LocalCache::open(&out_dir).unwrap());
+    let change_source = DefaultChangeSource::with_stamp_cache(Arc::clone(&cache));
+    let _ = record_source_file(&root, &store, "data.txt");
+    let mut cold_stats = Stats::default();
+    let _ = super::ChangeSource::reconcile_repo(
+        &change_source,
+        &RepoId::root(),
+        &root,
+        None,
+        &store,
+        &mut cold_stats,
+    )
+    .unwrap();
+    let mut warm_init_stats = Stats::default();
+    let _ = super::ChangeSource::reconcile_repo(
+        &change_source,
+        &RepoId::root(),
+        &root,
+        None,
+        &store,
+        &mut warm_init_stats,
+    )
+    .unwrap();
+    store.commit().unwrap();
+    cache.flush_stamps().unwrap();
+
+    // Act: reopen store and cache in a fresh process view and reconcile unchanged non-git repo.
+    let reopened_store = GraphSession::open(&db_path, &root.to_string_lossy()).unwrap();
+    let reopened_cache = Arc::new(LocalCache::open(&out_dir).unwrap());
+    let reopened_source = DefaultChangeSource::with_stamp_cache(reopened_cache);
+    let mut second_stats = Stats::default();
+    let outcome = super::ChangeSource::reconcile_repo(
+        &reopened_source,
+        &RepoId::root(),
+        &root,
+        None,
+        &reopened_store,
+        &mut second_stats,
+    )
+    .unwrap();
+
+    // Assert: rehash fallback hits persisted stat stamp and avoids re-hashing unchanged files.
+    assert_eq!(warm_init_stats.files_hashed, 1);
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert_eq!(second_stats.files_hashed, 0);
+    assert!(outcome.changed_keys.is_empty());
 }

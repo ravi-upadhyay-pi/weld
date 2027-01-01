@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
 use std::slice;
@@ -9,9 +10,16 @@ use tempfile::tempdir;
 
 use super::GraphSession;
 use super::GraphStore;
+use super::collect_dropped_prune_seeds;
+use crate::cache::local::LocalCache;
 use crate::model::ActionResultValue;
+use crate::model::AnalysisResult;
 use crate::model::ArtifactValue;
 use crate::model::Baseline;
+use crate::model::CanonicalLabel;
+use crate::model::CanonicalProviderId;
+use crate::model::ConfigId;
+use crate::model::ConfiguredLabel;
 use crate::model::Digest;
 use crate::model::Edge;
 use crate::model::FileObservation;
@@ -20,14 +28,20 @@ use crate::model::Key;
 use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
+use crate::model::ProviderMap;
+use crate::model::ProviderValue;
 use crate::model::RepoId;
+use crate::model::RuleId;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
+use crate::model::TSet;
 use crate::model::TSetNode;
+use crate::model::TargetDecl;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::Value;
+use crate::model::Visibility;
 use crate::model::compute_tset_node_id;
 use crate::store::sqlite::read_node_raw;
 
@@ -866,4 +880,490 @@ fn session_open_cold_db_detects_external_commit_on_next_begin_run() {
         session_a.get_node_state(&ext_key).unwrap(),
         Some(NodeState::Valid)
     );
+}
+
+fn target_decl_for(name: &str) -> TargetDecl {
+    TargetDecl {
+        label: CanonicalLabel::new(RepoId::root(), "", name).unwrap(),
+        rule: RuleId {
+            repo: RepoId::root(),
+            bzl_path: "defs.bzl".to_string(),
+            name: "my_rule".to_string(),
+        },
+        is_test: false,
+        is_toolchain: false,
+        visibility: Visibility::Public,
+        target_compatible_with: None,
+        exec_compatible_with: None,
+        attrs: BTreeMap::new(),
+    }
+}
+
+fn empty_analysis(providers: ProviderMap) -> AnalysisResult {
+    AnalysisResult {
+        providers,
+        actions: Vec::new(),
+        maps: Vec::new(),
+        dynamics: Vec::new(),
+        incompatible: false,
+        has_transitive_validations: false,
+    }
+}
+
+#[test]
+fn graph_prune_dropped_target_deletes_downstream_without_false_suspect_promotion() {
+    // Arrange: commit package with targets :dropped and :kept, plus downstream consumer depending on :dropped.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let store = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_1, _) = store.begin_run().unwrap();
+    let pkg_key = Key::BuildPackage {
+        repo: RepoId::root(),
+        pkg: String::new(),
+    };
+    let dropped_decl = target_decl_for("dropped");
+    let kept_decl = target_decl_for("kept");
+    let dropped_key = Key::TargetDecl {
+        label: dropped_decl.label.clone(),
+    };
+    let kept_key = Key::TargetDecl {
+        label: kept_decl.label.clone(),
+    };
+    let consumer_key = Key::TargetAnalysis {
+        label: ConfiguredLabel {
+            target: CanonicalLabel::new(RepoId::root(), "", "consumer").unwrap(),
+            config: ConfigId("cfg".to_string()),
+        },
+    };
+    let old_pkg_val = Value::BuildPackage {
+        repo: RepoId::root(),
+        pkg: String::new(),
+        targets: BTreeMap::from([
+            ("dropped".to_string(), dropped_decl.clone()),
+            ("kept".to_string(), kept_decl.clone()),
+        ]),
+        loaded_bzl: Vec::new(),
+    };
+    let dropped_rev = store.alloc_rev();
+    let kept_rev = store.alloc_rev();
+    let consumer_rev = store.alloc_rev();
+    store
+        .put_node(
+            NodeRecord {
+                key: dropped_key.encode(),
+                kind: KeyKind::TargetDecl,
+                state: NodeState::Valid,
+                value_rev: dropped_rev,
+                value: Some(Arc::new(Value::TargetDecl(dropped_decl))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store
+        .put_node(
+            NodeRecord {
+                key: kept_key.encode(),
+                kind: KeyKind::TargetDecl,
+                state: NodeState::Valid,
+                value_rev: kept_rev,
+                value: Some(Arc::new(Value::TargetDecl(kept_decl.clone()))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store
+        .put_node(
+            NodeRecord {
+                key: consumer_key.encode(),
+                kind: KeyKind::TargetAnalysis,
+                state: NodeState::Suspect,
+                value_rev: consumer_rev,
+                value: Some(Arc::new(Value::TargetAnalysis(empty_analysis(
+                    ProviderMap::new(),
+                )))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(
+                vec![Edge {
+                    dep_key: dropped_key.encode(),
+                    ordinal: 0,
+                    observed_rev: dropped_rev,
+                }]
+                .into(),
+            ),
+        )
+        .unwrap();
+    store
+        .put_node(
+            NodeRecord {
+                key: pkg_key.encode(),
+                kind: KeyKind::BuildPackage,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(old_pkg_val.clone())),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store.commit().unwrap();
+
+    // Act: overwrite package dropping :dropped, seed pruned keys, and commit.
+    let (run_2, _) = store.begin_run().unwrap();
+    let new_pkg_val = Value::BuildPackage {
+        repo: RepoId::root(),
+        pkg: String::new(),
+        targets: BTreeMap::from([("kept".to_string(), kept_decl)]),
+        loaded_bzl: Vec::new(),
+    };
+    let seeds = collect_dropped_prune_seeds(&pkg_key, &old_pkg_val, &new_pkg_val);
+    store
+        .put_node(
+            NodeRecord {
+                key: pkg_key.encode(),
+                kind: KeyKind::BuildPackage,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(new_pkg_val)),
+                error: None,
+                updated_run_id: run_2,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store.mark_prune_seeds(&seeds);
+    store.commit().unwrap();
+
+    // Assert: :dropped and its downstream consumer are deleted while :kept survives.
+    let reopened = GraphSession::open(&db_path, "/repo").unwrap();
+    assert_eq!(
+        store
+            .get_node(&dropped_key.encode())
+            .unwrap()
+            .map(|r| r.key),
+        None
+    );
+    assert_eq!(
+        store
+            .get_node(&consumer_key.encode())
+            .unwrap()
+            .map(|r| r.key),
+        None
+    );
+    assert_eq!(
+        reopened.get_node_state(&dropped_key.encode()).unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened.get_node_state(&consumer_key.encode()).unwrap(),
+        None
+    );
+    assert_eq!(
+        reopened.get_node_state(&kept_key.encode()).unwrap(),
+        Some(NodeState::Valid)
+    );
+    let conn = Connection::open(&db_path).unwrap();
+    let edge_count: i64 = conn
+        .query_row("SELECT count(*) FROM edges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(edge_count, 0);
+}
+
+#[test]
+fn graph_prune_reclaims_orphaned_tree_manifests_and_tset_nodes() {
+    // Arrange: graph holding one live tree+tset pair and one dead tree+tset pair.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let store = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_1, _) = store.begin_run().unwrap();
+    let live_tree = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "live.txt".to_string(),
+        digest: Digest {
+            sha256: "a".repeat(64),
+            size_bytes: 4,
+        },
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let dead_tree = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "dead.txt".to_string(),
+        digest: Digest {
+            sha256: "b".repeat(64),
+            size_bytes: 4,
+        },
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let live_leaf = TSetNode {
+        value: Some(Box::new(ProviderValue::Str("live-leaf".to_string()))),
+        deps: Vec::new(),
+        args_projections: BTreeMap::new(),
+        json_projections: BTreeMap::new(),
+        json_projection_inputs: BTreeMap::new(),
+    };
+    let live_leaf_id = compute_tset_node_id(&live_leaf);
+    let live_root = TSetNode {
+        value: Some(Box::new(ProviderValue::Str("live-root".to_string()))),
+        deps: vec![live_leaf_id.clone()],
+        args_projections: BTreeMap::new(),
+        json_projections: BTreeMap::new(),
+        json_projection_inputs: BTreeMap::new(),
+    };
+    let live_root_id = compute_tset_node_id(&live_root);
+    let dead_leaf = TSetNode {
+        value: Some(Box::new(ProviderValue::Str("dead-leaf".to_string()))),
+        deps: Vec::new(),
+        args_projections: BTreeMap::new(),
+        json_projections: BTreeMap::new(),
+        json_projection_inputs: BTreeMap::new(),
+    };
+    let dead_leaf_id = compute_tset_node_id(&dead_leaf);
+    store
+        .put_tset_node(live_leaf_id.clone(), live_leaf)
+        .unwrap();
+    store
+        .put_tset_node(live_root_id.clone(), live_root)
+        .unwrap();
+    store
+        .put_tset_node(dead_leaf_id.clone(), dead_leaf)
+        .unwrap();
+    let live_owner = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "", "live").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let dead_owner = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "", "dead").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let mut live_providers = ProviderMap::new();
+    live_providers.0.insert(
+        CanonicalProviderId::default_info(),
+        BTreeMap::from([(
+            "set".to_string(),
+            ProviderValue::TSet(TSet {
+                root_id: live_root_id.clone(),
+            }),
+        )]),
+    );
+    store
+        .put_node(
+            NodeRecord {
+                key: Key::TargetAnalysis {
+                    label: live_owner.clone(),
+                }
+                .encode(),
+                kind: KeyKind::TargetAnalysis,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(Value::TargetAnalysis(empty_analysis(
+                    live_providers,
+                )))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    let dead_analysis_key = Key::TargetAnalysis {
+        label: dead_owner.clone(),
+    };
+    let mut dead_providers = ProviderMap::new();
+    dead_providers.0.insert(
+        CanonicalProviderId::default_info(),
+        BTreeMap::from([(
+            "set".to_string(),
+            ProviderValue::TSet(TSet {
+                root_id: dead_leaf_id.clone(),
+            }),
+        )]),
+    );
+    store
+        .put_node(
+            NodeRecord {
+                key: dead_analysis_key.encode(),
+                kind: KeyKind::TargetAnalysis,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(Value::TargetAnalysis(empty_analysis(
+                    dead_providers,
+                )))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store
+        .put_node(
+            NodeRecord {
+                key: Key::ActionExec {
+                    owner: live_owner,
+                    action_idx: 0,
+                }
+                .encode(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(Value::ActionExec(ActionResultValue {
+                    action_digest: "1".repeat(64),
+                    outputs: BTreeMap::from([(
+                        "dir".to_string(),
+                        ArtifactValue::Directory {
+                            manifest: live_tree.clone(),
+                        },
+                    )]),
+                    duration_ms: 1,
+                }))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    let dead_action_key = Key::ActionExec {
+        owner: dead_owner,
+        action_idx: 0,
+    };
+    store
+        .put_node(
+            NodeRecord {
+                key: dead_action_key.encode(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(Value::ActionExec(ActionResultValue {
+                    action_digest: "2".repeat(64),
+                    outputs: BTreeMap::from([(
+                        "dir".to_string(),
+                        ArtifactValue::Directory {
+                            manifest: dead_tree.clone(),
+                        },
+                    )]),
+                    duration_ms: 1,
+                }))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store.commit().unwrap();
+
+    // Act: prune dead analysis and dead action nodes.
+    let _ = store.begin_run().unwrap();
+    store.mark_prune_seeds(&[dead_analysis_key.encode(), dead_action_key.encode()]);
+    store.commit().unwrap();
+
+    // Assert: orphaned tree manifest and tset node are deleted while live ones remain.
+    assert!(
+        store
+            .get_tree_manifest(&live_tree.tree_digest.sha256)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_tree_manifest(&dead_tree.tree_digest.sha256)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_tset_node(&live_root_id).unwrap().is_some());
+    assert!(store.get_tset_node(&live_leaf_id).unwrap().is_some());
+    assert!(store.get_tset_node(&dead_leaf_id).unwrap().is_none());
+}
+
+#[test]
+fn graph_prune_with_prune_cas_reclaims_unreferenced_blobs_keeping_live_sources() {
+    // Arrange: graph referencing one live source blob and one dead action output blob, plus a stray tmp file.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let cache = LocalCache::open(dir.path()).unwrap();
+    let live_src = cache.put_bytes(b"live-source").unwrap();
+    let dead_out = cache.put_bytes(b"dead-output").unwrap();
+    let stray_tmp = dir.path().join("cas/tmp/in-flight");
+    fs::write(&stray_tmp, b"active").unwrap();
+    let store = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_1, _) = store.begin_run().unwrap();
+    store
+        .put_node(
+            NodeRecord {
+                key: Key::SourceFile {
+                    repo: RepoId::root(),
+                    path: "src.txt".to_string(),
+                }
+                .encode(),
+                kind: KeyKind::SourceFile,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(Value::SourceFile(FileObservation::File {
+                    sha256: live_src.sha256.clone(),
+                    executable: false,
+                }))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            None,
+        )
+        .unwrap();
+    let dead_action_key = Key::ActionExec {
+        owner: ConfiguredLabel {
+            target: CanonicalLabel::new(RepoId::root(), "", "dead").unwrap(),
+            config: ConfigId("cfg".to_string()),
+        },
+        action_idx: 0,
+    };
+    store
+        .put_node(
+            NodeRecord {
+                key: dead_action_key.encode(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Valid,
+                value_rev: store.alloc_rev(),
+                value: Some(Arc::new(Value::ActionExec(ActionResultValue {
+                    action_digest: "3".repeat(64),
+                    outputs: BTreeMap::from([(
+                        "out".to_string(),
+                        ArtifactValue::File {
+                            digest: dead_out.clone(),
+                            executable: false,
+                        },
+                    )]),
+                    duration_ms: 1,
+                }))),
+                error: None,
+                updated_run_id: run_1,
+            },
+            Some(Vec::new().into()),
+        )
+        .unwrap();
+    store.commit().unwrap();
+
+    // Act: prune dead action with prune_cas enabled.
+    let _ = store.begin_run().unwrap();
+    store.mark_prune_seeds(&[dead_action_key.encode()]);
+    let mut swept = None;
+    store
+        .commit_with_prune(
+            || Ok(()),
+            true,
+            |live_refs| {
+                swept = Some(cache.prune_unreferenced(live_refs)?);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    // Assert: dead output blob is deleted while live source blob and cas/tmp file survive.
+    assert!(swept.unwrap().entries_removed >= 1);
+    assert!(cache.blob_path(&live_src.sha256).unwrap().is_file());
+    assert!(!cache.blob_path(&dead_out.sha256).unwrap().exists());
+    assert!(stray_tmp.is_file());
 }

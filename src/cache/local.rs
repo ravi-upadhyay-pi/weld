@@ -24,8 +24,9 @@ use sha2::Sha256;
 use tempfile::NamedTempFile;
 use tempfile::PathPersistError;
 
+use crate::cache::gc::touch_mtime_if_stale;
 use crate::cache::stamps::BlobStamp;
-use crate::cache::stamps::HostFileStamp;
+use crate::cache::stamps::CachedFileStamp;
 use crate::cache::stamps::STAMP_CACHE_FILE;
 use crate::fs_util::env_truthy;
 use crate::fs_util::hex_encode;
@@ -45,16 +46,17 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(super) struct StampTables {
     pub(super) verified_blobs: DashMap<PathBuf, BlobStamp>,
-    pub(super) host_stamps: DashMap<String, HostFileStamp>,
+    pub(super) host_stamps: DashMap<String, CachedFileStamp>,
+    pub(super) source_stamps: DashMap<String, CachedFileStamp>,
 }
 
 /// Local content-addressed blob store, immutable `TreeCache`, action cache, and download cache.
 pub struct LocalCache {
     pub(super) cas_dir: PathBuf,
-    cas_root: PathBuf,
+    pub(super) cas_root: PathBuf,
     #[cfg(unix)]
-    exec_cas_root: PathBuf,
-    tmp_dir: PathBuf,
+    pub(super) exec_cas_root: PathBuf,
+    pub(super) tmp_dir: PathBuf,
     pub(super) trees_root: PathBuf,
     pub(super) ac_root: PathBuf,
     pub(super) stamps_path: PathBuf,
@@ -111,6 +113,7 @@ impl LocalCache {
         if force_verify && let Some(tables) = self.stamps.get() {
             tables.verified_blobs.clear();
             tables.host_stamps.clear();
+            tables.source_stamps.clear();
         }
         self
     }
@@ -169,7 +172,11 @@ impl LocalCache {
                 .get(&path)
                 .is_some_and(|s| *s == stamp)
         {
-            return Ok(Some((path, meta)));
+            let (fresh_meta, touched) = touch_mtime_if_stale(&path, meta);
+            if touched {
+                self.insert_verified_stamp(path.clone(), BlobStamp::from_meta(&fresh_meta));
+            }
+            return Ok(Some((path, fresh_meta)));
         }
         let Ok((actual_hash, _)) = sha256_file(&path) else {
             self.remove_verified_stamp(&path);
@@ -181,8 +188,14 @@ impl LocalCache {
             remove_if_exists(&path)?;
             return Ok(None);
         }
-        self.insert_verified_stamp(path.clone(), stamp);
-        Ok(Some((path, meta)))
+        let (fresh_meta, touched) = touch_mtime_if_stale(&path, meta);
+        let final_stamp = if touched {
+            BlobStamp::from_meta(&fresh_meta)
+        } else {
+            stamp
+        };
+        self.insert_verified_stamp(path.clone(), final_stamp);
+        Ok(Some((path, fresh_meta)))
     }
 
     fn insert_verified_stamp(&self, path: PathBuf, stamp: BlobStamp) {
@@ -194,6 +207,15 @@ impl LocalCache {
         if let Some(tables) = self.stamps.get()
             && tables.verified_blobs.remove(path).is_some()
         {
+            self.stamps_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn remove_verified_stamp_for_gc(&self, path: &Path) {
+        if self.stamps.get().is_none() && !self.stamps_path.is_file() {
+            return;
+        }
+        if self.stamp_tables().verified_blobs.remove(path).is_some() {
             self.stamps_dirty.store(true, Ordering::Release);
         }
     }

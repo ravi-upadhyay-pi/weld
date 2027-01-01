@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,6 +12,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
+use crate::cache::gc::touch_mtime_if_stale;
 use crate::cache::local::LocalCache;
 use crate::cache::local::validate_sha256;
 use crate::fs_util::remove_if_exists;
@@ -41,9 +44,15 @@ pub(crate) fn read_action_result(
     action_digest: &Digest,
 ) -> Result<Option<ActionResultValue>> {
     let path = ac_entry_path(ac_root, &action_digest.sha256)?;
-    let Ok(bytes) = fs::read(&path) else {
+    let Ok(mut file) = File::open(&path) else {
         return Ok(None);
     };
+    let meta = file.metadata().ok();
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Ok(None);
+    }
+    drop(file);
     let Ok(entry) = postcard::from_bytes::<ActionCacheEntry>(&bytes) else {
         let _ = remove_if_exists(&path);
         return Ok(None);
@@ -69,6 +78,9 @@ pub(crate) fn read_action_result(
             }
         };
         outputs.insert(name, hydrated);
+    }
+    if let Some(entry_meta) = meta {
+        let _ = touch_mtime_if_stale(&path, entry_meta);
     }
     Ok(Some(ActionResultValue {
         action_digest: entry.action_digest,

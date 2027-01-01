@@ -128,13 +128,46 @@ fn uquery_clean_lock_parse_subcommands() {
     // Act: inspect parsed command variants.
     let is_query =
         matches!(query_cli.command, Command::Uquery { ref expr } if expr == "deps(//:app)");
-    let is_clean = matches!(clean_cli.command, Command::Clean);
+    let is_clean = matches!(clean_cli.command, Command::Clean { stale: None });
     let is_lock = matches!(lock_cli.command, Command::Lock);
 
     // Assert: all three subcommands map to their exact variants.
     assert!(is_query);
     assert!(is_clean);
     assert!(is_lock);
+}
+
+#[test]
+fn clean_stale_arg_parses_default_and_explicit_days() {
+    // Arrange: parse plain clean, --stale with default, --stale 7, and --stale=0.
+    let default_stale = CliArgs::try_parse_from(["weld", "clean", "--stale"]).unwrap();
+    let days_stale = CliArgs::try_parse_from(["weld", "clean", "--stale", "7"]).unwrap();
+    let zero_stale = CliArgs::try_parse_from(["weld", "clean", "--stale=0"]).unwrap();
+
+    // Act: match parsed Clean variants.
+    let is_config_default = matches!(
+        default_stale.command,
+        Command::Clean {
+            stale: Some(StaleCleanArg::ConfigDefault)
+        }
+    );
+    let is_seven_days = matches!(
+        days_stale.command,
+        Command::Clean {
+            stale: Some(StaleCleanArg::Days(7))
+        }
+    );
+    let is_zero_days = matches!(
+        zero_stale.command,
+        Command::Clean {
+            stale: Some(StaleCleanArg::Days(0))
+        }
+    );
+
+    // Assert: each form maps to the expected StaleCleanArg variant.
+    assert!(is_config_default);
+    assert!(is_seven_days);
+    assert!(is_zero_days);
 }
 
 #[test]
@@ -587,6 +620,7 @@ fn render_stream_discipline_keeps_summaries_on_stderr_and_data_on_stdout() {
         aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
+        clean_report: None,
         run_exit_code: None,
         stats: Stats {
             baseline_mode: "watcher_clean".to_string(),
@@ -610,6 +644,7 @@ fn render_stream_discipline_keeps_summaries_on_stderr_and_data_on_stdout() {
         }],
         materialized: Vec::new(),
         test_reports: Vec::new(),
+        clean_report: None,
         run_exit_code: None,
         stats: Stats::default(),
     };

@@ -1,13 +1,25 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::ffi::CString;
 use std::fs;
 #[cfg(unix)]
 use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
 
 use tempfile::tempdir;
 
@@ -18,6 +30,8 @@ use super::local::LocalCache;
 use super::local::validate_sha256;
 use super::prefix_action_outputs;
 use super::remap_remote_outputs;
+#[cfg(unix)]
+use super::stamps::BlobStamp;
 use crate::fs_util::file_matches;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
@@ -521,4 +535,66 @@ fn local_cache_observe_host_file_reuses_persisted_stamp_and_detects_edit() {
     assert_eq!(dirty_stats.files_hashed, 1);
     assert_ne!(obs3, obs1);
     assert!(matches!(obs3, FileObservation::File { .. }));
+}
+
+#[cfg(unix)]
+fn set_file_mtime(path: &Path, time: SystemTime) {
+    let secs = time.duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+    let times = [
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        },
+    ];
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(rc, 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn cas_verify_touches_old_mtime_and_updates_stamp_without_rehash() {
+    // Arrange: store a read-only CAS blob backdated by 48h with matching stamp in memory.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let digest = local.put_bytes(b"aged-blob").unwrap();
+    let blob_path = local.blob_path(&digest.sha256).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+    set_file_mtime(&blob_path, old_time);
+    let old_meta = fs::symlink_metadata(&blob_path).unwrap();
+    local
+        .stamp_tables()
+        .verified_blobs
+        .insert(blob_path.clone(), BlobStamp::from_meta(&old_meta));
+    local.stamps_dirty.store(false, Ordering::Release);
+
+    // Act: verify the blob through the cache-hit path and inspect updated stamp and mtime.
+    let verified = local.verified_blob_path(&digest.sha256).unwrap();
+
+    // Assert: mtime is refreshed, stamp tracks fresh metadata, and reopened cache avoids rehash.
+    assert_eq!(verified.as_deref(), Some(blob_path.as_path()));
+    let fresh_meta = fs::symlink_metadata(&blob_path).unwrap();
+    let age = SystemTime::now()
+        .duration_since(fresh_meta.modified().unwrap())
+        .unwrap();
+    assert!(age < Duration::from_secs(60));
+    assert_eq!(
+        *local.stamp_tables().verified_blobs.get(&blob_path).unwrap(),
+        BlobStamp::from_meta(&fresh_meta)
+    );
+    local.flush_stamps().unwrap();
+    let reopened = LocalCache::open(dir.path()).unwrap();
+    let _ = reopened.verified_blob_path(&digest.sha256).unwrap();
+    assert!(!reopened.stamps_dirty.load(Ordering::Acquire));
 }

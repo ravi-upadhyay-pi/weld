@@ -7,6 +7,7 @@ use std::process::Command as ProcessCommand;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Error;
@@ -14,8 +15,12 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::cache::SweepStats;
+use crate::cache::TMP_STALE_ZERO_AGE;
+use crate::cache::local::LocalCache;
 use crate::cli::CliArgs;
 use crate::cli::Command;
+use crate::cli::StaleCleanArg;
 use crate::cli::progress::BuildPhase;
 use crate::engine::CommandSession;
 use crate::engine::EvictionDigestChanged;
@@ -33,6 +38,7 @@ use crate::model::ActionFailure;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
+use crate::model::CleanReport;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::CommandOutput;
@@ -51,6 +57,7 @@ use crate::repo::DefaultRepoResolver;
 use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
+use crate::repo::load_effective_storage_config;
 use crate::repo::manifest::LOCK_FILE_NAME;
 use crate::repo::manifest::LOCK_VERSION;
 use crate::repo::manifest::LockFile;
@@ -58,6 +65,8 @@ use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
 use crate::repo::user_config_path;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
+use crate::store::collect_live_cas_refs_from_db;
+use crate::store::lock_state;
 
 impl CommandSession<'_> {
     pub(super) fn run_build(
@@ -127,6 +136,7 @@ impl CommandSession<'_> {
             aquery_actions: Vec::new(),
             materialized,
             test_reports: Vec::new(),
+            clean_report: None,
             run_exit_code: None,
             stats: Stats::default(),
         })
@@ -218,6 +228,7 @@ impl CommandSession<'_> {
             aquery_actions: Vec::new(),
             materialized: Vec::new(),
             test_reports: reports,
+            clean_report: None,
             run_exit_code: None,
             stats: Stats::default(),
         })
@@ -325,6 +336,7 @@ impl CommandSession<'_> {
                 aquery_actions: Vec::new(),
                 materialized,
                 test_reports: Vec::new(),
+                clean_report: None,
                 run_exit_code: None,
                 stats: Stats::default(),
             },
@@ -343,6 +355,7 @@ impl CommandSession<'_> {
             aquery_actions: Vec::new(),
             materialized: Vec::new(),
             test_reports: Vec::new(),
+            clean_report: None,
             run_exit_code: None,
             stats: Stats::default(),
         })
@@ -360,6 +373,7 @@ impl CommandSession<'_> {
             aquery_actions: Vec::new(),
             materialized: Vec::new(),
             test_reports: Vec::new(),
+            clean_report: None,
             run_exit_code: None,
             stats: Stats::default(),
         })
@@ -381,6 +395,7 @@ impl CommandSession<'_> {
             aquery_actions,
             materialized: Vec::new(),
             test_reports: Vec::new(),
+            clean_report: None,
             run_exit_code: None,
             stats: Stats::default(),
         })
@@ -657,6 +672,7 @@ pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutpu
         aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
+        clean_report: None,
         run_exit_code: None,
         stats: Stats {
             schema_version: SCHEMA_VERSION,
@@ -665,6 +681,81 @@ pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutpu
             ..Stats::default()
         },
     })
+}
+
+pub(super) fn run_clean_stale(
+    repo_root: &Path,
+    stale_arg: StaleCleanArg,
+    start: Instant,
+) -> Result<CommandOutput> {
+    let days = resolve_stale_clean_days(repo_root, stale_arg)?;
+    let out_dir = repo_root.join("weld-out");
+    if fs::symlink_metadata(&out_dir).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
+        bail!(
+            "refusing to clean symlinked output dir {}",
+            out_dir.display()
+        );
+    }
+    if !out_dir.is_dir() {
+        return Ok(clean_stale_output(SweepStats::default(), start));
+    }
+    let _lock = lock_state(&out_dir)?;
+    let local_cache = LocalCache::open(&out_dir)?;
+    run_clean_stale_locked(&out_dir, &local_cache, days, start)
+}
+
+pub(super) fn run_clean_stale_locked(
+    out_dir: &Path,
+    local_cache: &LocalCache,
+    days: u32,
+    start: Instant,
+) -> Result<CommandOutput> {
+    let swept = if days == 0 {
+        let live_refs = collect_live_cas_refs_from_db(&out_dir.join("graph.db"))?;
+        let mut stats = local_cache.prune_unreferenced(&live_refs)?;
+        let tmp_stats = local_cache.sweep_tmp_older_than(TMP_STALE_ZERO_AGE)?;
+        stats.entries_removed += tmp_stats.entries_removed;
+        stats.bytes_removed += tmp_stats.bytes_removed;
+        stats
+    } else {
+        local_cache.sweep_stale(Duration::from_secs(u64::from(days) * 86_400), &|| false)?
+    };
+    Ok(clean_stale_output(swept, start))
+}
+
+pub(super) fn resolve_stale_clean_days(repo_root: &Path, stale_arg: StaleCleanArg) -> Result<u32> {
+    match stale_arg {
+        StaleCleanArg::Days(days) => Ok(days),
+        StaleCleanArg::ConfigDefault => Ok(load_effective_storage_config(
+            repo_root,
+            user_config_path().as_deref(),
+        )?
+        .stale_cas_days),
+    }
+}
+
+fn clean_stale_output(swept: SweepStats, start: Instant) -> CommandOutput {
+    CommandOutput {
+        command: "clean".to_string(),
+        ok: true,
+        error: None,
+        failure: None,
+        targets: Vec::new(),
+        aquery_actions: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        clean_report: Some(CleanReport {
+            entries_removed: swept.entries_removed,
+            bytes_removed: swept.bytes_removed,
+        }),
+        run_exit_code: None,
+        stats: Stats {
+            schema_version: SCHEMA_VERSION,
+            semantics_version: SEMANTICS_VERSION,
+            duration_ms: start.elapsed().as_millis() as u64,
+            ..Stats::default()
+        },
+    }
 }
 
 pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Result<CommandOutput> {
@@ -715,6 +806,7 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
         aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
+        clean_report: None,
         run_exit_code: None,
         stats: Stats {
             schema_version: SCHEMA_VERSION,
@@ -733,7 +825,7 @@ pub(crate) fn command_name(cmd: &Command) -> &'static str {
         Command::Uquery { .. } => "uquery",
         Command::Cquery { .. } => "cquery",
         Command::Aquery { .. } => "aquery",
-        Command::Clean => "clean",
+        Command::Clean { .. } => "clean",
         Command::Lock => "lock",
         Command::Repo(_) => "repo",
         Command::Workspace(_) => "workspace",
@@ -748,7 +840,7 @@ pub(crate) fn should_commit(cmd: &Command, _output: &CommandOutput) -> bool {
         Command::Uquery { .. }
         | Command::Cquery { .. }
         | Command::Aquery { .. }
-        | Command::Clean
+        | Command::Clean { .. }
         | Command::Lock
         | Command::Repo(_)
         | Command::Workspace(_)
@@ -767,6 +859,7 @@ pub(crate) fn failed_output(command: &str, error: String) -> CommandOutput {
         aquery_actions: Vec::new(),
         materialized: Vec::new(),
         test_reports: Vec::new(),
+        clean_report: None,
         run_exit_code: None,
         stats: Stats::default(),
     }
