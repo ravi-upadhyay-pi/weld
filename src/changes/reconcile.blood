@@ -8,7 +8,7 @@ pub struct Delta {
 
 /// Directory observations see changed descendants, and changed directories cover every child.
 pub fn Delta.affects(delta: Delta, repo: str, rel_path: str) -> bool {
-    if delta.cold.contains(repo) { return true }
+    if delta.cold.contains(repo) || within(rel_path, ".weld.local") || within(rel_path, ".weld-ci") { return true }
     let .Some(paths) = delta.changed.get_view(repo) else { return false }
     for path in paths.view_of() {
         if within(path, rel_path) || within(rel_path, path) { return true }
@@ -25,6 +25,7 @@ priv fn within(path: str, parent: str) -> bool {
 priv struct Checkout {
     root: str
     head: str = ""
+    git_root: bool = false
     dirty: Vec<str> = []
     files: Map<str, str> = Map.new()
 }
@@ -72,7 +73,10 @@ priv fn inspect(root: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fai
 
 priv fn candidates(saved: Option<Checkout>, current: Checkout) -> Option<Vec<str>> needs { std.sys.Process } {
     let .Some(old) = saved else { return .None }
-    if old.root != current.root || old.head.is_empty() != current.head.is_empty() { return .None }
+    if old.head.is_empty() != current.head.is_empty() { return .None }
+    // A Git root's paths are relative to its commit tree, not the location
+    // of a particular clone. A nested package has no such origin guarantee.
+    if old.root != current.root && !(old.git_root && current.git_root && valid_head(old.head) && valid_head(current.head)) { return .None }
     let paths: Set<str> = Set.new()
     if current.head.is_empty() {
         for path in old.files.keys_view() {
@@ -117,7 +121,7 @@ priv fn porcelain(root: str, raw: str) -> Option<Checkout> {
         include_path(mut dirty, skip, record[start..record.len()].clone())
     }
     if !valid_head(head) { return .None }
-    .Some(Checkout { root: root.clone(), head, dirty: sorted(dirty) })
+    .Some(Checkout { root: root.clone(), head, git_root: true, dirty: sorted(dirty) })
 }
 
 priv fn checkout(root: str) -> Option<Checkout> needs { std.sys.Process } {
@@ -161,6 +165,7 @@ priv fn collect(mut paths: Set<str>, raw: str) {
 }
 
 priv fn include_path(mut paths: Set<str>, skip: Vec<str>, path: str) {
+    if within(path, ".weld.local") || within(path, ".weld-ci") { return }
     if path.is_empty() || (path.split("/").any { part => skip.contains(part) }) { return }
     let _ = paths.insert(path.clone())
 }
@@ -175,7 +180,7 @@ priv fn sorted(paths: Set<str>) -> Vec<str> {
 priv fn scan(root: str, prefix: str, mut files: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let skip = excluded()
     for entry in std.sys.Fs.list(std.path.join(root, prefix))? {
-        if skip.contains(entry.name) { continue }
+        if skip.contains(entry.name) || (prefix.is_empty() && (entry.name == ".weld.local" || entry.name == ".weld-ci")) { continue }
         let rel = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
         let path = std.path.join(root, rel)
         let info = std.sys.Fs.stat(path)?

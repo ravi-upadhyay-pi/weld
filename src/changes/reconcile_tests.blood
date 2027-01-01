@@ -81,3 +81,14 @@ test "porcelain_tracks_edits_conflicts_ignored_and_untracked_without_trimming" {
     assert porcelain("/root", "# branch.oid $head\02 malformed\0").is_none()
     assert porcelain("/root", "# branch.oid $head\0? truncated").is_none()
 }
+
+test "candidates_relocated_git_root_reuses_commit_but_rechecks_both_dirty_sets" {
+    provide { std.sys.Process.Test } {
+        let head = "0123456789abcdef0123456789abcdef01234567"
+        let old = Checkout { root: "/a", git_root: true, head: head.clone(), dirty: ["old"] }
+        let next = Checkout { root: "/b", git_root: true, head, dirty: ["new"] }
+        assert candidates(.Some(old.clone()), next) == .Some(["new", "old"])
+        next.git_root = false
+        assert candidates(.Some(old), next).is_none()
+    }
+}
