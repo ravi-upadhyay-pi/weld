@@ -81,7 +81,7 @@ pub struct ReapiClient {
     pool: H2cPool,
     instance_name: String,
     max_batch_bytes: AtomicU64,
-    capabilities_lock: Mutex<Option<ServerCapabilities>>,
+    capabilities_lock: Mutex<bool>,
     known_remote_blobs: DashSet<String>,
 }
 
@@ -135,15 +135,16 @@ impl ReapiClient {
             pool: H2cPool::new(authority.clone(), authority),
             instance_name: instance_name.trim_matches('/').to_string(),
             max_batch_bytes: AtomicU64::new(DEFAULT_MAX_BATCH_BYTES),
-            capabilities_lock: Mutex::new(None),
+            capabilities_lock: Mutex::new(false),
             known_remote_blobs: DashSet::new(),
         })
     }
 
     /// Queries `Capabilities/GetCapabilities` and applies the negotiated batch size limit.
     pub fn get_capabilities(&self) -> Result<ServerCapabilities> {
+        let mut loaded = self.capabilities_lock.lock();
         let caps = self.fetch_capabilities()?;
-        *self.capabilities_lock.lock() = Some(caps.clone());
+        *loaded = true;
         Ok(caps)
     }
 
@@ -183,15 +184,16 @@ impl ReapiClient {
         let mut missing_trees = Vec::new();
         let mut seen_trees = BTreeSet::new();
         for (_, tree_digest) in &decoded.directories {
+            if !seen_trees.insert(tree_digest.sha256.clone()) {
+                continue;
+            }
             if let Some(cache) = local
                 && let Some(bytes) = cache.get_bytes(tree_digest)?
             {
                 tree_blobs.insert(tree_digest.sha256.clone(), bytes);
                 continue;
             }
-            if seen_trees.insert(tree_digest.sha256.clone()) {
-                missing_trees.push(tree_digest.clone());
-            }
+            missing_trees.push(tree_digest.clone());
         }
         if !missing_trees.is_empty() {
             let fetched = self.batch_get_blobs(&missing_trees)?;
@@ -391,11 +393,12 @@ impl ReapiClient {
     }
 
     pub(super) fn ensure_capabilities(&self) -> Result<()> {
-        let mut slot = self.capabilities_lock.lock();
-        if slot.is_some() {
+        let mut loaded = self.capabilities_lock.lock();
+        if *loaded {
             return Ok(());
         }
-        *slot = Some(self.fetch_capabilities()?);
+        self.fetch_capabilities()?;
+        *loaded = true;
         Ok(())
     }
 
@@ -420,31 +423,15 @@ impl ReapiClient {
         digest: &Digest,
         local: &LocalCache,
     ) -> Result<bool> {
-        let resource = self.read_resource_name(digest);
-        let mut req = Vec::new();
-        encode_string_field(&mut req, 1, &resource);
         let writer = RefCell::new(local.begin_blob_stream(digest)?);
-        let status = retry_unavailable(
+        let found = self.read_bytestream(
+            digest,
             || writer.borrow_mut().reset(),
-            || {
-                self.pool.server_stream_fn(
-                    PATH_BYTESTREAM_READ,
-                    &req,
-                    || writer.borrow_mut().reset(),
-                    |chunk| {
-                        visit_bytestream_read_response(chunk, |data| {
-                            writer.borrow_mut().write_chunk(data)
-                        })
-                    },
-                )
-            },
-            |st| st.code,
+            |data| writer.borrow_mut().write_chunk(data),
         )?;
-        if status.code == GRPC_NOT_FOUND {
-            self.known_remote_blobs.remove(&digest.sha256);
+        if !found {
             return Ok(false);
         }
-        ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;
         writer.into_inner().finish()?;
         self.remember_remote_blob(&digest.sha256);
         Ok(true)
@@ -482,40 +469,23 @@ impl ReapiClient {
     }
 
     pub(super) fn get_blob_stream(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
-        let resource = self.read_resource_name(digest);
-        let mut req = Vec::new();
-        encode_string_field(&mut req, 1, &resource);
         let data = RefCell::new(Vec::with_capacity(
             digest.size_bytes.min(16 * 1024 * 1024) as usize
         ));
-        let status = retry_unavailable(
+        let found = self.read_bytestream(
+            digest,
             || {
                 data.borrow_mut().clear();
                 Ok(())
             },
-            || {
-                self.pool.server_stream_fn(
-                    PATH_BYTESTREAM_READ,
-                    &req,
-                    || {
-                        data.borrow_mut().clear();
-                        Ok(())
-                    },
-                    |chunk| {
-                        visit_bytestream_read_response(chunk, |slice| {
-                            data.borrow_mut().extend_from_slice(slice);
-                            Ok(())
-                        })
-                    },
-                )
+            |slice| {
+                data.borrow_mut().extend_from_slice(slice);
+                Ok(())
             },
-            |st| st.code,
         )?;
-        if status.code == GRPC_NOT_FOUND {
-            self.known_remote_blobs.remove(&digest.sha256);
+        if !found {
             return Ok(None);
         }
-        ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;
         let bytes = data.into_inner();
         verify_blob_integrity(digest, &bytes)?;
         self.remember_remote_blob(&digest.sha256);
@@ -566,6 +536,39 @@ impl ReapiClient {
             self.known_remote_blobs.clear();
         }
         self.known_remote_blobs.insert(sha256.to_string());
+    }
+
+    fn read_bytestream(
+        &self,
+        digest: &Digest,
+        reset_sink: impl FnMut() -> Result<()>,
+        write_chunk: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let resource = self.read_resource_name(digest);
+        let mut req = Vec::new();
+        encode_string_field(&mut req, 1, &resource);
+        let reset_sink = RefCell::new(reset_sink);
+        let write_chunk = RefCell::new(write_chunk);
+        let status = retry_unavailable(
+            || reset_sink.borrow_mut()(),
+            || {
+                self.pool.server_stream_fn(
+                    PATH_BYTESTREAM_READ,
+                    &req,
+                    || reset_sink.borrow_mut()(),
+                    |chunk| {
+                        visit_bytestream_read_response(chunk, |data| write_chunk.borrow_mut()(data))
+                    },
+                )
+            },
+            |st| st.code,
+        )?;
+        if status.code == GRPC_NOT_FOUND {
+            self.known_remote_blobs.remove(&digest.sha256);
+            return Ok(false);
+        }
+        ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;
+        Ok(true)
     }
 
     fn write_bytestream(

@@ -18,6 +18,7 @@ use crate::model::ArtifactValue;
 use crate::model::Digest;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
+use crate::model::label::is_normalized_rel_path;
 use crate::model::label::join_repo_rel;
 use crate::model::label::normalize_rel_path;
 use crate::model::validate_manifest_symlinks;
@@ -28,6 +29,7 @@ pub(crate) const GRPC_UNAVAILABLE: i32 = 14;
 pub(crate) const DEFAULT_MAX_BATCH_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const DIGEST_FUNCTION_SHA256: u64 = 1;
 const MAX_TREE_DEPTH: usize = 128;
+const MAX_TREE_ENTRIES: usize = 250_000;
 
 /// Advertised REAPI v2 server cache capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +55,10 @@ pub(crate) struct BatchReadItem {
 pub(crate) fn encode_reapi_tree(manifest: &TreeManifest) -> Result<(Vec<u8>, Digest)> {
     let mut root = FolderNode::default();
     for entry in manifest.entries.iter() {
-        let rel = normalize_rel_path(&entry.rel_path)?;
-        root.insert(&rel, entry);
+        if !is_normalized_rel_path(&entry.rel_path) {
+            bail!("non-canonical tree manifest entry '{}'", entry.rel_path);
+        }
+        root.insert(&entry.rel_path, entry);
     }
     let mut subdirs = Vec::new();
     let root_bytes = root.encode_directory(&mut subdirs);
@@ -63,10 +67,7 @@ pub(crate) fn encode_reapi_tree(manifest: &TreeManifest) -> Result<(Vec<u8>, Dig
     for subdir in &subdirs {
         encode_message_field(&mut tree_bytes, 2, subdir);
     }
-    let digest = Digest {
-        sha256: sha256_bytes(&tree_bytes),
-        size_bytes: tree_bytes.len() as u64,
-    };
+    let digest = digest_of_bytes(&tree_bytes);
     Ok((tree_bytes, digest))
 }
 
@@ -86,7 +87,8 @@ pub(crate) fn decode_reapi_tree(bytes: &[u8]) -> Result<TreeManifest> {
     }
     let root = root_bytes.ok_or_else(|| anyhow!("REAPI Tree missing root Directory"))?;
     let mut entries = Vec::new();
-    collect_directory_entries(root, "", 0, &subdirs_by_hash, &mut entries)?;
+    let mut visits = 0usize;
+    collect_directory_entries(root, "", 0, &subdirs_by_hash, &mut visits, &mut entries)?;
     validate_manifest_symlinks(&entries)?;
     TreeManifest::from_entries(entries)
 }
@@ -96,24 +98,24 @@ pub(crate) fn encode_action_result(
     tree_digests: &BTreeMap<String, Digest>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut scratch = Vec::new();
     for (path, value) in &result.outputs {
+        scratch.clear();
         match value {
             ArtifactValue::File { digest, executable } => {
-                let mut file_msg = Vec::new();
-                encode_string_field(&mut file_msg, 1, path);
-                encode_digest_field(&mut file_msg, 2, digest);
-                encode_bool_field(&mut file_msg, 4, *executable);
-                encode_message_field(&mut out, 2, &file_msg);
+                encode_string_field(&mut scratch, 1, path);
+                encode_digest_field(&mut scratch, 2, digest);
+                encode_bool_field(&mut scratch, 4, *executable);
+                encode_message_field(&mut out, 2, &scratch);
             }
             ArtifactValue::Directory { .. } => {
                 let tree_digest = tree_digests
                     .get(path)
                     .ok_or_else(|| anyhow!("missing tree_digest for output directory '{path}'"))?;
-                let mut dir_msg = Vec::new();
-                encode_string_field(&mut dir_msg, 1, path);
-                encode_digest_field(&mut dir_msg, 3, tree_digest);
+                encode_string_field(&mut scratch, 1, path);
+                encode_digest_field(&mut scratch, 3, tree_digest);
                 // REAPI v2 ActionResult.output_directories is field 3 (field 4 is exit_code).
-                encode_message_field(&mut out, 3, &dir_msg);
+                encode_message_field(&mut out, 3, &scratch);
             }
         }
     }
@@ -127,8 +129,14 @@ pub(crate) fn decode_action_result(bytes: &[u8]) -> Result<DecodedActionResult> 
     let mut exit_code = 0i32;
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
-            (2, WireValue::Bytes(raw)) => files.push(decode_file_node(raw)?),
-            (3, WireValue::Bytes(raw)) => directories.push(decode_output_directory(raw)?),
+            (2, WireValue::Bytes(raw)) => {
+                let (path, digest, executable) = decode_file_node(raw)?;
+                files.push((normalize_rel_path(&path)?, digest, executable));
+            }
+            (3, WireValue::Bytes(raw)) => {
+                let (path, digest) = decode_named_digest(raw, 3, "OutputDirectory", "tree_digest")?;
+                directories.push((normalize_rel_path(&path)?, digest));
+            }
             (4, WireValue::Varint(code)) => exit_code = code as i32,
             _ => {}
         }
@@ -165,9 +173,13 @@ pub(crate) fn decode_server_capabilities(bytes: &[u8]) -> Result<ServerCapabilit
                         }
                     }
                 }
-                // REAPI v2 CacheCapabilities.max_batch_total_size_bytes is field 4.
-                (4, WireValue::Varint(max_bytes)) if max_bytes > 0 => {
-                    max_batch_total_size_bytes = max_bytes;
+                // REAPI v2 CacheCapabilities.max_batch_total_size_bytes is field 4 (int64).
+                (4, WireValue::Varint(max_bytes)) => {
+                    if let Ok(positive) = i64::try_from(max_bytes)
+                        && positive > 0
+                    {
+                        max_batch_total_size_bytes = positive as u64;
+                    }
                 }
                 _ => {}
             }
@@ -225,26 +237,35 @@ pub(crate) fn decode_batch_read_response(bytes: &[u8]) -> Result<Vec<BatchReadIt
             continue;
         };
         let mut item_reader = ProtoReader::new(raw);
-        let mut digest = None;
+        let mut digest_raw = None;
         let mut data = Vec::new();
         let mut code = GRPC_OK;
         let mut message = String::new();
         while let Some((item_field, item_value)) = item_reader.next_field()? {
             match (item_field, item_value) {
-                (1, WireValue::Bytes(d)) => digest = Some(decode_digest(d)?),
+                (1, WireValue::Bytes(d)) => digest_raw = Some(d),
                 (2, WireValue::Bytes(b)) => data = b.to_vec(),
                 (3, WireValue::Bytes(s)) => (code, message) = decode_rpc_status(s)?,
                 _ => {}
             }
         }
-        if let Some(digest) = digest {
-            items.push(BatchReadItem {
-                digest,
-                data,
-                code,
-                message,
-            });
-        }
+        let digest = match digest_raw {
+            Some(raw) if code == GRPC_OK => decode_digest(raw)?,
+            Some(raw) => decode_digest(raw).unwrap_or(Digest {
+                sha256: String::new(),
+                size_bytes: 0,
+            }),
+            None => {
+                ensure_grpc_ok(code, &message, "BatchReadBlobs item")?;
+                bail!("BatchReadBlobs item missing digest");
+            }
+        };
+        items.push(BatchReadItem {
+            digest,
+            data,
+            code,
+            message,
+        });
     }
     Ok(items)
 }
@@ -320,32 +341,37 @@ impl FolderNode {
 
     fn encode_directory(&self, subdirs: &mut Vec<Vec<u8>>) -> Vec<u8> {
         let mut dir_bytes = Vec::new();
+        let mut scratch = Vec::new();
         for (name, (digest, executable)) in &self.files {
-            let mut node = Vec::new();
-            encode_string_field(&mut node, 1, name);
-            encode_digest_field(&mut node, 2, digest);
-            encode_bool_field(&mut node, 4, *executable);
-            encode_message_field(&mut dir_bytes, 1, &node);
+            scratch.clear();
+            encode_string_field(&mut scratch, 1, name);
+            encode_digest_field(&mut scratch, 2, digest);
+            encode_bool_field(&mut scratch, 4, *executable);
+            encode_message_field(&mut dir_bytes, 1, &scratch);
         }
         for (name, subdir) in &self.dirs {
             let subdir_bytes = subdir.encode_directory(subdirs);
-            let subdir_digest = Digest {
-                sha256: sha256_bytes(&subdir_bytes),
-                size_bytes: subdir_bytes.len() as u64,
-            };
+            let subdir_digest = digest_of_bytes(&subdir_bytes);
             subdirs.push(subdir_bytes);
-            let mut node = Vec::new();
-            encode_string_field(&mut node, 1, name);
-            encode_digest_field(&mut node, 2, &subdir_digest);
-            encode_message_field(&mut dir_bytes, 2, &node);
+            scratch.clear();
+            encode_string_field(&mut scratch, 1, name);
+            encode_digest_field(&mut scratch, 2, &subdir_digest);
+            encode_message_field(&mut dir_bytes, 2, &scratch);
         }
         for (name, target) in &self.symlinks {
-            let mut node = Vec::new();
-            encode_string_field(&mut node, 1, name);
-            encode_string_field(&mut node, 2, target);
-            encode_message_field(&mut dir_bytes, 3, &node);
+            scratch.clear();
+            encode_string_field(&mut scratch, 1, name);
+            encode_string_field(&mut scratch, 2, target);
+            encode_message_field(&mut dir_bytes, 3, &scratch);
         }
         dir_bytes
+    }
+}
+
+fn digest_of_bytes(bytes: &[u8]) -> Digest {
+    Digest {
+        sha256: sha256_bytes(bytes),
+        size_bytes: bytes.len() as u64,
     }
 }
 
@@ -354,10 +380,15 @@ fn collect_directory_entries(
     prefix: &str,
     depth: usize,
     subdirs: &BTreeMap<String, &[u8]>,
+    visits: &mut usize,
     out: &mut Vec<TreeEntry>,
 ) -> Result<()> {
     if depth > MAX_TREE_DEPTH {
         bail!("REAPI Tree exceeds maximum nesting depth ({MAX_TREE_DEPTH})");
+    }
+    *visits += 1;
+    if *visits > MAX_TREE_ENTRIES {
+        bail!("REAPI Tree exceeds maximum entry count ({MAX_TREE_ENTRIES})");
     }
     let mut reader = ProtoReader::new(dir_bytes);
     while let Some((field, value)) = reader.next_field()? {
@@ -366,6 +397,9 @@ fn collect_directory_entries(
         };
         match field {
             1 => {
+                if out.len() >= MAX_TREE_ENTRIES {
+                    bail!("REAPI Tree exceeds maximum entry count ({MAX_TREE_ENTRIES})");
+                }
                 let (name, digest, executable) = decode_file_node(raw)?;
                 validate_node_name(&name)?;
                 out.push(TreeEntry {
@@ -376,7 +410,7 @@ fn collect_directory_entries(
                 });
             }
             2 => {
-                let (name, digest) = decode_dir_node(raw)?;
+                let (name, digest) = decode_named_digest(raw, 2, "DirectoryNode", "digest")?;
                 validate_node_name(&name)?;
                 let subdir = subdirs.get(&digest.sha256).ok_or_else(|| {
                     anyhow!("REAPI Tree missing subdirectory '{}'", digest.sha256)
@@ -390,17 +424,17 @@ fn collect_directory_entries(
                     );
                 }
                 let next_prefix = join_repo_rel(prefix, &name)?;
-                collect_directory_entries(subdir, &next_prefix, depth + 1, subdirs, out)?;
+                collect_directory_entries(subdir, &next_prefix, depth + 1, subdirs, visits, out)?;
             }
             3 => {
+                if out.len() >= MAX_TREE_ENTRIES {
+                    bail!("REAPI Tree exceeds maximum entry count ({MAX_TREE_ENTRIES})");
+                }
                 let (name, target) = decode_symlink_node(raw)?;
                 validate_node_name(&name)?;
                 out.push(TreeEntry {
                     rel_path: join_repo_rel(prefix, &name)?,
-                    digest: Digest {
-                        sha256: sha256_bytes(target.as_bytes()),
-                        size_bytes: target.len() as u64,
-                    },
+                    digest: digest_of_bytes(target.as_bytes()),
                     executable: false,
                     symlink_target: Some(target),
                 });
@@ -450,10 +484,6 @@ fn decode_named_digest(
     Ok((name, decoded))
 }
 
-fn decode_output_directory(bytes: &[u8]) -> Result<(String, Digest)> {
-    decode_named_digest(bytes, 3, "OutputDirectory", "tree_digest")
-}
-
 fn decode_file_node(bytes: &[u8]) -> Result<(String, Digest, bool)> {
     let mut reader = ProtoReader::new(bytes);
     let mut name = String::new();
@@ -469,10 +499,6 @@ fn decode_file_node(bytes: &[u8]) -> Result<(String, Digest, bool)> {
     }
     let d = digest.ok_or_else(|| anyhow!("FileNode/OutputFile '{name}' missing digest"))?;
     Ok((name, d, executable))
-}
-
-fn decode_dir_node(bytes: &[u8]) -> Result<(String, Digest)> {
-    decode_named_digest(bytes, 2, "DirectoryNode", "digest")
 }
 
 fn decode_symlink_node(bytes: &[u8]) -> Result<(String, String)> {

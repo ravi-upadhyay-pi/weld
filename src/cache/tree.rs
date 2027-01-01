@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+#[cfg(windows)]
+use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -11,9 +13,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
-use tempfile::tempdir_in;
-
 use parking_lot::Mutex;
+use tempfile::Builder;
 
 use crate::cache::gc::touch_mtime_if_stale;
 use crate::cache::local::LocalCache;
@@ -25,27 +26,10 @@ use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_readonly_mode;
-use crate::fs_util::validate_tree_symlink;
 use crate::model::TreeEntry;
 use crate::model::TreeManifest;
 use crate::model::label::normalize_rel_path;
 use crate::model::validate_manifest_symlinks;
-
-struct StagingDirGuard(Option<PathBuf>);
-
-impl StagingDirGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for StagingDirGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = remove_if_exists(&path);
-        }
-    }
-}
 
 impl LocalCache {
     /// Returns the already-materialized immutable tree directory when present and read-only on disk.
@@ -97,26 +81,35 @@ impl LocalCache {
         let target_dir = self.trees_root.join(tree_sha);
         remove_if_exists(&target_dir)?;
         validate_manifest_symlinks(&manifest.entries)?;
-        let staging_path = tempdir_in(&self.trees_root)?.keep();
+        let staging_path = Builder::new()
+            .prefix("tree-")
+            .tempdir_in(&self.tmp_dir)?
+            .keep();
         let mut staging_guard = StagingDirGuard(Some(staging_path.clone()));
         let mut seen = HashSet::new();
+        let mut pending_symlinks = Vec::new();
         for entry in manifest.entries.iter() {
             let rel = normalize_rel_path(&entry.rel_path)?;
-            if seen.contains(&rel) {
+            if !seen.insert(rel.clone()) {
                 bail!("duplicate entry '{rel}' in tree manifest");
             }
-            self.populate_tree_entry(&staging_path, &rel, entry)?;
-            seen.insert(rel);
+            if let Some(target) = &entry.symlink_target {
+                pending_symlinks.push((rel, target.as_str()));
+                continue;
+            }
+            self.populate_tree_file(&staging_path, &rel, entry)?;
+        }
+        #[cfg(windows)]
+        order_symlinks_after_targets(&mut pending_symlinks);
+        for (rel, target) in pending_symlinks {
+            create_tree_symlink(&staging_path, &rel, target)?;
         }
         set_tree_subdirs_readonly(&staging_path)?;
-        // Keep the top-level staging dir writable until after rename on macOS: APFS rejects
-        // renaming a 0555 directory with EACCES because BSD rename updates its `..` entry.
-        #[cfg(not(target_os = "macos"))]
-        set_readonly_mode(&staging_path, true)?;
+        // Mark the top-level directory read-only after rename because updating `..` on a
+        // cross-directory rename (cas/tmp -> trees) fails with EACCES on 0555 directories.
         match fs::rename(&staging_path, &target_dir) {
             Ok(()) => {
                 staging_guard.disarm();
-                #[cfg(target_os = "macos")]
                 set_readonly_mode(&target_dir, true)?;
                 Ok(target_dir)
             }
@@ -149,16 +142,8 @@ impl LocalCache {
             .clone()
     }
 
-    fn populate_tree_entry(&self, root: &Path, rel: &str, entry: &TreeEntry) -> Result<()> {
-        let dest = check_no_symlinks(root, rel)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(target) = &entry.symlink_target {
-            validate_tree_symlink(rel, target)?;
-            create_symlink(target, &dest)?;
-            return Ok(());
-        }
+    fn populate_tree_file(&self, root: &Path, rel: &str, entry: &TreeEntry) -> Result<()> {
+        let dest = prepare_entry_dest(root, rel)?;
         let Some((verified, meta)) = self.verified_blob_with_meta(&entry.digest.sha256)? else {
             bail!(
                 "missing CAS blob '{}' for tree entry '{rel}'",
@@ -166,8 +151,6 @@ impl LocalCache {
             );
         };
         if meta.len() != entry.digest.size_bytes {
-            self.remove_verified_stamp(&verified);
-            remove_if_exists(&verified)?;
             bail!(
                 "invalid CAS blob '{}' for tree entry '{rel}'",
                 entry.digest.sha256
@@ -180,13 +163,15 @@ impl LocalCache {
         }
         let _exec_guard = entry.executable.then(lock_exec_write);
         let mut reader = File::open(&verified)?;
-        let mut writer = File::create(&dest)?;
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)?;
         let (actual_hash, actual_size) = copy_and_hash(&mut reader, &mut writer)?;
         drop(writer);
         if actual_hash != entry.digest.sha256 || actual_size != entry.digest.size_bytes {
             let _ = remove_if_exists(&dest);
-            self.remove_verified_stamp(&verified);
-            let _ = remove_if_exists(&verified);
+            let _ = self.evict_blob(&verified);
             bail!(
                 "corrupt CAS blob '{}' for tree entry '{rel}'",
                 entry.digest.sha256
@@ -196,13 +181,90 @@ impl LocalCache {
     }
 }
 
+struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = remove_if_exists(&path);
+        }
+    }
+}
+
+fn prepare_entry_dest(root: &Path, rel: &str) -> Result<PathBuf> {
+    let dest = check_no_symlinks(root, rel)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(dest)
+}
+
+fn create_tree_symlink(root: &Path, rel: &str, target: &str) -> Result<()> {
+    let dest = prepare_entry_dest(root, rel)?;
+    create_symlink(target, &dest)
+}
+
+#[cfg(windows)]
+fn order_symlinks_after_targets<'a>(symlinks: &mut Vec<(String, &'a str)>) {
+    let all: HashSet<String> = symlinks.iter().map(|(rel, _)| rel.clone()).collect();
+    let mut resolved: HashSet<String> = HashSet::new();
+    let mut pending = mem::take(symlinks);
+    let mut ordered = Vec::with_capacity(pending.len());
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut next = Vec::new();
+        for (rel, target) in pending {
+            let blocked = resolve_relative_link_key(&rel, target)
+                .as_deref()
+                .is_some_and(|key| all.contains(key) && !resolved.contains(key));
+            if blocked {
+                next.push((rel, target));
+            } else {
+                resolved.insert(rel.clone());
+                ordered.push((rel, target));
+            }
+        }
+        if next.len() == before {
+            ordered.extend(next);
+            break;
+        }
+        pending = next;
+    }
+    *symlinks = ordered;
+}
+
+#[cfg(windows)]
+fn resolve_relative_link_key(rel: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') || target.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = rel
+        .rsplit_once('/')
+        .map_or(Vec::new(), |(parent, _)| parent.split('/').collect());
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 fn set_tree_subdirs_readonly(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read tree dir {}", dir.display()))? {
         let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_dir() {
-            set_tree_dirs_readonly(&path)?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_symlink() && file_type.is_dir() {
+            set_tree_dirs_readonly(&entry.path())?;
         }
     }
     Ok(())

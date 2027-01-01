@@ -29,10 +29,10 @@ use crate::cache::ActionCache;
 use crate::cache::CacheHitSource;
 use crate::cache::LayeredCache;
 use crate::cache::h2c::H2cPool;
+use crate::cache::h2c::percent_decode;
 use crate::cache::hpack::HpackDecoder;
 use crate::cache::hpack::decode_hpack_int;
 use crate::cache::hpack::decode_huffman;
-use crate::cache::hpack::percent_decode;
 use crate::cache::local::LocalCache;
 use crate::cache::proto::ProtoReader;
 use crate::cache::proto::WireValue;
@@ -42,6 +42,7 @@ use crate::cache::proto::encode_message_field;
 use crate::cache::proto::encode_string_field;
 use crate::cache::proto::encode_varint_field;
 use crate::cache::reapi_codec::decode_action_result;
+use crate::cache::reapi_codec::decode_batch_read_response;
 use crate::cache::reapi_codec::decode_digest;
 use crate::cache::reapi_codec::decode_reapi_tree;
 use crate::cache::reapi_codec::decode_server_capabilities;
@@ -2067,4 +2068,115 @@ genrule(name = "cons", deps = [":mid"], out = "c.txt", cmd = ["/bin/cp", "$(loca
         "v2"
     );
     assert_eq!(server.state.lock().find_missing_calls, 0);
+}
+
+#[test]
+fn decode_batch_read_response_preserves_item_errors_without_valid_digest() {
+    // Arrange: encode error items with an empty digest, a missing digest, and an OK item missing digest.
+    let mut err_status = Vec::new();
+    encode_varint_field(&mut err_status, 1, 13);
+    encode_string_field(&mut err_status, 2, "backend failed");
+    let mut empty_digest_err = Vec::new();
+    encode_message_field(&mut empty_digest_err, 1, &[]);
+    encode_message_field(&mut empty_digest_err, 3, &err_status);
+    let mut resp_empty = Vec::new();
+    encode_message_field(&mut resp_empty, 1, &empty_digest_err);
+    let mut missing_digest_err = Vec::new();
+    encode_message_field(&mut missing_digest_err, 3, &err_status);
+    let mut resp_missing_err = Vec::new();
+    encode_message_field(&mut resp_missing_err, 1, &missing_digest_err);
+    let mut resp_missing_ok = Vec::new();
+    encode_message_field(&mut resp_missing_ok, 1, &[]);
+
+    // Act: decode all three responses.
+    let empty_items = decode_batch_read_response(&resp_empty).unwrap();
+    let missing_err = decode_batch_read_response(&resp_missing_err)
+        .err()
+        .expect("missing digest error item should fail");
+    let missing_ok_err = decode_batch_read_response(&resp_missing_ok)
+        .err()
+        .expect("missing digest ok item should fail");
+
+    // Assert: server status errors are preserved and missing OK digests fail explicitly.
+    assert_eq!(empty_items.len(), 1);
+    assert_eq!(empty_items[0].code, 13);
+    assert_eq!(empty_items[0].message, "backend failed");
+    assert!(missing_err.to_string().contains("backend failed"));
+    assert!(missing_ok_err.to_string().contains("missing digest"));
+}
+
+#[test]
+fn decode_action_result_rejects_traversal_and_empty_paths() {
+    // Arrange: encode an OutputFile with traversal and an OutputDirectory with an empty path.
+    let digest = Digest {
+        sha256: sha256_bytes(b"payload"),
+        size_bytes: 7,
+    };
+    let mut file_node = Vec::new();
+    encode_string_field(&mut file_node, 1, "../escape");
+    encode_digest_field(&mut file_node, 2, &digest);
+    let mut file_resp = Vec::new();
+    encode_message_field(&mut file_resp, 2, &file_node);
+    let mut dir_node = Vec::new();
+    encode_digest_field(&mut dir_node, 3, &digest);
+    let mut dir_resp = Vec::new();
+    encode_message_field(&mut dir_resp, 3, &dir_node);
+
+    // Act: decode both malformed ActionResult payloads.
+    let file_err = decode_action_result(&file_resp);
+    let dir_err = decode_action_result(&dir_resp);
+
+    // Assert: invalid output paths fail at the codec boundary.
+    assert!(file_err.is_err());
+    assert!(dir_err.is_err());
+}
+
+#[test]
+fn decode_server_capabilities_ignores_negative_int64_max_batch() {
+    // Arrange: encode CacheCapabilities.max_batch_total_size_bytes as -1 (two's-complement u64::MAX).
+    let mut caps = Vec::new();
+    encode_varint_field(&mut caps, 1, 1);
+    encode_varint_field(&mut caps, 4, u64::MAX);
+    let mut resp = Vec::new();
+    encode_message_field(&mut resp, 1, &caps);
+
+    // Act: decode server capabilities.
+    let decoded = decode_server_capabilities(&resp).unwrap();
+
+    // Assert: negative int64 wire value is ignored and default limit stays active.
+    assert!(decoded.supports_sha256);
+    assert_eq!(decoded.max_batch_total_size_bytes, 2 * 1024 * 1024);
+}
+
+#[test]
+fn decode_reapi_tree_rejects_dag_bomb_exceeding_entry_limit() {
+    // Arrange: construct a 20-level binary DAG of empty directories expanding past MAX_TREE_ENTRIES.
+    let mut subdirs = Vec::new();
+    let mut prev_bytes = Vec::new();
+    for level in 0..20 {
+        subdirs.push(prev_bytes.clone());
+        let child_digest = Digest {
+            sha256: sha256_bytes(&prev_bytes),
+            size_bytes: prev_bytes.len() as u64,
+        };
+        let mut node = Vec::new();
+        for name in ["a", "b"] {
+            let mut dir_entry = Vec::new();
+            encode_string_field(&mut dir_entry, 1, &format!("{name}{level}"));
+            encode_digest_field(&mut dir_entry, 2, &child_digest);
+            encode_message_field(&mut node, 2, &dir_entry);
+        }
+        prev_bytes = node;
+    }
+    let mut tree_bytes = Vec::new();
+    encode_message_field(&mut tree_bytes, 1, &prev_bytes);
+    for subdir in &subdirs {
+        encode_message_field(&mut tree_bytes, 2, subdir);
+    }
+
+    // Act: decode the DAG bomb Tree payload.
+    let err = decode_reapi_tree(&tree_bytes).unwrap_err();
+
+    // Assert: decoding stops at the entry/visit limit instead of expanding 2^20 directories.
+    assert!(err.to_string().contains("maximum entry count"));
 }

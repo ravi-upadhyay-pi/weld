@@ -4,7 +4,6 @@ use std::fs;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 
@@ -50,11 +49,7 @@ pub(crate) fn upload_action_result(
     candidates
         .all_digests
         .retain(|digest| !client.is_known_remote(&digest.sha256));
-    let missing = if candidates.all_digests.is_empty() {
-        Vec::new()
-    } else {
-        client.find_missing_blobs(&candidates.all_digests)?
-    };
+    let missing = client.find_missing_blobs(&candidates.all_digests)?;
     let Some(tasks) = plan_upload_tasks(
         missing,
         &mut candidates.tree_by_hash,
@@ -273,23 +268,15 @@ fn run_bounded_parallel<T: Send>(
         return Ok(());
     }
     let worker_count = MAX_CONCURRENT_TRANSFERS.min(tasks.len());
-    let slots: Vec<Mutex<Option<T>>> = tasks
-        .into_iter()
-        .map(|task| Mutex::new(Some(task)))
-        .collect();
-    let next = AtomicUsize::new(0);
+    let queue = Mutex::new(tasks.into_iter());
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<Error>> = Mutex::new(None);
     thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
                 while !failed.load(Ordering::Acquire) {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(slot) = slots.get(idx) else {
+                    let Some(task) = queue.lock().next() else {
                         break;
-                    };
-                    let Some(task) = slot.lock().take() else {
-                        continue;
                     };
                     if let Err(err) = worker(task) {
                         failed.store(true, Ordering::Release);

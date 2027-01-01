@@ -72,6 +72,9 @@ impl BlobStamp {
 impl LocalCache {
     /// Atomically persists newly verified CAS and host file stamps when modified.
     pub fn flush_stamps(&self) -> Result<()> {
+        if self.force_verify {
+            return Ok(());
+        }
         let _guard = self.stamps_flush_lock.lock();
         if !self.stamps_dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
@@ -88,25 +91,16 @@ impl LocalCache {
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let host_entries = sorted_file_stamps(&tables.host_stamps);
         let source_entries = sorted_file_stamps(&tables.source_stamps);
-        let payload = match postcard::to_allocvec(&PersistedStamps {
+        let payload = postcard::to_allocvec(&PersistedStamps {
             version: STAMP_CACHE_VERSION,
             entries,
             host_entries,
             source_entries,
         })
         .context("serialize CAS stamp cache")
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.stamps_dirty.store(true, Ordering::Release);
-                return Err(err);
-            }
-        };
-        if let Err(err) = atomic_write_bytes(&self.stamps_path, &payload, false) {
-            self.stamps_dirty.store(true, Ordering::Release);
-            return Err(err);
-        }
-        Ok(())
+        .inspect_err(|_| self.stamps_dirty.store(true, Ordering::Release))?;
+        atomic_write_bytes(&self.stamps_path, &payload, false)
+            .inspect_err(|_| self.stamps_dirty.store(true, Ordering::Release))
     }
 
     /// Observes a host file by following symlinks, reusing persisted stat stamps when unchanged.
@@ -119,6 +113,9 @@ impl LocalCache {
         canonical_path: &Path,
         meta: &Metadata,
     ) -> Option<FileObservation> {
+        if self.force_verify {
+            return None;
+        }
         let key = canonical_path.to_string_lossy();
         self.lookup_cached_stamp(
             &self.stamp_tables().source_stamps,
@@ -128,6 +125,9 @@ impl LocalCache {
     }
 
     pub(crate) fn record_source_stamp(&self, canonical_path: &Path, meta: &Metadata, sha256: &str) {
+        if self.force_verify {
+            return;
+        }
         let key = canonical_path.to_string_lossy();
         self.record_cached_file(
             &self.stamp_tables().source_stamps,
@@ -142,7 +142,7 @@ impl LocalCache {
             return;
         }
         let key = canonical_path.to_string_lossy();
-        self.remove_cached_file(&self.stamp_tables().source_stamps, key.as_ref());
+        self.remove_cached_file(|tables| &tables.source_stamps, key.as_ref());
     }
 
     pub(super) fn stamp_tables(&self) -> &StampTables {
@@ -191,6 +191,9 @@ impl LocalCache {
         stamp: BlobStamp,
         sha256: &str,
     ) {
+        if self.force_verify {
+            return;
+        }
         table.insert(
             key.to_string(),
             CachedFileStamp {
@@ -201,17 +204,17 @@ impl LocalCache {
         self.stamps_dirty.store(true, Ordering::Release);
     }
 
-    fn remove_cached_file(&self, table: &DashMap<String, CachedFileStamp>, key: &str) {
-        if table.remove(key).is_some() {
-            self.stamps_dirty.store(true, Ordering::Release);
-        }
-    }
-
-    fn remove_host_stamp(&self, path: &str) {
+    fn remove_cached_file(
+        &self,
+        select: fn(&StampTables) -> &DashMap<String, CachedFileStamp>,
+        key: &str,
+    ) {
         if self.force_verify || (self.stamps.get().is_none() && !self.stamps_path.is_file()) {
             return;
         }
-        self.remove_cached_file(&self.stamp_tables().host_stamps, path);
+        if select(self.stamp_tables()).remove(key).is_some() {
+            self.stamps_dirty.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -225,7 +228,7 @@ pub fn observe_host_file_with_cache(
         Ok(meta) => meta,
         Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             if let Some(local) = cache {
-                local.remove_host_stamp(path);
+                local.remove_cached_file(|tables| &tables.host_stamps, path);
             }
             return Ok(FileObservation::Missing);
         }
@@ -233,7 +236,7 @@ pub fn observe_host_file_with_cache(
     };
     if !meta.is_file() {
         if let Some(local) = cache {
-            local.remove_host_stamp(path);
+            local.remove_cached_file(|tables| &tables.host_stamps, path);
         }
         return Ok(if meta.is_dir() {
             FileObservation::Directory
@@ -243,6 +246,7 @@ pub fn observe_host_file_with_cache(
     }
     let stamp = BlobStamp::from_meta(&meta);
     if let Some(local) = cache
+        && !local.force_verify
         && let Some(obs) = local.lookup_cached_stamp(&local.stamp_tables().host_stamps, path, stamp)
     {
         return Ok(obs);
@@ -250,7 +254,9 @@ pub fn observe_host_file_with_cache(
     let (sha256, _size) = sha256_file(Path::new(path))?;
     stats.files_hashed += 1;
     let executable = stamp.executable;
-    if let Some(local) = cache {
+    if let Some(local) = cache
+        && !local.force_verify
+    {
         local.record_cached_file(&local.stamp_tables().host_stamps, path, stamp, &sha256);
     }
     Ok(FileObservation::File { sha256, executable })
@@ -273,18 +279,18 @@ fn load_verified_stamps(
     DashMap<String, CachedFileStamp>,
     DashMap<String, CachedFileStamp>,
 ) {
-    let blobs = DashMap::new();
-    let hosts = DashMap::new();
-    let sources = DashMap::new();
     let Ok(bytes) = fs::read(stamps_path) else {
-        return (blobs, hosts, sources);
+        return (DashMap::new(), DashMap::new(), DashMap::new());
     };
     let Ok(persisted) = postcard::from_bytes::<PersistedStamps>(&bytes) else {
-        return (blobs, hosts, sources);
+        return (DashMap::new(), DashMap::new(), DashMap::new());
     };
     if persisted.version != STAMP_CACHE_VERSION {
-        return (blobs, hosts, sources);
+        return (DashMap::new(), DashMap::new(), DashMap::new());
     }
+    let blobs = DashMap::with_capacity(persisted.entries.len());
+    let hosts = DashMap::with_capacity(persisted.host_entries.len());
+    let sources = DashMap::with_capacity(persisted.source_entries.len());
     for (rel, stamp) in persisted.entries {
         let Ok(norm) = normalize_rel_path(&rel) else {
             continue;

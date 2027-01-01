@@ -369,7 +369,7 @@ impl HpackDecoder {
             if (first & 0x40) != 0 {
                 let name = self.decode_name(block, &mut pos, 6)?;
                 let value = decode_hpack_string(block, &mut pos)?;
-                self.push_dynamic(name.clone(), value.clone());
+                self.push_dynamic(&name, &value);
                 headers.push((name, value));
                 continue;
             }
@@ -416,9 +416,16 @@ impl HpackDecoder {
             .ok_or_else(|| anyhow!("HPACK header table index {index} out of bounds"))
     }
 
-    fn push_dynamic(&mut self, name: String, value: String) {
-        self.dynamic_table_bytes += name.len() + value.len() + 32;
-        self.dynamic_table.push_front((name, value));
+    fn push_dynamic(&mut self, name: &str, value: &str) {
+        let entry_bytes = dynamic_entry_bytes(name, value);
+        if entry_bytes > self.dynamic_table_limit {
+            self.dynamic_table.clear();
+            self.dynamic_table_bytes = 0;
+            return;
+        }
+        self.dynamic_table_bytes += entry_bytes;
+        self.dynamic_table
+            .push_front((name.to_owned(), value.to_owned()));
         self.evict_dynamic();
     }
 
@@ -428,9 +435,13 @@ impl HpackDecoder {
                 self.dynamic_table_bytes = 0;
                 return;
             };
-            self.dynamic_table_bytes -= name.len() + value.len() + 32;
+            self.dynamic_table_bytes -= dynamic_entry_bytes(&name, &value);
         }
     }
+}
+
+fn dynamic_entry_bytes(name: &str, value: &str) -> usize {
+    name.len() + value.len() + 32
 }
 
 /// Encodes gRPC cleartext `POST` request headers without Huffman compression.
@@ -514,40 +525,6 @@ pub(crate) fn decode_huffman(input: &[u8]) -> Result<Vec<u8>> {
         bail!("invalid HPACK Huffman trailing padding");
     }
     Ok(out)
-}
-
-/// Percent-decodes a gRPC `grpc-message` trailer value.
-pub(crate) fn percent_decode(raw: &str) -> String {
-    if !raw.contains('%') {
-        return raw.to_owned();
-    }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let Some(high) = hex_nibble(bytes[idx + 1])
-            && let Some(low) = hex_nibble(bytes[idx + 2])
-        {
-            out.push((high << 4) | low);
-            idx += 3;
-            continue;
-        }
-        out.push(bytes[idx]);
-        idx += 1;
-    }
-    String::from_utf8(out)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn huffman_trie() -> &'static [[u16; 2]] {

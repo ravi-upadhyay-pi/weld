@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::fs::Metadata;
 use std::path::Path;
@@ -19,6 +20,7 @@ pub const TMP_STALE_ZERO_AGE: Duration = Duration::from_secs(3600);
 
 /// Retention age for stray `cas/tmp` files during time-based stale sweeps.
 const TMP_STALE_DEFAULT_AGE: Duration = Duration::from_secs(24 * 3600);
+const NO_CANCEL: &dyn Fn() -> bool = &|| false;
 
 /// Reclaimed entry and byte counts returned by CAS pruning and stale sweeps.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -32,45 +34,39 @@ impl LocalCache {
     /// `live_refs` without touching `cas/tmp`, updating and flushing verification stamps.
     pub fn prune_unreferenced(&self, live_refs: &LiveCasRefs) -> Result<SweepStats> {
         let mut stats = SweepStats::default();
+        let mut missing_blob = |path: &Path, _meta: &Metadata| {
+            !live_refs.blobs.contains(file_name_lossy(path).as_ref())
+        };
         self.sweep_sharded_dir(
             &self.cas_root,
             &mut stats,
-            &|| false,
+            NO_CANCEL,
             true,
-            |path, _meta| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                !live_refs.blobs.contains(name.as_ref())
-            },
+            &mut missing_blob,
         );
         #[cfg(unix)]
         self.sweep_sharded_dir(
             &self.exec_cas_root,
             &mut stats,
-            &|| false,
+            NO_CANCEL,
             true,
-            |path, _meta| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                !live_refs.blobs.contains(name.as_ref())
-            },
+            &mut missing_blob,
         );
         self.sweep_flat_dir(
             &self.trees_root,
             &mut stats,
-            &|| false,
+            NO_CANCEL,
             false,
-            |path, _meta| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                !live_refs.trees.contains(name.as_ref())
-            },
+            |path, _meta| !live_refs.trees.contains(file_name_lossy(path).as_ref()),
         );
         self.sweep_sharded_dir(
             &self.ac_root,
             &mut stats,
-            &|| false,
+            NO_CANCEL,
             false,
             |path, _meta| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                name.strip_suffix(".bin")
+                file_name_lossy(path)
+                    .strip_suffix(".bin")
                     .is_none_or(|sha| !live_refs.actions.contains(sha))
             },
         );
@@ -83,27 +79,12 @@ impl LocalCache {
     pub fn sweep_stale(&self, max_age: Duration, cancel: &dyn Fn() -> bool) -> Result<SweepStats> {
         let now = SystemTime::now();
         let mut stats = SweepStats::default();
-        self.sweep_sharded_dir(&self.cas_root, &mut stats, cancel, true, |_path, meta| {
-            is_older_than(meta, now, max_age)
-        });
+        let mut is_stale = |_path: &Path, meta: &Metadata| is_older_than(meta, now, max_age);
+        self.sweep_sharded_dir(&self.cas_root, &mut stats, cancel, true, &mut is_stale);
         #[cfg(unix)]
-        self.sweep_sharded_dir(
-            &self.exec_cas_root,
-            &mut stats,
-            cancel,
-            true,
-            |_path, meta| is_older_than(meta, now, max_age),
-        );
-        self.sweep_flat_dir(
-            &self.trees_root,
-            &mut stats,
-            cancel,
-            false,
-            |_path, meta| is_older_than(meta, now, max_age),
-        );
-        self.sweep_sharded_dir(&self.ac_root, &mut stats, cancel, false, |_path, meta| {
-            is_older_than(meta, now, max_age)
-        });
+        self.sweep_sharded_dir(&self.exec_cas_root, &mut stats, cancel, true, &mut is_stale);
+        self.sweep_flat_dir(&self.trees_root, &mut stats, cancel, false, &mut is_stale);
+        self.sweep_sharded_dir(&self.ac_root, &mut stats, cancel, false, &mut is_stale);
         self.sweep_flat_dir(&self.tmp_dir, &mut stats, cancel, false, |_path, meta| {
             is_older_than(meta, now, TMP_STALE_DEFAULT_AGE)
         });
@@ -118,7 +99,7 @@ impl LocalCache {
         self.sweep_flat_dir(
             &self.tmp_dir,
             &mut stats,
-            &|| false,
+            NO_CANCEL,
             false,
             |_path, meta| is_older_than(meta, now, max_age),
         );
@@ -248,6 +229,10 @@ fn touch_mtime_now(path: &Path, meta: &Metadata) -> bool {
         let _ = (path, meta);
         false
     }
+}
+
+fn file_name_lossy(path: &Path) -> Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 fn is_older_than(meta: &Metadata, now: SystemTime, max_age: Duration) -> bool {

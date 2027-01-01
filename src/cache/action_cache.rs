@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -17,25 +16,20 @@ use crate::cache::local::LocalCache;
 use crate::cache::local::validate_sha256;
 use crate::fs_util::remove_if_exists;
 use crate::model::ActionResultValue;
-use crate::model::ArtifactValue;
 use crate::model::Digest;
-use crate::model::TreeManifest;
 
-const AC_CACHE_VERSION: u32 = 1;
+const AC_CACHE_VERSION: u32 = 2;
 
-#[derive(Serialize, Deserialize)]
-enum CachedArtifactValue {
-    File { digest: Digest, executable: bool },
-    Directory { tree_digest: Digest },
+#[derive(Serialize)]
+struct BorrowedActionCacheEntry<'a> {
+    version: u32,
+    result: &'a ActionResultValue,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct ActionCacheEntry {
     version: u32,
-    action_digest: String,
-    duration_ms: u64,
-    outputs: BTreeMap<String, CachedArtifactValue>,
-    tree_manifests: BTreeMap<String, TreeManifest>,
+    result: ActionResultValue,
 }
 
 impl LocalCache {
@@ -64,7 +58,7 @@ fn read_action_result(ac_root: &Path, action_digest: &Digest) -> Result<Option<A
         .as_ref()
         .and_then(|entry_meta| usize::try_from(entry_meta.len()).ok())
         .unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
     if file.read_to_end(&mut bytes).is_err() {
         return Ok(None);
     }
@@ -73,36 +67,14 @@ fn read_action_result(ac_root: &Path, action_digest: &Digest) -> Result<Option<A
         let _ = remove_if_exists(&path);
         return Ok(None);
     };
-    if entry.version != AC_CACHE_VERSION || entry.action_digest != action_digest.sha256 {
+    if entry.version != AC_CACHE_VERSION || entry.result.action_digest != action_digest.sha256 {
         let _ = remove_if_exists(&path);
         return Ok(None);
-    }
-    let mut outputs = BTreeMap::new();
-    for (name, val) in entry.outputs {
-        let hydrated = match val {
-            CachedArtifactValue::File { digest, executable } => {
-                ArtifactValue::File { digest, executable }
-            }
-            CachedArtifactValue::Directory { tree_digest } => {
-                let Some(manifest) = entry.tree_manifests.get(&tree_digest.sha256) else {
-                    let _ = remove_if_exists(&path);
-                    return Ok(None);
-                };
-                ArtifactValue::Directory {
-                    manifest: manifest.clone(),
-                }
-            }
-        };
-        outputs.insert(name, hydrated);
     }
     if let Some(entry_meta) = meta {
         let _ = touch_mtime_if_stale(&path, entry_meta);
     }
-    Ok(Some(ActionResultValue {
-        action_digest: entry.action_digest,
-        outputs,
-        duration_ms: entry.duration_ms,
-    }))
+    Ok(Some(entry.result))
 }
 
 fn write_action_result(
@@ -115,31 +87,9 @@ fn write_action_result(
         .parent()
         .ok_or_else(|| anyhow!("AC entry has no parent: {}", path.display()))?;
     fs::create_dir_all(parent)?;
-    let mut outputs = BTreeMap::new();
-    let mut tree_manifests = BTreeMap::new();
-    for (name, val) in &result.outputs {
-        let cached = match val {
-            ArtifactValue::File { digest, executable } => CachedArtifactValue::File {
-                digest: digest.clone(),
-                executable: *executable,
-            },
-            ArtifactValue::Directory { manifest } => {
-                tree_manifests
-                    .entry(manifest.tree_digest.sha256.clone())
-                    .or_insert_with(|| manifest.clone());
-                CachedArtifactValue::Directory {
-                    tree_digest: manifest.tree_digest.clone(),
-                }
-            }
-        };
-        outputs.insert(name.clone(), cached);
-    }
-    let bytes = postcard::to_allocvec(&ActionCacheEntry {
+    let bytes = postcard::to_allocvec(&BorrowedActionCacheEntry {
         version: AC_CACHE_VERSION,
-        action_digest: result.action_digest.clone(),
-        duration_ms: result.duration_ms,
-        outputs,
-        tree_manifests,
+        result,
     })?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(&bytes)?;

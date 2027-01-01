@@ -16,7 +16,6 @@ use parking_lot::Mutex;
 
 use crate::cache::hpack::HpackDecoder;
 use crate::cache::hpack::encode_request_headers;
-use crate::cache::hpack::percent_decode;
 
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const FRAME_DATA: u8 = 0x0;
@@ -66,18 +65,6 @@ pub(crate) struct H2cPool {
     in_use: Mutex<usize>,
     permit_available: Condvar,
     idle: Mutex<Vec<H2cConnection>>,
-}
-
-struct ConnectionPermit<'a> {
-    pool: &'a H2cPool,
-}
-
-impl Drop for ConnectionPermit<'_> {
-    fn drop(&mut self) {
-        let mut active = self.pool.in_use.lock();
-        *active = active.saturating_sub(1);
-        self.pool.permit_available.notify_one();
-    }
 }
 
 impl H2cPool {
@@ -171,24 +158,31 @@ impl H2cPool {
             None => H2cConnection::connect(&self.addr, &self.authority)?,
         };
         let was_reused = conn.next_stream_id > 1;
-        match op(&mut conn) {
-            Ok(value) => {
-                if !conn.closed {
-                    self.idle.lock().push(conn);
-                }
-                Ok(value)
-            }
+        let result = match op(&mut conn) {
+            Ok(value) => Ok(value),
             Err(_) if was_reused => {
                 reset()?;
-                let mut fresh = H2cConnection::connect(&self.addr, &self.authority)?;
-                let value = op(&mut fresh)?;
-                if !fresh.closed {
-                    self.idle.lock().push(fresh);
-                }
-                Ok(value)
+                conn = H2cConnection::connect(&self.addr, &self.authority)?;
+                op(&mut conn)
             }
             Err(err) => Err(err),
+        };
+        if result.is_ok() && !conn.closed {
+            self.idle.lock().push(conn);
         }
+        result
+    }
+}
+
+struct ConnectionPermit<'a> {
+    pool: &'a H2cPool,
+}
+
+impl Drop for ConnectionPermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.pool.in_use.lock();
+        *active = active.saturating_sub(1);
+        self.pool.permit_available.notify_one();
     }
 }
 
@@ -271,19 +265,14 @@ impl H2cConnection {
     fn read_opening_settings(&mut self) -> Result<()> {
         loop {
             let frame = self.read_frame()?;
-            match frame.frame_type {
-                FRAME_SETTINGS if (frame.flags & FLAG_ACK) == 0 => {
-                    return self.handle_settings(&frame, None);
-                }
-                FRAME_SETTINGS => {}
-                FRAME_PING => self.handle_ping(&frame)?,
-                FRAME_WINDOW_UPDATE => self.handle_window_update(&frame, None)?,
-                FRAME_GOAWAY => {
-                    self.closed = true;
-                    bail!("REAPI server sent GOAWAY during handshake");
-                }
-                _ => {}
+            if frame.frame_type == FRAME_SETTINGS && (frame.flags & FLAG_ACK) == 0 {
+                return self.handle_settings(&frame, None);
             }
+            self.handle_connection_frame(
+                &frame,
+                None,
+                "REAPI server sent GOAWAY during handshake",
+            )?;
         }
     }
 
@@ -330,7 +319,6 @@ impl H2cConnection {
         self.next_stream_id += 2;
         let headers = encode_request_headers(&self.authority, path);
         self.write_frame(FRAME_HEADERS, FLAG_END_HEADERS, stream_id, &headers)?;
-        self.writer.flush()?;
         let mut stream = StreamState::new(stream_id, self.peer_initial_window);
         let mut client_ended = false;
         let mut pending = next_msg()?;
@@ -343,8 +331,7 @@ impl H2cConnection {
         while let Some(msg) = pending.take() {
             let next = next_msg()?;
             let is_last = next.is_none();
-            let framed = frame_grpc_message(&msg);
-            client_ended |= self.send_data_frames(&mut stream, &framed, is_last, on_msg)?;
+            client_ended |= self.send_data_frames(&mut stream, &msg, is_last, on_msg)?;
             if stream.ended {
                 break;
             }
@@ -363,13 +350,16 @@ impl H2cConnection {
     fn send_data_frames(
         &mut self,
         stream: &mut StreamState,
-        data: &[u8],
+        msg: &[u8],
         end_stream: bool,
         on_msg: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<bool> {
+        let len_bytes = (msg.len() as u32).to_be_bytes();
+        let prefix = [0, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]];
+        let total = prefix.len() + msg.len();
         let mut offset = 0usize;
         let mut sent_end = false;
-        while offset < data.len() {
+        while offset < total {
             if self.conn_send_window <= 0 || stream.send_window <= 0 {
                 // Flush buffered HEADERS/DATA before blocking on peer WINDOW_UPDATE.
                 self.writer.flush()?;
@@ -385,10 +375,23 @@ impl H2cConnection {
                 .peer_max_frame_size
                 .min(self.conn_send_window as usize)
                 .min(stream.send_window as usize);
-            let end = (offset + budget).min(data.len());
-            let is_final = end_stream && end == data.len();
+            let end = (offset + budget).min(total);
+            let is_final = end_stream && end == total;
             let flags = if is_final { FLAG_END_STREAM } else { 0 };
-            self.write_frame(FRAME_DATA, flags, stream.stream_id, &data[offset..end])?;
+            let head = if offset < prefix.len() {
+                &prefix[offset..end.min(prefix.len())]
+            } else {
+                &[]
+            };
+            let body_start = offset.saturating_sub(prefix.len());
+            let body_end = end.saturating_sub(prefix.len());
+            self.write_frame_parts(
+                FRAME_DATA,
+                flags,
+                stream.stream_id,
+                head,
+                &msg[body_start..body_end],
+            )?;
             sent_end |= is_final;
             let sent = (end - offset) as i64;
             self.conn_send_window -= sent;
@@ -399,20 +402,35 @@ impl H2cConnection {
         Ok(sent_end)
     }
 
+    fn handle_connection_frame(
+        &mut self,
+        frame: &Frame,
+        stream: Option<&mut StreamState>,
+        goaway_message: &str,
+    ) -> Result<bool> {
+        match frame.frame_type {
+            FRAME_SETTINGS => self.handle_settings(frame, stream)?,
+            FRAME_PING => self.handle_ping(frame)?,
+            FRAME_WINDOW_UPDATE => self.handle_window_update(frame, stream)?,
+            FRAME_GOAWAY => {
+                self.closed = true;
+                bail!("{goaway_message}");
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn handle_stream_frame(
         &mut self,
         frame: Frame,
         stream: &mut StreamState,
         on_msg: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        if self.handle_connection_frame(&frame, Some(stream), "REAPI server sent GOAWAY")? {
+            return Ok(());
+        }
         match frame.frame_type {
-            FRAME_SETTINGS => self.handle_settings(&frame, Some(stream))?,
-            FRAME_PING => self.handle_ping(&frame)?,
-            FRAME_WINDOW_UPDATE => self.handle_window_update(&frame, Some(stream))?,
-            FRAME_GOAWAY => {
-                self.closed = true;
-                bail!("REAPI server sent GOAWAY");
-            }
             FRAME_RST_STREAM if frame.stream_id == stream.stream_id => {
                 bail!("REAPI stream {} reset by server", stream.stream_id);
             }
@@ -555,7 +573,11 @@ impl H2cConnection {
         flags: u8,
         initial: Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let mut block = strip_header_framing(flags, &initial)?.to_vec();
+        let mut block = if (flags & (FLAG_PADDED | FLAG_PRIORITY)) == 0 {
+            initial
+        } else {
+            strip_header_framing(flags, &initial)?.to_vec()
+        };
         if (flags & FLAG_END_HEADERS) != 0 {
             return Ok(block);
         }
@@ -582,7 +604,18 @@ impl H2cConnection {
         stream_id: u32,
         payload: &[u8],
     ) -> Result<()> {
-        let len = payload.len();
+        self.write_frame_parts(frame_type, flags, stream_id, payload, &[])
+    }
+
+    fn write_frame_parts(
+        &mut self,
+        frame_type: u8,
+        flags: u8,
+        stream_id: u32,
+        head: &[u8],
+        tail: &[u8],
+    ) -> Result<()> {
+        let len = head.len() + tail.len();
         let header = [
             ((len >> 16) & 0xff) as u8,
             ((len >> 8) & 0xff) as u8,
@@ -595,7 +628,8 @@ impl H2cConnection {
             (stream_id & 0xff) as u8,
         ];
         self.writer.write_all(&header)?;
-        self.writer.write_all(payload)?;
+        self.writer.write_all(head)?;
+        self.writer.write_all(tail)?;
         Ok(())
     }
 
@@ -652,8 +686,11 @@ fn finalize_stream(
             stream.data_buf.len()
         );
     }
-    if stream.http_status.is_some_and(|status| status != 200) && stream.grpc_status.is_none() {
-        bail!("REAPI HTTP/2 status {}", stream.http_status.unwrap_or(0));
+    if let Some(status) = stream.http_status
+        && status != 200
+        && stream.grpc_status.is_none()
+    {
+        bail!("REAPI HTTP/2 status {status}");
     }
     let code = stream
         .grpc_status
@@ -689,12 +726,38 @@ fn strip_header_framing(flags: u8, payload: &[u8]) -> Result<&[u8]> {
     Ok(slice)
 }
 
-fn frame_grpc_message(msg: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + msg.len());
-    out.push(0);
-    out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
-    out.extend_from_slice(msg);
-    out
+/// Percent-decodes a gRPC `grpc-message` trailer value.
+pub(crate) fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let Some(high) = hex_nibble(bytes[idx + 1])
+            && let Some(low) = hex_nibble(bytes[idx + 2])
+        {
+            out.push((high << 4) | low);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn drain_grpc_messages(

@@ -89,18 +89,6 @@ impl<'a> ProtoReader<'a> {
     }
 }
 
-pub(crate) fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
 pub(crate) fn encode_varint_field(out: &mut Vec<u8>, field: u32, value: u64) {
     if value == 0 {
         return;
@@ -130,4 +118,16 @@ pub(crate) fn encode_message_field(out: &mut Vec<u8>, field: u32, msg: &[u8]) {
     encode_varint(out, ((field as u64) << 3) | 2);
     encode_varint(out, msg.len() as u64);
     out.extend_from_slice(msg);
+}
+
+fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
 }

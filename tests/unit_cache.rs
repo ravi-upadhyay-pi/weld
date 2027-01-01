@@ -879,3 +879,130 @@ fn layered_cache_action_cache_get_passes_local_cache_to_remote() {
     assert!(result.is_some());
     assert_eq!(*remote.saw_local_in_action_lookup.lock(), vec![true]);
 }
+
+#[test]
+#[cfg(unix)]
+fn local_cache_force_verify_preserves_persisted_stamps_on_flush() {
+    // Arrange: persist verified blob, source, and host stamps to disk.
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src.txt");
+    fs::write(&src, b"source-v1").unwrap();
+    let src_meta = fs::symlink_metadata(&src).unwrap();
+    let src_sha = sha256_bytes(b"source-v1");
+    let local = LocalCache::open(dir.path()).unwrap();
+    let first = local.put_bytes(b"persisted-blob").unwrap();
+    local.record_source_stamp(&src, &src_meta, &src_sha);
+    let mut stats = Stats::default();
+    let _ = local
+        .observe_host_file(src.to_str().unwrap(), &mut stats)
+        .unwrap();
+    local.flush_stamps().unwrap();
+
+    // Act: mutate cache state under force_verify and call flush_stamps.
+    let forced = LocalCache::open(dir.path())
+        .unwrap()
+        .with_force_verify(true);
+    let _ = forced.put_bytes(b"forced-blob").unwrap();
+    let _ = forced.verified_blob_path(&first.sha256).unwrap();
+    forced.record_source_stamp(&src, &src_meta, &src_sha);
+    let _ = forced
+        .observe_host_file(src.to_str().unwrap(), &mut stats)
+        .unwrap();
+    forced.flush_stamps().unwrap();
+    let reopened = LocalCache::open(dir.path()).unwrap();
+    let mut warm_stats = Stats::default();
+    let host_obs = reopened
+        .observe_host_file(src.to_str().unwrap(), &mut warm_stats)
+        .unwrap();
+
+    // Assert: original persisted blob, source, and host stamps remain intact.
+    assert_eq!(reopened.verified_stamp_count(), 1);
+    assert!(reopened.lookup_source_stamp(&src, &src_meta).is_some());
+    assert_eq!(warm_stats.files_hashed, 0);
+    assert!(matches!(host_obs, FileObservation::File { .. }));
+}
+
+#[test]
+fn local_cache_ingest_download_cache_corrupt_bytes_skips_cas_write() {
+    // Arrange: seed the download cache with matching length but corrupted bytes.
+    let state = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let expected_sha = sha256_bytes(b"expected");
+    let corrupt = b"corrupt!";
+    let corrupt_sha = sha256_bytes(corrupt);
+    let cached_path = downloads.path().join(&expected_sha);
+    fs::write(&cached_path, corrupt).unwrap();
+    let local = LocalCache::open(state.path())
+        .unwrap()
+        .with_download_cache_dir(Some(downloads.path().to_path_buf()));
+
+    // Act: attempt to ingest the corrupt download-cache entry.
+    let ingested = local
+        .ingest_from_download_cache(&expected_sha, Some(corrupt.len() as u64))
+        .unwrap();
+
+    // Assert: corrupt file is removed and never installed into CAS under its wrong hash.
+    assert!(ingested.is_none());
+    assert!(!cached_path.exists());
+    assert!(local.verified_blob_path(&corrupt_sha).unwrap().is_none());
+}
+
+#[test]
+fn local_cache_materialize_tree_size_mismatch_preserves_cas_blob() {
+    // Arrange: store a valid blob and build a TreeManifest with wrong size_bytes for its hash.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"shared-tree-blob";
+    let good = local.put_bytes(payload).unwrap();
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "file.txt".to_string(),
+        digest: Digest {
+            sha256: good.sha256.clone(),
+            size_bytes: good.size_bytes + 7,
+        },
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+
+    // Act: attempt to materialize the manifest with mismatched size_bytes.
+    let result = local.materialize_tree(&manifest);
+
+    // Assert: materialization fails without deleting the valid CAS blob.
+    assert!(result.is_err());
+    assert_eq!(
+        local.get_bytes(&good).unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+}
+
+#[test]
+fn local_cache_action_cache_directory_manifest_round_trips() {
+    // Arrange: build an ActionResultValue containing a Directory output with a TreeManifest.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let file_digest = local.put_bytes(b"dir-payload").unwrap();
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "nested/out.txt".to_string(),
+        digest: file_digest,
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let action_digest = Digest {
+        sha256: sha256_bytes(b"dir-action"),
+        size_bytes: 10,
+    };
+    let result = ActionResultValue {
+        action_digest: action_digest.sha256.clone(),
+        outputs: BTreeMap::from([("out_dir".to_string(), ArtifactValue::Directory { manifest })]),
+        duration_ms: 42,
+    };
+
+    // Act: write and read back the action cache entry.
+    local.put_action_result(&action_digest, &result).unwrap();
+    let loaded = local.get_action_result(&action_digest).unwrap();
+
+    // Assert: directory output and manifest round-trip losslessly.
+    assert_eq!(loaded, Some(result));
+}
