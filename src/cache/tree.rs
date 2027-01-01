@@ -169,7 +169,10 @@ impl LocalCache {
                 entry.digest.sha256
             );
         }
-        if matched_mode && fs::hard_link(&verified, &dest).is_ok() {
+        // On macOS, avoid hardlinking Mach-O executables from `cas/exec/` into `trees/` so
+        // `dyld` `F_GETPATH` resolves `@loader_path` inside the tree rather than `cas/exec/`.
+        let allow_hardlink = matched_mode && (!cfg!(target_os = "macos") || !entry.executable);
+        if allow_hardlink && fs::hard_link(&verified, &dest).is_ok() {
             return Ok(());
         }
         let _exec_guard = entry.executable.then(lock_exec_write);

@@ -6,5 +6,5 @@ repo(
 git_dep(
     name = "third_party",
     url = "https://github.com/ravi-upadhyay-pi/third-party.git",
-    rev = "6877058dd0745128ffd831108dcbd273295bf880",
+    rev = "82713ab70a5deee8e6b92112941303ed36c7948e",
 )

@@ -476,9 +476,13 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     if src == dest && mode_matches {
         return Ok(());
     }
+    // On macOS, hardlinking a Mach-O executable from CAS lets `dyld` resolve `F_GETPATH`
+    // back to the CAS blob path, breaking `@loader_path` `@rpath` lookups.
+    let allow_hardlink = mode_matches && (!cfg!(target_os = "macos") || !executable);
     if let Ok(dest_meta) = fs::symlink_metadata(dest) {
         #[cfg(unix)]
-        let already_linked = is_same_inode_and_mode(&src_meta, &dest_meta, executable);
+        let already_linked =
+            allow_hardlink && is_same_inode_and_mode(&src_meta, &dest_meta, executable);
         #[cfg(not(unix))]
         let already_linked = mode_matches
             && (is_same_windows_file(src, dest, &dest_meta) || is_same_path(src, dest));
@@ -488,7 +492,7 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     }
     let parent = require_parent(dest)?;
     fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
-    if mode_matches && try_hard_link_atomic(src, dest, parent)? {
+    if allow_hardlink && try_hard_link_atomic(src, dest, parent)? {
         return Ok(());
     }
     atomic_write_from(dest, executable, |tmp| {
