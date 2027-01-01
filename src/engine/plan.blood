@@ -49,12 +49,34 @@ priv fn resolve(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabe
     for label in labels {
         visit(mut graph, roots, weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() })?
     }
+    // Incompatible roots and rejected toolchain candidates may have visited
+    // other dependencies before failing. Only schedule the selected closure.
+    if graph.skipped {
+        let needed: Set<weld.model.label.CanonicalLabel> = Set.new()
+        for label in labels { let _ = needed.insert(label.clone()) }
+        let ordered = graph.plan.targets.keys()
+        ordered.reverse()
+        for owner in ordered {
+            if needed.contains(owner.target) {
+                if graph.edges.get_view(owner.target) is .Some(deps) {
+                    for dep in deps.view_of() { let _ = needed.insert(dep.clone()) }
+                }
+            } else {
+                let _ = graph.plan.targets.shift_remove(owner)
+                let _ = graph.plan.tests.remove(owner)
+                let _ = graph.plan.modules.remove(owner)
+                let _ = graph.declarations.remove(owner.target)
+            }
+        }
+    }
     graph
 }
 
 priv struct Graph {
     config: Config
     query: bool
+    skipped: bool = false
+    edges: Map<weld.model.label.CanonicalLabel, Vec<weld.model.label.CanonicalLabel>> = Map.new()
     resolving: Set<str> = Set.new()
     declarations: Map<weld.model.label.CanonicalLabel, Declaration> = Map.new()
     inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}
@@ -103,12 +125,17 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
         let dep = weld.model.label.ConfiguredLabel { target: weld.model.label.parse_label(raw, label.repo, label.pkg)?, config_id: owner.config_id.clone() }
         if dep.target.repo.name != "weld" && (label.repo != dep.target.repo || label.pkg != dep.target.pkg) {
             let child = lookup(mut graph, roots, dep.target)?
-            check_visibility(child.call, dep.target, label)?
+            check_visibility(mut graph, roots, child.call, dep.target, label)?
         }
         visit(mut graph, roots, dep)?
         let result = graph.plan.targets.get(dep) ?? fail weld.error.msg("missing dependency '${dep.format()}'")
         if !result.compatible { return finish_empty(mut graph, owner, false) }
         deps.insert(raw.clone(), move result)
+    }
+    if !deps.is_empty() {
+        let children: Vec<weld.model.label.CanonicalLabel> = []
+        deps.for_each { _, result => children.push(result.label.target.clone()) }
+        graph.edges.insert(label.clone(), children)
     }
     let .Some(loaded) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
     for module in loaded.modules {

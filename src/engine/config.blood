@@ -164,6 +164,7 @@ priv fn choose(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.C
         } else {
             let target = lookup(mut graph, roots, label)?
             if target.call.name != "config_setting" { fail weld.error.msg("expected config_setting for '$raw'") }
+            if owner.repo != label.repo || owner.pkg != label.pkg { check_visibility(mut graph, roots, target.call, label, owner)? }
             spec = setting(target.call)?
         }
         if matches(spec, graph.config)? { candidates.push((i, move spec)) }
@@ -182,7 +183,7 @@ priv fn constraint(mut spec: Condition, raw: str) fails { weld.error.WeldError }
         let value = std.text.split_once(raw, ":") ?? fail weld.error.msg("invalid platform '$raw'")
         let parts = std.text.split_once(value.after, "_") ?? fail weld.error.msg("invalid platform '$raw'")
         let _ = spec.constraints.insert("@weld//os:${parts.before}")
-        let _ = spec.constraints.insert("@weld//cpu:${parts.after}")
+        constraint(mut spec, "@weld//cpu:${parts.after}")?
     } else {
         let name = if raw == "@weld//cpu:aarch64" { "@weld//cpu:arm64" } else { raw.clone() }
         let _ = spec.constraints.insert(move name)
@@ -209,21 +210,29 @@ priv fn resolve_toolchain(mut graph: Graph, roots: Map<str, str>, kind: str) -> 
         let label = weld.model.label.parse_label(name, weld.model.label.RepoId.root(), "")?
         let target = lookup(mut graph, roots, label)?
         for (key, value) in target.call.args {
-            if key == "toolchain_type" && value == .Str(kind.clone()) && compatible(mut graph, roots, label, target.call)? { return label.format() }
+            if key != "toolchain_type" || value != .Str(kind.clone()) { continue }
+            let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: graph.config.id.clone() }
+            visit(mut graph, roots, owner)?
+            if graph.plan.targets.get_view(owner) is .Some(result) && result.compatible { return label.format() }
         }
     }
     fail weld.error.msg("no compatible registered toolchain for '$kind'")
 }
 
 priv fn finish_empty(mut graph: Graph, owner: weld.model.label.ConfiguredLabel, compatible: bool) {
+    if !compatible { graph.skipped = true }
     graph.plan.targets.insert(owner.clone(), weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: [], compatible })
     let _ = graph.active.remove(owner)
 }
 
-priv fn check_visibility(call: weld.lang.eval.Call, owner: weld.model.label.CanonicalLabel, from: weld.model.label.CanonicalLabel) fails { weld.error.WeldError } {
+priv fn check_visibility(mut graph: Graph, roots: Map<str, str>, call: weld.lang.eval.Call, owner: weld.model.label.CanonicalLabel, from: weld.model.label.CanonicalLabel) needs { std.sys.Fs } fails { weld.error.WeldError } {
     for (key, raw) in call.args {
         if key != "visibility" { continue }
-        let .List(patterns) = raw else { fail weld.error.msg("expected a list of visibility patterns") }
+        let marker = "visibility:${owner.format()}"
+        if !graph.resolving.insert(marker.clone()) { fail weld.error.msg("recursive visibility on ${owner.format()}") }
+        let resolved = configure(mut graph, roots, owner, raw)?
+        let _ = graph.resolving.remove(marker)
+        let .List(patterns) = resolved else { fail weld.error.msg("expected a list of visibility patterns") }
         for item in patterns {
             let .Str(pattern) = item else { fail weld.error.msg("expected a visibility pattern") }
             if pattern == "PUBLIC" { return }

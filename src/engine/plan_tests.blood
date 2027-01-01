@@ -106,3 +106,24 @@ test "visibility_rejects_cross_package_private_dependency" {
         assert result is .Err(e) && weld.error.format_error(e).contains("visibility error")
     }
 }
+
+test "plan_incompatible_dependency_drops_unrequested_siblings" {
+    provide { std.sys.MemFs } {
+        let foreign = if std.os.target() is .Linux { "macos" } else { "linux" }
+        let plan = fixture("""
+            genrule(name: "orphan", cmd: "false")
+            genrule(name: "foreign", cmd: "false", target_compatible_with: ["@weld//os:$foreign"])
+            test(name: "check", deps: [":orphan", ":foreign"], cmd: "true")
+            """, ["check"])?
+        assert plan.actions.is_empty() && plan.targets.len() == 1
+    }
+}
+
+test "visibility_private_cross_package_select_condition_is_rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/lib/BUILD", "config_setting(name: \"private\", visibility: [])")?
+        let result = try fixture("test(name: \"check\", cmd: select({\"//lib:private\": \"true\"}))", ["check"])
+        assert result is .Err(e) && weld.error.format_error(e).contains("visibility error")
+    }
+}
