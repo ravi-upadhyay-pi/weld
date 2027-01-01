@@ -399,8 +399,8 @@ test "dispatch_validates_build_and_runs_test_provider_only_for_tests" {
                 return [
                     DefaultInfo { outputs: [data] },
                     RunInfo { args: ["/bin/cat", data] },
-                    TestInfo { command: ["/bin/grep", "ok", data], run_from_project_root: true },
-                    ValidationInfo { command: ["/bin/grep", "ok", data] },
+                    TestInfo { command: ["/usr/bin/grep", "ok", data], run_from_project_root: true },
+                    ValidationInfo { command: ["/usr/bin/grep", "ok", data] },
                 ]
             }
             check(name: "check")
