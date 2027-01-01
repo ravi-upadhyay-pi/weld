@@ -49,9 +49,7 @@ pub struct StarlarkLabel {
 /// Starlark wrapper representing a resolved dependency and its providers.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize)]
 pub struct StarlarkDep {
-    pub label: CanonicalLabel,
-    pub sub_target: Option<String>,
-    pub repo_display: String,
+    pub label: StarlarkLabel,
     pub providers: ProviderMap,
 }
 
@@ -98,15 +96,22 @@ impl StarlarkArtifact {
     }
 }
 
+const ARTIFACT_ATTRS: &[&str] = &[
+    "short_path",
+    "basename",
+    "dirname",
+    "extension",
+    "is_dir",
+    "is_source",
+    "owner",
+];
+const LABEL_ATTRS: &[&str] = &["name", "package", "repo", "sub_target"];
+const DEP_ATTRS: &[&str] = &["label", "providers"];
+
 impl StarlarkLabel {
     /// Creates a new `StarlarkLabel` with an optional subtarget and root repo display name.
     pub fn new(label: CanonicalLabel, sub_target: Option<String>) -> Self {
-        let repo_display = label.repo.as_str().to_string();
-        Self {
-            label,
-            sub_target,
-            repo_display,
-        }
+        Self::with_root_repo_name(label, sub_target, "")
     }
 
     /// Creates a `StarlarkLabel` displaying `root_repo_name` from `ctx.label.repo` for root targets.
@@ -137,11 +142,8 @@ impl StarlarkDep {
         providers: ProviderMap,
         root_repo_name: &str,
     ) -> Self {
-        let repo_display = resolve_repo_display(&label, root_repo_name);
         Self {
-            label,
-            sub_target,
-            repo_display,
+            label: StarlarkLabel::with_root_repo_name(label, sub_target, root_repo_name),
             providers,
         }
     }
@@ -168,11 +170,7 @@ impl Display for StarlarkLabel {
 
 impl Display for StarlarkDep {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "dep({})",
-            format_label_with_subtarget(&self.label, self.sub_target.as_deref())
-        )
+        write!(f, "dep({})", self.label)
     }
 }
 
@@ -217,10 +215,11 @@ impl<'v> StarlarkValue<'v> for StarlarkArtifact {
     }
 
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
-        matches!(
-            attribute,
-            "short_path" | "basename" | "dirname" | "extension" | "is_dir" | "is_source" | "owner"
-        )
+        ARTIFACT_ATTRS.contains(&attribute)
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        attr_names(ARTIFACT_ATTRS)
     }
 
     fn get_methods() -> Option<&'static Methods> {
@@ -257,7 +256,11 @@ impl<'v> StarlarkValue<'v> for StarlarkLabel {
     }
 
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
-        matches!(attribute, "name" | "package" | "repo" | "sub_target")
+        LABEL_ATTRS.contains(&attribute)
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        attr_names(LABEL_ATTRS)
     }
 
     fn get_methods() -> Option<&'static Methods> {
@@ -273,7 +276,7 @@ impl<'v> StarlarkValue<'v> for StarlarkDep {
         let Some(fields) = self.providers.get(&prov_id) else {
             return Err(starlark::Error::new_other(anyhow!(
                 "dependency '{}' does not provide {prov_id}",
-                self.label.canonical()
+                self.label.display_string()
             )));
         };
         Ok(heap.alloc(ProviderInstance::from_id(prov_id, fields.clone())))
@@ -286,11 +289,7 @@ impl<'v> StarlarkValue<'v> for StarlarkDep {
 
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
         match attribute {
-            "label" => Some(heap.alloc(StarlarkLabel {
-                label: self.label.clone(),
-                sub_target: self.sub_target.clone(),
-                repo_display: self.repo_display.clone(),
-            })),
+            "label" => Some(heap.alloc(self.label.clone())),
             "providers" => {
                 let list: Vec<Value<'v>> = self
                     .providers
@@ -306,7 +305,11 @@ impl<'v> StarlarkValue<'v> for StarlarkDep {
     }
 
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
-        matches!(attribute, "label" | "providers")
+        DEP_ATTRS.contains(&attribute)
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        attr_names(DEP_ATTRS)
     }
 }
 
@@ -324,6 +327,16 @@ impl_simple_alloc!(
     StarlarkDep,
     DynamicInputArtifact,
 );
+
+pub(crate) fn format_label_with_subtarget(
+    label: &CanonicalLabel,
+    sub_target: Option<&str>,
+) -> String {
+    match sub_target {
+        Some(sub) => format!("{}[{sub}]", label.canonical()),
+        None => label.canonical(),
+    }
+}
 
 #[starlark_module]
 fn artifact_methods(builder: &mut MethodsBuilder) {
@@ -372,14 +385,8 @@ fn dynamic_input_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-pub(crate) fn format_label_with_subtarget(
-    label: &CanonicalLabel,
-    sub_target: Option<&str>,
-) -> String {
-    match sub_target {
-        Some(sub) => format!("{}[{sub}]", label.canonical()),
-        None => label.canonical(),
-    }
+fn attr_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|&name| name.to_string()).collect()
 }
 
 fn resolve_repo_display(label: &CanonicalLabel, root_repo_name: &str) -> String {

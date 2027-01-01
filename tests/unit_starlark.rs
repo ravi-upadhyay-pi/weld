@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
+use anyhow::bail;
 use serde_json::json;
 use starlark::environment::Module;
+use starlark::values::Heap;
 use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::structs::AllocStruct;
@@ -17,11 +19,15 @@ use crate::model::ActionKind;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
+use crate::model::CmdArgPart;
+use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
+use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::TraversalOrder;
+use crate::model::Visibility;
 use crate::starlark::conv_cmd_json::project_tset_json_with_inputs;
 
 struct TestHost {
@@ -1955,4 +1961,421 @@ r = rule(impl = _impl, attrs = {"src": attrs.source()})
     assert!(a_spec.hidden.is_empty());
     assert!(b_spec.hidden.is_empty());
     assert_eq!(b_spec.parts.len(), 1);
+}
+
+fn empty_attrs<'v>(heap: Heap<'v>) -> Result<Value<'v>> {
+    Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0])))
+}
+
+#[test]
+fn starlark_to_json_float_round_trips_and_rejects_non_finite() {
+    // Arrange: JSON with a float value decoded onto a Starlark heap and a NaN float.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    decoded = json.decode('{"x": 1.5}')
+    encoded = json.encode(decoded)
+    return [DefaultInfo(), OutInfo(encoded = encoded)]
+OutInfo = provider(fields = ["encoded"])
+r = rule(impl = _impl, attrs = {})
+"#;
+    let bad_bzl = r#"
+def _impl(ctx):
+    return [DefaultInfo(), OutInfo(encoded = json.encode(float("nan")))]
+OutInfo = provider(fields = ["encoded"])
+r = rule(impl = _impl, attrs = {})
+"#;
+    let (ast, _) = parse_module("ok.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "ok.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let (bad_ast, _) = parse_module("bad.bzl", bad_bzl, &repo, "", true, &host).unwrap();
+    let (bad_frozen, _) =
+        eval_bzl_module(&repo, "bad.bzl", "", bad_ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate both rules.
+    let ok = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen.clone()),
+        empty_attrs,
+        &host,
+    )
+    .unwrap();
+    let err = eval_rule_impl(
+        &lookup_bzl_rule(&bad_frozen, "r").unwrap(),
+        &owner,
+        Some(bad_frozen),
+        empty_attrs,
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: finite float round-trips and non-finite float fails cleanly.
+    let out_id = CanonicalProviderId {
+        repo,
+        bzl_path: "ok.bzl".to_string(),
+        name: "OutInfo".to_string(),
+    };
+    assert_eq!(
+        ok.analysis.providers.get(&out_id).unwrap().get("encoded"),
+        Some(&ProviderValue::Str("{\"x\":1.5}".to_string()))
+    );
+    assert!(err.to_string().contains("non-finite float"), "{err}");
+}
+
+#[test]
+fn provider_empty_fields_rejects_kwargs_while_omitted_accepts() {
+    // Arrange: one marker provider with fields = [] and one unconstrained provider().
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let ok_bzl = r#"
+AnyInfo = provider()
+EmptyInfo = provider(fields = [])
+def _impl(ctx):
+    return [DefaultInfo(), EmptyInfo(), AnyInfo(extra = 1)]
+r = rule(impl = _impl, attrs = {})
+"#;
+    let bad_bzl = r#"
+EmptyInfo = provider(fields = [])
+def _impl(ctx):
+    return [DefaultInfo(), EmptyInfo(extra = 1)]
+r = rule(impl = _impl, attrs = {})
+"#;
+    let (ok_ast, _) = parse_module("ok.bzl", ok_bzl, &repo, "", true, &host).unwrap();
+    let (ok_frozen, _) =
+        eval_bzl_module(&repo, "ok.bzl", "", ok_ast, &HashMap::new(), &host).unwrap();
+    let (bad_ast, _) = parse_module("bad.bzl", bad_bzl, &repo, "", true, &host).unwrap();
+    let (bad_frozen, _) =
+        eval_bzl_module(&repo, "bad.bzl", "", bad_ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate valid and invalid marker provider invocations.
+    let ok = eval_rule_impl(
+        &lookup_bzl_rule(&ok_frozen, "r").unwrap(),
+        &owner,
+        Some(ok_frozen),
+        empty_attrs,
+        &host,
+    );
+    let err = eval_rule_impl(
+        &lookup_bzl_rule(&bad_frozen, "r").unwrap(),
+        &owner,
+        Some(bad_frozen),
+        empty_attrs,
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: omitted fields accepts kwargs while explicit empty fields rejects them.
+    assert!(ok.is_ok());
+    assert!(
+        err.to_string().contains("unexpected field 'extra'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn provider_field_typ_kwarg_is_rejected_as_positional_only() {
+    // Arrange: .bzl attempting to pass _typ by keyword to provider_field.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+Bad = provider(fields = {"x": provider_field(_typ = str)})
+"#;
+    let (ast, _) = parse_module("bad.bzl", bzl, &repo, "", true, &host).unwrap();
+
+    // Act: evaluate the .bzl module.
+    let err = eval_bzl_module(&repo, "bad.bzl", "", ast, &HashMap::new(), &host)
+        .err()
+        .unwrap();
+
+    // Assert: _typ is not accepted as a keyword argument.
+    assert!(err.to_string().contains("_typ"), "{err}");
+}
+
+#[test]
+fn starlark_dir_attr_and_missing_provider_subtarget_are_reported() {
+    // Arrange: a label, artifact, and subtarget dep on a Starlark heap.
+    let mut dirs = None;
+    let mut err_msg = String::new();
+    let repo = RepoId::root();
+    let target = CanonicalLabel::new(repo.clone(), "pkg", "lib").unwrap();
+    let art_id = ArtifactId::Source {
+        repo,
+        path: "pkg/a.txt".to_string(),
+        package: "pkg".to_string(),
+    };
+
+    // Act: inspect dir_attr on all three types and index a missing provider on the dep.
+    Module::with_temp_heap(|module| {
+        let heap = module.heap();
+        let art = heap.alloc(StarlarkArtifact::new(art_id));
+        let lbl = heap.alloc(StarlarkLabel::new(target.clone(), Some("hdr".to_string())));
+        let dep = heap.alloc(StarlarkDep::new(
+            target,
+            Some("hdr".to_string()),
+            ProviderMap::new(),
+            "",
+        ));
+        let run_info = heap.alloc(ProviderType::builtin(
+            CanonicalProviderId::run_info(),
+            &["args"],
+            BTreeMap::new(),
+        ));
+        dirs = Some((art.dir_attr(), lbl.dir_attr(), dep.dir_attr()));
+        err_msg = dep.at(run_info, heap).err().unwrap().to_string();
+    });
+
+    // Assert: dir_attr lists attributes and missing-provider error retains [hdr].
+    let (art_dir, lbl_dir, dep_dir) = dirs.unwrap();
+    assert!(art_dir.contains(&"short_path".to_string()));
+    assert!(lbl_dir.contains(&"sub_target".to_string()));
+    assert!(dep_dir.contains(&"providers".to_string()));
+    assert!(err_msg.contains("//pkg:lib[hdr]"), "{err_msg}");
+}
+
+#[test]
+fn actions_write_dir_and_map_reject_invalid_calls_and_duplicates() {
+    // Arrange: three rules violating write gating, normalized dir uniqueness, and map uniqueness.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let write_bzl = r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, cmd_args("x"))
+    return [DefaultInfo(default_output = out)]
+r = rule(impl = _impl, attrs = {})
+"#;
+    let dir_bzl = r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out", dir = True)
+    ctx.actions.copied_dir(out, {"a": ctx.attrs.src, "./a": ctx.attrs.src})
+    return [DefaultInfo(default_output = out)]
+r = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let map_bzl = r#"
+def _impl(ctx):
+    ctx.actions.map("cases", discover = ["ls"], run = ["echo"])
+    ctx.actions.map("cases", discover = ["ls"], run = ["echo"])
+    return [DefaultInfo()]
+r = rule(impl = _impl, attrs = {})
+"#;
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let eval_case = |name: &str, src: &str, with_src: bool| {
+        let (ast, _) = parse_module(name, src, &repo, "", true, &host).unwrap();
+        let (frozen, _) = eval_bzl_module(&repo, name, "", ast, &HashMap::new(), &host).unwrap();
+        eval_rule_impl(
+            &lookup_bzl_rule(&frozen, "r").unwrap(),
+            &owner,
+            Some(frozen),
+            |heap| {
+                if with_src {
+                    alloc_src_attr(heap, &repo, "a.txt", "")
+                } else {
+                    empty_attrs(heap)
+                }
+            },
+            &host,
+        )
+        .err()
+        .unwrap()
+        .to_string()
+    };
+
+    // Act: evaluate all three invalid rule implementations.
+    let write_err = eval_case("w.bzl", write_bzl, false);
+    let dir_err = eval_case("d.bzl", dir_bzl, true);
+    let map_err = eval_case("m.bzl", map_bzl, false);
+
+    // Assert: each invalid call returns an explicit error.
+    assert!(write_err.contains("allow_args=True"), "{write_err}");
+    assert!(dir_err.contains("duplicate dir entry path"), "{dir_err}");
+    assert!(map_err.contains("duplicate actions.map name"), "{map_err}");
+}
+
+#[test]
+fn bzl_exports_lambda_default_arg_mutation_invalidates_exports() {
+    // Arrange: two .bzl modules where a top-level lambda default argument invokes a mutating helper.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = r#"
+REG = {}
+def _mut(d, v):
+    d["k"] = v
+F = lambda x = _mut(REG, "v1"): x
+def get():
+    return REG["k"]
+"#;
+    let src_v2 = r#"
+REG = {}
+def _mut(d, v):
+    d["k"] = v
+F = lambda x = _mut(REG, "v2"): x
+def get():
+    return REG["k"]
+"#;
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both module versions.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: eager lambda default call is folded into module_init, invalidating get.
+    assert_ne!(d1.get("get"), d2.get("get"));
+}
+
+#[test]
+fn parse_visibility_resolves_repo_aliases_and_trims_public() {
+    // Arrange: host mapping alias "ext" to canonical repo "canonical_ext".
+    struct AliasHost;
+    impl EvalHost for AliasHost {
+        fn resolve_repo_alias(&self, _from_repo: &RepoId, alias: &str) -> Result<RepoId> {
+            match alias {
+                "ext" => RepoId::parse("canonical_ext"),
+                other => bail!("unknown repo alias '@{other}'"),
+            }
+        }
+        fn read_config(&self, _section: &str, _key: &str) -> Option<String> {
+            None
+        }
+    }
+    let host = AliasHost;
+    let repo = RepoId::root();
+    let dir = tempdir().unwrap();
+    let build = r#"
+export_file(name = "aliased", src = "a.txt", visibility = ["@ext//pkg:target"])
+export_file(name = "pub", src = "a.txt", visibility = ["  PUBLIC  "])
+"#;
+    let bad_build = r#"
+export_file(name = "bad", src = "a.txt", visibility = ["@missing//pkg"])
+"#;
+    let (ast, _) = parse_module("BUILD", build, &repo, "", false, &host).unwrap();
+    let (bad_ast, _) = parse_module("BUILD", bad_build, &repo, "", false, &host).unwrap();
+
+    // Act: evaluate valid and invalid BUILD files.
+    let out = eval_build_file(&repo, "", dir.path(), ast, &HashMap::new(), &host).unwrap();
+    let err = eval_build_file(&repo, "", dir.path(), bad_ast, &HashMap::new(), &host)
+        .err()
+        .unwrap();
+
+    // Assert: alias is rewritten to @canonical_ext, PUBLIC is trimmed, and unknown alias fails.
+    let aliased_vis = &out.targets.get("//:aliased").unwrap().visibility;
+    let pub_vis = &out.targets.get("//:pub").unwrap().visibility;
+    assert_eq!(
+        *aliased_vis,
+        Visibility::Patterns(vec!["@canonical_ext//pkg:target".to_string()])
+    );
+    assert_eq!(*pub_vis, Visibility::Public);
+    assert!(
+        err.to_string().contains("unknown repo alias '@missing'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn expand_inline_exe_joins_multi_arg_run_info_with_spaces() {
+    // Arrange: a dependency exposing a multi-argument RunInfo referenced via inline $(exe ...).
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    spec = ctx._expand_cmd(
+        ["prefix=$(exe //pkg:tool)"],
+        srcs = [],
+        deps = [ctx.attrs.tool],
+        tools = [],
+        outs = {},
+        ordered_outs = [],
+    )
+    return [DefaultInfo(), CmdInfo(cmd = spec)]
+CmdInfo = provider(fields = ["cmd"])
+r = rule(impl = _impl, attrs = {"tool": attrs.dep()})
+"#;
+    let (ast, _) = parse_module("e.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "e.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let tool_label = CanonicalLabel::new(repo.clone(), "pkg", "tool").unwrap();
+    let bin_art = ArtifactId::Source {
+        repo: repo.clone(),
+        path: "pkg/bin".to_string(),
+        package: "pkg".to_string(),
+    };
+    let mut run_fields = BTreeMap::new();
+    run_fields.insert(
+        "args".to_string(),
+        ProviderValue::CmdArgs(CmdArgsSpec {
+            parts: vec![
+                CmdArgPart::Artifact(bin_art),
+                CmdArgPart::Literal("--flag".to_string()),
+            ],
+            ..CmdArgsSpec::default()
+        }),
+    );
+    let mut tool_providers = ProviderMap::new();
+    tool_providers.insert(CanonicalProviderId::run_info(), run_fields);
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "consumer").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule and render the expanded command.
+    let out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(AllocStruct([(
+                "tool",
+                heap.alloc(StarlarkDep::new(tool_label, None, tool_providers, "")),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+    let cmd_id = CanonicalProviderId {
+        repo,
+        bzl_path: "e.bzl".to_string(),
+        name: "CmdInfo".to_string(),
+    };
+    let Some(ProviderValue::CmdArgs(spec)) =
+        out.analysis.providers.get(&cmd_id).unwrap().get("cmd")
+    else {
+        panic!("expected CmdArgs");
+    };
+    let rendered = spec.render_args(None, &|_| None).unwrap();
+
+    // Assert: inline $(exe ...) space-joins the RunInfo parts instead of gluing them together.
+    assert_eq!(rendered, vec!["prefix=pkg/bin --flag"]);
+}
+
+#[test]
+fn glob_empty_include_skips_observer_calls() {
+    // Arrange: an observer that panics if invoked.
+    let dir = tempdir().unwrap();
+
+    // Act: run glob with an empty include list.
+    let res = glob::run_glob_with_observer(dir.path(), "", &[], &[], &|_, _| {
+        panic!("observer should not be called for empty include");
+    })
+    .unwrap();
+
+    // Assert: empty result is returned without observing any directory.
+    assert!(res.files.is_empty());
+    assert!(res.observed_dirs.is_empty());
 }

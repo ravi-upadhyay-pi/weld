@@ -57,7 +57,7 @@ pub struct ProviderFieldSpec {
 pub struct ProviderType {
     pub id: Arc<OnceLock<CanonicalProviderId>>,
     pub doc: String,
-    pub fields: Vec<String>,
+    pub fields: Option<Vec<String>>,
     pub defaults: BTreeMap<String, ProviderValue>,
 }
 
@@ -95,12 +95,10 @@ impl ProviderType {
         fields: &[&str],
         defaults: BTreeMap<String, ProviderValue>,
     ) -> Self {
-        let slot = Arc::new(OnceLock::new());
-        let _ = slot.set(id);
         Self {
-            id: slot,
+            id: Arc::new(OnceLock::from(id)),
             doc: String::new(),
-            fields: fields.iter().map(|name| (*name).to_string()).collect(),
+            fields: Some(fields.iter().map(|name| (*name).to_string()).collect()),
             defaults,
         }
     }
@@ -122,10 +120,8 @@ impl ProviderType {
 impl ProviderInstance {
     /// Creates a provider instance bound to an explicit canonical ID.
     pub fn from_id(id: CanonicalProviderId, fields: BTreeMap<String, ProviderValue>) -> Self {
-        let slot = Arc::new(OnceLock::new());
-        let _ = slot.set(id);
         Self {
-            type_id: slot,
+            type_id: Arc::new(OnceLock::from(id)),
             fields,
         }
     }
@@ -204,7 +200,9 @@ impl<'v> StarlarkValue<'v> for ProviderType {
         let mut fields = self.defaults.clone();
         for (name, val) in map {
             let key = name.as_str();
-            if !self.fields.is_empty() && !self.fields.iter().any(|allowed| allowed == key) {
+            if let Some(allowed_fields) = &self.fields
+                && !allowed_fields.iter().any(|allowed| allowed == key)
+            {
                 return Err(starlark::Error::new_other(anyhow!(
                     "unexpected field '{key}' for {self}"
                 )));
@@ -214,11 +212,13 @@ impl<'v> StarlarkValue<'v> for ProviderType {
             })?;
             fields.insert(key.to_string(), converted);
         }
-        for required in &self.fields {
-            if !fields.contains_key(required) {
-                return Err(starlark::Error::new_other(anyhow!(
-                    "missing required field '{required}' for {self}"
-                )));
+        if let Some(allowed_fields) = &self.fields {
+            for required in allowed_fields {
+                if !fields.contains_key(required) {
+                    return Err(starlark::Error::new_other(anyhow!(
+                        "missing required field '{required}' for {self}"
+                    )));
+                }
             }
         }
         normalize_builtin_provider_fields(self, &mut fields).map_err(starlark::Error::new_other)?;

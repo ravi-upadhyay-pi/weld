@@ -108,20 +108,20 @@ impl SelectValue {
         heap: Heap<'v>,
         self_first: bool,
     ) -> Option<starlark::Result<Value<'v>>> {
-        let converted = starlark_to_raw_attr(other).map_err(starlark::Error::new_other);
-        match converted {
-            Ok(val) => {
-                let (left, right) = if self_first {
-                    (self.raw.clone(), val)
-                } else {
-                    (val, self.raw.clone())
-                };
-                Some(Ok(heap.alloc(SelectValue {
-                    raw: concat_raw_values(left, right),
-                })))
-            }
-            Err(err) => Some(Err(err)),
-        }
+        Some(
+            starlark_to_raw_attr(other)
+                .map_err(starlark::Error::new_other)
+                .map(|val| {
+                    let (left, right) = if self_first {
+                        (self.raw.clone(), val)
+                    } else {
+                        (val, self.raw.clone())
+                    };
+                    heap.alloc(SelectValue {
+                        raw: concat_raw_values(left, right),
+                    })
+                }),
+        )
     }
 }
 

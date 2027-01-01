@@ -7,13 +7,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use serde_json::Value as JsonValue;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::FrozenModule;
+use starlark::environment::Globals;
 use starlark::environment::Module;
 use starlark::eval::Arguments;
 use starlark::eval::Evaluator;
@@ -35,6 +35,8 @@ use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
 use crate::model::DirObservation;
+use crate::model::DynamicSpec;
+use crate::model::MapSpec;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
@@ -268,6 +270,12 @@ impl<'a> EvalExtra<'a> {
         self.observed_dirs.borrow_mut().extend(res.observed_dirs);
         Ok(res.files)
     }
+
+    fn take_config_reads(&self) -> Vec<(Option<RepoId>, String, String)> {
+        mem::take(&mut *self.config_reads.borrow_mut())
+            .into_iter()
+            .collect()
+    }
 }
 
 /// Parses a `.bzl` or `BUILD` file and resolves every `load(...)` target and imported symbol pair.
@@ -336,41 +344,15 @@ pub fn eval_bzl_module_with_names(
         modules: loaded_modules,
         host,
     };
-    let extra = EvalExtra::new(repo.clone(), package.to_string(), None, host, false);
-    let frozen_and_names = Module::with_temp_heap(|module| {
-        let mut eval = Evaluator::new(&module);
-        eval.set_loader(&loader);
-        eval.extra = Some(&extra);
-        eval.eval_module(ast, bzl_globals())
-            .map_err(|err| anyhow!("{err}"))?;
-        drop(eval);
-        let all_names: Vec<String> = module
-            .names_and_visibilities()
-            .filter_map(|(name, _)| {
-                let text = name.as_str();
-                (!text.starts_with(CALLBACK_SLOT_PREFIX)).then(|| text.to_string())
-            })
-            .collect();
-        let frozen = module.freeze().map_err(|err| anyhow!("{err:?}"))?;
-        Ok::<_, Error>((frozen, all_names))
-    })?;
-    let (frozen, all_names) = frozen_and_names;
-    extra.bind_frozen_callables(&frozen)?;
-    stamp_exports(
-        all_names.iter().map(String::as_str),
+    eval_bzl_with_globals(
         repo,
         bzl_path,
-        |name, visit| {
-            if let Ok((owned, _)) = frozen.get_any_visibility(name) {
-                visit(owned.value());
-            }
-        },
-    );
-    Ok((
-        frozen,
-        all_names,
-        extra.config_reads.into_inner().into_iter().collect(),
-    ))
+        package,
+        ast,
+        bzl_globals(),
+        Some(&loader),
+        host,
+    )
 }
 
 /// Parses a JSON data file into a frozen Starlark module exporting `value`.
@@ -404,18 +386,12 @@ pub fn eval_build_file(
         host,
         true,
     );
-    Module::with_temp_heap(|module| {
-        let mut eval = Evaluator::new(&module);
-        eval.set_loader(&loader);
-        eval.extra = Some(&extra);
-        eval.eval_module(ast, build_globals())
-            .map(|_| ())
-            .map_err(|err| anyhow!("{err}"))
-    })?;
+    eval_module_with_loader(ast, build_globals(), Some(&loader), &extra, |_| Ok(()))?;
+    let config_reads = extra.take_config_reads();
     Ok(BuildEvalOutput {
         targets: extra.targets.into_inner(),
         observed_dirs: extra.observed_dirs.into_inner().into_iter().collect(),
-        config_reads: extra.config_reads.into_inner().into_iter().collect(),
+        config_reads,
     })
 }
 
@@ -430,46 +406,34 @@ pub fn eval_rule_impl<F>(
 where
     F: for<'v> FnOnce(Heap<'v>) -> Result<Value<'v>>,
 {
-    let rule_id = rule.canonical_id()?;
-    let collector = Arc::new(AnalysisCollector::new(owner.clone(), rule_id, bzl_module));
-    let extra = EvalExtra::new(
-        owner.target.repo.clone(),
-        owner.target.package.clone(),
-        None,
-        host,
-        false,
-    );
-    let providers = Module::with_temp_heap(|module| {
-        let mut eval = Evaluator::new(&module);
-        eval.extra = Some(&extra);
-        let attrs_val = attrs_builder(eval.heap())?;
-        let ctx = StarlarkAnalysisCtx::new(
-            StarlarkLabel::with_root_repo_name(owner.target.clone(), None, host.root_repo_name()),
-            attrs_val,
-            collector.clone(),
-        );
-        let ctx_val = eval.heap().alloc(ctx);
-        let returned_value = rule.impl_fn.call(&mut eval, &[ctx_val]).map_err(|err| {
-            anyhow!(
-                "rule '{}' failed for '{}': {err}",
-                rule,
-                owner.target.canonical()
-            )
+    let collector = Arc::new(AnalysisCollector::new(
+        owner.clone(),
+        rule.canonical_id()?,
+        bzl_module,
+    ));
+    let (providers, output) =
+        run_analysis_eval(owner, collector, host, attrs_builder, |eval, ctx_val| {
+            let returned_value = rule.impl_fn.call(eval, &[ctx_val]).map_err(|err| {
+                anyhow!(
+                    "rule '{}' failed for '{}': {err}",
+                    rule,
+                    owner.target.canonical()
+                )
+            })?;
+            extract_providers(returned_value)
         })?;
-        extract_providers(returned_value)
-    })?;
     Ok(RuleEvalOutput {
         analysis: AnalysisResult {
             providers,
-            actions: mem::take(&mut *collector.actions.lock()),
-            maps: mem::take(&mut *collector.maps.lock()),
-            dynamics: mem::take(&mut *collector.dynamics.lock()),
+            actions: output.actions,
+            maps: output.maps,
+            dynamics: output.dynamics,
             incompatible: false,
             has_transitive_validations: false,
         },
-        tset_nodes: extra.take_pending_tset_nodes(),
-        host_files: mem::take(&mut *collector.host_files.lock()),
-        config_reads: extra.config_reads.into_inner().into_iter().collect(),
+        tset_nodes: output.tset_nodes,
+        host_files: output.host_files,
+        config_reads: output.config_reads,
     })
 }
 
@@ -492,61 +456,50 @@ pub fn eval_dynamic_callback(
         Some(bzl_module),
         next_action_idx,
     ));
-    let extra = EvalExtra::new(
-        owner.target.repo.clone(),
-        owner.target.package.clone(),
-        None,
-        host,
-        false,
-    );
     let frozen_func = callback
         .value()
         .unpack_frozen()
         .ok_or_else(|| anyhow!("dynamic_output callback is not frozen"))?;
-    Module::with_temp_heap(|module| {
-        let mut eval = Evaluator::new(&module);
-        eval.extra = Some(&extra);
-        let heap = eval.heap();
-        let mut artifacts_dict = Dict::default();
-        for (id, content) in inputs {
-            let key = heap
-                .alloc(StarlarkArtifact::new(id.clone()))
-                .get_hashed()
-                .map_err(|err| anyhow!("{err}"))?;
-            artifacts_dict.insert_hashed(
-                key,
-                heap.alloc(DynamicInputArtifact::new(id.clone(), content.clone())),
-            );
-        }
-        let mut outputs_dict = Dict::default();
-        for id in outputs {
-            let artifact = heap.alloc(StarlarkArtifact::new(id.clone()));
-            let key = artifact.get_hashed().map_err(|err| anyhow!("{err}"))?;
-            outputs_dict.insert_hashed(key, artifact);
-        }
-        let ctx_val = heap.alloc(StarlarkAnalysisCtx::new(
-            StarlarkLabel::with_root_repo_name(owner.target.clone(), None, host.root_repo_name()),
-            heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0])),
-            collector.clone(),
-        ));
-        let pos_args = [
-            ctx_val,
-            heap.alloc(artifacts_dict),
-            heap.alloc(outputs_dict),
-        ];
-        let named: Vec<(&str, Value<'_>)> = captured_args
-            .iter()
-            .map(|(k, v)| (k.as_str(), provider_value_to_starlark(v, heap)))
-            .collect();
-        eval.eval_function(frozen_func.to_value(), &pos_args, &named)
-            .map_err(|err| anyhow!("dynamic_output callback failed: {err}"))?;
-        Ok::<(), Error>(())
-    })?;
+    let ((), output) = run_analysis_eval(
+        owner,
+        collector,
+        host,
+        |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+        |eval, ctx_val| {
+            let heap = eval.heap();
+            let mut artifacts_dict = Dict::default();
+            for (id, content) in inputs {
+                insert_artifact_entry(
+                    &mut artifacts_dict,
+                    heap,
+                    id,
+                    heap.alloc(DynamicInputArtifact::new(id.clone(), content.clone())),
+                )?;
+            }
+            let mut outputs_dict = Dict::default();
+            for id in outputs {
+                let artifact = heap.alloc(StarlarkArtifact::new(id.clone()));
+                insert_artifact_entry(&mut outputs_dict, heap, id, artifact)?;
+            }
+            let pos_args = [
+                ctx_val,
+                heap.alloc(artifacts_dict),
+                heap.alloc(outputs_dict),
+            ];
+            let named: Vec<(&str, Value<'_>)> = captured_args
+                .iter()
+                .map(|(k, v)| (k.as_str(), provider_value_to_starlark(v, heap)))
+                .collect();
+            eval.eval_function(frozen_func.to_value(), &pos_args, &named)
+                .map_err(|err| anyhow!("dynamic_output callback failed: {err}"))?;
+            Ok(())
+        },
+    )?;
     Ok(DynamicEvalOutput {
-        actions: mem::take(&mut *collector.actions.lock()),
-        tset_nodes: extra.take_pending_tset_nodes(),
-        host_files: mem::take(&mut *collector.host_files.lock()),
-        config_reads: extra.config_reads.into_inner().into_iter().collect(),
+        actions: output.actions,
+        tset_nodes: output.tset_nodes,
+        host_files: output.host_files,
+        config_reads: output.config_reads,
     })
 }
 
@@ -588,7 +541,7 @@ pub fn invoke_rule_decl<'v>(
     };
     let label = CanonicalLabel::new(extra.repo.clone(), &extra.package, &name)
         .map_err(starlark::Error::new_other)?;
-    let visibility = parse_visibility(raw_attrs.remove("visibility"), &extra.repo)
+    let visibility = parse_visibility(raw_attrs.remove("visibility"), &extra.repo, extra.host)
         .map_err(starlark::Error::new_other)?;
     let target_compatible_with = raw_attrs.remove("target_compatible_with");
     let exec_compatible_with = raw_attrs.remove("exec_compatible_with");
@@ -655,33 +608,122 @@ impl EvalHost for NullEvalHost {
     }
 }
 
-pub(crate) fn stamp_module_exports(module: &Module, repo: &RepoId, bzl_path: &str) {
-    let names: Vec<String> = module
-        .names_and_visibilities()
-        .map(|(name, _)| name.as_str().to_string())
-        .collect();
-    stamp_exports(
-        names.iter().map(String::as_str),
-        repo,
-        bzl_path,
-        |name, visit| {
-            if let Some(val) = module.get(name) {
-                visit(val);
-            }
-        },
-    );
-}
-
-fn stamp_exports<'a>(
-    names: impl Iterator<Item = &'a str>,
+pub(crate) fn eval_bzl_with_globals(
     repo: &RepoId,
     bzl_path: &str,
-    lookup: impl Fn(&str, &mut dyn FnMut(Value<'_>)),
-) {
+    package: &str,
+    ast: AstModule,
+    globals: &Globals,
+    loader: Option<&dyn FileLoader>,
+    host: &dyn EvalHost,
+) -> Result<(
+    FrozenModule,
+    Vec<String>,
+    Vec<(Option<RepoId>, String, String)>,
+)> {
+    let extra = EvalExtra::new(repo.clone(), package.to_string(), None, host, false);
+    let (frozen, all_names) = eval_module_with_loader(ast, globals, loader, &extra, |module| {
+        let all_names: Vec<String> = module
+            .names_and_visibilities()
+            .filter_map(|(name, _)| {
+                let text = name.as_str();
+                (!text.starts_with(CALLBACK_SLOT_PREFIX)).then(|| text.to_string())
+            })
+            .collect();
+        let frozen = module.freeze().map_err(|err| anyhow!("{err:?}"))?;
+        Ok((frozen, all_names))
+    })?;
+    extra.bind_frozen_callables(&frozen)?;
+    stamp_frozen_exports(&frozen, &all_names, repo, bzl_path);
+    Ok((frozen, all_names, extra.take_config_reads()))
+}
+
+struct AnalysisEvalOutput {
+    actions: Vec<ActionSpec>,
+    maps: Vec<MapSpec>,
+    dynamics: Vec<DynamicSpec>,
+    tset_nodes: Vec<(String, Arc<TSetNode>)>,
+    host_files: Vec<String>,
+    config_reads: Vec<(Option<RepoId>, String, String)>,
+}
+
+fn eval_module_with_loader<T>(
+    ast: AstModule,
+    globals: &Globals,
+    loader: Option<&dyn FileLoader>,
+    extra: &EvalExtra<'_>,
+    finish: impl FnOnce(Module<'_>) -> Result<T>,
+) -> Result<T> {
+    Module::with_temp_heap(|module| {
+        let mut eval = Evaluator::new(&module);
+        if let Some(file_loader) = loader {
+            eval.set_loader(file_loader);
+        }
+        eval.extra = Some(extra);
+        eval.eval_module(ast, globals)
+            .map_err(|err| anyhow!("{err}"))?;
+        drop(eval);
+        finish(module)
+    })
+}
+
+fn run_analysis_eval<T>(
+    owner: &ConfiguredLabel,
+    collector: Arc<AnalysisCollector>,
+    host: &dyn EvalHost,
+    attrs_builder: impl for<'v> FnOnce(Heap<'v>) -> Result<Value<'v>>,
+    body: impl for<'v> FnOnce(&mut Evaluator<'v, '_, '_>, Value<'v>) -> Result<T>,
+) -> Result<(T, AnalysisEvalOutput)> {
+    let extra = EvalExtra::new(
+        owner.target.repo.clone(),
+        owner.target.package.clone(),
+        None,
+        host,
+        false,
+    );
+    let result = Module::with_temp_heap(|module| {
+        let mut eval = Evaluator::new(&module);
+        eval.extra = Some(&extra);
+        let attrs_val = attrs_builder(eval.heap())?;
+        let ctx_val = eval.heap().alloc(StarlarkAnalysisCtx::new(
+            StarlarkLabel::with_root_repo_name(owner.target.clone(), None, host.root_repo_name()),
+            attrs_val,
+            collector.clone(),
+        ));
+        body(&mut eval, ctx_val)
+    })?;
+    Ok((
+        result,
+        AnalysisEvalOutput {
+            actions: mem::take(&mut *collector.actions.lock()),
+            maps: mem::take(&mut *collector.maps.lock()),
+            dynamics: mem::take(&mut *collector.dynamics.lock()),
+            tset_nodes: extra.take_pending_tset_nodes(),
+            host_files: mem::take(&mut *collector.host_files.lock()),
+            config_reads: extra.take_config_reads(),
+        },
+    ))
+}
+
+fn insert_artifact_entry<'v>(
+    dict: &mut Dict<'v>,
+    heap: Heap<'v>,
+    id: &ArtifactId,
+    value: Value<'v>,
+) -> Result<()> {
+    let key = heap
+        .alloc(StarlarkArtifact::new(id.clone()))
+        .get_hashed()
+        .map_err(|err| anyhow!("{err}"))?;
+    dict.insert_hashed(key, value);
+    Ok(())
+}
+
+fn stamp_frozen_exports(frozen: &FrozenModule, names: &[String], repo: &RepoId, bzl_path: &str) {
     for export_name in names {
-        lookup(export_name, &mut |val| {
-            stamp_binding_value(val, export_name, repo, bzl_path);
-        });
+        if let Ok((owned, _)) = frozen.get_any_visibility(export_name) {
+            stamp_binding_value(owned.value(), export_name, repo, bzl_path);
+        }
     }
 }
 
@@ -770,32 +812,52 @@ fn extract_providers(value: Value<'_>) -> Result<ProviderMap> {
     Ok(map)
 }
 
-fn parse_visibility(raw: Option<RawAttrValue>, owner_repo: &RepoId) -> Result<Visibility> {
-    let Some(val) = raw else {
-        return Ok(Visibility::Private);
+fn parse_visibility(
+    raw: Option<RawAttrValue>,
+    owner_repo: &RepoId,
+    host: &dyn EvalHost,
+) -> Result<Visibility> {
+    let items = match raw {
+        None | Some(RawAttrValue::None) => return Ok(Visibility::Private),
+        Some(RawAttrValue::List(items)) => items,
+        Some(other) => bail!("visibility must be a list of strings, got {other:?}"),
     };
-    match val {
-        RawAttrValue::None => Ok(Visibility::Private),
-        RawAttrValue::List(items) => {
-            let mut has_public = false;
-            let mut patterns = Vec::with_capacity(items.len());
-            for item in items {
-                let RawAttrValue::Str(text) = item else {
-                    bail!("visibility entries must be strings");
-                };
-                if text == "PUBLIC" {
-                    has_public = true;
-                    continue;
-                }
-                patterns.push(text);
-            }
-            let vis = Visibility::Patterns(patterns);
-            vis.validate(owner_repo)?;
-            if has_public {
-                return Ok(Visibility::Public);
-            }
-            Ok(vis)
+    let mut has_public = false;
+    let mut patterns = Vec::with_capacity(items.len());
+    for item in items {
+        let RawAttrValue::Str(text) = item else {
+            bail!("visibility entries must be strings");
+        };
+        let trimmed = text.trim();
+        if trimmed == "PUBLIC" {
+            has_public = true;
+            continue;
         }
-        other => bail!("visibility must be a list of strings, got {other:?}"),
+        patterns.push(resolve_visibility_pattern(trimmed, owner_repo, host)?);
     }
+    let vis = Visibility::Patterns(patterns);
+    vis.validate(owner_repo)?;
+    if has_public {
+        return Ok(Visibility::Public);
+    }
+    Ok(vis)
+}
+
+fn resolve_visibility_pattern(
+    raw: &str,
+    owner_repo: &RepoId,
+    host: &dyn EvalHost,
+) -> Result<String> {
+    let Some(after_at) = raw.strip_prefix('@') else {
+        return Ok(raw.to_string());
+    };
+    let Some((alias, rest)) = after_at.split_once("//") else {
+        return Ok(raw.to_string());
+    };
+    let resolved = if alias == owner_repo.as_str() {
+        owner_repo.clone()
+    } else {
+        host.resolve_repo_alias(owner_repo, alias)?
+    };
+    Ok(format!("{resolved}//{rest}"))
 }

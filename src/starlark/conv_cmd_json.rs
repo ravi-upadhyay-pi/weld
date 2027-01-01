@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -21,6 +22,7 @@ use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::dict::DictRef;
+use starlark::values::float::StarlarkFloat;
 use starlark::values::list::ListRef;
 use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
@@ -40,6 +42,7 @@ use crate::model::TraversalOrder;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkLabel;
 use crate::starlark::artifact::format_label_with_subtarget;
+use crate::starlark::builtins::visit_str_dict;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::conv_attr::alloc_str_dict;
 use crate::starlark::conv_attr::unpack_i64;
@@ -85,6 +88,11 @@ pub fn starlark_to_json(
     if let Some(num) = unpack_i64(value) {
         return Ok(JsonValue::Number(JsonNumber::from(num)));
     }
+    if let Some(float) = value.downcast_ref::<StarlarkFloat>() {
+        let num = JsonNumber::from_f64(float.0)
+            .ok_or_else(|| anyhow!("cannot serialize non-finite float '{}' to JSON", float.0))?;
+        return Ok(JsonValue::Number(num));
+    }
     if let Some(text) = value.unpack_str() {
         return Ok(JsonValue::String(text.to_string()));
     }
@@ -102,7 +110,7 @@ pub fn starlark_to_json(
         if let Some(sink) = inputs.as_deref_mut() {
             collect_cmd_inputs_with_tsets(&spec, resolve_tset, sink);
         }
-        let rendered = render_json_cmd_args_with_tsets(&spec, resolve_tset)?;
+        let rendered = spec.render_args(None, resolve_tset)?;
         return Ok(JsonValue::Array(
             rendered.into_iter().map(JsonValue::String).collect(),
         ));
@@ -116,31 +124,22 @@ pub fn starlark_to_json(
     if let Some(tset) = value.downcast_ref::<TSetValue>() {
         return tset_to_json(&tset.data, inputs, resolve_tset);
     }
-    if let Some(list) = ListRef::from_value(value) {
-        let items = list
-            .iter()
-            .map(|item| starlark_to_json(item, inputs.as_deref_mut(), resolve_tset))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(JsonValue::Array(items));
+    let mut seq_items = Vec::new();
+    if try_visit_seq(value, |item| {
+        seq_items.push(starlark_to_json(item, inputs.as_deref_mut(), resolve_tset)?);
+        Ok(())
+    })? {
+        return Ok(JsonValue::Array(seq_items));
     }
-    if let Some(tuple) = TupleRef::from_value(value) {
-        let items = tuple
-            .iter()
-            .map(|item| starlark_to_json(item, inputs.as_deref_mut(), resolve_tset))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(JsonValue::Array(items));
-    }
-    if let Some(dict) = DictRef::from_value(value) {
+    if DictRef::from_value(value).is_some() {
         let mut map = JsonMap::new();
-        for (key, val) in dict.iter() {
-            let key_str = key
-                .unpack_str()
-                .ok_or_else(|| anyhow!("JSON object key must be string, got '{key}'"))?;
+        visit_str_dict(value, "JSON object", |key, val| {
             map.insert(
-                key_str.to_string(),
+                key.to_string(),
                 starlark_to_json(val, inputs.as_deref_mut(), resolve_tset)?,
             );
-        }
+            Ok(())
+        })?;
         return Ok(JsonValue::Object(map));
     }
     if let Some(structure) = StructRef::from_value(value) {
@@ -247,23 +246,10 @@ pub fn append_cmd_arg(value: Value<'_>, parts: &mut Vec<CmdArgPart>) -> Result<(
     if let Some(instance) = value.downcast_ref::<ProviderInstance>()
         && instance.id()? == CanonicalProviderId::run_info()
     {
-        let args = instance
-            .fields
-            .get("args")
-            .ok_or_else(|| anyhow!("RunInfo is missing 'args' field"))?;
-        parts.push(CmdArgPart::Nested(provider_value_to_cmd_args_spec(args)?));
+        parts.push(CmdArgPart::Nested(run_info_args_spec(&instance.fields)?));
         return Ok(());
     }
-    if let Some(list) = ListRef::from_value(value) {
-        for item in list.iter() {
-            append_cmd_arg(item, parts)?;
-        }
-        return Ok(());
-    }
-    if let Some(tuple) = TupleRef::from_value(value) {
-        for item in tuple.iter() {
-            append_cmd_arg(item, parts)?;
-        }
+    if try_visit_seq(value, |item| append_cmd_arg(item, parts))? {
         return Ok(());
     }
     bail!("unsupported cmd_args item of type '{}'", value.get_type())
@@ -447,6 +433,7 @@ fn json_methods(builder: &mut MethodsBuilder) {
 
 fn provider_value_to_json(
     value: &ProviderValue,
+    mut inputs: Option<&mut Vec<ArtifactId>>,
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<JsonValue> {
     match value {
@@ -454,44 +441,85 @@ fn provider_value_to_json(
         ProviderValue::Bool(flag) => Ok(JsonValue::Bool(*flag)),
         ProviderValue::Int(num) => Ok(JsonValue::Number(JsonNumber::from(*num))),
         ProviderValue::Str(text) => Ok(JsonValue::String(text.clone())),
-        ProviderValue::Artifact(id) => Ok(JsonValue::String(id.canonical_rel_path())),
+        ProviderValue::Artifact(id) => {
+            if let Some(sink) = inputs.as_deref_mut() {
+                sink.push(id.clone());
+            }
+            Ok(JsonValue::String(id.canonical_rel_path()))
+        }
         ProviderValue::Label {
             label, sub_target, ..
         } => Ok(JsonValue::String(format_label_with_subtarget(
             label,
             sub_target.as_deref(),
         ))),
-        ProviderValue::CmdArgs(spec) => Ok(JsonValue::Array(
-            render_json_cmd_args_with_tsets(spec, resolve_tset)?
-                .into_iter()
-                .map(JsonValue::String)
-                .collect(),
-        )),
-        ProviderValue::TSet(tset) => tset_to_json(tset, None, resolve_tset),
+        ProviderValue::CmdArgs(spec) => {
+            if let Some(sink) = inputs.as_deref_mut() {
+                collect_cmd_inputs_with_tsets(spec, resolve_tset, sink);
+            }
+            Ok(JsonValue::Array(
+                spec.render_args(None, resolve_tset)?
+                    .into_iter()
+                    .map(JsonValue::String)
+                    .collect(),
+            ))
+        }
+        ProviderValue::TSet(tset) => tset_to_json(tset, inputs, resolve_tset),
         ProviderValue::List(items) | ProviderValue::Tuple(items) => Ok(JsonValue::Array(
             items
                 .iter()
-                .map(|item| provider_value_to_json(item, resolve_tset))
+                .map(|item| provider_value_to_json(item, inputs.as_deref_mut(), resolve_tset))
                 .collect::<Result<Vec<_>>>()?,
         )),
-        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
-            let mut map = JsonMap::new();
-            for (key, val) in entries {
-                map.insert(key.clone(), provider_value_to_json(val, resolve_tset)?);
-            }
-            Ok(JsonValue::Object(map))
-        }
-        ProviderValue::Provider { id, fields } => {
-            let mut map = JsonMap::new();
-            map.insert("provider".to_string(), JsonValue::String(id.to_string()));
-            let mut field_map = JsonMap::new();
-            for (key, val) in fields {
-                field_map.insert(key.clone(), provider_value_to_json(val, resolve_tset)?);
-            }
-            map.insert("fields".to_string(), JsonValue::Object(field_map));
-            Ok(JsonValue::Object(map))
-        }
+        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => Ok(JsonValue::Object(
+            provider_map_to_json(entries, inputs, resolve_tset)?,
+        )),
+        ProviderValue::Provider { id, fields } => Ok(JsonValue::Object(JsonMap::from_iter([
+            ("provider".to_string(), JsonValue::String(id.to_string())),
+            (
+                "fields".to_string(),
+                JsonValue::Object(provider_map_to_json(fields, inputs, resolve_tset)?),
+            ),
+        ]))),
     }
+}
+
+fn provider_map_to_json(
+    entries: &BTreeMap<String, ProviderValue>,
+    mut inputs: Option<&mut Vec<ArtifactId>>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) -> Result<JsonMap<String, JsonValue>> {
+    let mut map = JsonMap::new();
+    for (key, val) in entries {
+        map.insert(
+            key.clone(),
+            provider_value_to_json(val, inputs.as_deref_mut(), resolve_tset)?,
+        );
+    }
+    Ok(map)
+}
+
+fn try_visit_seq(value: Value<'_>, mut visit: impl FnMut(Value<'_>) -> Result<()>) -> Result<bool> {
+    if let Some(list) = ListRef::from_value(value) {
+        for item in list.iter() {
+            visit(item)?;
+        }
+        return Ok(true);
+    }
+    if let Some(tuple) = TupleRef::from_value(value) {
+        for item in tuple.iter() {
+            visit(item)?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn run_info_args_spec(fields: &BTreeMap<String, ProviderValue>) -> Result<CmdArgsSpec> {
+    let args = fields
+        .get("args")
+        .ok_or_else(|| anyhow!("RunInfo is missing 'args' field"))?;
+    provider_value_to_cmd_args_spec(args)
 }
 
 fn collect_hidden_into(
@@ -513,22 +541,13 @@ fn collect_hidden_into(
     if let Some(instance) = value.downcast_ref::<ProviderInstance>()
         && instance.id()? == CanonicalProviderId::run_info()
     {
-        if let Some(args) = instance.fields.get("args") {
-            let spec = provider_value_to_cmd_args_spec(args)?;
-            collect_cmd_hidden_into(&spec, hidden, hidden_projections);
-        }
+        let spec = run_info_args_spec(&instance.fields)?;
+        collect_cmd_hidden_into(&spec, hidden, hidden_projections);
         return Ok(());
     }
-    if let Some(list) = ListRef::from_value(value) {
-        for item in list.iter() {
-            collect_hidden_into(item, hidden, hidden_projections)?;
-        }
-        return Ok(());
-    }
-    if let Some(tuple) = TupleRef::from_value(value) {
-        for item in tuple.iter() {
-            collect_hidden_into(item, hidden, hidden_projections)?;
-        }
+    if try_visit_seq(value, |item| {
+        collect_hidden_into(item, hidden, hidden_projections)
+    })? {
         return Ok(());
     }
     bail!(
@@ -599,10 +618,7 @@ fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -
             Ok(())
         }
         ProviderValue::Provider { id, fields } if *id == CanonicalProviderId::run_info() => {
-            let args = fields
-                .get("args")
-                .ok_or_else(|| anyhow!("RunInfo is missing 'args' field"))?;
-            parts.push(CmdArgPart::Nested(provider_value_to_cmd_args_spec(args)?));
+            parts.push(CmdArgPart::Nested(run_info_args_spec(fields)?));
             Ok(())
         }
         ProviderValue::List(items) | ProviderValue::Tuple(items) => {
@@ -615,13 +631,6 @@ fn append_provider_cmd_arg(value: &ProviderValue, parts: &mut Vec<CmdArgPart>) -
     }
 }
 
-fn render_json_cmd_args_with_tsets(
-    spec: &CmdArgsSpec,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) -> Result<Vec<String>> {
-    spec.render_args(None, resolve_tset)
-}
-
 fn tset_to_json(
     tset: &TSet,
     mut inputs: Option<&mut Vec<ArtifactId>>,
@@ -630,46 +639,12 @@ fn tset_to_json(
     let mut items = Vec::new();
     for (_, node) in tset.traverse(TraversalOrder::Preorder, resolve_tset) {
         if let Some(value) = &node.value {
-            let encoded = provider_value_to_json(value, resolve_tset)?;
-            if let Some(sink) = inputs.as_deref_mut() {
-                collect_provider_artifacts(value, sink, resolve_tset);
-            }
-            items.push(encoded);
+            items.push(provider_value_to_json(
+                value,
+                inputs.as_deref_mut(),
+                resolve_tset,
+            )?);
         }
     }
     Ok(JsonValue::Array(items))
-}
-
-fn collect_provider_artifacts(
-    value: &ProviderValue,
-    out: &mut Vec<ArtifactId>,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) {
-    match value {
-        ProviderValue::Artifact(id) => out.push(id.clone()),
-        ProviderValue::CmdArgs(spec) => collect_cmd_inputs_with_tsets(spec, resolve_tset, out),
-        ProviderValue::TSet(tset) => {
-            for (_, node) in tset.traverse(TraversalOrder::Preorder, resolve_tset) {
-                if let Some(item) = &node.value {
-                    collect_provider_artifacts(item, out, resolve_tset);
-                }
-            }
-        }
-        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
-            for item in items {
-                collect_provider_artifacts(item, out, resolve_tset);
-            }
-        }
-        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
-            for item in entries.values() {
-                collect_provider_artifacts(item, out, resolve_tset);
-            }
-        }
-        ProviderValue::Provider { fields, .. } => {
-            for item in fields.values() {
-                collect_provider_artifacts(item, out, resolve_tset);
-            }
-        }
-        _ => {}
-    }
 }

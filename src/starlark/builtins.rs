@@ -34,11 +34,11 @@ use crate::config::Os;
 use crate::model::CanonicalProviderId;
 use crate::model::CmdArgsSpec;
 use crate::model::ProviderValue;
+use crate::model::SelectExpr;
 use crate::starlark::attr_schema::AttrSpec;
 use crate::starlark::attr_schema::AttrsNamespace;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::cmd_args::unpack_relative_to;
-use crate::starlark::conv_attr::build_select_expr;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_attr::starlark_to_raw_attr;
 use crate::starlark::conv_cmd_json::JsonNamespace;
@@ -121,16 +121,15 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<RuleValue> {
         let mut attr_specs = BTreeMap::new();
         if let NoneOr::Other(raw_attrs) = attrs {
-            let map =
-                unpack_string_dict(raw_attrs, "rule attrs").map_err(starlark::Error::new_other)?;
-            for (name, val) in map {
-                let spec = val.downcast_ref::<AttrSpec>().cloned().ok_or_else(|| {
-                    starlark::Error::new_other(anyhow!(
-                        "rule attribute '{name}' must be an attrs.* spec"
-                    ))
-                })?;
-                attr_specs.insert(name, spec);
-            }
+            visit_str_dict(raw_attrs, "rule attrs", |name, val| {
+                let spec = val
+                    .downcast_ref::<AttrSpec>()
+                    .cloned()
+                    .ok_or_else(|| anyhow!("rule attribute '{name}' must be an attrs.* spec"))?;
+                attr_specs.insert(name.to_string(), spec);
+                Ok(())
+            })
+            .map_err(starlark::Error::new_other)?;
         }
         let exec_compat = unpack_string_list(exec_compatible_with, "exec_compatible_with")
             .map_err(starlark::Error::new_other)?;
@@ -150,37 +149,34 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
         #[starlark(default = NoneOr::None)] fields: NoneOr<Value<'_>>,
     ) -> starlark::Result<ProviderType> {
-        let mut field_names = Vec::new();
         let mut defaults = BTreeMap::new();
-        if let NoneOr::Other(raw_fields) = fields {
-            if let Some(list) = ListRef::from_value(raw_fields) {
-                for item in list.iter() {
-                    let name = item.unpack_str().ok_or_else(|| {
-                        starlark::Error::new_other(anyhow!("provider field name must be string"))
-                    })?;
-                    field_names.push(name.to_string());
-                }
-            } else if let Some(dict) = DictRef::from_value(raw_fields) {
-                for (key, spec) in dict.iter() {
-                    let name = key.unpack_str().ok_or_else(|| {
-                        starlark::Error::new_other(anyhow!("provider field name must be string"))
-                    })?;
+        let field_names = match fields {
+            NoneOr::None => None,
+            NoneOr::Other(raw_fields) if ListRef::from_value(raw_fields).is_some() => Some(
+                unpack_string_list(NoneOr::Other(raw_fields), "provider fields")
+                    .map_err(starlark::Error::new_other)?,
+            ),
+            NoneOr::Other(raw_fields) if DictRef::from_value(raw_fields).is_some() => {
+                let mut names = Vec::new();
+                visit_str_dict(raw_fields, "provider fields", |name, spec| {
                     let field_spec = spec.downcast_ref::<ProviderFieldSpec>().ok_or_else(|| {
-                        starlark::Error::new_other(anyhow!(
-                            "provider field '{name}' spec must be provider_field()"
-                        ))
+                        anyhow!("provider field '{name}' spec must be provider_field()")
                     })?;
-                    field_names.push(name.to_string());
+                    names.push(name.to_string());
                     if let Some(val) = &field_spec.default {
                         defaults.insert(name.to_string(), val.clone());
                     }
-                }
-            } else {
+                    Ok(())
+                })
+                .map_err(starlark::Error::new_other)?;
+                Some(names)
+            }
+            NoneOr::Other(_) => {
                 return Err(starlark::Error::new_other(anyhow!(
                     "provider fields must be a list of strings or dict of provider_field()"
                 )));
             }
-        }
+        };
         Ok(ProviderType {
             id: Arc::new(OnceLock::new()),
             doc: doc.into_option().unwrap_or_default(),
@@ -190,7 +186,7 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     }
 
     fn provider_field(
-        #[starlark(default = NoneOr::None)] _typ: NoneOr<Value<'_>>,
+        #[starlark(require = pos, default = NoneOr::None)] _typ: NoneOr<Value<'_>>,
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'_>>,
     ) -> starlark::Result<ProviderFieldSpec> {
         let mut doc_text = String::new();
@@ -224,19 +220,13 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     }
 
     fn select(branches: Value<'_>) -> starlark::Result<SelectValue> {
-        let dict = DictRef::from_value(branches)
-            .ok_or_else(|| starlark::Error::new_other(anyhow!("select() expects a dict")))?;
-        let mut parsed = Vec::with_capacity(dict.len());
-        for (key, val) in dict.iter() {
-            let cond = key.unpack_str().ok_or_else(|| {
-                starlark::Error::new_other(anyhow!("select() condition key must be string"))
-            })?;
-            parsed.push((
-                cond.to_string(),
-                starlark_to_raw_attr(val).map_err(starlark::Error::new_other)?,
-            ));
-        }
-        Ok(SelectValue::from_expr(build_select_expr(parsed)))
+        let mut parsed = Vec::new();
+        visit_str_dict(branches, "select()", |cond, val| {
+            parsed.push((cond.to_string(), starlark_to_raw_attr(val)?));
+            Ok(())
+        })
+        .map_err(starlark::Error::new_other)?;
+        Ok(SelectValue::from_expr(SelectExpr { branches: parsed }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -361,110 +351,78 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
 
 /// Registers all built-in provider constructors onto `builder`.
 pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
-    let mut default_defaults = BTreeMap::new();
-    default_defaults.insert("default_output".to_string(), ProviderValue::None);
-    default_defaults.insert(
-        "default_outputs".to_string(),
-        ProviderValue::List(Vec::new()),
+    register_provider(
+        builder,
+        CanonicalProviderId::default_info(),
+        &[
+            ("default_output", Some(ProviderValue::None)),
+            ("default_outputs", Some(ProviderValue::List(Vec::new()))),
+            ("other_outputs", Some(ProviderValue::List(Vec::new()))),
+            ("sub_targets", Some(ProviderValue::Dict(BTreeMap::new()))),
+        ],
     );
-    default_defaults.insert("other_outputs".to_string(), ProviderValue::List(Vec::new()));
-    default_defaults.insert(
-        "sub_targets".to_string(),
-        ProviderValue::Dict(BTreeMap::new()),
+    register_provider(
+        builder,
+        CanonicalProviderId::run_info(),
+        &[
+            ("args", None),
+            ("watch_notify", Some(ProviderValue::Bool(false))),
+        ],
     );
-    builder.set(
-        "DefaultInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::default_info(),
-            &[
-                "default_output",
-                "default_outputs",
-                "other_outputs",
-                "sub_targets",
-            ],
-            default_defaults,
-        ),
+    register_provider(
+        builder,
+        CanonicalProviderId::test_info(),
+        &[
+            ("name", None),
+            ("command", Some(ProviderValue::None)),
+            ("env", Some(ProviderValue::Dict(BTreeMap::new()))),
+            ("cases", Some(ProviderValue::List(Vec::new()))),
+            ("discover", Some(ProviderValue::Bool(false))),
+            ("batch", Some(ProviderValue::Bool(false))),
+            ("run_from_project_root", Some(ProviderValue::Bool(false))),
+            ("type", Some(ProviderValue::Str("weld".to_string()))),
+            ("suite_tests", Some(ProviderValue::List(Vec::new()))),
+        ],
     );
-    let mut run_defaults = BTreeMap::new();
-    run_defaults.insert("watch_notify".to_string(), ProviderValue::Bool(false));
-    builder.set(
-        "RunInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::run_info(),
-            &["args", "watch_notify"],
-            run_defaults,
-        ),
+    register_provider(
+        builder,
+        CanonicalProviderId::validation_info(),
+        &[("validations", None)],
     );
-    let mut test_defaults = BTreeMap::new();
-    test_defaults.insert("command".to_string(), ProviderValue::None);
-    test_defaults.insert("env".to_string(), ProviderValue::Dict(BTreeMap::new()));
-    test_defaults.insert("cases".to_string(), ProviderValue::List(Vec::new()));
-    test_defaults.insert("discover".to_string(), ProviderValue::Bool(false));
-    test_defaults.insert("batch".to_string(), ProviderValue::Bool(false));
-    test_defaults.insert(
-        "run_from_project_root".to_string(),
-        ProviderValue::Bool(false),
+    register_provider(
+        builder,
+        CanonicalProviderId::constraint_setting_info(),
+        &[("label", None)],
     );
-    test_defaults.insert("type".to_string(), ProviderValue::Str("weld".to_string()));
-    test_defaults.insert("suite_tests".to_string(), ProviderValue::List(Vec::new()));
-    builder.set(
-        "TestInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::test_info(),
-            &[
-                "name",
-                "command",
-                "env",
-                "cases",
-                "discover",
-                "batch",
-                "run_from_project_root",
-                "type",
-                "suite_tests",
-            ],
-            test_defaults,
-        ),
+    register_provider(
+        builder,
+        CanonicalProviderId::constraint_value_info(),
+        &[("label", None), ("setting", None)],
     );
-    builder.set(
-        "ValidationInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::validation_info(),
-            &["validations"],
-            BTreeMap::new(),
-        ),
+    register_provider(
+        builder,
+        CanonicalProviderId::config_setting_info(),
+        &[("constraint_values", None), ("values", None)],
     );
-    builder.set(
-        "ConstraintSettingInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::constraint_setting_info(),
-            &["label"],
-            BTreeMap::new(),
-        ),
+    register_provider(
+        builder,
+        CanonicalProviderId::platform_info(),
+        &[("constraints", None)],
     );
-    builder.set(
-        "ConstraintValueInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::constraint_value_info(),
-            &["label", "setting"],
-            BTreeMap::new(),
-        ),
-    );
-    builder.set(
-        "ConfigSettingInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::config_setting_info(),
-            &["constraint_values", "values"],
-            BTreeMap::new(),
-        ),
-    );
-    builder.set(
-        "PlatformInfo",
-        ProviderType::builtin(
-            CanonicalProviderId::platform_info(),
-            &["constraints"],
-            BTreeMap::new(),
-        ),
-    );
+}
+
+fn register_provider(
+    builder: &mut GlobalsBuilder,
+    id: CanonicalProviderId,
+    fields: &[(&str, Option<ProviderValue>)],
+) {
+    let name = id.name.clone();
+    let field_names: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
+    let defaults = fields
+        .iter()
+        .filter_map(|(field, default)| default.clone().map(|val| ((*field).to_string(), val)))
+        .collect();
+    builder.set(&name, ProviderType::builtin(id, &field_names, defaults));
 }
 
 pub(crate) fn unpack_string_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<String>> {
@@ -486,16 +444,19 @@ pub(crate) fn unpack_string_list(value: NoneOr<Value<'_>>, context: &str) -> Res
     Ok(out)
 }
 
-fn unpack_string_dict<'v>(value: Value<'v>, context: &str) -> Result<SmallMap<String, Value<'v>>> {
+pub(crate) fn visit_str_dict<'v>(
+    value: Value<'v>,
+    context: &str,
+    mut visit: impl FnMut(&str, Value<'v>) -> Result<()>,
+) -> Result<()> {
     let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("{context} expects a dict"))?;
-    let mut out = SmallMap::with_capacity(dict.len());
     for (key, val) in dict.iter() {
         let key_str = key
             .unpack_str()
             .ok_or_else(|| anyhow!("{context} key must be a string"))?;
-        out.insert(key_str.to_string(), val);
+        visit(key_str, val)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn unpack_projections<'v>(
@@ -507,12 +468,11 @@ fn unpack_projections<'v>(
     let NoneOr::Other(value) = raw else {
         return Ok(map);
     };
-    for (name, func) in unpack_string_dict(value, context).map_err(starlark::Error::new_other)? {
-        map.insert(
-            name,
-            capture_callable(func, eval).map_err(starlark::Error::new_other)?,
-        );
-    }
+    visit_str_dict(value, context, |name, func| {
+        map.insert(name.to_string(), capture_callable(func, eval)?);
+        Ok(())
+    })
+    .map_err(starlark::Error::new_other)?;
     Ok(map)
 }
 

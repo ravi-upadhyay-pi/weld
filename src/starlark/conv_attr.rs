@@ -16,7 +16,6 @@ use starlark::values::tuple::TupleRef;
 
 use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
-use crate::model::SelectExpr;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkLabel;
 use crate::starlark::cmd_args::CmdArgsValue;
@@ -235,11 +234,6 @@ pub fn concat_raw_values(left: RawAttrValue, right: RawAttrValue) -> RawAttrValu
         }
         (a, b) => RawAttrValue::Concat(vec![a, b]),
     }
-}
-
-/// Builds a `SelectExpr` from validated `(condition, value)` pairs.
-pub fn build_select_expr(branches: Vec<(String, RawAttrValue)>) -> SelectExpr {
-    SelectExpr { branches }
 }
 
 /// Unpacks a Starlark integer into an `i64`.

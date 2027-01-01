@@ -21,7 +21,6 @@ use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueLike;
-use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
@@ -43,7 +42,7 @@ use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::builtins::unpack_string_list;
-use crate::starlark::cmd_args::CmdArgsValue;
+use crate::starlark::builtins::visit_str_dict;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
 use crate::starlark::conv_cmd_json::collect_cmd_outputs;
@@ -115,8 +114,16 @@ impl AnalysisCollector {
     /// Records a host executable or file path referenced by an action.
     pub fn record_host_file(&self, path: &str) {
         let mut files = self.host_files.lock();
-        if !files.iter().any(|existing| existing == path) {
-            files.push(path.to_string());
+        push_unique_path(&mut files, path);
+    }
+
+    fn record_host_files(&self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut files = self.host_files.lock();
+        for path in paths {
+            push_unique_path(&mut files, path);
         }
     }
 
@@ -217,11 +224,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         let extra = require_eval_extra(eval)?;
         let write_content = if let Some(text) = content.unpack_str() {
             WriteContent::Text(text.to_string())
-        } else if allow_args
-            || with_inputs
-            || content.downcast_ref::<CmdArgsValue>().is_some()
-            || ListRef::from_value(content).is_some()
-        {
+        } else if allow_args || with_inputs {
             let spec = value_to_cmd_args_spec(content).map_err(starlark::Error::new_other)?;
             if spec_uses_absolute(&spec, &|id| extra.resolve_tset_node(id)) {
                 return Err(starlark::Error::new_other(anyhow!(
@@ -231,7 +234,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             WriteContent::CmdArgs(spec)
         } else {
             return Err(starlark::Error::new_other(anyhow!(
-                "actions.write expects str (or cmd_args with allow_args=True)"
+                "actions.write expects str (or cmd_args/list with allow_args=True or with_inputs=True)"
             )));
         };
         push_single_output_action(
@@ -324,9 +327,9 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             .map(|val| require_artifact(val, "actions.run cwd"))
             .transpose()
             .map_err(starlark::Error::new_other)?;
-        let resolve_tset = |id: &str| extra.resolve_tset_node(id);
-        record_cmd_host_tools(&actions.collector, &cmd_spec, &resolve_tset);
-        record_env_host_tools(&actions.collector, &env_map, &resolve_tset);
+        record_action_host_tools(&actions.collector, &[&cmd_spec], &env_map, &|id| {
+            extra.resolve_tset_node(id)
+        });
         actions
             .collector
             .push_action(
@@ -535,11 +538,19 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         let run_cmd = value_to_cmd_args_spec(run).map_err(starlark::Error::new_other)?;
         let env_map =
             unpack_env_specs(env, "actions.map env").map_err(starlark::Error::new_other)?;
-        let resolve_tset = |id: &str| extra.resolve_tset_node(id);
-        record_cmd_host_tools(&actions.collector, &discover_cmd, &resolve_tset);
-        record_cmd_host_tools(&actions.collector, &run_cmd, &resolve_tset);
-        record_env_host_tools(&actions.collector, &env_map, &resolve_tset);
-        actions.collector.maps.lock().push(MapSpec {
+        record_action_host_tools(
+            &actions.collector,
+            &[&discover_cmd, &run_cmd],
+            &env_map,
+            &|id| extra.resolve_tset_node(id),
+        );
+        let mut maps = actions.collector.maps.lock();
+        if maps.iter().any(|existing| existing.map_name == name) {
+            return Err(starlark::Error::new_other(anyhow!(
+                "duplicate actions.map name '{name}'"
+            )));
+        }
+        maps.push(MapSpec {
             map_name: name.to_string(),
             discover_cmd,
             run_cmd,
@@ -598,18 +609,11 @@ fn actions_methods(builder: &mut MethodsBuilder) {
                 .map_err(starlark::Error::new_other)?;
         let mut captured_args = BTreeMap::new();
         if let NoneOr::Other(raw_args) = args {
-            let dict = DictRef::from_value(raw_args).ok_or_else(|| {
-                starlark::Error::new_other(anyhow!("dynamic_output args must be dict"))
-            })?;
-            for (k, v) in dict.iter() {
-                let key = k.unpack_str().ok_or_else(|| {
-                    starlark::Error::new_other(anyhow!("args key must be string"))
-                })?;
-                captured_args.insert(
-                    key.to_string(),
-                    starlark_to_provider_value(v).map_err(starlark::Error::new_other)?,
-                );
-            }
+            visit_str_dict(raw_args, "dynamic_output args", |key, val| {
+                captured_args.insert(key.to_string(), starlark_to_provider_value(val)?);
+                Ok(())
+            })
+            .map_err(starlark::Error::new_other)?;
         }
         let mut next_dyn = actions.collector.next_dynamic_idx.lock();
         let dynamic_idx = *next_dyn;
@@ -660,19 +664,18 @@ fn register_dir_action<'v>(
     symlinked: bool,
     heap: Heap<'v>,
 ) -> starlark::Result<Value<'v>> {
-    let dict = DictRef::from_value(srcs)
-        .ok_or_else(|| starlark::Error::new_other(anyhow!("dir entries must be a dict")))?;
     let mut entries = BTreeMap::new();
-    for (k, v) in dict.iter() {
-        let rel = k
-            .unpack_str()
-            .ok_or_else(|| starlark::Error::new_other(anyhow!("dir entry key must be string")))?;
-        let norm = normalize_rel_path(rel).map_err(starlark::Error::new_other)?;
-        entries.insert(
-            norm,
-            require_artifact(v, "dir entry").map_err(starlark::Error::new_other)?,
-        );
-    }
+    visit_str_dict(srcs, "dir entries", |rel, val| {
+        let norm = normalize_rel_path(rel)?;
+        if entries
+            .insert(norm.clone(), require_artifact(val, "dir entry")?)
+            .is_some()
+        {
+            bail!("duplicate dir entry path '{norm}'");
+        }
+        Ok(())
+    })
+    .map_err(starlark::Error::new_other)?;
     let (category, kind) = if symlinked {
         (
             "symlinked_dir",
@@ -762,13 +765,10 @@ fn unpack_env_specs(
     let NoneOr::Other(raw) = value else {
         return Ok(env_map);
     };
-    let dict = DictRef::from_value(raw).ok_or_else(|| anyhow!("{context} must be dict"))?;
-    for (k, v) in dict.iter() {
-        let key = k
-            .unpack_str()
-            .ok_or_else(|| anyhow!("{context} key must be string"))?;
-        env_map.insert(key.to_string(), value_to_cmd_args_spec(v)?);
-    }
+    visit_str_dict(raw, context, |key, val| {
+        env_map.insert(key.to_string(), value_to_cmd_args_spec(val)?);
+        Ok(())
+    })?;
     Ok(env_map)
 }
 
@@ -849,26 +849,26 @@ fn unpack_artifact_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<A
         .collect()
 }
 
-fn record_env_host_tools(
-    collector: &AnalysisCollector,
-    env_map: &BTreeMap<String, CmdArgsSpec>,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) {
-    for (env_key, spec) in env_map {
-        if is_host_env_tracked(env_key) {
-            record_cmd_host_tools(collector, spec, resolve_tset);
-        }
+fn push_unique_path(files: &mut Vec<String>, path: &str) {
+    if !files.iter().any(|existing| existing == path) {
+        files.push(path.to_string());
     }
 }
 
-fn record_cmd_host_tools(
+fn record_action_host_tools(
     collector: &AnalysisCollector,
-    spec: &CmdArgsSpec,
+    cmds: &[&CmdArgsSpec],
+    env_map: &BTreeMap<String, CmdArgsSpec>,
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) {
     let mut paths = Vec::new();
-    collect_cmd_host_paths_with_tsets(spec, resolve_tset, &mut paths);
-    for path in paths {
-        collector.record_host_file(&path);
+    for spec in cmds {
+        collect_cmd_host_paths_with_tsets(spec, resolve_tset, &mut paths);
     }
+    for (env_key, spec) in env_map {
+        if is_host_env_tracked(env_key) {
+            collect_cmd_host_paths_with_tsets(spec, resolve_tset, &mut paths);
+        }
+    }
+    collector.record_host_files(&paths);
 }

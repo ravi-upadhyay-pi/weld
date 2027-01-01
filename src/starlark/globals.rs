@@ -4,8 +4,6 @@ use starlark::environment::FrozenModule;
 use starlark::environment::Globals;
 use starlark::environment::GlobalsBuilder;
 use starlark::environment::LibraryExtension;
-use starlark::environment::Module;
-use starlark::eval::Evaluator;
 use starlark::syntax::AstModule;
 use starlark::syntax::Dialect;
 use starlark::syntax::DialectTypes;
@@ -15,9 +13,8 @@ use starlark::values::ValueLike;
 use crate::model::RepoId;
 use crate::starlark::builtins::register_builtin_providers;
 use crate::starlark::builtins::register_weld_globals;
-use crate::starlark::eval::EvalExtra;
 use crate::starlark::eval::NullEvalHost;
-use crate::starlark::eval::stamp_module_exports;
+use crate::starlark::eval::eval_bzl_with_globals;
 use crate::starlark::rule_types::RuleValue;
 
 const PRELUDE_SOURCE: &str = include_str!("prelude.bzl");
@@ -47,22 +44,16 @@ pub fn prelude_module() -> &'static FrozenModule {
         let ast = AstModule::parse(PRELUDE_BZL_PATH, PRELUDE_SOURCE.to_string(), &bzl_dialect())
             .expect("embedded prelude.bzl parses cleanly");
         let prelude_globals = base_globals_builder(BZL_EXTENSIONS).build();
-        let host = NullEvalHost;
-        let extra = EvalExtra::new(RepoId::root(), String::new(), None, &host, false);
-        let frozen = Module::with_temp_heap(|module| {
-            let mut eval = Evaluator::new(&module);
-            eval.extra = Some(&extra);
-            eval.eval_module(ast, &prelude_globals)
-                .expect("embedded prelude.bzl evaluates cleanly");
-            drop(eval);
-            stamp_module_exports(&module, &RepoId::root(), PRELUDE_BZL_PATH);
-            module
-                .freeze()
-                .expect("embedded prelude.bzl freezes cleanly")
-        });
-        extra
-            .bind_frozen_callables(&frozen)
-            .expect("bind prelude callbacks");
+        let (frozen, _, _) = eval_bzl_with_globals(
+            &RepoId::root(),
+            PRELUDE_BZL_PATH,
+            "",
+            ast,
+            &prelude_globals,
+            None,
+            &NullEvalHost,
+        )
+        .expect("embedded prelude.bzl evaluates cleanly");
         frozen
     })
 }
@@ -102,13 +93,9 @@ pub fn bzl_dialect() -> Dialect {
     Dialect {
         enable_def: true,
         enable_lambda: true,
-        enable_load: true,
         enable_load_reexport: true,
-        enable_top_level_stmt: true,
-        enable_keyword_only_arguments: true,
-        enable_f_strings: true,
         enable_types: DialectTypes::ParseOnly,
-        ..Dialect::Standard
+        ..build_dialect()
     }
 }
 

@@ -46,7 +46,7 @@ impl<'a, 'v> PreparedExpandInputs<'a, 'v> {
         outs: Value<'v>,
         ordered_outs: Value<'v>,
     ) -> Self {
-        Self {
+        let prepared = Self {
             owner,
             collector,
             host,
@@ -55,7 +55,9 @@ impl<'a, 'v> PreparedExpandInputs<'a, 'v> {
             tools: unpack_value_list(tools),
             out_dict: DictRef::from_value(outs),
             out_list: unpack_value_list(ordered_outs),
-        }
+        };
+        prepared.record_tool_host_files();
+        prepared
     }
 
     /// Expands `cmd` using the pre-unpacked collections, optionally attaching hidden inputs.
@@ -67,24 +69,13 @@ impl<'a, 'v> PreparedExpandInputs<'a, 'v> {
     ) -> Result<CmdArgsSpec> {
         let tokens = unpack_cmd_tokens(cmd)?;
         let hidden = if include_hidden {
-            collect_hidden_inputs(self.collector, &self.srcs, &self.deps, &self.tools)
+            collect_hidden_inputs(&self.srcs, &self.deps, &self.tools)
         } else {
             Vec::new()
         };
-        let ctx = ExpandInputs {
-            owner: self.owner,
-            collector: self.collector,
-            host: self.host,
-            srcs: &self.srcs,
-            deps: &self.deps,
-            tools: &self.tools,
-            out_dict: self.out_dict.as_ref(),
-            out_list: &self.out_list,
-            allow_leading_label,
-        };
         let mut parts = Vec::new();
         for (idx, token) in tokens.into_iter().enumerate() {
-            expand_single_token(&ctx, idx, token, &mut parts)?;
+            expand_single_token(self, allow_leading_label && idx == 0, token, &mut parts)?;
         }
         Ok(CmdArgsSpec {
             parts,
@@ -93,8 +84,7 @@ impl<'a, 'v> PreparedExpandInputs<'a, 'v> {
         })
     }
 
-    /// Records absolute host paths present directly in `tools` once for env-only expansion.
-    pub fn record_tool_host_files(&self) {
+    fn record_tool_host_files(&self) {
         for tool in &self.tools {
             if let Some(path) = tool.unpack_str()
                 && is_abs_host_path(path)
@@ -133,33 +123,21 @@ pub fn expand_command_value<'v>(
     .expand(cmd, allow_leading_label, true)
 }
 
-struct ExpandInputs<'a, 'v> {
-    owner: &'a CanonicalLabel,
-    collector: &'a AnalysisCollector,
-    host: &'a dyn EvalHost,
-    srcs: &'a [Value<'v>],
-    deps: &'a [Value<'v>],
-    tools: &'a [Value<'v>],
-    out_dict: Option<&'a DictRef<'v>>,
-    out_list: &'a [Value<'v>],
-    allow_leading_label: bool,
-}
-
 fn expand_single_token(
-    ctx: &ExpandInputs<'_, '_>,
-    idx: usize,
+    ctx: &PreparedExpandInputs<'_, '_>,
+    allow_leading_label: bool,
     token: &str,
     out: &mut Vec<CmdArgPart>,
 ) -> Result<()> {
     if token == "$(SRCS)" {
-        append_artifact_parts(ctx.srcs, false, out);
+        append_artifact_parts(&ctx.srcs, false, out);
         return Ok(());
     }
     if token == "$(OUTS)" {
-        append_artifact_parts(ctx.out_list, true, out);
+        append_artifact_parts(&ctx.out_list, true, out);
         return Ok(());
     }
-    if ctx.allow_leading_label && idx == 0 && is_label_like(token) {
+    if allow_leading_label && is_label_like(token) {
         let part = resolve_exe_or_location(ctx, token, true)?;
         out.push(part);
         return Ok(());
@@ -203,20 +181,28 @@ fn expand_single_token(
 }
 
 fn expand_inline_macro_body(
-    ctx: &ExpandInputs<'_, '_>,
+    ctx: &PreparedExpandInputs<'_, '_>,
     body: &str,
     out: &mut Vec<CmdArgPart>,
 ) -> Result<()> {
     if body == "SRCS" {
-        out.push(space_joined_artifacts(ctx.srcs, false));
+        out.push(space_joined_artifacts(&ctx.srcs, false));
         return Ok(());
     }
     if body == "OUTS" {
-        out.push(space_joined_artifacts(ctx.out_list, true));
+        out.push(space_joined_artifacts(&ctx.out_list, true));
         return Ok(());
     }
     if let Some((macro_name, arg)) = body.split_once(' ') {
-        return expand_macro_token(ctx, macro_name, arg.trim(), out);
+        let mut expanded = Vec::new();
+        expand_macro_token(ctx, macro_name, arg.trim(), &mut expanded)?;
+        for part in expanded {
+            out.push(match part {
+                CmdArgPart::Nested(_) => space_joined_part(vec![part]),
+                other => other,
+            });
+        }
+        return Ok(());
     }
     out.push(CmdArgPart::Literal(format!("$({body})")));
     Ok(())
@@ -237,6 +223,10 @@ fn append_artifact_parts(values: &[Value<'_>], as_output: bool, out: &mut Vec<Cm
 fn space_joined_artifacts(values: &[Value<'_>], as_output: bool) -> CmdArgPart {
     let mut parts = Vec::new();
     append_artifact_parts(values, as_output, &mut parts);
+    space_joined_part(parts)
+}
+
+fn space_joined_part(parts: Vec<CmdArgPart>) -> CmdArgPart {
     CmdArgPart::Nested(CmdArgsSpec {
         parts,
         delimiter: Some(" ".to_string()),
@@ -245,7 +235,7 @@ fn space_joined_artifacts(values: &[Value<'_>], as_output: bool) -> CmdArgPart {
 }
 
 fn expand_macro_token(
-    ctx: &ExpandInputs<'_, '_>,
+    ctx: &PreparedExpandInputs<'_, '_>,
     macro_name: &str,
     arg: &str,
     out: &mut Vec<CmdArgPart>,
@@ -254,6 +244,7 @@ fn expand_macro_token(
         "OUT" => {
             let art = ctx
                 .out_dict
+                .as_ref()
                 .and_then(|dict| {
                     dict.iter()
                         .find(|(k, _)| k.unpack_str() == Some(arg))
@@ -280,7 +271,7 @@ fn expand_macro_token(
 }
 
 fn resolve_exe_or_location(
-    ctx: &ExpandInputs<'_, '_>,
+    ctx: &PreparedExpandInputs<'_, '_>,
     raw: &str,
     prefer_run_info: bool,
 ) -> Result<CmdArgPart> {
@@ -288,8 +279,8 @@ fn resolve_exe_or_location(
         let parsed = parse_label_with_alias(ctx.owner, ctx.host, raw)?;
         for candidate in ctx.deps.iter().chain(ctx.tools.iter()) {
             if let Some(dep) = candidate.downcast_ref::<StarlarkDep>()
-                && dep.label == parsed.target
-                && dep.sub_target == parsed.subtarget
+                && dep.label.label == parsed.target
+                && dep.label.sub_target == parsed.subtarget
             {
                 if prefer_run_info
                     && let Some(run_info) = dep.providers.get(&CanonicalProviderId::run_info())
@@ -345,7 +336,6 @@ fn parse_label_with_alias(
 }
 
 fn collect_hidden_inputs<'v>(
-    collector: &AnalysisCollector,
     srcs: &[Value<'v>],
     deps: &[Value<'v>],
     tools: &[Value<'v>],
@@ -366,10 +356,6 @@ fn collect_hidden_inputs<'v>(
             hidden.push(art.id.clone());
         } else if let Some(dep) = tool.downcast_ref::<StarlarkDep>() {
             append_dep_default_outputs(dep, &mut hidden);
-        } else if let Some(path) = tool.unpack_str()
-            && is_abs_host_path(path)
-        {
-            collector.record_host_file(path);
         }
     }
     hidden
@@ -390,7 +376,10 @@ fn append_dep_default_outputs(dep_val: &StarlarkDep, out: &mut Vec<ArtifactId>) 
 
 fn first_dep_output(dep: &StarlarkDep) -> Result<ArtifactId> {
     let Some(default_info) = dep.providers.get(&CanonicalProviderId::default_info()) else {
-        bail!("dependency '{}' has no DefaultInfo", dep.label.canonical());
+        bail!(
+            "dependency '{}' has no DefaultInfo",
+            dep.label.display_string()
+        );
     };
     if let Some(ProviderValue::Artifact(id)) = default_info.get("default_output") {
         return Ok(id.clone());
@@ -402,7 +391,7 @@ fn first_dep_output(dep: &StarlarkDep) -> Result<ArtifactId> {
     }
     bail!(
         "dependency '{}' exposes no default output",
-        dep.label.canonical()
+        dep.label.display_string()
     )
 }
 

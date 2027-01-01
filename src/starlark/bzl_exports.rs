@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+use std::collections::btree_map::Entry;
 use std::iter::once;
+use std::mem;
 
 use anyhow::Result;
 use sha2::Digest;
@@ -84,39 +86,57 @@ pub struct BzlExportIndex {
 }
 
 #[derive(Debug, Clone, Default)]
+struct CallSummary {
+    called_idents: BTreeSet<String>,
+    has_unknown_call: bool,
+    calls_attrs: bool,
+}
+
+impl CallSummary {
+    fn is_non_empty(&self) -> bool {
+        self.has_unknown_call || self.calls_attrs || !self.called_idents.is_empty()
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.called_idents
+            .extend(other.called_idents.iter().cloned());
+        self.has_unknown_call |= other.has_unknown_call;
+        self.calls_attrs |= other.calls_attrs;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct BindingSummary {
     own_hashes: Vec<String>,
     free_refs: BTreeSet<String>,
-    called_idents: BTreeSet<String>,
+    calls: CallSummary,
     is_local_def: bool,
     may_mutate_any: bool,
-    has_unknown_call: bool,
-    calls_attrs: bool,
 }
 
 #[derive(Debug, Clone)]
 struct PendingAssignInit {
     digest: String,
     refs: BTreeSet<String>,
-    called_idents: BTreeSet<String>,
-    has_unknown_call: bool,
-    calls_attrs: bool,
+    calls: CallSummary,
 }
 
 #[derive(Default)]
 struct EffectFlags {
     mutates_global: bool,
     may_mutate_any: bool,
-    called_idents: BTreeSet<String>,
-    has_unknown_call: bool,
-    calls_attrs: bool,
+    calls: CallSummary,
+    init_calls: CallSummary,
+    in_deferred_body: bool,
 }
 
-#[derive(Default)]
-struct TopLevelCalls {
-    called_idents: BTreeSet<String>,
-    has_unknown_call: bool,
-    calls_attrs: bool,
+impl EffectFlags {
+    fn deferred() -> Self {
+        Self {
+            in_deferred_body: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl BzlExportIndex {
@@ -129,9 +149,10 @@ impl BzlExportIndex {
         let mut init_hashes = self.module_init_hashes.clone();
         let mut init_refs = self.module_init_refs.clone();
         for pending in &self.pending_assign_checks {
-            if pending.has_unknown_call
-                || (pending.calls_attrs && attrs_shadowed)
+            if pending.calls.has_unknown_call
+                || (pending.calls.calls_attrs && attrs_shadowed)
                 || pending
+                    .calls
                     .called_idents
                     .iter()
                     .any(|callee| self.callee_may_mutate(callee, attrs_shadowed))
@@ -180,12 +201,12 @@ impl BzlExportIndex {
             };
             if !entry.is_local_def
                 || entry.may_mutate_any
-                || entry.has_unknown_call
-                || (entry.calls_attrs && attrs_shadowed)
+                || entry.calls.has_unknown_call
+                || (entry.calls.calls_attrs && attrs_shadowed)
             {
                 return true;
             }
-            for callee in &entry.called_idents {
+            for callee in &entry.calls.called_idents {
                 if !visited.contains(callee.as_str()) {
                     queue.push_back(callee.as_str());
                 }
@@ -198,35 +219,27 @@ impl BzlExportIndex {
         &'a self,
         seeds: impl IntoIterator<Item = &'a str>,
     ) -> Vec<(&'a str, &'a [String])> {
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
+        let mut visited: BTreeMap<&'a str, &'a [String]> = BTreeMap::new();
+        let mut queue: VecDeque<&'a BindingSummary> = VecDeque::new();
         for seed in seeds {
-            if let Some((key, _)) = self.bindings.get_key_value(seed)
-                && visited.insert(key.as_str())
+            if let Some((key, entry)) = self.bindings.get_key_value(seed)
+                && let Entry::Vacant(slot) = visited.entry(key.as_str())
             {
-                queue.push_back(key.as_str());
+                slot.insert(entry.own_hashes.as_slice());
+                queue.push_back(entry);
             }
         }
-        while let Some(name) = queue.pop_front() {
-            let Some(entry) = self.bindings.get(name) else {
-                continue;
-            };
+        while let Some(entry) = queue.pop_front() {
             for dep in &entry.free_refs {
-                if let Some((key, _)) = self.bindings.get_key_value(dep.as_str())
-                    && visited.insert(key.as_str())
+                if let Some((key, dep_entry)) = self.bindings.get_key_value(dep.as_str())
+                    && let Entry::Vacant(slot) = visited.entry(key.as_str())
                 {
-                    queue.push_back(key.as_str());
+                    slot.insert(dep_entry.own_hashes.as_slice());
+                    queue.push_back(dep_entry);
                 }
             }
         }
-        visited
-            .into_iter()
-            .filter_map(|sym| {
-                self.bindings
-                    .get_key_value(sym)
-                    .map(|(key, entry)| (key.as_str(), entry.own_hashes.as_slice()))
-            })
-            .collect()
+        visited.into_iter().collect()
     }
 
     fn add_binding(
@@ -239,23 +252,21 @@ impl BzlExportIndex {
     ) {
         if let Some(existing) = self.bindings.get(&name) {
             self.has_rebinding = true;
-            self.module_init_hashes
-                .extend(existing.own_hashes.iter().cloned());
-            self.module_init_refs
-                .extend(existing.free_refs.iter().cloned());
+            if existing.own_hashes.len() == 1 {
+                self.module_init_hashes
+                    .extend(existing.own_hashes.iter().cloned());
+                self.module_init_refs
+                    .extend(existing.free_refs.iter().cloned());
+            }
             self.module_init_hashes.push(hash.clone());
             self.module_init_refs.extend(refs.iter().cloned());
         }
         let entry = self.bindings.entry(name).or_default();
         entry.own_hashes.push(hash);
         entry.free_refs.extend(refs);
-        entry
-            .called_idents
-            .extend(flags.called_idents.iter().cloned());
+        entry.calls.merge(&flags.calls);
         entry.is_local_def |= is_local_def;
         entry.may_mutate_any |= flags.may_mutate_any;
-        entry.has_unknown_call |= flags.has_unknown_call;
-        entry.calls_attrs |= flags.calls_attrs;
     }
 
     fn add_module_init(&mut self, hash: String, refs: BTreeSet<String>) {
@@ -268,17 +279,15 @@ impl BzlExportIndex {
         digest: &str,
         refs: &BTreeSet<String>,
         mutates_global: bool,
-        calls: TopLevelCalls,
+        calls: CallSummary,
     ) {
         if mutates_global {
             self.add_module_init(digest.to_string(), refs.clone());
-        } else if calls.has_unknown_call || calls.calls_attrs || !calls.called_idents.is_empty() {
+        } else if calls.is_non_empty() {
             self.pending_assign_checks.push(PendingAssignInit {
                 digest: digest.to_string(),
                 refs: refs.clone(),
-                called_idents: calls.called_idents,
-                has_unknown_call: calls.has_unknown_call,
-                calls_attrs: calls.calls_attrs,
+                calls,
             });
         }
     }
@@ -339,7 +348,7 @@ fn record_top_level_stmt(
             let digest = hasher.finish();
             let mut refs = BTreeSet::new();
             let locals = BTreeSet::new();
-            let mut flags = EffectFlags::default();
+            let mut flags = EffectFlags::deferred();
             collect_stmt_refs(stmt, &locals, &mut refs, &mut flags);
             index.top_level_stmt_hashes.push(digest.clone());
             index.add_module_init(digest, refs);
@@ -352,17 +361,15 @@ fn record_top_level_def(def: &DefP<AstNoPayload>, index: &mut BzlExportIndex) {
     hasher.hash_def(def);
     let mut refs = BTreeSet::new();
     let mut flags = EffectFlags::default();
-    let mut param_calls = TopLevelCalls::default();
-    collect_def_refs(
-        def,
-        &BTreeSet::new(),
-        &mut refs,
-        &mut flags,
-        Some(&mut param_calls),
-    );
+    collect_def_refs(def, &BTreeSet::new(), &mut refs, &mut flags);
     let digest = hasher.finish();
     index.top_level_stmt_hashes.push(digest.clone());
-    index.record_effect_check(&digest, &refs, flags.mutates_global, param_calls);
+    index.record_effect_check(
+        &digest,
+        &refs,
+        flags.mutates_global,
+        mem::take(&mut flags.init_calls),
+    );
     index.add_binding(def.name.node.ident.clone(), digest, refs, true, &flags);
 }
 
@@ -374,44 +381,28 @@ fn record_top_level_assign(assign: &AssignP<AstNoPayload>, index: &mut BzlExport
     index.top_level_stmt_hashes.push(digest.clone());
     if !extract_pure_target_names(&assign.lhs, &mut bound_names) {
         let mut refs = BTreeSet::new();
-        let mut flags = EffectFlags::default();
+        let mut flags = EffectFlags::deferred();
         collect_assign_refs(assign, &BTreeSet::new(), &mut refs, &mut flags);
         index.add_module_init(digest, refs);
         return;
     }
     let mut refs = BTreeSet::new();
     let mut flags = EffectFlags::default();
-    let mut calls = TopLevelCalls::default();
     if let Some(ty) = &assign.ty {
-        collect_expr_refs(
-            &ty.expr,
-            &BTreeSet::new(),
-            &mut refs,
-            &mut flags,
-            Some(&mut calls),
-        );
+        collect_expr_refs(&ty.expr, &BTreeSet::new(), &mut refs, &mut flags);
     }
-    collect_expr_refs(
-        &assign.rhs,
-        &BTreeSet::new(),
-        &mut refs,
-        &mut flags,
-        Some(&mut calls),
+    collect_expr_refs(&assign.rhs, &BTreeSet::new(), &mut refs, &mut flags);
+    index.record_effect_check(
+        &digest,
+        &refs,
+        flags.mutates_global,
+        mem::take(&mut flags.init_calls),
     );
-    index.record_effect_check(&digest, &refs, flags.mutates_global, calls);
-    let last_idx = bound_names.len().saturating_sub(1);
-    let mut digest = Some(digest);
-    let mut refs = Some(refs);
-    for (idx, name) in bound_names.into_iter().enumerate() {
-        let (item_digest, item_refs) = if idx == last_idx {
-            (digest.take().expect("digest"), refs.take().expect("refs"))
-        } else {
-            (
-                digest.as_ref().expect("digest").clone(),
-                refs.as_ref().expect("refs").clone(),
-            )
-        };
-        index.add_binding(name, item_digest, item_refs, false, &flags);
+    if let Some(last) = bound_names.pop() {
+        for name in bound_names {
+            index.add_binding(name, digest.clone(), refs.clone(), false, &flags);
+        }
+        index.add_binding(last, digest, refs, false, &flags);
     }
 }
 
@@ -468,20 +459,21 @@ fn collect_def_refs(
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
-    mut param_calls: Option<&mut TopLevelCalls>,
 ) {
     let mut inner_locals = outer_locals.clone();
     for param in &def.params {
-        collect_param_outer_refs(param, outer_locals, refs, flags, param_calls.as_deref_mut());
+        collect_param_outer_refs(param, outer_locals, refs, flags);
         if let Some(ident) = param.ident() {
             inner_locals.insert(ident.node.ident.clone());
         }
     }
     if let Some(ret_ty) = &def.return_type {
-        collect_expr_refs(&ret_ty.expr, outer_locals, refs, flags, param_calls);
+        collect_expr_refs(&ret_ty.expr, outer_locals, refs, flags);
     }
     collect_local_bindings(&def.body, &mut inner_locals);
+    let was_deferred = mem::replace(&mut flags.in_deferred_body, true);
     collect_stmt_refs(&def.body, &inner_locals, refs, flags);
+    flags.in_deferred_body = was_deferred;
 }
 
 fn collect_param_outer_refs(
@@ -489,27 +481,20 @@ fn collect_param_outer_refs(
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
-    mut param_calls: Option<&mut TopLevelCalls>,
 ) {
     match &param.node {
         ParameterP::Slash | ParameterP::NoArgs => {}
         ParameterP::Normal(_, ty, default) => {
             if let Some(ty_expr) = ty {
-                collect_expr_refs(
-                    &ty_expr.expr,
-                    outer_locals,
-                    refs,
-                    flags,
-                    param_calls.as_deref_mut(),
-                );
+                collect_expr_refs(&ty_expr.expr, outer_locals, refs, flags);
             }
             if let Some(default_expr) = default {
-                collect_expr_refs(default_expr, outer_locals, refs, flags, param_calls);
+                collect_expr_refs(default_expr, outer_locals, refs, flags);
             }
         }
         ParameterP::Args(_, ty) | ParameterP::KwArgs(_, ty) => {
             if let Some(ty_expr) = ty {
-                collect_expr_refs(&ty_expr.expr, outer_locals, refs, flags, param_calls);
+                collect_expr_refs(&ty_expr.expr, outer_locals, refs, flags);
             }
         }
     }
@@ -568,15 +553,15 @@ fn collect_stmt_refs(
     match &stmt.node {
         StmtP::Break | StmtP::Continue | StmtP::Pass | StmtP::Load(_) => {}
         StmtP::Return(Some(expr)) | StmtP::Expression(expr) => {
-            collect_expr_refs(expr, locals, refs, flags, None);
+            collect_expr_refs(expr, locals, refs, flags);
         }
         StmtP::Return(None) => {}
         StmtP::Assign(assign) => collect_assign_refs(assign, locals, refs, flags),
         StmtP::AssignModify(target, _, rhs) => {
             flags.may_mutate_any = true;
-            mark_if_mutates_nonlocal(target, locals, &mut flags.mutates_global);
+            mark_target_effects(target, locals, flags, true);
             collect_target_expr_refs(target, locals, refs, flags);
-            collect_expr_refs(rhs, locals, refs, flags, None);
+            collect_expr_refs(rhs, locals, refs, flags);
         }
         StmtP::Statements(items) => {
             for item in items {
@@ -584,22 +569,21 @@ fn collect_stmt_refs(
             }
         }
         StmtP::If(cond, body) => {
-            collect_expr_refs(cond, locals, refs, flags, None);
+            collect_expr_refs(cond, locals, refs, flags);
             collect_stmt_refs(body, locals, refs, flags);
         }
         StmtP::IfElse(cond, branches) => {
-            collect_expr_refs(cond, locals, refs, flags, None);
+            collect_expr_refs(cond, locals, refs, flags);
             collect_stmt_refs(&branches.0, locals, refs, flags);
             collect_stmt_refs(&branches.1, locals, refs, flags);
         }
         StmtP::For(for_stmt) => {
-            mark_if_mutates_nonlocal(&for_stmt.var, locals, &mut flags.mutates_global);
-            mark_target_mutation(&for_stmt.var, locals, flags);
-            collect_expr_refs(&for_stmt.over, locals, refs, flags, None);
+            mark_target_effects(&for_stmt.var, locals, flags, true);
+            collect_expr_refs(&for_stmt.over, locals, refs, flags);
             collect_target_expr_refs(&for_stmt.var, locals, refs, flags);
             collect_stmt_refs(&for_stmt.body, locals, refs, flags);
         }
-        StmtP::Def(def) => collect_def_refs(def, locals, refs, flags, None),
+        StmtP::Def(def) => collect_def_refs(def, locals, refs, flags),
     }
 }
 
@@ -609,30 +593,40 @@ fn collect_assign_refs(
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
 ) {
-    mark_target_mutation(&assign.lhs, locals, flags);
+    mark_target_effects(&assign.lhs, locals, flags, false);
     collect_target_expr_refs(&assign.lhs, locals, refs, flags);
     if let Some(ty) = &assign.ty {
-        collect_expr_refs(&ty.expr, locals, refs, flags, None);
+        collect_expr_refs(&ty.expr, locals, refs, flags);
     }
-    collect_expr_refs(&assign.rhs, locals, refs, flags, None);
+    collect_expr_refs(&assign.rhs, locals, refs, flags);
 }
 
-fn mark_target_mutation(
+fn mark_target_effects(
     target: &AstAssignTarget,
     locals: &BTreeSet<String>,
     flags: &mut EffectFlags,
+    include_ident_as_nonlocal: bool,
 ) {
     match &target.node {
-        AssignTargetP::Identifier(_) => {}
-        AssignTargetP::Tuple(items) => {
-            for item in items {
-                mark_target_mutation(item, locals, flags);
+        AssignTargetP::Identifier(ident) => {
+            if include_ident_as_nonlocal && !locals.contains(&ident.node.ident) {
+                flags.mutates_global = true;
             }
         }
-        AssignTargetP::Index(_) | AssignTargetP::Dot(_, _) => {
-            flags.may_mutate_any = true;
-            mark_if_mutates_nonlocal(target, locals, &mut flags.mutates_global);
+        AssignTargetP::Tuple(items) => {
+            for item in items {
+                mark_target_effects(item, locals, flags, include_ident_as_nonlocal);
+            }
         }
+        AssignTargetP::Index(pair) => mark_mutating_base(&pair.0, locals, flags),
+        AssignTargetP::Dot(base, _) => mark_mutating_base(base, locals, flags),
+    }
+}
+
+fn mark_mutating_base(base: &AstExpr, locals: &BTreeSet<String>, flags: &mut EffectFlags) {
+    flags.may_mutate_any = true;
+    if !expr_root_ident(base).is_some_and(|root| locals.contains(root)) {
+        flags.mutates_global = true;
     }
 }
 
@@ -650,40 +644,11 @@ fn collect_target_expr_refs(
             }
         }
         AssignTargetP::Index(pair) => {
-            collect_expr_refs(&pair.0, locals, refs, flags, None);
-            collect_expr_refs(&pair.1, locals, refs, flags, None);
+            collect_expr_refs(&pair.0, locals, refs, flags);
+            collect_expr_refs(&pair.1, locals, refs, flags);
         }
         AssignTargetP::Dot(base, _) => {
-            collect_expr_refs(base, locals, refs, flags, None);
-        }
-    }
-}
-
-fn mark_if_mutates_nonlocal(
-    target: &AstAssignTarget,
-    locals: &BTreeSet<String>,
-    mutates_global: &mut bool,
-) {
-    match &target.node {
-        AssignTargetP::Identifier(ident) => {
-            if !locals.contains(&ident.node.ident) {
-                *mutates_global = true;
-            }
-        }
-        AssignTargetP::Index(pair) => {
-            if !expr_root_ident(&pair.0).is_some_and(|root| locals.contains(root)) {
-                *mutates_global = true;
-            }
-        }
-        AssignTargetP::Dot(base, _) => {
-            if !expr_root_ident(base).is_some_and(|root| locals.contains(root)) {
-                *mutates_global = true;
-            }
-        }
-        AssignTargetP::Tuple(items) => {
-            for item in items {
-                mark_if_mutates_nonlocal(item, locals, mutates_global);
-            }
+            collect_expr_refs(base, locals, refs, flags);
         }
     }
 }
@@ -696,37 +661,35 @@ fn is_builtin_attrs_dot(callee: &AstExpr, locals: &BTreeSet<String>) -> bool {
     )
 }
 
-fn mark_unknown_call(flags: &mut EffectFlags, top_calls: Option<&mut TopLevelCalls>) {
-    flags.has_unknown_call = true;
-    if let Some(calls) = top_calls {
-        calls.has_unknown_call = true;
+fn mark_unknown_call(flags: &mut EffectFlags) {
+    flags.calls.has_unknown_call = true;
+    if !flags.in_deferred_body {
+        flags.init_calls.has_unknown_call = true;
     }
 }
 
-fn record_call_effects(
-    callee: &AstExpr,
-    locals: &BTreeSet<String>,
-    flags: &mut EffectFlags,
-    top_calls: Option<&mut TopLevelCalls>,
-) {
+fn record_call_effects(callee: &AstExpr, locals: &BTreeSet<String>, flags: &mut EffectFlags) {
     if is_builtin_attrs_dot(callee, locals) {
-        flags.calls_attrs = true;
-        if let Some(calls) = top_calls {
-            calls.calls_attrs = true;
+        flags.calls.calls_attrs = true;
+        if !flags.in_deferred_body {
+            flags.init_calls.calls_attrs = true;
         }
         return;
     }
     let ExprP::Identifier(ident) = &callee.node else {
-        mark_unknown_call(flags, top_calls);
+        mark_unknown_call(flags);
         return;
     };
     if locals.contains(&ident.node.ident) {
-        mark_unknown_call(flags, top_calls);
+        mark_unknown_call(flags);
         return;
     }
-    flags.called_idents.insert(ident.node.ident.clone());
-    if let Some(calls) = top_calls {
-        calls.called_idents.insert(ident.node.ident.clone());
+    flags.calls.called_idents.insert(ident.node.ident.clone());
+    if !flags.in_deferred_body {
+        flags
+            .init_calls
+            .called_idents
+            .insert(ident.node.ident.clone());
     }
 }
 
@@ -744,7 +707,6 @@ fn collect_expr_refs(
     locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
-    mut top_calls: Option<&mut TopLevelCalls>,
 ) {
     match &expr.node {
         ExprP::Identifier(ident) => {
@@ -755,7 +717,7 @@ fn collect_expr_refs(
         ExprP::Literal(_) => {}
         ExprP::Tuple(items) | ExprP::List(items) => {
             for item in items {
-                collect_expr_refs(item, locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(item, locals, refs, flags);
             }
         }
         ExprP::Dot(base, _)
@@ -763,7 +725,7 @@ fn collect_expr_refs(
         | ExprP::Minus(base)
         | ExprP::Plus(base)
         | ExprP::BitNot(base) => {
-            collect_expr_refs(base, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(base, locals, refs, flags);
         }
         ExprP::Call(callee, call_args) => {
             if let ExprP::Dot(receiver, attr) = &callee.node
@@ -774,69 +736,55 @@ fn collect_expr_refs(
                     flags.mutates_global = true;
                 }
             }
-            record_call_effects(callee, locals, flags, top_calls.as_deref_mut());
-            collect_expr_refs(callee, locals, refs, flags, top_calls.as_deref_mut());
+            record_call_effects(callee, locals, flags);
+            collect_expr_refs(callee, locals, refs, flags);
             for arg in &call_args.args {
-                collect_expr_refs(arg.expr(), locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(arg.expr(), locals, refs, flags);
             }
         }
         ExprP::Index(pair) => {
-            collect_expr_refs(&pair.0, locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(&pair.1, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&pair.0, locals, refs, flags);
+            collect_expr_refs(&pair.1, locals, refs, flags);
         }
         ExprP::Index2(triple) => {
-            collect_expr_refs(&triple.0, locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(&triple.1, locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(&triple.2, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&triple.0, locals, refs, flags);
+            collect_expr_refs(&triple.1, locals, refs, flags);
+            collect_expr_refs(&triple.2, locals, refs, flags);
         }
         ExprP::Slice(base, start, stop, step) => {
-            collect_expr_refs(base, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(base, locals, refs, flags);
             for part in [start, stop, step].into_iter().flatten() {
-                collect_expr_refs(part, locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(part, locals, refs, flags);
             }
         }
         ExprP::Op(lhs, _, rhs) => {
-            collect_expr_refs(lhs, locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(rhs, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(lhs, locals, refs, flags);
+            collect_expr_refs(rhs, locals, refs, flags);
         }
         ExprP::If(triple) => {
-            collect_expr_refs(&triple.0, locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(&triple.1, locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(&triple.2, locals, refs, flags, top_calls.as_deref_mut());
+            collect_expr_refs(&triple.0, locals, refs, flags);
+            collect_expr_refs(&triple.1, locals, refs, flags);
+            collect_expr_refs(&triple.2, locals, refs, flags);
         }
         ExprP::Dict(entries) => {
             for (k, v) in entries {
-                collect_expr_refs(k, locals, refs, flags, top_calls.as_deref_mut());
-                collect_expr_refs(v, locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(k, locals, refs, flags);
+                collect_expr_refs(v, locals, refs, flags);
             }
         }
         ExprP::Lambda(lambda) => collect_lambda_refs(lambda, locals, refs, flags),
         ExprP::ListComprehension(body, first_for, clauses) => {
-            let comp_locals = collect_comp_clauses_refs(
-                first_for,
-                clauses,
-                locals,
-                refs,
-                flags,
-                top_calls.as_deref_mut(),
-            );
-            collect_expr_refs(body, &comp_locals, refs, flags, top_calls.as_deref_mut());
+            let comp_locals = collect_comp_clauses_refs(first_for, clauses, locals, refs, flags);
+            collect_expr_refs(body, &comp_locals, refs, flags);
         }
         ExprP::DictComprehension(pair, first_for, clauses) => {
-            let comp_locals = collect_comp_clauses_refs(
-                first_for,
-                clauses,
-                locals,
-                refs,
-                flags,
-                top_calls.as_deref_mut(),
-            );
-            collect_expr_refs(&pair.0, &comp_locals, refs, flags, top_calls.as_deref_mut());
-            collect_expr_refs(&pair.1, &comp_locals, refs, flags, top_calls.as_deref_mut());
+            let comp_locals = collect_comp_clauses_refs(first_for, clauses, locals, refs, flags);
+            collect_expr_refs(&pair.0, &comp_locals, refs, flags);
+            collect_expr_refs(&pair.1, &comp_locals, refs, flags);
         }
         ExprP::FString(fstr) => {
             for item in &fstr.expressions {
-                collect_expr_refs(item, locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(item, locals, refs, flags);
             }
         }
     }
@@ -850,12 +798,14 @@ fn collect_lambda_refs(
 ) {
     let mut inner_locals = outer_locals.clone();
     for param in &lambda.params {
-        collect_param_outer_refs(param, outer_locals, refs, flags, None);
+        collect_param_outer_refs(param, outer_locals, refs, flags);
         if let Some(ident) = param.ident() {
             inner_locals.insert(ident.node.ident.clone());
         }
     }
-    collect_expr_refs(&lambda.body, &inner_locals, refs, flags, None);
+    let was_deferred = mem::replace(&mut flags.in_deferred_body, true);
+    collect_expr_refs(&lambda.body, &inner_locals, refs, flags);
+    flags.in_deferred_body = was_deferred;
 }
 
 fn collect_comp_clauses_refs(
@@ -864,31 +814,18 @@ fn collect_comp_clauses_refs(
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
-    mut top_calls: Option<&mut TopLevelCalls>,
 ) -> BTreeSet<String> {
     let mut comp_locals = outer_locals.clone();
-    collect_expr_refs(
-        &first_for.over,
-        &comp_locals,
-        refs,
-        flags,
-        top_calls.as_deref_mut(),
-    );
+    collect_expr_refs(&first_for.over, &comp_locals, refs, flags);
     collect_target_bindings(&first_for.var, &mut comp_locals);
     for clause in clauses {
         match clause {
             ClauseP::For(for_clause) => {
-                collect_expr_refs(
-                    &for_clause.over,
-                    &comp_locals,
-                    refs,
-                    flags,
-                    top_calls.as_deref_mut(),
-                );
+                collect_expr_refs(&for_clause.over, &comp_locals, refs, flags);
                 collect_target_bindings(&for_clause.var, &mut comp_locals);
             }
             ClauseP::If(cond) => {
-                collect_expr_refs(cond, &comp_locals, refs, flags, top_calls.as_deref_mut());
+                collect_expr_refs(cond, &comp_locals, refs, flags);
             }
         }
     }
@@ -919,7 +856,7 @@ impl AstHasher {
         self.hasher.update((count as u64).to_le_bytes());
     }
 
-    fn opt<T>(&mut self, value: &Option<T>, mut f: impl FnMut(&mut Self, &T)) {
+    fn opt<T: ?Sized>(&mut self, value: Option<&T>, mut f: impl FnMut(&mut Self, &T)) {
         match value {
             Some(inner) => {
                 self.hasher.update([1]);
@@ -951,10 +888,10 @@ impl AstHasher {
     fn config_entries(&mut self, entries: &[(Option<&str>, &str, &str, Option<String>)]) {
         self.len(entries.len());
         for (repo, section, key, value) in entries {
-            self.opt(repo, |hasher, item| hasher.str(item));
+            self.opt(*repo, Self::str);
             self.str(section);
             self.str(key);
-            self.opt(value, |hasher, item| hasher.str(item));
+            self.opt(value.as_deref(), Self::str);
         }
     }
 
@@ -965,7 +902,7 @@ impl AstHasher {
             StmtP::Pass => self.tag("pass"),
             StmtP::Return(expr) => {
                 self.tag("return");
-                self.opt(expr, Self::hash_expr);
+                self.opt(expr.as_ref(), Self::hash_expr);
             }
             StmtP::Expression(expr) => {
                 self.tag("expr");
@@ -1008,7 +945,7 @@ impl AstHasher {
     fn hash_assign(&mut self, assign: &AssignP<AstNoPayload>) {
         self.tag("assign");
         self.hash_assign_target(&assign.lhs);
-        self.opt(&assign.ty, Self::hash_type_expr);
+        self.opt(assign.ty.as_ref(), Self::hash_type_expr);
         self.hash_expr(&assign.rhs);
     }
 
@@ -1033,7 +970,7 @@ impl AstHasher {
         for param in &def.params {
             self.hash_param(param);
         }
-        self.opt(&def.return_type, |hasher, ty| hasher.hash_type_expr(ty));
+        self.opt(def.return_type.as_deref(), Self::hash_type_expr);
         self.hash_stmt(&def.body);
     }
 
@@ -1044,18 +981,17 @@ impl AstHasher {
             ParameterP::Normal(ident, ty, default) => {
                 self.tag("param_normal");
                 self.str(&ident.node.ident);
-                self.opt(ty, |hasher, t| hasher.hash_type_expr(t));
-                self.opt(default, |hasher, d| hasher.hash_expr(d));
+                self.opt(ty.as_deref(), Self::hash_type_expr);
+                self.opt(default.as_deref(), Self::hash_expr);
             }
-            ParameterP::Args(ident, ty) => {
-                self.tag("param_args");
+            ParameterP::Args(ident, ty) | ParameterP::KwArgs(ident, ty) => {
+                self.tag(if matches!(&param.node, ParameterP::Args(..)) {
+                    "param_args"
+                } else {
+                    "param_kwargs"
+                });
                 self.str(&ident.node.ident);
-                self.opt(ty, |hasher, t| hasher.hash_type_expr(t));
-            }
-            ParameterP::KwArgs(ident, ty) => {
-                self.tag("param_kwargs");
-                self.str(&ident.node.ident);
-                self.opt(ty, |hasher, t| hasher.hash_type_expr(t));
+                self.opt(ty.as_deref(), Self::hash_type_expr);
             }
         }
     }
@@ -1122,9 +1058,9 @@ impl AstHasher {
             ExprP::Slice(base, start, stop, step) => {
                 self.tag("slice");
                 self.hash_expr(base);
-                self.opt(start, |hasher, e| hasher.hash_expr(e));
-                self.opt(stop, |hasher, e| hasher.hash_expr(e));
-                self.opt(step, |hasher, e| hasher.hash_expr(e));
+                self.opt(start.as_deref(), Self::hash_expr);
+                self.opt(stop.as_deref(), Self::hash_expr);
+                self.opt(step.as_deref(), Self::hash_expr);
             }
             ExprP::Identifier(ident) => {
                 self.tag("ident");
@@ -1174,16 +1110,17 @@ impl AstHasher {
             ExprP::FString(fstr) => {
                 self.tag("fstr");
                 self.str(&fstr.format.node);
-                self.len(fstr.expressions.len());
-                for item in &fstr.expressions {
-                    self.hash_expr(item);
-                }
+                self.hash_expr_items(&fstr.expressions);
             }
         }
     }
 
     fn hash_expr_seq(&mut self, label: &str, items: &[AstExpr]) {
         self.tag(label);
+        self.hash_expr_items(items);
+    }
+
+    fn hash_expr_items(&mut self, items: &[AstExpr]) {
         self.len(items.len());
         for item in items {
             self.hash_expr(item);

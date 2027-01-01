@@ -162,7 +162,6 @@ fn ctx_methods(builder: &mut MethodsBuilder) {
             outs,
             ordered_outs,
         );
-        prepared.record_tool_host_files();
         for (hashed, val) in dict.iter_hashed() {
             if hashed.key().unpack_str().is_none() {
                 return Err(starlark::Error::new_other(anyhow!(
