@@ -34,6 +34,7 @@ priv fn text(value: weld.model.provider.ProviderValue) -> str {
 }
 
 priv fn binary(file: str, span: weld.lang.diag.Span, op: weld.lang.ast.BinaryOp, a: weld.model.provider.ProviderValue, b: weld.model.provider.ProviderValue) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    if op == .Add && (deferred(a) || deferred(b)) { return .Concat([a.clone(), b.clone()]) }
     if op == .Eq { return .Bool(a == b) }
     if op == .NotEq { return .Bool(a != b) }
     if a is .Int(x) && b is .Int(y) {
@@ -76,7 +77,12 @@ priv fn binary(file: str, span: weld.lang.diag.Span, op: weld.lang.ast.BinaryOp,
     fail weld.lang.diag.diag(file, span, "invalid operands for $op")
 }
 
+priv fn deferred(value: weld.model.provider.ProviderValue) -> bool {
+    value is .Select(_) || value is .Concat(_)
+}
+
 priv fn matches_type(module: weld.lang.ast.Module, ty: weld.lang.ast.TypeRef, value: weld.model.provider.ProviderValue) -> bool {
+    if deferred(value) { return true }
     match ty {
         .Any => true
         .Bool => value is .Bool(_)

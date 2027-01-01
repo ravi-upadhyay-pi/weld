@@ -22,12 +22,11 @@ priv struct Session {
     build: Build = Build {}
 }
 
-pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options) -> Build
+pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config) -> Build
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
     let labels = selected(roots, d.current_pkg, options)?
-    let config = std.text.show(weld.model.policy.ExecPlatform.host())
     let output = "${d.repo_root}/weld-out"
     std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
     let db = weld.store.graph.open("$output/graph.db") catch { e => fail weld.error.msg("open build graph: $e") }
@@ -36,7 +35,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let delta = weld.changes.reconcile(roots, baseline)?
     let session = Session { cas: "$output/cas", delta, offline: options.globals.offline }
     let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config)?
-    if options.command == "test" { validate_tests(plan, labels, config, options)? }
+    if options.command == "test" { validate_tests(plan, labels, config.id, options)? }
     let endpoint = if options.globals.remote_cache.is_empty() { d.manifest.storage.remote_endpoint.clone() ?? "" } else { options.globals.remote_cache.clone() }
     if !options.globals.offline && !endpoint.is_empty() {
         session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, d.manifest.tls)?)
@@ -58,7 +57,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
         for i in 0..results.len() { session.finish(batch.pending[i], results[i], false)? }
     }
     for label in labels {
-        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() }
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
         let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
         if options.command == "run" || options.command == "install" {
             if labels.len() != 1 { fail weld.error.msg("expected exactly one runnable target") }

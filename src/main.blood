@@ -23,7 +23,6 @@ priv fn dispatch(args: Vec<str>) -> str
     fails { weld.error.WeldError } {
     let opt = weld.cli.parse(args)?
     if !opt.help.is_empty() { return opt.help.clone() }
-    if !opt.globals.config.is_empty() { fail weld.error.msg("configuration overrides are not supported by Weldlang yet") }
     if opt.globals.offline && (opt.command == "lock" || opt.command == "update" || !opt.git.is_empty()) {
         fail weld.error.msg("this command requires resolving Git refs; remove --offline")
     }
@@ -92,11 +91,13 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options) -> str
             }
             return ""
         }
-        "uquery" | "cquery" | "aquery" => return weld.engine.query.run(repositories(d, opt.globals)?, d.current_pkg, opt.command, opt.args[0])?
-        "build" | "test" | "run" | "install" => {}
+        "uquery" | "cquery" | "aquery" | "build" | "test" | "run" | "install" => {}
         _ => fail weld.error.msg("unsupported command: ${opt.command}")
     }
-    let built = weld.engine.session.execute(d, repositories(d, opt.globals)?, opt)?
+    let config = weld.engine.plan.Config.new(d.manifest.config, opt.globals.config)?
+    let roots = repositories(d, opt.globals)?
+    if opt.command.ends_with("query") { return weld.engine.query.run(roots, d.current_pkg, opt.command, opt.args[0], config)? }
+    let built = weld.engine.session.execute(d, roots, opt, config)?
     if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
     if built.runnable is .Some(target) {
         if opt.command == "run" { return weld.install.run(d.repo_root, target, opt.passthrough)? }

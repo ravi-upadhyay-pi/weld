@@ -3,6 +3,9 @@ namespace weld.model.provider
 /// Structured value carried by rule attributes and analysis providers.
 @derive(Eq, Show)
 pub enum ProviderValue {
+    // Deferred package expressions, resolved before analysis.
+    Select(Vec<(str, ProviderValue)>)
+    Concat(Vec<ProviderValue>)
     Null
     Bool(bool)
     Int(i64)

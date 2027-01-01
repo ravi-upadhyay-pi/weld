@@ -319,6 +319,11 @@ priv fn State.bind(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.a
 }
 
 priv fn State.invoke(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    if name == "select" {
+        if s.files.is_none() || args.len() != 1 { fail weld.lang.diag.diag(site.file, site.span, "select requires one branch map during package evaluation") }
+        let .Map(branches) = args[0].1 else { fail weld.lang.diag.diag(site.file, site.span, "expected select branch map") }
+        return .Select(branches.clone())
+    }
     if name == "glob" {
         let .Some(files) = s.files else { fail weld.lang.diag.diag(site.file, site.span, "glob requires package evaluation") }
         return glob(files, args, site)?

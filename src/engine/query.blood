@@ -1,8 +1,8 @@
 namespace weld.engine.query
 
 /// Evaluate a query without executing actions. Output is sorted and duplicate-free.
-pub fn run(roots: Map<str, str>, pkg: str, command: str, expression: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let query = Query { roots: roots.clone(), pkg: pkg.clone(), command: command.clone(), tokens: tokenize(expression)? }
+pub fn run(roots: Map<str, str>, pkg: str, command: str, expression: str, config: weld.engine.plan.Config) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let query = Query { config: config.clone(), roots: roots.clone(), pkg: pkg.clone(), command: command.clone(), tokens: tokenize(expression)? }
     let result = evaluate(mut query, 0)?
     if query.pos != query.tokens.len() { fail weld.error.msg("unexpected trailing token '${query.tokens[query.pos]}' in query") }
     let output = ""
@@ -29,6 +29,7 @@ pub fn run(roots: Map<str, str>, pkg: str, command: str, expression: str) -> str
 }
 
 priv struct Query {
+    config: weld.engine.plan.Config
     pub roots: Map<str, str>
     pub pkg: str
     pub command: str

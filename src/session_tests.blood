@@ -102,3 +102,38 @@ test "dispatch_cached_consumer_does_not_recreate_its_inputs" {
         assert warm.stats.evictions_recovered == 0 && warm.stats.actions_executed == 0
     }
 }
+
+test "dispatch_config_switch_changes_dependencies_actions_and_outputs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("weld-select")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/settings")?
+        std.sys.write_text("$root/settings/BUILD", """
+            config_setting(name: "fast", values: {"build.mode": "fast"})
+            config_setting(name: "debug", values: {"build.mode": "fast", "build.debug": "true"})
+            """)?
+        std.sys.write_text("$root/BUILD", """
+            repo("app", config: {build: {mode: "fast"}})
+            genrule(name: "left", out: "l", cmd: "echo L > $$(out)")
+            genrule(name: "right", out: "r", cmd: "echo R > $$(out)")
+            genrule(name: "result", out: "o", cmd: "cat " + select({
+                "//settings:debug": "$$(location :right)",
+                "//settings:fast": "$$(location :left)",
+                "DEFAULT": "/dev/null",
+            }) + " > $$(out)")
+            """)?
+        let defaults = session_args(root, "build", ":result")
+        let debug: Vec<str> = ["--repo", root.clone(), "--no-daemon", "--json", "-c", "build.debug=true", "build", ":result"]
+        let left = successful_report(defaults)?
+        let right = successful_report(debug)?
+        let warm = successful_report(defaults)?
+
+        assert std.sys.Fs.read_text(left.outputs[0])? == "L\n"
+        assert std.sys.Fs.read_text(right.outputs[0])? == "R\n"
+        assert warm.stats.actions_executed == 0 && warm.outputs == left.outputs
+        assert dispatch(["--repo", root.clone(), "--no-daemon", "uquery", "deps(:result)"])? == "//:left\n//:result\n//:right\n//settings:debug\n//settings:fast\n"
+        assert dispatch(["--repo", root.clone(), "--no-daemon", "--config", "build.debug=true", "cquery", "deps(:result)"])? == "//:result\n//:right\n"
+        assert dispatch(["--repo", root.clone(), "--no-daemon", "aquery", "outputs(deps(:result))"])? == "l\no\n"
+    }
+}

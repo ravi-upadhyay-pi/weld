@@ -8,6 +8,7 @@ pub struct Package {
 pub struct Target {
     pub call: weld.lang.eval.Call
     pub module: str
+    pub params: Vec<weld.lang.ast.Param>
     pub deps: Vec<str>
     pub is_test: bool
     pub hash: str
@@ -88,6 +89,12 @@ priv fn target(graph: Graph, file: str, declaration: weld.lang.eval.Call) -> Tar
         let hashes = graph.hashes.get_view(module) ?? fail weld.error.msg("unknown module $module")
         cone = hashes.get(call.name) ?? fail weld.error.msg("unknown rule '${call.name}' in $module")
     }
+    let hash = weld.lang.cone.blake3_hex("$cone:${call.name}:${std.text.show(call.args)}")
+    let deps = dependencies(call, params)
+    Target { call, module, params, deps, is_test, hash }
+}
+
+pub fn dependencies(call: weld.lang.eval.Call, params: Vec<weld.lang.ast.Param>) -> Vec<str> {
     let deps: Vec<str> = []
     for (key, value) in call.args {
         let ty: weld.lang.ast.TypeRef = match key {
@@ -99,11 +106,21 @@ priv fn target(graph: Graph, file: str, declaration: weld.lang.eval.Call) -> Tar
         for p in params { if p.name == key && !(p.ty is .Any) { ty = p.ty.clone() } }
         collect(mut deps, ty, value)
     }
-    let hash = weld.lang.cone.blake3_hex("$cone:${call.name}:${std.text.show(call.args)}")
-    Target { call, module, deps, is_test, hash }
+    deps
 }
 
 priv fn collect(mut deps: Vec<str>, ty: weld.lang.ast.TypeRef, value: weld.model.provider.ProviderValue) {
+    if value is .Select(branches) {
+        for (condition, branch) in branches {
+            if condition != "DEFAULT" && !deps.contains(condition) { deps.push(condition.clone()) }
+            collect(mut deps, ty, branch)
+        }
+        return
+    }
+    if value is .Concat(parts) {
+        for part in parts { collect(mut deps, ty, part) }
+        return
+    }
     if ty is .Option { inner } { return collect(mut deps, inner.get(), value) }
     if value is .List(items) {
         for item in items {

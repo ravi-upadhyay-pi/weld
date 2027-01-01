@@ -6,7 +6,7 @@ priv fn request(roots: Map<str, str>, name: str, config: str) -> Plan needs { st
     let ledger = weld.engine.ledger.Ledger {}
     let label = weld.model.label.parse_label(name, weld.model.label.RepoId.root(), "")?
     let delta = weld.changes.Delta { baseline: name.clone() }
-    let plan = cached(mut db, mut ledger, roots, [label], config)?
+    let plan = cached(mut db, mut ledger, roots, [label], Config { id: config.clone() })?
     ledger.flush(mut db, delta)?
     plan
 }
@@ -27,7 +27,7 @@ test "cached_reopen_restores_dependency_order_and_tests" {
         let ledger = weld.engine.ledger.Ledger {}
         assert weld.store.graph.snapshot(mut db)?.entries.len() == 1
         let left = cold.actions[1].owner.target.clone()
-        let warm = cached(mut db, mut ledger, roots, [left], "cfg")?
+        let warm = cached(mut db, mut ledger, roots, [left], Config { id: "cfg" })?
 
         assert warm.actions.len() == 2 && warm.actions[0].owner.target.name == "base"
         assert warm.tests.contains(warm.actions[1].owner)

@@ -1,0 +1,170 @@
+namespace weld.engine.plan
+
+pub struct Config {
+    pub id: str
+    values: Map<str, str> = Map.new()
+}
+
+/// Last override wins. Canonicalize before hashing so argument order is immaterial.
+pub fn Config.new(defaults: Map<str, Map<str, str>>, overrides: Vec<str>) -> Config fails { weld.error.WeldError } {
+    let values: Map<str, str> = Map.new()
+    defaults.for_each { section, entries =>
+        entries.for_each { key, value => values.insert("$section.$key", value.clone()) }
+    }
+    for raw in overrides {
+        let pair = std.text.split_once(raw, "=") ?? fail weld.error.msg("invalid config override '$raw': expected section.key=value")
+        validate_key(pair.before)?
+        values.insert(pair.before, pair.after)
+    }
+    let id = std.text.show(weld.model.policy.ExecPlatform.host())
+    if values.len() != 0 {
+        let keys = values.keys()
+        keys.sort()
+        let entries: Vec<str> = []
+        for key in keys {
+            entries.push(key.clone())
+            entries.push(values.get(key) ?? continue)
+        }
+        id.push(":${weld.lang.cone.blake3_hex(std.json.encode(entries))}")
+    }
+    Config { id, values }
+}
+
+priv fn validate_key(key: str) fails { weld.error.WeldError } {
+    let parts = key.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail weld.error.msg("invalid config key '$key': expected section.key")
+    }
+}
+
+priv fn configurable(value: weld.model.provider.ProviderValue) -> bool {
+    match value {
+        .Select(_) | .Concat(_) => true
+        .List(items) => { for item in items { if configurable(item) { return true } }; false }
+        .Map(fields) => { for pair in fields { if configurable(pair.1) { return true } }; false }
+        _ => false
+    }
+}
+
+priv fn configure(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.CanonicalLabel, value: weld.model.provider.ProviderValue) -> weld.model.provider.ProviderValue needs { std.sys.Fs } fails { weld.error.WeldError } {
+    match value {
+        .Select(branches) => {
+            let i = choose(mut graph, roots, owner, branches)?
+            configure(mut graph, roots, owner, branches[i].1)?
+        }
+        .List(items) => {
+            let result: Vec<weld.model.provider.ProviderValue> = []
+            for item in items { result.push(configure(mut graph, roots, owner, item)?) }
+            .List(move result)
+        }
+        .Map(fields) => {
+            let result: Vec<(str, weld.model.provider.ProviderValue)> = []
+            for (key, item) in fields { result.push((key.clone(), configure(mut graph, roots, owner, item)?)) }
+            .Map(move result)
+        }
+        .Concat(parts) => {
+            let a = configure(mut graph, roots, owner, parts[0])?
+            let b = configure(mut graph, roots, owner, parts[1])?
+            if a is .Str(x) && b is .Str(y) { return .Str("$x$y") }
+            if a is .List(x) && b is .List(y) {
+                let result = x.clone()
+                for item in y { result.push(item.clone()) }
+                return .List(move result)
+            }
+            if a is .Map(x) && b is .Map(y) {
+                let result = x.filter { pair => !y.any { other => other.0 == pair.0 } }
+                for pair in y { result.push(pair.clone()) }
+                return .Map(move result)
+            }
+            fail weld.error.msg("incompatible select concatenation on ${owner.format()}")
+        }
+        _ => value.clone()
+    }
+}
+
+priv struct Condition {
+    values: Map<str, str> = Map.new()
+    constraints: Set<str> = Set.new()
+}
+
+priv fn setting(call: weld.lang.eval.Call) -> Condition fails { weld.error.WeldError } {
+    let spec = Condition {}
+    for (name, value) in call.args {
+        match name {
+            "0" | "name" | "visibility" => {}
+            "values" => {
+                let .Map(entries) = value else { fail weld.error.msg("config_setting values must be a map") }
+                for (key, expected) in entries {
+                    validate_key(key)?
+                    let .Str(text) = expected else { fail weld.error.msg("config_setting value for '$key' must be a string") }
+                    spec.values.insert(key.clone(), text.clone())
+                }
+            }
+            "constraint_values" => {
+                let .List(items) = value else { fail weld.error.msg("constraint_values must be a list") }
+                for item in items {
+                    let .Str(label) = item else { fail weld.error.msg("expected constraint label") }
+                    let _ = spec.constraints.insert(label.clone())
+                }
+            }
+            _ => fail weld.error.msg("unknown config_setting attribute '$name'")
+        }
+    }
+    spec
+}
+
+priv fn matches(spec: Condition, config: Config) -> bool fails { weld.error.WeldError } {
+    let platform = weld.model.policy.ExecPlatform.host()
+    let matched = true
+    for constraint in spec.constraints.items_view() {
+        let active = match constraint {
+            "@weld//os:linux" => platform.os is .Linux
+            "@weld//os:macos" => platform.os is .MacOs
+            "@weld//os:windows" => platform.os is .Windows
+            "@weld//cpu:x86_64" => platform.arch is .X86_64
+            "@weld//cpu:arm64" => platform.arch is .Aarch64
+            _ => fail weld.error.msg("unknown constraint '$constraint'")
+        }
+        matched = matched && active
+    }
+    for key in spec.values.keys_view() {
+        if config.values.lookup(key) != spec.values.lookup(key) { return false }
+    }
+    matched
+}
+
+// Both candidates match the same configuration, so shared keys already agree.
+priv fn refines(candidate: Condition, base: Condition) -> bool {
+    if candidate.values.len() + candidate.constraints.len() <= base.values.len() + base.constraints.len() { return false }
+    for key in base.values.keys_view() { if !candidate.values.contains(key) { return false } }
+    for label in base.constraints.items_view() { if !candidate.constraints.contains(label) { return false } }
+    true
+}
+
+priv fn choose(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.CanonicalLabel, branches: Vec<(str, weld.model.provider.ProviderValue)>) -> u64 needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let candidates: Vec<(u64, Condition)> = []
+    let fallback: Option<u64> = .None
+    let seen: Set<weld.model.label.CanonicalLabel> = Set.new()
+    for i in 0..branches.len() {
+        let raw = branches[i].0
+        if raw == "DEFAULT" { fallback = .Some(i); continue }
+        let label = weld.model.label.parse_label(raw, owner.repo, owner.pkg)?
+        if !seen.insert(label.clone()) { fail weld.error.msg("duplicate select branch '$raw'") }
+        let spec = Condition {}
+        if label.repo.name == "weld" {
+            let _ = spec.constraints.insert(label.format())
+        } else {
+            let target = lookup(mut graph, roots, label)?
+            if target.call.name != "config_setting" { fail weld.error.msg("expected config_setting for '$raw'") }
+            spec = setting(target.call)?
+        }
+        if matches(spec, graph.config)? { candidates.push((i, move spec)) }
+    }
+    let chosen: Option<u64> = .None
+    for (i, spec) in candidates {
+        if (candidates.any { pair => refines(pair.1, spec) }) { continue }
+        if chosen is .Some(j) { fail weld.error.msg("ambiguous select match between '${branches[j].0}' and '${branches[i].0}'") }
+        chosen = .Some(i)
+    }
+    chosen ?? (fallback ?? fail weld.error.msg("no select condition matched and no DEFAULT for ${owner.format()}"))
+}

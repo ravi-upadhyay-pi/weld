@@ -27,25 +27,48 @@ pub fn schedule(move plan: Plan) -> Plan fails { weld.error.WeldError } {
     plan
 }
 
+pub struct Declaration {
+    pub kind: str
+    pub deps: Vec<str>
+}
+
+/// Configured queries need the selected edges, not the union used by uquery.
+pub fn declarations(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config) -> Map<weld.model.label.CanonicalLabel, Declaration> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let graph = resolve(roots, labels, config, true)?
+    graph.declarations
+}
+
 /// Resolve the target closure without building the execution schedule.
-pub fn analyze(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Plan needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn analyze(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config) -> Plan needs { std.sys.Fs } fails { weld.error.WeldError } {
     let graph = resolve(roots, labels, config)?
     graph.plan
 }
 
-priv fn resolve(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Graph needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let graph = Graph {}
+priv fn resolve(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config, query: bool = false) -> Graph needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let graph = Graph { config: config.clone(), query }
     for label in labels {
-        visit(mut graph, roots, weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() })?
+        visit(mut graph, roots, weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() })?
     }
     graph
 }
 
 priv struct Graph {
+    config: Config
+    query: bool
+    declarations: Map<weld.model.label.CanonicalLabel, Declaration> = Map.new()
     inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}
     plan: Plan = Plan {}
     packages: Map<str, weld.engine.loading.Package> = Map.new()
     active: Set<weld.model.label.ConfiguredLabel> = Set.new()
+}
+
+priv fn lookup(mut graph: Graph, roots: Map<str, str>, label: weld.model.label.CanonicalLabel) -> weld.engine.loading.Target needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let key = "${label.repo.format()}//${label.pkg}"
+    if !graph.packages.contains(key) {
+        graph.packages.insert(key.clone(), weld.engine.loading.load_observed(roots, label.repo, label.pkg, mut graph.inputs)?)
+    }
+    let .Some(package) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
+    package.targets.get(label.name) ?? fail weld.error.msg("unknown target '${label.format()}'")
 }
 
 priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.ConfiguredLabel) needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -53,11 +76,19 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
     if !graph.active.insert(owner.clone()) { fail weld.error.msg("dependency cycle at ${owner.target.format()}") }
     let label = owner.target
     let key = "${label.repo.format()}//${label.pkg}"
-    if !graph.packages.contains(key) {
-        graph.packages.insert(key.clone(), weld.engine.loading.load_observed(roots, label.repo, label.pkg, mut graph.inputs)?)
+    let target = lookup(mut graph, roots, label)?
+    if target.call.name == "config_setting" {
+        let _ = setting(target.call)?
+    } else {
+        let changed = false
+        for pair in mut target.call.args {
+            if configurable(pair.1) {
+                pair.1 = configure(mut graph, roots, label, pair.1)?
+                changed = true
+            }
+        }
+        if changed { target.deps = weld.engine.loading.dependencies(target.call, target.params) }
     }
-    let .Some(package) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
-    let target = package.targets.get(label.name) ?? fail weld.error.msg("unknown target '${label.format()}'")
     let deps: Map<str, weld.model.provider.AnalysisResult> = Map.new()
     for raw in target.deps {
         let dep = weld.model.label.ConfiguredLabel { target: weld.model.label.parse_label(raw, label.repo, label.pkg)?, config_id: owner.config_id.clone() }
@@ -73,6 +104,9 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
                 graph.plan.modules.insert(owner.clone(), loaded.modules.clone())
                 break
             }
+        }
+        if graph.query && result.compatible {
+            graph.declarations.insert(label.clone(), Declaration { kind: target.call.name, deps: target.deps })
         }
         graph.plan.targets.insert(owner.clone(), move result)
         if target.is_test { let _ = graph.plan.tests.insert(owner.clone()) }

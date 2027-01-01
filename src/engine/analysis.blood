@@ -3,6 +3,7 @@ namespace weld.engine.analysis
 /// Evaluate the defining module with resolved attributes, keeping the evaluator's action indices.
 pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
     let result = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: [] }
+    if call.name == "config_setting" { return result }
     let evaluated = evaluate(owner, call, module, modules, deps)?
     let paths: Set<str> = Set.new()
     for i in 0..evaluated.calls.len() {

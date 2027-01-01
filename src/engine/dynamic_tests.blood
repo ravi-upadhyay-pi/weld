@@ -32,7 +32,7 @@ test "expand_reads_declared_CAS_files_in_order_from_loaded_modules" {
             build(name: "lib")
             """)?
         let label = owner()
-        let plan = weld.engine.plan.schedule(weld.engine.plan.analyze(roots, [label.target.clone()], "cfg")?)?
+        let plan = weld.engine.plan.schedule(weld.engine.plan.analyze(roots, [label.target.clone()], weld.engine.plan.Config { id: "cfg" })?)?
         std.sys.write_text("/app/helper.weld", "no longer valid")?
         let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
         inputs.insert(plan.actions[1].inputs[1].clone(), .File { digest: weld.cache.local.put_bytes("/cas", "y")?, executable: false })

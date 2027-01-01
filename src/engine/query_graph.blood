@@ -76,14 +76,23 @@ priv fn load(mut q: Query, key: Key) needs { std.sys.Fs } fails { weld.error.Wel
     if q.graph.contains(key) { return }
     let label = key.label
     if q.command == "aquery" { fail weld.error.msg("missing action for ${label.format()}") }
+    if label.repo.name == "weld" && (label.pkg == "os" || label.pkg == "cpu") {
+        q.graph.insert(key.clone(), Node { kind: "constraint_value" })
+        return
+    }
     let path = "${label.repo.format()}//${label.pkg}"
     if !q.packages.contains(path) {
         q.packages.insert(path.clone(), weld.engine.loading.load(q.roots, label.repo, label.pkg)?)
     }
     let .Some(package) = q.packages.get_view(path) else { fail weld.error.msg("missing package $path") }
     let target = package.targets.get(label.name) ?? fail weld.error.msg("unknown target ${label.format()}")
-    let node = Node { kind: target.call.name.clone() }
-    for raw in target.deps { node.deps.push(Key { label: weld.model.label.parse_label(raw, label.repo, label.pkg)? }) }
+    insert_target(mut q, key, target.call.name, target.deps)?
+}
+
+priv fn insert_target(mut q: Query, key: Key, kind: str, deps: [str]) fails { weld.error.WeldError } {
+    let label = key.label
+    let node = Node { kind: kind.clone() }
+    for raw in deps { node.deps.push(Key { label: weld.model.label.parse_label(raw, label.repo, label.pkg)? }) }
     q.graph.insert(key.clone(), move node)
 }
 
@@ -98,16 +107,21 @@ priv fn expand(mut q: Query, patterns: Vec<str>) -> Set<Key> needs { std.sys.Fs 
         for label in labels { let _ = keys.insert(Key { label: label.clone() }) }
         return keys
     }
-    let config = std.text.show(weld.model.policy.ExecPlatform.host())
-    let plan = weld.engine.plan.analyze(q.roots, labels, config)?
+    if q.command == "cquery" {
+        let targets = weld.engine.plan.declarations(q.roots, labels, q.config)?
+        for label in targets.keys_view() {
+            let target = targets.get_view(label) ?? continue
+            let key = Key { label: label.clone() }
+            insert_target(mut q, key, target.kind, target.deps)?
+            if labels.contains(label) { let _ = keys.insert(move key) }
+        }
+        return keys
+    }
+    let plan = weld.engine.plan.analyze(q.roots, labels, q.config)?
     for owner in plan.targets.keys_view() {
         let result = plan.targets.get_view(owner) ?? continue
         if !result.compatible { continue }
         let requested = labels.contains(owner.target)
-        if q.command == "cquery" {
-            if requested { let _ = keys.insert(Key { label: owner.target.clone() }) }
-            continue
-        }
         for index in 0..result.actions.len() {
             let key = Key { label: owner.target.clone(), index }
             if requested { let _ = keys.insert(key.clone()) }
