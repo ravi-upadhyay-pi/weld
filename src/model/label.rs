@@ -347,6 +347,11 @@ pub(crate) fn is_normalized_rel_path(raw: &str) -> bool {
         .all(|component| matches!(component, Component::Normal(_)))
 }
 
+/// Returns true if `raw` begins with a target label prefix (`:`, `//`, or `@`).
+pub fn is_label_like(raw: &str) -> bool {
+    raw.starts_with(':') || raw.starts_with("//") || raw.starts_with('@')
+}
+
 /// Returns true if normalized package `pkg` equals `prefix` or is nested beneath `prefix/`.
 pub fn package_matches_prefix(pkg: &str, prefix: &str) -> bool {
     prefix.is_empty()

@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::io;
@@ -283,14 +284,26 @@ impl ArtifactValue {
 
     /// Appends every non-symlink file digest referenced by this artifact value.
     pub fn collect_file_digests(&self, out: &mut Vec<Digest>) {
+        let _ = self.try_for_each_file_digest::<Infallible>(|digest| {
+            out.push(digest.clone());
+            Ok(())
+        });
+    }
+
+    /// Visits every non-symlink file digest referenced by this artifact value, stopping on error.
+    pub fn try_for_each_file_digest<'a, E>(
+        &'a self,
+        mut visit: impl FnMut(&'a Digest) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
-            Self::File { digest, .. } => out.push(digest.clone()),
+            Self::File { digest, .. } => visit(digest),
             Self::Directory { manifest } => {
                 for entry in manifest.entries.iter() {
                     if entry.symlink_target.is_none() {
-                        out.push(entry.digest.clone());
+                        visit(&entry.digest)?;
                     }
                 }
+                Ok(())
             }
         }
     }

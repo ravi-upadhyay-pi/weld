@@ -40,7 +40,6 @@ use parking_lot::Mutex;
 use crate::changes::WatchWaitStatus;
 use crate::cli::CliArgs;
 use crate::cli::Command;
-use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
 use crate::daemon::paths::current_exe_meta;
 use crate::daemon::paths::meta_path;
@@ -49,7 +48,6 @@ use crate::daemon::paths::try_lock_daemon;
 use crate::daemon::protocol::ClientRequest;
 use crate::daemon::protocol::CommandResponse;
 use crate::daemon::protocol::DaemonMeta;
-use crate::daemon::protocol::PreparedRun;
 use crate::daemon::protocol::ServerFrame;
 use crate::daemon::protocol::read_frame;
 use crate::daemon::protocol::write_frame;
@@ -57,11 +55,9 @@ use crate::daemon::supports_daemon_command;
 use crate::engine::WorkspaceRuntime;
 use crate::engine::commands::command_name;
 use crate::engine::commands::failed_output_from_error;
-use crate::engine::commit_session_state;
 use crate::engine::execute_on_runtime;
+use crate::engine::prepare_run_on_runtime;
 use crate::fs_util::atomic_write_bytes;
-use crate::model::CommandOutput;
-use crate::model::label::infer_current_package;
 use crate::repo::load_effective_storage_config;
 use crate::repo::user_config_path;
 
@@ -419,8 +415,8 @@ fn execute_daemon_request(
         ProgressReporter::disabled()
     };
     let result = match &parsed.command {
-        Command::Run { target, args, .. } => {
-            prepare_daemon_run(&state.runtime, &parsed, target, args, cwd, &progress, start)
+        Command::Run { .. } => {
+            prepare_run_on_runtime(&state.runtime, &parsed, cwd, &progress, start)
         }
         _ => execute_on_runtime(&state.runtime, &parsed, cwd, &progress, start)
             .map(|output| (output, None)),
@@ -501,27 +497,6 @@ fn client_disconnected(stream: &UnixStream) -> bool {
             || (peeked < 0 && IoError::last_os_error().kind() != ErrorKind::WouldBlock);
     }
     false
-}
-
-fn prepare_daemon_run(
-    runtime: &WorkspaceRuntime,
-    args: &CliArgs,
-    target: &str,
-    run_args: &[String],
-    cwd: &Path,
-    progress: &ProgressReporter,
-    start: Instant,
-) -> Result<(CommandOutput, Option<PreparedRun>)> {
-    progress.set_phase(BuildPhase::Resolving);
-    let session = runtime.begin_command(args, progress.clone())?;
-    let current_pkg = infer_current_package(&runtime.root_repo_dir, cwd);
-    let (mut output, run_exec) = match session.prepare_executable(target, &current_pkg, run_args) {
-        Ok((prepared, output)) => (output, Some(prepared)),
-        Err(err) => (failed_output_from_error("run", &err), None),
-    };
-    commit_session_state(&session, &args.command, &output)?;
-    session.finalize_stats(&mut output.stats, start);
-    Ok((output, run_exec))
 }
 
 fn read_idle_timeout() -> Duration {

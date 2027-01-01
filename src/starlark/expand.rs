@@ -14,6 +14,7 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::LabelRef;
 use crate::model::ProviderValue;
+use crate::model::label::is_label_like;
 use crate::starlark::actions::AnalysisCollector;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkDep;
@@ -158,7 +159,7 @@ fn expand_single_token(
         append_artifact_parts(ctx.out_list, true, out);
         return Ok(());
     }
-    if ctx.allow_leading_label && idx == 0 && is_label_prefix(token) {
+    if ctx.allow_leading_label && idx == 0 && is_label_like(token) {
         let part = resolve_exe_or_location(ctx, token, true)?;
         out.push(part);
         return Ok(());
@@ -283,7 +284,7 @@ fn resolve_exe_or_location(
     raw: &str,
     prefer_run_info: bool,
 ) -> Result<CmdArgPart> {
-    if is_label_prefix(raw) {
+    if is_label_like(raw) {
         let parsed = parse_label_with_alias(ctx.owner, ctx.host, raw)?;
         for candidate in ctx.deps.iter().chain(ctx.tools.iter()) {
             if let Some(dep) = candidate.downcast_ref::<StarlarkDep>()
@@ -437,8 +438,4 @@ fn unpack_value_list<'v>(value: Value<'v>) -> Vec<Value<'v>> {
     ListRef::from_value(value)
         .map(|list| list.iter().collect())
         .unwrap_or_default()
-}
-
-fn is_label_prefix(raw: &str) -> bool {
-    raw.starts_with(':') || raw.starts_with("//") || raw.starts_with('@')
 }

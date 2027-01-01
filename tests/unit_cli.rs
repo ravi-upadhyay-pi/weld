@@ -960,10 +960,10 @@ fn progress_reporter_non_live_modes_report_disabled() {
 
     // Act: emit work events through disabled/agent reporters and through sink.
     agent.work_item_started("//:a", 0, "Compile", "a.o");
-    quiet.work_item_finished("//:a", 0, "Compile", "a.o", false);
+    quiet.work_item_finished("//:a", 0, false);
     json.set_phase(BuildPhase::Building);
     disabled.add_work(1);
-    sink.work_item_finished("//:a", 0, "Compile", "a.o", false);
+    sink.work_item_finished("//:a", 0, false);
 
     // Assert: only sink/interactive/ci are enabled, and sink receives the event without category/id.
     assert!(!agent.error_reported());

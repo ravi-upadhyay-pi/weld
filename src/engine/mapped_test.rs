@@ -20,7 +20,7 @@ use crate::engine::testing::reusable_pass_verdict;
 use crate::engine::testing::target_test_report;
 use crate::exec::local::render_cmd_args_with_tsets;
 use crate::exec::map_protocol::BatchReportEntry;
-use crate::exec::map_protocol::compute_map_item_digest_with_tsets;
+use crate::exec::map_protocol::PreparedMapDigest;
 use crate::exec::map_protocol::run_discover;
 use crate::exec::map_protocol::run_test_batch;
 use crate::exec::map_protocol::verdict_from_batch_entry;
@@ -174,15 +174,14 @@ impl CommandSession<'_> {
     ) -> Result<(BTreeMap<String, TestCaseReport>, Vec<MappedCaseMiss>)> {
         let mut reports = BTreeMap::new();
         let mut misses = Vec::new();
+        if selected.is_empty() {
+            return Ok((reports, misses));
+        }
         let resolve_tset = |id: &str| self.store.get_tset_node(id).ok().flatten();
+        let prepared_digest =
+            PreparedMapDigest::new(spec, inputs, &self.config.exec_platform, &resolve_tset)?;
         for case in selected {
-            let base_digest = compute_map_item_digest_with_tsets(
-                spec,
-                &case,
-                inputs,
-                &self.config.exec_platform,
-                &resolve_tset,
-            )?;
+            let base_digest = prepared_digest.compute_case_digest(&case)?;
             let input_digest = fold_host_digest(base_digest, host_obs)?;
             let encoded = encode_map_item_key(configured, &spec.map_name, &case.id);
             let prev = self.store.get_node(&encoded)?;

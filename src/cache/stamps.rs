@@ -1,5 +1,6 @@
 use std::fs;
 use std::fs::Metadata;
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -110,28 +111,7 @@ impl LocalCache {
 
     /// Observes a host file by following symlinks, reusing persisted stat stamps when unchanged.
     pub fn observe_host_file(&self, path: &str, stats: &mut Stats) -> Result<FileObservation> {
-        let Ok(meta) = fs::metadata(path) else {
-            self.remove_host_stamp(path);
-            return Ok(FileObservation::Missing);
-        };
-        if meta.is_dir() {
-            self.remove_host_stamp(path);
-            return Ok(FileObservation::Directory);
-        }
-        if !meta.is_file() {
-            self.remove_host_stamp(path);
-            return Ok(FileObservation::Missing);
-        }
-        let stamp = BlobStamp::from_meta(&meta);
-        let tables = self.stamp_tables();
-        if let Some(obs) = self.lookup_cached_stamp(&tables.host_stamps, path, stamp) {
-            return Ok(obs);
-        }
-        let (sha256, _size) = sha256_file(Path::new(path))?;
-        stats.files_hashed += 1;
-        let executable = stamp.executable;
-        self.record_cached_file(&tables.host_stamps, path, stamp, &sha256);
-        Ok(FileObservation::File { sha256, executable })
+        observe_host_file_with_cache(path, Some(self), stats)
     }
 
     pub(crate) fn lookup_source_stamp(
@@ -147,14 +127,7 @@ impl LocalCache {
         )
     }
 
-    pub(crate) fn record_source_stamp(
-        &self,
-        canonical_path: &Path,
-        meta: &Metadata,
-        sha256: &str,
-        executable: bool,
-    ) {
-        let _ = executable;
+    pub(crate) fn record_source_stamp(&self, canonical_path: &Path, meta: &Metadata, sha256: &str) {
         let key = canonical_path.to_string_lossy();
         self.record_cached_file(
             &self.stamp_tables().source_stamps,
@@ -240,6 +213,47 @@ impl LocalCache {
         }
         self.remove_cached_file(&self.stamp_tables().host_stamps, path);
     }
+}
+
+/// Observes a host file by following symlinks, reusing `cache`'s persisted stat stamps when provided.
+pub fn observe_host_file_with_cache(
+    path: &str,
+    cache: Option<&LocalCache>,
+    stats: &mut Stats,
+) -> Result<FileObservation> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            if let Some(local) = cache {
+                local.remove_host_stamp(path);
+            }
+            return Ok(FileObservation::Missing);
+        }
+        Err(err) => return Err(err).with_context(|| format!("stat {path}")),
+    };
+    if !meta.is_file() {
+        if let Some(local) = cache {
+            local.remove_host_stamp(path);
+        }
+        return Ok(if meta.is_dir() {
+            FileObservation::Directory
+        } else {
+            FileObservation::Missing
+        });
+    }
+    let stamp = BlobStamp::from_meta(&meta);
+    if let Some(local) = cache
+        && let Some(obs) = local.lookup_cached_stamp(&local.stamp_tables().host_stamps, path, stamp)
+    {
+        return Ok(obs);
+    }
+    let (sha256, _size) = sha256_file(Path::new(path))?;
+    stats.files_hashed += 1;
+    let executable = stamp.executable;
+    if let Some(local) = cache {
+        local.record_cached_file(&local.stamp_tables().host_stamps, path, stamp, &sha256);
+    }
+    Ok(FileObservation::File { sha256, executable })
 }
 
 fn sorted_file_stamps(table: &DashMap<String, CachedFileStamp>) -> Vec<(String, CachedFileStamp)> {

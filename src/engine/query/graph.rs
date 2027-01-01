@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::config::WELD_VIRTUAL_REPO;
 use crate::config::select::DEFAULT_SELECT_KEY;
 use crate::engine::CommandSession;
 use crate::engine::action_dag::artifact_action_node;
 use crate::engine::action_dag::collect_kind_inputs;
-use crate::engine::analysis::WELD_VIRTUAL_REPO;
-use crate::engine::analysis::hydrate::is_label_like;
 use crate::engine::exec_action::collect_with_inputs_artifacts;
 use crate::engine::scheduler::CallStack;
 use crate::model::ActionKind;
@@ -25,6 +24,7 @@ use crate::model::SelectExpr;
 use crate::model::TSetNode;
 use crate::model::TargetDecl;
 use crate::model::Value;
+use crate::model::label::is_label_like;
 use crate::model::label::scan_embedded_locations;
 
 pub(super) type ActionKey = (ConfiguredLabel, u32);

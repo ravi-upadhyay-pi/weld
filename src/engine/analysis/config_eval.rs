@@ -7,6 +7,7 @@ use anyhow::bail;
 
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
+use crate::config::WELD_VIRTUAL_REPO;
 use crate::config::select::ConfigSettingSpec;
 use crate::config::select::DEFAULT_SELECT_KEY;
 use crate::config::select::resolve_attr_value;
@@ -34,9 +35,6 @@ use crate::model::Value;
 use crate::starlark::AttrKind;
 use crate::starlark::ProviderRef;
 use crate::starlark::RuleValue;
-
-/// Built-in constraint label repository handled without requiring a `BUILD` file on disk.
-pub const WELD_VIRTUAL_REPO: &str = "weld";
 
 /// Resolved toolchain registry paired with the DICE prerequisite records read for each candidate.
 pub struct ResolvedToolchainRegistry {

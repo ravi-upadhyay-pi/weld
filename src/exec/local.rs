@@ -36,13 +36,9 @@ use crate::fs_util::is_abs_host_path;
 #[cfg(not(windows))]
 use crate::fs_util::is_executable;
 use crate::fs_util::lock_exec_spawn;
-use crate::fs_util::relative_path_from;
-use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::SandboxMode;
-use crate::model::TSet;
 use crate::model::TSetNode;
-use crate::model::label::normalize_rel_path;
 
 #[cfg(windows)]
 const WINDOWS_SYSTEM_ENV_VARS: &[&str] = &[
@@ -81,7 +77,7 @@ pub fn render_cmd_args_with_tsets(
     exec_root: &Path,
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<Vec<String>> {
-    render_cmd_args_with_base(spec, exec_root, false, None, None, resolve_tset)
+    spec.render_args(Some(exec_root), resolve_tset)
 }
 
 /// Renders a `CmdArgsSpec` into a single string, lazily expanding `TSetProjection` nodes.
@@ -141,138 +137,6 @@ pub fn run_subprocess_sandboxed(
         stderr: bytes_to_lossy_string(stderr_bytes),
         duration_ms: start.elapsed().as_millis() as u64,
     })
-}
-
-fn render_cmd_args_with_base(
-    spec: &CmdArgsSpec,
-    exec_root: &Path,
-    inherited_absolute: bool,
-    inherited_relative_to: Option<&str>,
-    inherited_absolute_suffix: Option<&str>,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) -> Result<Vec<String>> {
-    let absolute = spec.absolute || inherited_absolute;
-    let relative_to = spec.relative_to.as_deref().or(inherited_relative_to);
-    let absolute_suffix = spec
-        .absolute_suffix
-        .as_deref()
-        .or(inherited_absolute_suffix);
-    let mut rendered = Vec::new();
-    for part in &spec.parts {
-        match part {
-            CmdArgPart::Literal(text) => rendered.push(apply_transforms(text, spec)),
-            CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
-                let rel = normalize_rel_path(&id.canonical_rel_path())?;
-                rendered.push(apply_path_transforms(
-                    &rel,
-                    spec,
-                    exec_root,
-                    absolute,
-                    relative_to,
-                    absolute_suffix,
-                ));
-            }
-            CmdArgPart::Nested(inner) => push_formatted_items(
-                &mut rendered,
-                inner,
-                spec,
-                exec_root,
-                absolute,
-                relative_to,
-                absolute_suffix,
-                resolve_tset,
-            )?,
-            CmdArgPart::TSetProjection {
-                root_id,
-                name,
-                order,
-            } => {
-                let tset = TSet {
-                    root_id: root_id.clone(),
-                };
-                for (_, node) in tset.traverse(*order, resolve_tset) {
-                    if let Some(projected) = node.args_projections.get(name) {
-                        push_formatted_items(
-                            &mut rendered,
-                            projected,
-                            spec,
-                            exec_root,
-                            absolute,
-                            relative_to,
-                            absolute_suffix,
-                            resolve_tset,
-                        )?;
-                    }
-                }
-            }
-        }
-    }
-    let grouped = match &spec.delimiter {
-        Some(delim) if !rendered.is_empty() => vec![rendered.join(delim)],
-        Some(_) => Vec::new(),
-        None => rendered,
-    };
-    let Some(prefix) = &spec.prepend else {
-        return Ok(grouped);
-    };
-    let mut out = Vec::with_capacity(grouped.len() * 2);
-    for item in grouped {
-        out.push(prefix.clone());
-        out.push(item);
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_formatted_items(
-    out: &mut Vec<String>,
-    inner: &CmdArgsSpec,
-    outer: &CmdArgsSpec,
-    exec_root: &Path,
-    absolute: bool,
-    relative_to: Option<&str>,
-    absolute_suffix: Option<&str>,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) -> Result<()> {
-    for item in render_cmd_args_with_base(
-        inner,
-        exec_root,
-        absolute,
-        relative_to,
-        absolute_suffix,
-        resolve_tset,
-    )? {
-        out.push(apply_transforms(&item, outer));
-    }
-    Ok(())
-}
-
-fn apply_transforms(value: &str, spec: &CmdArgsSpec) -> String {
-    match &spec.format {
-        Some(template) => template.replace("{}", value),
-        None => value.to_string(),
-    }
-}
-
-fn apply_path_transforms(
-    rel: &str,
-    spec: &CmdArgsSpec,
-    exec_root: &Path,
-    absolute: bool,
-    relative_to: Option<&str>,
-    absolute_suffix: Option<&str>,
-) -> String {
-    let mut adjusted = if absolute {
-        exec_root.join(rel).to_string_lossy().to_string()
-    } else if let Some(base) = relative_to {
-        relative_path_from(rel, base)
-    } else {
-        rel.to_string()
-    };
-    if let Some(suffix) = absolute_suffix {
-        adjusted.push_str(suffix);
-    }
-    apply_transforms(&adjusted, spec)
 }
 
 fn build_subprocess_command(

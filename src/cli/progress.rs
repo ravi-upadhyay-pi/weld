@@ -434,14 +434,7 @@ impl ProgressReporter {
     }
 
     /// Records completion of an action or test work item.
-    pub fn work_item_finished(
-        &self,
-        owner: &str,
-        idx: u32,
-        _category: &str,
-        _identifier: &str,
-        failed: bool,
-    ) {
+    pub fn work_item_finished(&self, owner: &str, idx: u32, failed: bool) {
         if !self.is_enabled() {
             return;
         }

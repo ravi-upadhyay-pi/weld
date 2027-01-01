@@ -4,8 +4,11 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Result;
+use anyhow::bail;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -13,10 +16,12 @@ use serde::Serializer;
 use serde_json::Number as JsonNumber;
 use serde_json::Value as JsonValue;
 
+use crate::fs_util::relative_path_from;
 use crate::fs_util::sha256_bytes;
 use crate::model::artifact::ArtifactId;
 use crate::model::label::CanonicalLabel;
 use crate::model::label::RepoId;
+use crate::model::label::normalize_rel_path;
 
 pub const BUILTIN_DEFAULT_INFO: &str = "DefaultInfo";
 pub const BUILTIN_RUN_INFO: &str = "RunInfo";
@@ -270,6 +275,150 @@ impl CmdArgsSpec {
             out.push(hidden.root_id.clone());
         }
     }
+
+    /// Renders this spec into argument strings, expanding `TSetProjection` nodes via `resolve_tset`.
+    /// When `exec_root` is `None`, any `absolute = true` flag returns an error.
+    pub fn render_args(
+        &self,
+        exec_root: Option<&Path>,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<Vec<String>> {
+        self.render_args_with_base(exec_root, false, None, None, resolve_tset)
+    }
+
+    fn render_args_with_base(
+        &self,
+        exec_root: Option<&Path>,
+        inherited_absolute: bool,
+        inherited_relative_to: Option<&str>,
+        inherited_absolute_suffix: Option<&str>,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<Vec<String>> {
+        let absolute = self.absolute || inherited_absolute;
+        if absolute && exec_root.is_none() {
+            bail!("cmd_args(absolute = True) requires an execution root");
+        }
+        let relative_to = self.relative_to.as_deref().or(inherited_relative_to);
+        let absolute_suffix = self
+            .absolute_suffix
+            .as_deref()
+            .or(inherited_absolute_suffix);
+        let mut rendered = Vec::new();
+        for part in &self.parts {
+            match part {
+                CmdArgPart::Literal(text) => rendered.push(apply_arg_format(text, self)),
+                CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
+                    let rel = normalize_rel_path(&id.canonical_rel_path())?;
+                    rendered.push(format_arg_path(
+                        &rel,
+                        self,
+                        exec_root,
+                        absolute,
+                        relative_to,
+                        absolute_suffix,
+                    ));
+                }
+                CmdArgPart::Nested(inner) => {
+                    self.push_rendered_child(
+                        &mut rendered,
+                        inner,
+                        exec_root,
+                        absolute,
+                        relative_to,
+                        absolute_suffix,
+                        resolve_tset,
+                    )?;
+                }
+                CmdArgPart::TSetProjection {
+                    root_id,
+                    name,
+                    order,
+                } => {
+                    let tset = TSet {
+                        root_id: root_id.clone(),
+                    };
+                    for (_, node) in tset.traverse(*order, resolve_tset) {
+                        if let Some(projected) = node.args_projections.get(name) {
+                            self.push_rendered_child(
+                                &mut rendered,
+                                projected,
+                                exec_root,
+                                absolute,
+                                relative_to,
+                                absolute_suffix,
+                                resolve_tset,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        let grouped = match &self.delimiter {
+            Some(delim) if !rendered.is_empty() => vec![rendered.join(delim)],
+            Some(_) => Vec::new(),
+            None => rendered,
+        };
+        let Some(prefix) = &self.prepend else {
+            return Ok(grouped);
+        };
+        let mut out = Vec::with_capacity(grouped.len() * 2);
+        for item in grouped {
+            out.push(prefix.clone());
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rendered_child(
+        &self,
+        out: &mut Vec<String>,
+        child: &Self,
+        exec_root: Option<&Path>,
+        absolute: bool,
+        relative_to: Option<&str>,
+        absolute_suffix: Option<&str>,
+        resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    ) -> Result<()> {
+        for item in child.render_args_with_base(
+            exec_root,
+            absolute,
+            relative_to,
+            absolute_suffix,
+            resolve_tset,
+        )? {
+            out.push(apply_arg_format(&item, self));
+        }
+        Ok(())
+    }
+}
+
+fn apply_arg_format(value: &str, spec: &CmdArgsSpec) -> String {
+    match &spec.format {
+        Some(template) => template.replace("{}", value),
+        None => value.to_string(),
+    }
+}
+
+fn format_arg_path(
+    rel: &str,
+    spec: &CmdArgsSpec,
+    exec_root: Option<&Path>,
+    absolute: bool,
+    relative_to: Option<&str>,
+    absolute_suffix: Option<&str>,
+) -> String {
+    let mut adjusted = if let (true, Some(root)) = (absolute, exec_root) {
+        root.join(rel).to_string_lossy().to_string()
+    } else if let Some(base) = relative_to {
+        relative_path_from(rel, base)
+    } else {
+        rel.to_string()
+    };
+    if let Some(suffix) = absolute_suffix {
+        adjusted.push_str(suffix);
+    }
+    apply_arg_format(&adjusted, spec)
 }
 
 impl CanonicalProviderId {

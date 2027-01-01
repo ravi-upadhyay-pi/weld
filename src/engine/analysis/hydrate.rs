@@ -20,6 +20,7 @@ use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::TargetDecl;
+use crate::model::label::is_label_like;
 use crate::model::label::join_repo_rel;
 use crate::model::label::scan_embedded_locations;
 use crate::starlark::AttrKind;
@@ -86,11 +87,6 @@ pub fn build_attrs_struct<'v>(
         pairs.push(("_resolved_tools".to_string(), heap.alloc(tool_deps)));
     }
     Ok(heap.alloc(AllocStruct(pairs)))
-}
-
-/// Returns true when `raw` begins with a target label prefix (`:`, `//`, or `@`).
-pub(crate) fn is_label_like(raw: &str) -> bool {
-    raw.starts_with(':') || raw.starts_with("//") || raw.starts_with('@')
 }
 
 fn record_dep_ref(

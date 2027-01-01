@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
+use std::convert::Infallible;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::bail;
 use dashmap::mapref::entry::Entry;
@@ -30,7 +32,6 @@ use crate::model::BuiltOutput;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::ConfiguredLabel;
-use crate::model::Digest;
 use crate::model::Key;
 use crate::model::ProviderMap;
 use crate::model::ProviderValue;
@@ -230,7 +231,7 @@ impl CommandSession<'_> {
             if matches!(artifact_id, ArtifactId::Source { .. }) {
                 continue;
             }
-            try_for_each_file_digest(value, |digest| {
+            value.try_for_each_file_digest::<Error>(|digest| {
                 if seen.insert(digest.sha256.as_str()) && !self.cache.contains_local(digest)? {
                     missing_local.push(digest.clone());
                 }
@@ -255,10 +256,10 @@ impl CommandSession<'_> {
                 continue;
             }
             let mut has_missing = false;
-            try_for_each_file_digest(value, |digest| {
+            let _ = value.try_for_each_file_digest::<Infallible>(|digest| {
                 has_missing |= still_missing.contains(digest.sha256.as_str());
                 Ok(())
-            })?;
+            });
             if !has_missing {
                 continue;
             }
@@ -515,7 +516,7 @@ impl CommandSession<'_> {
 
     fn artifact_blobs_local(&self, value: &ArtifactValue) -> Result<bool> {
         let mut all_local = true;
-        try_for_each_file_digest(value, |digest| {
+        value.try_for_each_file_digest::<Error>(|digest| {
             if all_local && !self.cache.contains_local(digest)? {
                 all_local = false;
             }
@@ -562,23 +563,6 @@ pub(super) fn collect_default_artifacts(providers: &ProviderMap, out: &mut Vec<A
         return;
     };
     collect_default_outputs_from_fields(default_info, out);
-}
-
-fn try_for_each_file_digest<'a>(
-    value: &'a ArtifactValue,
-    mut visit: impl FnMut(&'a Digest) -> Result<()>,
-) -> Result<()> {
-    match value {
-        ArtifactValue::File { digest, .. } => visit(digest),
-        ArtifactValue::Directory { manifest } => {
-            for entry in manifest.entries.iter() {
-                if entry.symlink_target.is_none() {
-                    visit(&entry.digest)?;
-                }
-            }
-            Ok(())
-        }
-    }
 }
 
 fn hash_expected_outputs(files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> u64 {

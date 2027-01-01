@@ -19,6 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::slice::from_ref;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::time::Duration;
 #[cfg(unix)]
@@ -2394,13 +2395,15 @@ fn materialize_outputs_unnormalized_entry_normalizes_before_pruning() {
     let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
     let digest = cache.put_bytes(b"kept").unwrap();
     let owner = test_owner("norm-dir");
-    let manifest = TreeManifest::from_entries(vec![TreeEntry {
-        rel_path: "./file.txt".to_string(),
-        digest,
-        executable: false,
-        symlink_target: None,
-    }])
-    .unwrap();
+    let manifest = TreeManifest {
+        entries: Arc::new(vec![TreeEntry {
+            rel_path: "./file.txt".to_string(),
+            digest: digest.clone(),
+            executable: false,
+            symlink_target: None,
+        }]),
+        tree_digest: digest,
+    };
     let output_dir = dir.path().join(
         ArtifactId::Declared {
             owner: owner.clone(),

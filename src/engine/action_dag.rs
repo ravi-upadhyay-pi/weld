@@ -469,7 +469,7 @@ impl CommandSession<'_> {
                 );
                 let failed = outcome.is_err();
                 active_guard.finish(outcome, dependents, priorities, discovery_order, progress);
-                progress.work_item_finished(&owner_str, next_node.1, category, identifier, failed);
+                progress.work_item_finished(&owner_str, next_node.1, failed);
             }
         });
         if let Some(err) = state.into_inner().first_error {

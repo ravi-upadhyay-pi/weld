@@ -132,7 +132,7 @@ pub fn stage_inputs_with_writable_cwd(
         if covered {
             continue;
         }
-        collect_artifact_file_digests(value, &mut missing_candidates);
+        value.collect_file_digests(&mut missing_candidates);
         to_stage.push((rel, value));
     }
     cache.prefetch_missing_local(&missing_candidates)?;
@@ -234,7 +234,7 @@ pub fn materialize_outputs(
 ) -> Result<Vec<BuiltOutput>> {
     let mut missing_candidates = Vec::new();
     for value in outputs.values() {
-        collect_artifact_file_digests(value, &mut missing_candidates);
+        value.collect_file_digests(&mut missing_candidates);
     }
     cache.prefetch_missing_local(&missing_candidates)?;
     let mut built = Vec::with_capacity(outputs.len());
@@ -546,19 +546,6 @@ fn resolve_output_entry_path(dest: &Path, rel: &str) -> Result<PathBuf> {
         return Ok(check_no_symlinks(dest, ancestor_rel)?.join(file_name));
     }
     Ok(dest.join(rel))
-}
-
-fn collect_artifact_file_digests(value: &ArtifactValue, out: &mut Vec<Digest>) {
-    match value {
-        ArtifactValue::File { digest, .. } => out.push(digest.clone()),
-        ArtifactValue::Directory { manifest } => {
-            for entry in manifest.entries.iter() {
-                if entry.symlink_target.is_none() {
-                    out.push(entry.digest.clone());
-                }
-            }
-        }
-    }
 }
 
 fn output_matches_digest(

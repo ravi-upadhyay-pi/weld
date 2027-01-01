@@ -25,6 +25,7 @@ use crate::model::TreeManifest;
 
 pub use crate::cache::gc::SweepStats;
 pub use crate::cache::gc::TMP_STALE_ZERO_AGE;
+pub use crate::cache::stamps::observe_host_file_with_cache;
 
 /// Origin layer that satisfied an action-cache lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

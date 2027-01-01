@@ -700,7 +700,7 @@ fn local_cache_remove_source_stamp_uninitialized_evicts_persisted_entry() {
     let meta = fs::symlink_metadata(&src).unwrap();
     let sha = sha256_bytes(b"fn main() {}");
     let initial = LocalCache::open(dir.path()).unwrap();
-    initial.record_source_stamp(&src, &meta, &sha, false);
+    initial.record_source_stamp(&src, &meta, &sha);
     initial.flush_stamps().unwrap();
     let reopened = LocalCache::open(dir.path()).unwrap();
 

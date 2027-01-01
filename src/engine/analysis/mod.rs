@@ -16,6 +16,7 @@ use starlark::environment::FrozenModule;
 
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
+use crate::config::WELD_VIRTUAL_REPO;
 use crate::config::select::resolve_attr_value;
 use crate::engine::CommandSession;
 use crate::engine::analysis::config_eval::collect_compat_labels;
@@ -55,8 +56,6 @@ use crate::model::TargetDecl;
 use crate::model::Value;
 use crate::starlark::RuleValue;
 use crate::starlark::eval_rule_impl;
-
-pub use crate::engine::analysis::config_eval::WELD_VIRTUAL_REPO;
 
 impl CommandSession<'_> {
     /// Returns the cached `ConfigId` for target-configured analysis.

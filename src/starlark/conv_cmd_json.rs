@@ -28,7 +28,6 @@ use starlark::values::structs::StructRef;
 use starlark::values::tuple::TupleRef;
 
 use crate::fs_util::is_abs_host_path;
-use crate::fs_util::relative_path_from;
 use crate::model::ArtifactId;
 use crate::model::CanonicalProviderId;
 use crate::model::CmdArgPart;
@@ -38,7 +37,6 @@ use crate::model::TSet;
 use crate::model::TSetNode;
 use crate::model::TSetProjectionRef;
 use crate::model::TraversalOrder;
-use crate::model::label::normalize_rel_path;
 use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::artifact::StarlarkLabel;
 use crate::starlark::artifact::format_label_with_subtarget;
@@ -621,92 +619,7 @@ fn render_json_cmd_args_with_tsets(
     spec: &CmdArgsSpec,
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<Vec<String>> {
-    render_json_cmd_args_with_base(spec, false, None, None, resolve_tset)
-}
-
-fn render_json_cmd_args_with_base(
-    spec: &CmdArgsSpec,
-    inherited_absolute: bool,
-    inherited_relative_to: Option<&str>,
-    inherited_absolute_suffix: Option<&str>,
-    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
-) -> Result<Vec<String>> {
-    let absolute = spec.absolute || inherited_absolute;
-    if absolute {
-        bail!("JSON serialization disallows cmd_args(absolute = True)");
-    }
-    let relative_to = spec.relative_to.as_deref().or(inherited_relative_to);
-    let absolute_suffix = spec
-        .absolute_suffix
-        .as_deref()
-        .or(inherited_absolute_suffix);
-    let mut items = Vec::new();
-    for part in &spec.parts {
-        match part {
-            CmdArgPart::Literal(text) => items.push(apply_format(text, spec.format.as_deref())),
-            CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
-                let rel = normalize_rel_path(&id.canonical_rel_path())?;
-                let mut adjusted = match relative_to {
-                    Some(base) => relative_path_from(&rel, base),
-                    None => rel,
-                };
-                if let Some(suffix) = absolute_suffix {
-                    adjusted.push_str(suffix);
-                }
-                items.push(apply_format(&adjusted, spec.format.as_deref()));
-            }
-            CmdArgPart::Nested(inner) => {
-                for item in render_json_cmd_args_with_base(
-                    inner,
-                    absolute,
-                    relative_to,
-                    absolute_suffix,
-                    resolve_tset,
-                )? {
-                    items.push(apply_format(&item, spec.format.as_deref()));
-                }
-            }
-            CmdArgPart::TSetProjection {
-                root_id,
-                name,
-                order,
-            } => {
-                try_for_each_projected_spec(root_id, name, *order, resolve_tset, |projected| {
-                    for item in render_json_cmd_args_with_base(
-                        projected,
-                        absolute,
-                        relative_to,
-                        absolute_suffix,
-                        resolve_tset,
-                    )? {
-                        items.push(apply_format(&item, spec.format.as_deref()));
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-    }
-    let grouped = match &spec.delimiter {
-        Some(delim) if !items.is_empty() => vec![items.join(delim)],
-        Some(_) => Vec::new(),
-        None => items,
-    };
-    let Some(prefix) = &spec.prepend else {
-        return Ok(grouped);
-    };
-    let mut out = Vec::with_capacity(grouped.len() * 2);
-    for item in grouped {
-        out.push(prefix.clone());
-        out.push(item);
-    }
-    Ok(out)
-}
-
-fn apply_format(value: &str, format: Option<&str>) -> String {
-    match format {
-        Some(template) => template.replace("{}", value),
-        None => value.to_string(),
-    }
+    spec.render_args(None, resolve_tset)
 }
 
 fn tset_to_json(

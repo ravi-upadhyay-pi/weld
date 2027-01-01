@@ -179,8 +179,7 @@ impl CommandSession<'_> {
                 let outcome = self
                     .run_with_eviction_retry(|| self.execute_test_target(&label, options, &stack));
                 let failed = outcome.as_ref().map_or(true, |(report, _)| !report.passed);
-                self.progress
-                    .work_item_finished(&target_name, 0, "Test", &target_name, failed);
+                self.progress.work_item_finished(&target_name, 0, failed);
                 let (report, incompatible) = outcome?;
                 if incompatible {
                     if !is_wildcard {

@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -19,8 +18,10 @@ use tempfile::TempDir;
 use url::Url;
 
 use crate::fs_util::ensure_private_cache_dir;
+use crate::fs_util::non_empty_env_os;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::sha256_bytes;
+use crate::fs_util::user_cache_base_dir;
 
 /// Local cache managing bare Git mirrors and immutable commit checkouts.
 #[derive(Debug, Clone)]
@@ -61,17 +62,8 @@ pub fn default_cache_dir() -> Result<PathBuf> {
     if let Some(explicit) = non_empty_env_os("WELD_CACHE_DIR") {
         return Ok(PathBuf::from(explicit));
     }
-    if let Some(xdg) = non_empty_env_os("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(xdg).join("weld"));
-    }
-    if let Some(home) = non_empty_env_os("HOME") {
-        return Ok(PathBuf::from(home).join(".cache").join("weld"));
-    }
-    if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
-        return Ok(PathBuf::from(local_app_data).join("weld"));
-    }
-    if let Some(user_profile) = non_empty_env_os("USERPROFILE") {
-        return Ok(PathBuf::from(user_profile).join(".cache").join("weld"));
+    if let Some(base) = user_cache_base_dir() {
+        return Ok(base);
     }
     if let Some(scratch) = non_empty_env_os("WELD_SCRATCH_PATH") {
         return temp_fallback_cache_dir(PathBuf::from(scratch));
@@ -215,10 +207,6 @@ fn git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     cmd
-}
-
-fn non_empty_env_os(name: &str) -> Option<OsString> {
-    env::var_os(name).filter(|value| !value.is_empty())
 }
 
 fn temp_fallback_cache_dir(base: PathBuf) -> Result<PathBuf> {

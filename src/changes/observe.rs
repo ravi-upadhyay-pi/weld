@@ -9,6 +9,7 @@ use anyhow::Context;
 use anyhow::Result;
 
 use crate::cache::local::LocalCache;
+use crate::cache::observe_host_file_with_cache;
 use crate::changes::git::filter_git_ignored_rules;
 use crate::fs_util::is_executable;
 use crate::fs_util::is_symlink_or_reparse;
@@ -86,18 +87,7 @@ pub(crate) fn observe_file_with_cache(
 
 /// Observes a single host file path by following symlinks so `/bin/cp` hashes its real target.
 pub fn observe_host_file(path: &str, stats: &mut Stats) -> Result<FileObservation> {
-    let meta = match fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if is_missing_error(&err) => return Ok(FileObservation::Missing),
-        Err(err) => return Err(err).with_context(|| format!("stat {path}")),
-    };
-    if meta.is_dir() {
-        return Ok(FileObservation::Directory);
-    }
-    if !meta.is_file() {
-        return Ok(FileObservation::Missing);
-    }
-    observe_regular_file(Path::new(path), &meta, None, stats)
+    observe_host_file_with_cache(path, None, stats)
 }
 
 /// Returns true if `rel_path` falls under any built-in ignored directory (`.git`, `weld-out`, `buck-out`).
@@ -211,7 +201,7 @@ fn observe_regular_file(
     stats.files_hashed += 1;
     let executable = is_executable(meta);
     if let Some(local) = cache {
-        local.record_source_stamp(path, meta, &sha256, executable);
+        local.record_source_stamp(path, meta, &sha256);
     }
     Ok(FileObservation::File { sha256, executable })
 }

@@ -9,8 +9,8 @@ use std::slice;
 use anyhow::Result;
 use anyhow::bail;
 
+use crate::config::WELD_VIRTUAL_REPO;
 use crate::engine::CommandSession;
-use crate::engine::analysis::WELD_VIRTUAL_REPO;
 use crate::engine::query::graph::ActionKey;
 use crate::engine::query::graph::bfs_deps;
 use crate::engine::query::graph::bfs_rdeps;

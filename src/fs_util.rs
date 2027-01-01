@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::env;
 #[cfg(windows)]
 use std::ffi::OsStr;
+use std::ffi::OsString;
 #[cfg(windows)]
 use std::ffi::c_void;
 use std::fs;
@@ -92,6 +93,26 @@ pub fn is_env_truthy(raw: &str) -> bool {
 /// Returns true when environment variable `name` is set to a truthy flag value.
 pub fn env_truthy(name: &str) -> bool {
     env::var(name).is_ok_and(|val| is_env_truthy(&val))
+}
+
+/// Returns the value of environment variable `name` when it is set and non-empty.
+pub fn non_empty_env_os(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|value| !value.is_empty())
+}
+
+/// Resolves the platform user cache base directory (`$XDG_CACHE_HOME/weld`, `$HOME/.cache/weld`,
+/// `%LOCALAPPDATA%\weld`, or `%USERPROFILE%\.cache\weld`).
+pub fn user_cache_base_dir() -> Option<PathBuf> {
+    if let Some(xdg) = non_empty_env_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("weld"));
+    }
+    if let Some(home) = non_empty_env_os("HOME") {
+        return Some(PathBuf::from(home).join(".cache").join("weld"));
+    }
+    if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
+        return Some(PathBuf::from(local_app_data).join("weld"));
+    }
+    non_empty_env_os("USERPROFILE").map(|profile| PathBuf::from(profile).join(".cache").join("weld"))
 }
 
 /// Lightweight filesystem stamp used to validate cached manifests, ignore files, and outputs.

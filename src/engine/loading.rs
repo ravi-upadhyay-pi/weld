@@ -36,6 +36,7 @@ use crate::model::TSetNode;
 use crate::model::TargetDecl;
 use crate::model::TargetPattern;
 use crate::model::Value;
+use crate::model::label::package_matches_prefix;
 use crate::model::label::parent_rel_dir;
 use crate::starlark::EvalHost;
 use crate::starlark::PRELUDE_BZL_PATH;
@@ -185,7 +186,7 @@ impl CommandSession<'_> {
                     };
                     let matched_pkgs: Vec<String> = packages
                         .iter()
-                        .filter(|pkg| prefix_matches(pkg, &prefix))
+                        .filter(|pkg| package_matches_prefix(pkg, &prefix))
                         .cloned()
                         .collect();
                     let loaded = self.scheduler.map_parallel(matched_pkgs, |pkg| {
@@ -896,12 +897,4 @@ fn collect_package_targets(
         }
     }
     Ok(())
-}
-
-fn prefix_matches(pkg: &str, prefix: &str) -> bool {
-    if prefix.is_empty() || pkg == prefix {
-        return true;
-    }
-    pkg.strip_prefix(prefix)
-        .is_some_and(|tail| tail.starts_with('/'))
 }

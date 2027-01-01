@@ -79,7 +79,7 @@ pub fn normalize_dynamic_tset_nodes(
     }
     let mut roots = Vec::new();
     for action in actions.iter() {
-        collect_action_tset_roots(&action.kind, &mut roots);
+        action.kind.collect_tset_ids(&mut roots);
     }
     retain_reachable_from_roots(roots, tset_nodes);
 }
@@ -347,26 +347,7 @@ fn retain_reachable_tset_nodes(
         return;
     }
     let mut stack = Vec::new();
-    for fields in analysis.providers.0.values() {
-        for value in fields.values() {
-            collect_provider_tset_roots(value, &mut stack);
-        }
-    }
-    for dyn_spec in &analysis.dynamics {
-        for val in dyn_spec.captured_args.values() {
-            collect_provider_tset_roots(val, &mut stack);
-        }
-    }
-    for action in &analysis.actions {
-        collect_action_tset_roots(&action.kind, &mut stack);
-    }
-    for map in &analysis.maps {
-        collect_cmd_tset_roots(&map.discover_cmd, &mut stack);
-        collect_cmd_tset_roots(&map.run_cmd, &mut stack);
-        for spec in map.env.values() {
-            collect_cmd_tset_roots(spec, &mut stack);
-        }
-    }
+    analysis.collect_tset_ids(&mut stack);
     retain_reachable_from_roots(stack, tset_nodes);
 }
 
@@ -389,64 +370,7 @@ fn retain_reachable_from_roots(
         for dep in &node.deps {
             stack.push(dep.clone());
         }
-        if let Some(val) = node.value.as_deref() {
-            collect_provider_tset_roots(val, &mut stack);
-        }
-        for spec in node.args_projections.values() {
-            collect_cmd_tset_roots(spec, &mut stack);
-        }
+        node.collect_nested_tset_ids(&mut stack);
     }
     tset_nodes.retain(|(id, _)| keep.contains(id.as_str()));
-}
-
-fn collect_action_tset_roots(kind: &ActionKind, out: &mut Vec<String>) {
-    match kind {
-        ActionKind::Run { cmd, env, .. } => {
-            collect_cmd_tset_roots(cmd, out);
-            for spec in env.values() {
-                collect_cmd_tset_roots(spec, out);
-            }
-        }
-        ActionKind::Write {
-            content: WriteContent::CmdArgs(spec),
-            ..
-        } => collect_cmd_tset_roots(spec, out),
-        _ => {}
-    }
-}
-
-fn collect_cmd_tset_roots(spec: &CmdArgsSpec, out: &mut Vec<String>) {
-    for part in &spec.parts {
-        match part {
-            CmdArgPart::Nested(inner) => collect_cmd_tset_roots(inner, out),
-            CmdArgPart::TSetProjection { root_id, .. } => out.push(root_id.clone()),
-            CmdArgPart::Literal(_) | CmdArgPart::Artifact(_) | CmdArgPart::Output(_) => {}
-        }
-    }
-    for proj in &spec.hidden_projections {
-        out.push(proj.root_id.clone());
-    }
-}
-
-fn collect_provider_tset_roots(value: &ProviderValue, out: &mut Vec<String>) {
-    match value {
-        ProviderValue::TSet(tset) => out.push(tset.root_id.clone()),
-        ProviderValue::CmdArgs(spec) => collect_cmd_tset_roots(spec, out),
-        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
-            for item in items {
-                collect_provider_tset_roots(item, out);
-            }
-        }
-        ProviderValue::Dict(entries) | ProviderValue::Struct(entries) => {
-            for item in entries.values() {
-                collect_provider_tset_roots(item, out);
-            }
-        }
-        ProviderValue::Provider { fields, .. } => {
-            for item in fields.values() {
-                collect_provider_tset_roots(item, out);
-            }
-        }
-        _ => {}
-    }
 }
