@@ -60,9 +60,9 @@ priv fn dispatch(args: Vec<str>) -> str
     if opt.watch {
         let roots = repositories(d, opt.globals)?
         if opt.command == "run" {
-            return weld.daemon.watch_run(roots, opt.watch_notify) { try prepare_run(cwd, opt, mut memo) }?
+            return weld.daemon.watch_run(roots, opt.globals.watcher, opt.watch_notify) { try prepare_run(cwd, opt, mut memo) }?
         }
-        return weld.daemon.watch(roots) { try invoke(cwd, args, mut memo) }?
+        return weld.daemon.watch(roots, opt.globals.watcher) { try invoke(cwd, args, mut memo) }?
     }
     if opt.out.is_empty() && opt.globals.stats_json.is_empty() && opt.globals.overrides.is_empty() && !opt.globals.no_daemon && std.sys.Env.var("WELD_NO_DAEMON") != .Some("1") && (opt.command == "build" || opt.command == "test" || opt.command.ends_with("query")) {
         if weld.daemon.request(d.repo_root, cwd, args)? is .Some(output) { return output }

@@ -161,12 +161,24 @@ weld --locked build //examples/catalog:index
 
 Neither command overwrites its destination. The snapshot contains graph
 records, **not artifact bytes**. Provide the same toolchain and inputs in
-each job. Use a remote cache to share the bytes. Graph writes are synchronous;
-`weld state flush` needs no extra work.
+each job. Use a remote cache to share the bytes.
+
+`--persistence always` checkpoints the graph synchronously by default.
+`on-success` skips the checkpoint on failing test verdicts. `on-demand`
+stages only changed records and invalidations in a local SQLite journal,
+shared by daemon and one-shot commands. Subsequent on-demand builds reuse
+pending results. `weld state flush`, `weld state save`, or the next synchronous
+build promotes pending changes atomically. `weld clean` discards both the
+checkpoint and the journal.
 
 On Unix, `weld daemon start` starts a server for builds, tests, and queries.
 Use `weld daemon status`, `weld daemon stop`, or `weld --no-daemon build //pkg:app`.
 Set `WELD_NO_DAEMON=1` to skip daemon requests for every command.
+
+`--watch` uses native filesystem events by default (`--watcher os`).
+`--watcher vcs` instead polls Git and checks the contents of modified and
+untracked files, falling back to a tree scan for non-Git checkouts. It does
+not require OS watch descriptors.
 
 ## 2. Batched incremental tests (`ctx.actions.map`)
 

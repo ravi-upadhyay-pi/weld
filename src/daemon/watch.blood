@@ -1,16 +1,24 @@
 namespace weld.daemon
 
 /// Keep monitoring during each build, including failed builds that need an edit to recover.
-pub fn watch(roots: Map<str, str>, run: () -> Result<str, weld.error.WeldError>) -> str
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { weld.error.WeldError } {
+pub fn watch(roots: Map<str, str>, mode: str, run: () -> Result<str, weld.error.WeldError>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { weld.error.WeldError } {
+    if mode == "vcs" {
+        let token = weld.changes.observation(roots)?
+        return repeat(run) { try poll_changes(roots, mut token) }?
+    }
     let watcher = weld.changes.open(roots)?
     defer watch.Watch.close(move watcher)
+    repeat(run) { try changed(mut watcher) }?
+}
+
+priv fn repeat(run: () -> Result<str, weld.error.WeldError>, wait: () -> Result<(), weld.error.WeldError>) -> str needs { std.sys.Stdio } fails { weld.error.WeldError } {
     while true {
         match run() {
             .Ok(output) => std.sys.Stdio.write_out(output) catch { e => fail weld.error.from_io("stdout", e) }
             .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
         }
-        changed(mut watcher)?
+        if wait() is .Err(e) { fail e }
     }
     ""
 }
@@ -36,16 +44,25 @@ priv struct Rebuilt {
 }
 
 /// Keep the last successful executable alive while handling rebuild failures.
-pub fn watch_run(roots: Map<str, str>, notify: bool, prepare: () -> Result<Program, weld.error.WeldError>) -> str
+pub fn watch_run(roots: Map<str, str>, mode: str, notify: bool, prepare: () -> Result<Program, weld.error.WeldError>) -> str
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } fails { weld.error.WeldError } {
+    if mode == "vcs" {
+        let token = weld.changes.observation(roots)?
+        return supervise(notify, prepare) { try poll_changes(roots, mut token) }?
+    }
     let watcher = weld.changes.open(roots)?
     defer watch.Watch.close(move watcher)
+    supervise(notify, prepare) { try changed(mut watcher) }?
+}
+
+priv fn supervise(notify: bool, prepare: () -> Result<Program, weld.error.WeldError>, wait: () -> Result<(), weld.error.WeldError>) -> str
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { weld.error.WeldError } {
     let program = loop {
         match prepare() {
             .Ok(next) => break next
             .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
         }
-        changed(mut watcher)?
+        if wait() is .Err(e) { fail e }
     }
     while true {
         if notify { program.command.env = .Some(watch_environment()) }
@@ -55,7 +72,7 @@ pub fn watch_run(roots: Map<str, str>, notify: bool, prepare: () -> Result<Progr
         }) catch { e => fail weld.error.from_io(program.command.program, e) }
         defer std.sys.IoChild.abort(move child)
         loop {
-            changed(mut watcher)?
+            if wait() is .Err(e) { fail e }
             match prepare() {
                 .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
                 .Ok(next) => {
@@ -81,4 +98,12 @@ priv fn watch_environment() -> Vec<str> needs { std.sys.Env } {
         env.push("$key=$value")
     }
     env
+}
+
+priv fn poll_changes(roots: Map<str, str>, mut token: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { weld.error.WeldError } {
+    loop {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let next = weld.changes.observation(roots)?
+        if next != token { token = next; return }
+    }
 }

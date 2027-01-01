@@ -13,3 +13,17 @@ test "wait_idle_directory_times_out" {
         assert !wait_batch(mut watcher, 0)?
     }
 }
+
+test "observation_detects_same_size_edits_and_ignores_generated_outputs" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app/weld-out")?
+        std.sys.write_text("/app/file", "one")?
+        let initial = observation(roots)?
+        std.sys.write_text("/app/weld-out/out", "ignored")?
+        assert observation(roots)? == initial
+        std.sys.write_text("/app/file", "two")?
+        assert observation(roots)? != initial
+    }
+}

@@ -52,7 +52,9 @@ pub struct Globals {
     @cli.Command(long: "remote-cache-upload-scope")
     pub upload_scope: str = ""
     pub ui: str = "auto"
+    @cli.Command(help: "Graph checkpoint policy: always, on-success, or on-demand (state flush/save).")
     pub persistence: str = ""
+    @cli.Command(help: "Watch for edits with auto, os, or vcs (requires --watch).")
     pub watcher: str = ""
     pub sandbox: str = ""
     pub stats_json: str = ""
@@ -199,6 +201,10 @@ priv fn validate(o: Options) fails { weld.error.WeldError } {
     check_choice("watcher", o.globals.watcher, ["auto", "os", "vcs"])?
     check_choice("sandbox", o.globals.sandbox, ["auto", "strict", "off"])?
     check_choice("persistence", o.globals.persistence, ["always", "on-demand", "on-success"])?
+    if !o.globals.watcher.is_empty() && !o.watch { fail weld.error.msg("--watcher requires --watch") }
+    if !o.globals.persistence.is_empty() && !(o.command == "build" || o.command == "test" || o.command == "run" || (o.command == "install" && !o.list)) {
+        fail weld.error.msg("--persistence requires a build, test, run or install command")
+    }
     check_choice("remote-cache-upload-scope", o.globals.upload_scope, ["frontier", "all"])?
     if !o.globals.stats_json.is_empty() {
         let supported = match o.command {
