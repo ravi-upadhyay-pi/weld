@@ -18,9 +18,10 @@ Weld is a build system written in [Blood](https://github.com/anomalyco/blood).
 Declare repositories and targets in `BUILD` files and define rules in `.weld`
 modules. Actions run locally. You can share results through a remote cache.
 
-**Alpha:** This branch is a rewrite, not a drop-in replacement for the Rust
-release. Build the CLI from this checkout. The old `WELD` manifest, Starlark
-rules, and saved build state are not the formats used here.
+**Alpha:** Weld 0.3 is written in Blood. It uses a unified `BUILD` file and
+Weldlang rules. Before upgrading an existing project, port its `WELD` manifest
+and Starlark rules, start with an empty `weld-out`, and update CI cache keys.
+Old graph snapshots and `.bzl` rules are not compatible.
 
 ## Why Weld
 
@@ -33,6 +34,30 @@ cases together. And if a change spans two repositories, you can test them
 side by side without changing the dependency pin that CI uses.
 
 ## Quick start
+
+GitHub [releases](https://github.com/ravi-upadhyay-pi/weld/releases) include
+`weld-linux-x86_64`, `weld-linux-aarch64`, `weld-macos-aarch64`, and
+`SHA256SUMS.txt`. Pin the version in CI. For example, on Linux x86-64:
+
+```sh
+set -eu
+version=0.3.0
+base="https://github.com/ravi-upadhyay-pi/weld/releases/download/v$version"
+bin=$(mktemp -d)
+(
+  cd "$bin"
+  curl -fsSLO "$base/weld-linux-x86_64"
+  curl -fsSLO "$base/SHA256SUMS.txt"
+  grep '  weld-linux-x86_64$' SHA256SUMS.txt | sha256sum --check --strict -
+  mv weld-linux-x86_64 weld
+  chmod +x weld
+)
+export PATH="$bin:$PATH" WELD_NO_DAEMON=1
+[ "$(weld --version)" = "$version" ]
+weld --locked test //...
+```
+
+### Build from source
 
 Start at the root of this checkout with Git, [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16+, and a linker installed.
 The first build needs access to the packages in [package.lock](package.lock).
@@ -137,6 +162,7 @@ each job. Use a remote cache to share the bytes. Graph writes are synchronous;
 
 On Unix, `weld daemon start` starts a server for builds, tests, and queries.
 Use `weld daemon status`, `weld daemon stop`, or `weld --no-daemon build //pkg:app`.
+Set `WELD_NO_DAEMON=1` to skip daemon requests for every command.
 
 ## 2. Batched incremental tests (`ctx.actions.map`)
 
@@ -171,7 +197,7 @@ short tests, discovery can cost more than rerunning the suite.
 
 Use a trusted REAPI v2 cache on a private network. The client uses cleartext
 HTTP/2, not TLS. Reads do not enable uploads. For GitHub Actions, after
-building this branch's CLI and staging the toolchain, a read-only step is:
+installing Weld and staging the toolchain, a read-only step is:
 
 ```yaml
 - run: weld --remote-cache "$CACHE_HOST_PORT" test //examples/catalog:check
@@ -346,7 +372,7 @@ this rewrite. There is no corresponding Blood CLI comparison here.
 ### Interpreting the results
 
 Compare cold builds, warm no-ops, and edits separately. Keep hardware,
-toolchains, daemon state, and cache contents comparable. For this branch,
+toolchains, daemon state, and cache contents comparable. For example,
 `weld --stats-json stats.json build //examples/catalog:index` records action
 and cache counts alongside elapsed build time.
 
@@ -366,6 +392,22 @@ directory, not a security boundary. `sandbox(mode: "strict")` refuses process
 actions when strict isolation is unavailable.
 
 ## Configuration and self-hosting
+
+Select target attributes using repository defaults, `--config section.key=value`
+(or `-c`), and host constraints such as `@weld//os:linux` and `@weld//cpu:arm64`:
+
+```text
+repo("app", config: {build: {mode: "debug"}})
+config_setting(name: "opt", values: {"build.mode": "release"})
+genrule(name: "mode", out: "mode.txt",
+        cmd: "echo " + select({":opt": "fast", DEFAULT: "debug"}) + " > $(out)")
+```
+
+Run `weld -c build.mode=release build :mode`. Later overrides win. A setting
+matches when all its `values` and `constraint_values` match. The most specific
+matching condition wins; incomparable matches are an error. `DEFAULT` handles
+no match. `uquery` sees every branch and condition; `cquery` and `aquery` see
+only selected dependencies.
 
 Use `BUILD` for shared settings. Keep personal overrides in an untracked
 `.weld.local` at the workspace or repository root. It accepts `local_repo`,

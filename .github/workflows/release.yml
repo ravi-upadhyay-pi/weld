@@ -1,61 +1,38 @@
 name: Release
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/presubmit.yml
     with:
       upload: true
   publish:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
-    needs: [build]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/release-assets
+          pattern: weld-*
+          path: assets
           merge-multiple: true
-      - name: Generate checksums and publish release
+      - name: Verify every platform and create a versioned release
+        working-directory: assets
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          node -e '
-            const crypto = require("node:crypto");
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const { execFileSync } = require("node:child_process");
-            const dir = path.join(process.env.RUNNER_TEMP, "release-assets");
-            const assets = fs.readdirSync(dir).filter((f) => f.startsWith("weld-")).sort();
-            const lines = assets.map((name) => {
-              const hash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
-              return `${hash}  ${name}`;
-            });
-            fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), lines.join("\n") + "\n");
-            const files = [...assets, "SHA256SUMS.txt"].map((f) => path.join(dir, f));
-            const tag = process.env.GITHUB_REF_TYPE === "tag" ? process.env.GITHUB_REF_NAME : "weld-latest";
-            const title = tag === "weld-latest" ? "Weld Latest" : `Weld ${tag}`;
-            const exists = (() => {
-              try {
-                execFileSync("gh", ["release", "view", tag], { stdio: "ignore" });
-                return true;
-              } catch {
-                return false;
-              }
-            })();
-            if (exists) {
-              execFileSync("gh", ["release", "upload", tag, "--clobber", ...files], { stdio: "inherit" });
-            } else {
-              execFileSync("gh", ["release", "create", tag, "--title", title, "--notes", "Prebuilt Weld binaries.", ...files], { stdio: "inherit" });
-            }
-          '
+          assets=(weld-linux-x86_64 weld-linux-aarch64 weld-macos-aarch64)
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+            sha256sum "$asset" | cmp - "$asset.sha256"
+            cat "$asset.sha256" >> SHA256SUMS.txt
+          done
+          sha256sum --check --strict SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "Weld $GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt

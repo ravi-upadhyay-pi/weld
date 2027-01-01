@@ -2,7 +2,7 @@ name: Presubmit
 on:
   pull_request:
   push:
-    branches: [blood-migration]
+    branches: [main]
   workflow_call:
     inputs:
       upload:
@@ -52,10 +52,19 @@ jobs:
         run: |
           binary="$RUNNER_TEMP/${{ matrix.asset }}"
           blood build --release -o "$binary"
-          "$binary" --version
+          version=$("$binary" --version)
+          echo "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$version" == "${GITHUB_REF_NAME#v}" ]]
+          fi
+          cd "$RUNNER_TEMP"
+          shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
       - uses: actions/upload-artifact@v4
-        if: inputs.upload && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: inputs.upload && startsWith(github.ref, 'refs/tags/v')
         with:
           name: ${{ matrix.asset }}
-          path: ${{ runner.temp }}/${{ matrix.asset }}
+          path: |
+            ${{ runner.temp }}/${{ matrix.asset }}
+            ${{ runner.temp }}/${{ matrix.asset }}.sha256
           if-no-files-found: error
