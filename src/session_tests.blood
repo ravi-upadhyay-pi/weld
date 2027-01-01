@@ -284,3 +284,26 @@ test "dispatch_dynamic_pipeline_captures_static_artifact_and_binds_named_outputs
         assert warm.stats.actions_executed == 0
     }
 }
+
+test "dispatch_selects_subtarget_by_label_and_prints_owner" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-subtarget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            rule package_data() {
+                let main = ctx.actions.write(out: "main", content: "app")
+                let other = ctx.actions.write(out: "data", content: "manifest")
+                return [DefaultInfo { outputs: [main], sub_targets: {"manifest": [DefaultInfo { outputs: [other] }]} }]
+            }
+            package_data(name: "pkg")
+            genrule(name: "copy", srcs: [":pkg[manifest]"], cmd: "cp $$(location :pkg[manifest]) $$(out)", out: "out")
+            """)?
+        let result = successful_report(session_args(root, "build", ":copy"))?
+        let shown = dispatch(["--repo", root.clone(), "--no-daemon", "build", "--show-outputs", ":pkg[manifest]"])?
+        assert std.sys.Fs.read_text(result.outputs[0])? == "manifest"
+        assert shown.starts_with("//:pkg[manifest] ") && shown.ends_with("/data\n")
+        assert (try dispatch(session_args(root, "build", ":pkg[absent]"))).is_err()
+    }
+}

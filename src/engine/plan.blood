@@ -91,7 +91,8 @@ priv fn lookup(mut graph: Graph, roots: Map<str, str>, label: weld.model.label.C
         graph.packages.insert(key.clone(), weld.engine.loading.load_observed(roots, label.repo, label.pkg, mut graph.inputs, graph.config.values)?)
     }
     let .Some(package) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
-    package.targets.get(label.name) ?? fail weld.error.msg("unknown target '${label.format()}'")
+    let name = if label.subtarget() is .Some(pair) { pair.0.name } else { label.name.clone() }
+    package.targets.get(name) ?? fail weld.error.msg("unknown target '${label.format()}'")
 }
 
 priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.ConfiguredLabel) needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -99,6 +100,18 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
     if !graph.active.insert(owner.clone()) { fail weld.error.msg("dependency cycle at ${owner.target.format()}") }
     let label = owner.target
     let key = "${label.repo.format()}//${label.pkg}"
+    if label.subtarget() is .Some(pair) {
+        let parent = weld.model.label.ConfiguredLabel { target: pair.0.clone(), config_id: owner.config_id.clone() }
+        visit(mut graph, roots, parent)?
+        let base = graph.plan.targets.get_view(parent) ?? fail weld.error.msg("missing parent ${parent.format()}")
+        if !base.compatible { return finish_empty(mut graph, owner, false) }
+        let selected = weld.engine.analysis.subtarget(owner, base, pair.1)?
+        graph.edges.insert(label.clone(), [pair.0.clone()])
+        if graph.query { graph.declarations.insert(label.clone(), Declaration { kind: "subtarget", deps: [":${pair.0.name}"] }) }
+        graph.plan.targets.insert(owner.clone(), selected)
+        let _ = graph.active.remove(owner)
+        return
+    }
     if label.repo.name == "weld" {
         let spec = Condition {}
         constraint(mut spec, label.format())?

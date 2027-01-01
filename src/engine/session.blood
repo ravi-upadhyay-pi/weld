@@ -1,7 +1,7 @@
 namespace weld.engine.session
 
 pub struct Build {
-    pub outputs: Vec<str> = []
+    pub outputs: Vec<(str, str)> = []
     pub tests: Vec<weld.model.report.TestReport> = []
     pub stats: weld.model.report.Stats = weld.model.report.Stats {}
     pub runnable: Option<weld.model.provider.AnalysisResult> = .None
@@ -77,11 +77,11 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
         let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
         if options.command == "run" || options.command == "install" {
             if labels.len() != 1 { fail weld.error.msg("expected exactly one runnable target") }
-            for id in weld.install.required(target)? { session.publish(d.repo_root, roots, id)? }
+            for id in weld.install.required(target)? { session.publish(d.repo_root, roots, label, id)? }
             session.build.runnable = plan.targets.lookup(owner)
         }
         if options.materialize {
-            for id in target.default_outputs { session.publish(d.repo_root, roots, id)? }
+            for id in target.default_outputs { session.publish(d.repo_root, roots, label, id)? }
         }
     }
     let result = session.build
@@ -120,11 +120,12 @@ priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options, conf
     labels.items()
 }
 
-priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, id: weld.model.action.ArtifactId)
+priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, label: weld.model.label.CanonicalLabel, id: weld.model.action.ArtifactId)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
     project(mut s, id)?
     let path = "$root/${weld.exec.staging.relative(id)?}"
-    if s.build.outputs.contains(path) { return }
+    let entry = (label.format(), path.clone())
+    if s.build.outputs.contains(entry) { return }
     if id is .Source { repo, rel_path } {
         let dir = roots.get(repo.name) ?? fail weld.error.msg("unknown repository ${repo.name}")
         let src = weld.exec.staging.within(dir, "$dir/$rel_path")?
@@ -139,7 +140,7 @@ priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, id: wel
         let _ = weld.exec.staging.within("$root/weld-out", path)?
         if !current_output(value, path) { weld.cache.local.materialize(s.cas, value, path)? }
     }
-    s.build.outputs.push(move path)
+    s.build.outputs.push(move entry)
 }
 
 // Published files are user-editable. A size or timestamp match alone is insufficient.

@@ -76,6 +76,10 @@ priv fn load(mut q: Query, key: Key) needs { std.sys.Fs } fails { weld.error.Wel
     if q.graph.contains(key) { return }
     let label = key.label
     if q.command == "aquery" { fail weld.error.msg("missing action for ${label.format()}") }
+    if label.subtarget() is .Some(pair) {
+        q.graph.insert(key.clone(), Node { kind: "subtarget", deps: [Key { label: pair.0 }] })
+        return
+    }
     if label.repo.name == "weld" && (label.pkg == "os" || label.pkg == "cpu" || label.pkg == "platforms") {
         q.graph.insert(key.clone(), Node { kind: "constraint_value" })
         return
@@ -122,6 +126,12 @@ priv fn expand(mut q: Query, patterns: Vec<str>) -> Set<Key> needs { std.sys.Fs 
         let result = plan.targets.get_view(owner) ?? continue
         if !result.compatible { continue }
         let requested = labels.contains(owner.target)
+        if requested && owner.target.subtarget().is_some() {
+            for id in result.default_outputs {
+                if id is .Declared { owner: producer, action_idx, .. } { let _ = keys.insert(Key { label: producer.target.clone(), index: action_idx.to_u64() }) }
+                if id is .Projected { owner: producer, action_idx, .. } { let _ = keys.insert(Key { label: producer.target.clone(), index: action_idx.to_u64() }) }
+            }
+        }
         for index in 0..result.actions.len() {
             let key = Key { label: owner.target.clone(), index }
             if requested { let _ = keys.insert(key.clone()) }

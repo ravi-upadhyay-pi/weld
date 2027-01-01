@@ -69,6 +69,15 @@ pub fn parse_label(raw: str, current_repo: RepoId, current_pkg: str) -> Canonica
     if trimmed.is_empty() {
         fail weld.error.msg("target label cannot be empty")
     }
+    if trimmed.ends_with("]") {
+        let split = std.text.split_once(trimmed, "[") ?? fail weld.error.msg("invalid subtarget '$raw'")
+        if split.after.is_empty() { fail weld.error.msg("invalid subtarget '$raw'") }
+        let name = split.after[0..split.after.len() - 1].clone()
+        validate_target_name(name)?
+        let base = parse_label(split.before, current_repo, current_pkg)?
+        base.name.push("[$name]")
+        return base
+    }
     if trimmed.starts_with(":") {
         return CanonicalLabel.new(current_repo, current_pkg, trimmed[1..trimmed.len()].clone())?
     }
@@ -91,6 +100,13 @@ pub fn parse_label(raw: str, current_repo: RepoId, current_pkg: str) -> Canonica
     }
     let name = last_segment(pkg)
     CanonicalLabel.new(repo, pkg, name)?
+}
+
+/// A subtarget shares the declaration and producers of its base target.
+pub fn CanonicalLabel.subtarget(label: CanonicalLabel) -> Option<(CanonicalLabel, str)> {
+    let split = std.text.split_once(label.name, "[") ?? return .None
+    if split.after.is_empty() || !label.name.ends_with("]") { return .None }
+    .Some((CanonicalLabel { name: split.before, ..label.clone() }, split.after[0..split.after.len() - 1].clone()))
 }
 
 /// Parses a single target, package wildcard (`:all`, `//pkg:all`), or recursive pattern (`//...`, `//pkg/...`).

@@ -2,10 +2,10 @@ namespace weld.cli
 
 test "render_quiet_keeps_requested_paths_only" {
     provide { std.sys.Host } {
-        let build = weld.engine.session.Build { outputs: ["/out/one", "/out/two"] }
+        let build = weld.engine.session.Build { outputs: [("//:foo", "/out/one"), ("//:foo", "/out/two")] }
 
         assert render(build, Options { command: "build", globals: Globals { ui: "quiet" } })? == ""
-        assert render(build, Options { command: "build", globals: Globals { ui: "quiet" }, show_outputs: true })? == "/out/one\n/out/two\n"
+        assert render(build, Options { command: "build", globals: Globals { ui: "quiet" }, show_outputs: true })? == "//:foo /out/one\n//:foo /out/two\n"
     }
 }
 

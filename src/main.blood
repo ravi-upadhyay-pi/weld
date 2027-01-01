@@ -119,7 +119,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     }
     if !opt.out.is_empty() {
         if built.outputs.len() != 1 { fail weld.error.msg("--out requires one output file") }
-        export_file(built.outputs[0], opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
+        export_file(built.outputs[0].1, opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
     }
     weld.cli.render(built, opt)?
 }

@@ -20,6 +20,23 @@ pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Cal
     result
 }
 
+/// Resolve a named provider set without duplicating its parent's actions.
+pub fn subtarget(owner: weld.model.label.ConfiguredLabel, parent: weld.model.provider.AnalysisResult, name: str) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
+    for (key, provider) in parent.providers {
+        if key != "DefaultInfo" { continue }
+        let .Map(fields) = provider else { continue }
+        let info = Args { fields: fields.clone() }
+        let .Map(entries) = info.get("sub_targets") else { continue }
+        for (id, value) in entries {
+            if id != name { continue }
+            let result = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: parent.tsets.clone() }
+            collect(mut result, value)?
+            return result
+        }
+    }
+    fail weld.error.msg("unknown subtarget '${owner.target.format()}'")
+}
+
 priv fn evaluate(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>, config: Map<str, str>) -> weld.lang.eval.Output fails { weld.error.WeldError } {
     let parts = call.name.split(".")
     let id = parts[parts.len() - 1]
