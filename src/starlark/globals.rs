@@ -22,8 +22,12 @@ use crate::starlark::rule_types::RuleValue;
 
 const PRELUDE_SOURCE: &str = include_str!("prelude.bzl");
 pub const PRELUDE_BZL_PATH: &str = "<prelude>";
+const BZL_EXTENSIONS: &[LibraryExtension] = &[
+    LibraryExtension::Pprint,
+    LibraryExtension::Print,
+    LibraryExtension::Typing,
+];
 
-static BASE_BZL_GLOBALS: OnceLock<Globals> = OnceLock::new();
 static BZL_GLOBALS: OnceLock<Globals> = OnceLock::new();
 static PRELUDE_MODULE: OnceLock<FrozenModule> = OnceLock::new();
 static BUILD_GLOBALS: OnceLock<Globals> = OnceLock::new();
@@ -31,13 +35,7 @@ static BUILD_GLOBALS: OnceLock<Globals> = OnceLock::new();
 /// Returns the cached Starlark globals for `.bzl` evaluation (including prelude rules and `Typing`).
 pub fn bzl_globals() -> &'static Globals {
     BZL_GLOBALS.get_or_init(|| {
-        let mut builder = GlobalsBuilder::extended_by(&[
-            LibraryExtension::Pprint,
-            LibraryExtension::Print,
-            LibraryExtension::Typing,
-        ])
-        .with(register_weld_globals)
-        .with(register_builtin_providers);
+        let mut builder = base_globals_builder(BZL_EXTENSIONS);
         inject_prelude_rules(&mut builder);
         builder.build()
     })
@@ -48,12 +46,13 @@ pub fn prelude_module() -> &'static FrozenModule {
     PRELUDE_MODULE.get_or_init(|| {
         let ast = AstModule::parse(PRELUDE_BZL_PATH, PRELUDE_SOURCE.to_string(), &bzl_dialect())
             .expect("embedded prelude.bzl parses cleanly");
+        let prelude_globals = base_globals_builder(BZL_EXTENSIONS).build();
         let host = NullEvalHost;
         let extra = EvalExtra::new(RepoId::root(), String::new(), None, &host, false);
         let frozen = Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             eval.extra = Some(&extra);
-            eval.eval_module(ast, base_bzl_globals())
+            eval.eval_module(ast, &prelude_globals)
                 .expect("embedded prelude.bzl evaluates cleanly");
             drop(eval);
             stamp_module_exports(&module, &RepoId::root(), PRELUDE_BZL_PATH);
@@ -71,9 +70,7 @@ pub fn prelude_module() -> &'static FrozenModule {
 /// Returns the cached Starlark globals for `BUILD` evaluation (with prelude rules injected).
 pub fn build_globals() -> &'static Globals {
     BUILD_GLOBALS.get_or_init(|| {
-        let mut builder = GlobalsBuilder::extended_by(&[LibraryExtension::Pprint])
-            .with(register_weld_globals)
-            .with(register_builtin_providers);
+        let mut builder = base_globals_builder(&[LibraryExtension::Pprint]);
         inject_prelude_rules(&mut builder);
         builder.build()
     })
@@ -129,17 +126,17 @@ pub fn build_dialect() -> Dialect {
     }
 }
 
-fn base_bzl_globals() -> &'static Globals {
-    BASE_BZL_GLOBALS.get_or_init(|| {
-        GlobalsBuilder::extended_by(&[
-            LibraryExtension::Pprint,
-            LibraryExtension::Print,
-            LibraryExtension::Typing,
-        ])
+pub(crate) fn module_has_rule(module: &FrozenModule, name: &str) -> bool {
+    module
+        .get(name)
+        .ok()
+        .is_some_and(|owned| owned.value().downcast_ref::<RuleValue>().is_some())
+}
+
+fn base_globals_builder(extensions: &[LibraryExtension]) -> GlobalsBuilder {
+    GlobalsBuilder::extended_by(extensions)
         .with(register_weld_globals)
         .with(register_builtin_providers)
-        .build()
-    })
 }
 
 fn inject_prelude_rules(builder: &mut GlobalsBuilder) {

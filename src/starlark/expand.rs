@@ -20,6 +20,90 @@ use crate::starlark::artifact::StarlarkDep;
 use crate::starlark::conv_cmd_json::provider_value_to_cmd_args_spec;
 use crate::starlark::eval::EvalHost;
 
+/// Pre-unpacked inputs for expanding multiple command or environment values without repeating work.
+pub struct PreparedExpandInputs<'a, 'v> {
+    owner: &'a CanonicalLabel,
+    collector: &'a AnalysisCollector,
+    host: &'a dyn EvalHost,
+    srcs: Vec<Value<'v>>,
+    deps: Vec<Value<'v>>,
+    tools: Vec<Value<'v>>,
+    out_dict: Option<DictRef<'v>>,
+    out_list: Vec<Value<'v>>,
+}
+
+impl<'a, 'v> PreparedExpandInputs<'a, 'v> {
+    /// Unpacks command-expansion collections once and records referenced tool host files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        owner: &'a CanonicalLabel,
+        collector: &'a AnalysisCollector,
+        host: &'a dyn EvalHost,
+        srcs: Value<'v>,
+        deps: Value<'v>,
+        tools: Value<'v>,
+        outs: Value<'v>,
+        ordered_outs: Value<'v>,
+    ) -> Self {
+        Self {
+            owner,
+            collector,
+            host,
+            srcs: unpack_value_list(srcs),
+            deps: unpack_value_list(deps),
+            tools: unpack_value_list(tools),
+            out_dict: DictRef::from_value(outs),
+            out_list: unpack_value_list(ordered_outs),
+        }
+    }
+
+    /// Expands `cmd` using the pre-unpacked collections, optionally attaching hidden inputs.
+    pub fn expand(
+        &self,
+        cmd: Value<'v>,
+        allow_leading_label: bool,
+        include_hidden: bool,
+    ) -> Result<CmdArgsSpec> {
+        let tokens = unpack_cmd_tokens(cmd)?;
+        let hidden = if include_hidden {
+            collect_hidden_inputs(self.collector, &self.srcs, &self.deps, &self.tools)
+        } else {
+            Vec::new()
+        };
+        let ctx = ExpandInputs {
+            owner: self.owner,
+            collector: self.collector,
+            host: self.host,
+            srcs: &self.srcs,
+            deps: &self.deps,
+            tools: &self.tools,
+            out_dict: self.out_dict.as_ref(),
+            out_list: &self.out_list,
+            allow_leading_label,
+        };
+        let mut parts = Vec::new();
+        for (idx, token) in tokens.into_iter().enumerate() {
+            expand_single_token(&ctx, idx, token, &mut parts)?;
+        }
+        Ok(CmdArgsSpec {
+            parts,
+            hidden,
+            ..CmdArgsSpec::default()
+        })
+    }
+
+    /// Records absolute host paths present directly in `tools` once for env-only expansion.
+    pub fn record_tool_host_files(&self) {
+        for tool in &self.tools {
+            if let Some(path) = tool.unpack_str()
+                && is_abs_host_path(path)
+            {
+                self.collector.record_host_file(path);
+            }
+        }
+    }
+}
+
 /// Expands `$(SRCS)`, `$(OUTS)`, `$(OUT ...)`, `$(location ...)`, and `$(exe ...)` macros,
 /// including inline occurrences within larger string tokens.
 #[allow(clippy::too_many_arguments)]
@@ -35,33 +119,17 @@ pub fn expand_command_value<'v>(
     ordered_outs: Value<'v>,
     allow_leading_label: bool,
 ) -> Result<CmdArgsSpec> {
-    let tokens = unpack_cmd_tokens(cmd)?;
-    let src_list = unpack_value_list(srcs);
-    let dep_list = unpack_value_list(deps);
-    let tool_list = unpack_value_list(tools);
-    let out_dict = DictRef::from_value(outs);
-    let out_list = unpack_value_list(ordered_outs);
-    let hidden = collect_hidden_inputs(collector, &src_list, &dep_list, &tool_list);
-    let ctx = ExpandInputs {
+    PreparedExpandInputs::new(
         owner,
         collector,
         host,
-        srcs: &src_list,
-        deps: &dep_list,
-        tools: &tool_list,
-        out_dict: out_dict.as_ref(),
-        out_list: &out_list,
-        allow_leading_label,
-    };
-    let mut parts = Vec::new();
-    for (idx, token) in tokens.into_iter().enumerate() {
-        expand_single_token(&ctx, idx, &token, &mut parts)?;
-    }
-    Ok(CmdArgsSpec {
-        parts,
-        hidden,
-        ..CmdArgsSpec::default()
-    })
+        srcs,
+        deps,
+        tools,
+        outs,
+        ordered_outs,
+    )
+    .expand(cmd, allow_leading_label, true)
 }
 
 struct ExpandInputs<'a, 'v> {
@@ -83,19 +151,11 @@ fn expand_single_token(
     out: &mut Vec<CmdArgPart>,
 ) -> Result<()> {
     if token == "$(SRCS)" {
-        for src in ctx.srcs {
-            if let Some(art) = src.downcast_ref::<StarlarkArtifact>() {
-                out.push(CmdArgPart::Artifact(art.id.clone()));
-            }
-        }
+        append_artifact_parts(ctx.srcs, false, out);
         return Ok(());
     }
     if token == "$(OUTS)" {
-        for output in ctx.out_list {
-            if let Some(art) = output.downcast_ref::<StarlarkArtifact>() {
-                out.push(CmdArgPart::Output(art.id.clone()));
-            }
-        }
+        append_artifact_parts(ctx.out_list, true, out);
         return Ok(());
     }
     if ctx.allow_leading_label && idx == 0 && is_label_prefix(token) {
@@ -147,35 +207,11 @@ fn expand_inline_macro_body(
     out: &mut Vec<CmdArgPart>,
 ) -> Result<()> {
     if body == "SRCS" {
-        let joined: Vec<CmdArgPart> = ctx
-            .srcs
-            .iter()
-            .filter_map(|s| {
-                s.downcast_ref::<StarlarkArtifact>()
-                    .map(|art| CmdArgPart::Artifact(art.id.clone()))
-            })
-            .collect();
-        out.push(CmdArgPart::Nested(CmdArgsSpec {
-            parts: joined,
-            delimiter: Some(" ".to_string()),
-            ..CmdArgsSpec::default()
-        }));
+        out.push(space_joined_artifacts(ctx.srcs, false));
         return Ok(());
     }
     if body == "OUTS" {
-        let joined: Vec<CmdArgPart> = ctx
-            .out_list
-            .iter()
-            .filter_map(|o| {
-                o.downcast_ref::<StarlarkArtifact>()
-                    .map(|art| CmdArgPart::Output(art.id.clone()))
-            })
-            .collect();
-        out.push(CmdArgPart::Nested(CmdArgsSpec {
-            parts: joined,
-            delimiter: Some(" ".to_string()),
-            ..CmdArgsSpec::default()
-        }));
+        out.push(space_joined_artifacts(ctx.out_list, true));
         return Ok(());
     }
     if let Some((macro_name, arg)) = body.split_once(' ') {
@@ -183,6 +219,28 @@ fn expand_inline_macro_body(
     }
     out.push(CmdArgPart::Literal(format!("$({body})")));
     Ok(())
+}
+
+fn append_artifact_parts(values: &[Value<'_>], as_output: bool, out: &mut Vec<CmdArgPart>) {
+    for value in values {
+        if let Some(art) = value.downcast_ref::<StarlarkArtifact>() {
+            out.push(if as_output {
+                CmdArgPart::Output(art.id.clone())
+            } else {
+                CmdArgPart::Artifact(art.id.clone())
+            });
+        }
+    }
+}
+
+fn space_joined_artifacts(values: &[Value<'_>], as_output: bool) -> CmdArgPart {
+    let mut parts = Vec::new();
+    append_artifact_parts(values, as_output, &mut parts);
+    CmdArgPart::Nested(CmdArgsSpec {
+        parts,
+        delimiter: Some(" ".to_string()),
+        ..CmdArgsSpec::default()
+    })
 }
 
 fn expand_macro_token(
@@ -250,7 +308,11 @@ fn resolve_exe_or_location(
     for src in ctx.srcs.iter().chain(ctx.tools.iter()) {
         if let Some(art) = src.downcast_ref::<StarlarkArtifact>() {
             let short = art.short_path();
-            if short == raw || short.ends_with(&format!("/{raw}")) {
+            if short == raw
+                || short
+                    .strip_suffix(raw)
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+            {
                 return Ok(CmdArgPart::Artifact(art.id.clone()));
             }
         }
@@ -356,9 +418,9 @@ fn parse_whole_macro(token: &str) -> Option<(&str, &str)> {
     Some((name, trimmed))
 }
 
-fn unpack_cmd_tokens(cmd: Value<'_>) -> Result<Vec<String>> {
+fn unpack_cmd_tokens<'v>(cmd: Value<'v>) -> Result<Vec<&'v str>> {
     if let Some(single) = cmd.unpack_str() {
-        return Ok(vec![single.to_string()]);
+        return Ok(vec![single]);
     }
     let list = ListRef::from_value(cmd).ok_or_else(|| anyhow!("cmd must be string or list"))?;
     let mut out = Vec::with_capacity(list.len());
@@ -366,7 +428,7 @@ fn unpack_cmd_tokens(cmd: Value<'_>) -> Result<Vec<String>> {
         let text = item
             .unpack_str()
             .ok_or_else(|| anyhow!("cmd entry must be string, got '{}'", item.get_type()))?;
-        out.push(text.to_string());
+        out.push(text);
     }
     Ok(out)
 }

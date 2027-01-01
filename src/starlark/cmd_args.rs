@@ -40,7 +40,7 @@ use crate::starlark::conv_cmd_json::collect_hidden_artifacts;
 /// Declarative command-line argument builder supporting `.add`, `.hidden`, `.relative_to`, `.absolute_suffix`, and `.copy`.
 #[derive(Debug, ProvidesStaticType, NoSerialize)]
 pub struct CmdArgsValue {
-    pub spec: Mutex<CmdArgsSpec>,
+    spec: Mutex<CmdArgsSpec>,
     frozen: bool,
 }
 
@@ -178,10 +178,13 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
             .downcast_ref::<CmdArgsValue>()
             .expect("receiver is cmd_args");
         cmd.check_mutable()?;
-        let mut spec = cmd.spec.lock();
+        let mut staged = CmdArgsSpec::default();
         for item in items.items {
-            collect_hidden_artifacts(item, &mut spec).map_err(starlark::Error::new_other)?;
+            collect_hidden_artifacts(item, &mut staged).map_err(starlark::Error::new_other)?;
         }
+        let mut spec = cmd.spec.lock();
+        spec.hidden.extend(staged.hidden);
+        spec.hidden_projections.extend(staged.hidden_projections);
         drop(spec);
         Ok(this)
     }
@@ -204,7 +207,7 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
         let cmd = this
             .downcast_ref::<CmdArgsValue>()
             .expect("receiver is cmd_args");
-        let mut spec = cmd.spec.lock().clone();
+        let mut spec = cmd.to_spec();
         if !suffix.is_empty() {
             spec.absolute_suffix = Some(match spec.absolute_suffix {
                 Some(existing) => format!("{existing}{suffix}"),

@@ -28,7 +28,9 @@ use starlark::values::starlark_value;
 use starlark::values::structs::AllocStruct;
 use starlark::values::tuple::UnpackTuple;
 
+use crate::config::Arch;
 use crate::config::HostInfo;
+use crate::config::Os;
 use crate::model::CanonicalProviderId;
 use crate::model::CmdArgsSpec;
 use crate::model::ProviderValue;
@@ -39,21 +41,21 @@ use crate::starlark::cmd_args::unpack_relative_to;
 use crate::starlark::conv_attr::build_select_expr;
 use crate::starlark::conv_attr::starlark_to_provider_value;
 use crate::starlark::conv_attr::starlark_to_raw_attr;
+use crate::starlark::conv_cmd_json::JsonNamespace;
 use crate::starlark::conv_cmd_json::append_cmd_arg;
 use crate::starlark::conv_cmd_json::collect_hidden_artifacts;
 use crate::starlark::eval::require_eval_extra;
 use crate::starlark::globals::lookup_prelude_rule;
+use crate::starlark::globals::module_has_rule;
 use crate::starlark::globals::prelude_module;
 use crate::starlark::impl_simple_alloc;
 use crate::starlark::providers::ProviderFieldSpec;
 use crate::starlark::providers::ProviderType;
 use crate::starlark::providers::TSetType;
-use crate::starlark::rule_types::JsonNamespace;
+use crate::starlark::rule_types::FrozenFuncHolder;
 use crate::starlark::rule_types::RuleValue;
 use crate::starlark::rule_types::SelectValue;
-use crate::starlark::rule_types::alloc_host_info_struct;
 use crate::starlark::rule_types::capture_callable;
-use crate::starlark::rule_types::unpack_string_dict;
 
 /// Namespace exposing prelude rules plus `glob`, `package_name`, `repo_name`, and config helpers.
 #[derive(Debug, Clone, Copy, ProvidesStaticType, NoSerialize)]
@@ -75,14 +77,15 @@ impl<'v> StarlarkValue<'v> for NativeNamespace {
     }
 
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
-        !attribute.starts_with('_') && lookup_prelude_rule(attribute).is_some()
+        !attribute.starts_with('_') && module_has_rule(prelude_module(), attribute)
     }
 
     fn dir_attr(&self) -> Vec<String> {
+        let prelude = prelude_module();
         let mut names = Vec::new();
-        for name in prelude_module().names() {
+        for name in prelude.names() {
             let text = name.as_str();
-            if !text.starts_with('_') && lookup_prelude_rule(text).is_some() {
+            if !text.starts_with('_') && module_has_rule(prelude, text) {
                 names.push(text.to_string());
             }
         }
@@ -162,11 +165,13 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
                     let name = key.unpack_str().ok_or_else(|| {
                         starlark::Error::new_other(anyhow!("provider field name must be string"))
                     })?;
+                    let field_spec = spec.downcast_ref::<ProviderFieldSpec>().ok_or_else(|| {
+                        starlark::Error::new_other(anyhow!(
+                            "provider field '{name}' spec must be provider_field()"
+                        ))
+                    })?;
                     field_names.push(name.to_string());
-                    if let Some(field_spec) = spec.downcast_ref::<ProviderFieldSpec>()
-                        && field_spec.has_default
-                        && let Some(val) = &field_spec.default
-                    {
+                    if let Some(val) = &field_spec.default {
                         defaults.insert(name.to_string(), val.clone());
                     }
                 }
@@ -190,11 +195,9 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<ProviderFieldSpec> {
         let mut doc_text = String::new();
         let mut default = None;
-        let mut has_default = false;
         for (key, val) in kwargs {
             match key.as_str() {
                 "default" => {
-                    has_default = true;
                     default =
                         Some(starlark_to_provider_value(val).map_err(starlark::Error::new_other)?);
                 }
@@ -216,7 +219,6 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         }
         Ok(ProviderFieldSpec {
             default,
-            has_default,
             doc: doc_text,
         })
     }
@@ -274,31 +276,9 @@ pub fn register_weld_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] json_projections: NoneOr<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<TSetType> {
-        let mut args_map = BTreeMap::new();
-        if let NoneOr::Other(raw_args) = args_projections {
-            for (name, func) in unpack_string_dict(raw_args, "args_projections")
-                .map_err(starlark::Error::new_other)?
-            {
-                args_map.insert(
-                    name,
-                    capture_callable(func, eval).map_err(starlark::Error::new_other)?,
-                );
-            }
-        }
-        let mut json_map = BTreeMap::new();
-        if let NoneOr::Other(raw_json) = json_projections {
-            for (name, func) in unpack_string_dict(raw_json, "json_projections")
-                .map_err(starlark::Error::new_other)?
-            {
-                json_map.insert(
-                    name,
-                    capture_callable(func, eval).map_err(starlark::Error::new_other)?,
-                );
-            }
-        }
         Ok(TSetType {
-            args_projections: args_map,
-            json_projections: json_map,
+            args_projections: unpack_projections(args_projections, "args_projections", eval)?,
+            json_projections: unpack_projections(json_projections, "json_projections", eval)?,
         })
     }
 
@@ -487,6 +467,68 @@ pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
     );
 }
 
+pub(crate) fn unpack_string_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<String>> {
+    let NoneOr::Other(raw) = value else {
+        return Ok(Vec::new());
+    };
+    let list =
+        ListRef::from_value(raw).ok_or_else(|| anyhow!("{context} expects a list of strings"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list.iter() {
+        let text = entry.unpack_str().ok_or_else(|| {
+            anyhow!(
+                "{context} entries must be strings, got '{}'",
+                entry.get_type()
+            )
+        })?;
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
+fn unpack_string_dict<'v>(value: Value<'v>, context: &str) -> Result<SmallMap<String, Value<'v>>> {
+    let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("{context} expects a dict"))?;
+    let mut out = SmallMap::with_capacity(dict.len());
+    for (key, val) in dict.iter() {
+        let key_str = key
+            .unpack_str()
+            .ok_or_else(|| anyhow!("{context} key must be a string"))?;
+        out.insert(key_str.to_string(), val);
+    }
+    Ok(out)
+}
+
+fn unpack_projections<'v>(
+    raw: NoneOr<Value<'v>>,
+    context: &str,
+    eval: &mut Evaluator<'v, '_, '_>,
+) -> starlark::Result<BTreeMap<String, Arc<FrozenFuncHolder>>> {
+    let mut map = BTreeMap::new();
+    let NoneOr::Other(value) = raw else {
+        return Ok(map);
+    };
+    for (name, func) in unpack_string_dict(value, context).map_err(starlark::Error::new_other)? {
+        map.insert(
+            name,
+            capture_callable(func, eval).map_err(starlark::Error::new_other)?,
+        );
+    }
+    Ok(map)
+}
+
+fn alloc_host_info_struct<'v>(host: HostInfo, heap: Heap<'v>) -> Value<'v> {
+    let os_struct = heap.alloc(AllocStruct([
+        ("is_linux", Value::new_bool(host.os == Os::Linux)),
+        ("is_macos", Value::new_bool(host.os == Os::MacOs)),
+        ("is_windows", Value::new_bool(host.os == Os::Windows)),
+    ]));
+    let arch_struct = heap.alloc(AllocStruct([
+        ("is_x86_64", Value::new_bool(host.arch == Arch::X86_64)),
+        ("is_aarch64", Value::new_bool(host.arch == Arch::Aarch64)),
+    ]));
+    heap.alloc(AllocStruct([("os", os_struct), ("arch", arch_struct)]))
+}
+
 #[starlark_module]
 fn native_methods(builder: &mut MethodsBuilder) {
     fn glob(
@@ -553,25 +595,6 @@ fn native_methods(builder: &mut MethodsBuilder) {
     ) -> starlark::Result<i64> {
         eval_read_config_int(section, key, default, eval)
     }
-}
-
-pub(crate) fn unpack_string_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<String>> {
-    let NoneOr::Other(raw) = value else {
-        return Ok(Vec::new());
-    };
-    let list =
-        ListRef::from_value(raw).ok_or_else(|| anyhow!("{context} expects a list of strings"))?;
-    let mut out = Vec::with_capacity(list.len());
-    for entry in list.iter() {
-        let text = entry.unpack_str().ok_or_else(|| {
-            anyhow!(
-                "{context} entries must be strings, got '{}'",
-                entry.get_type()
-            )
-        })?;
-        out.push(text.to_string());
-    }
-    Ok(out)
 }
 
 fn eval_read_config<'v>(

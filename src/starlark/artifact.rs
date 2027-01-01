@@ -115,11 +115,7 @@ impl StarlarkLabel {
         sub_target: Option<String>,
         root_repo_name: &str,
     ) -> Self {
-        let repo_display = if label.repo.is_root() && !root_repo_name.is_empty() {
-            root_repo_name.to_string()
-        } else {
-            label.repo.as_str().to_string()
-        };
+        let repo_display = resolve_repo_display(&label, root_repo_name);
         Self {
             label,
             sub_target,
@@ -129,10 +125,7 @@ impl StarlarkLabel {
 
     /// Formats this label in canonical `//pkg:name` or `//pkg:name[sub]` form.
     pub fn display_string(&self) -> String {
-        match &self.sub_target {
-            Some(sub) => format!("{}[{sub}]", self.label.canonical()),
-            None => self.label.canonical(),
-        }
+        format_label_with_subtarget(&self.label, self.sub_target.as_deref())
     }
 }
 
@@ -144,11 +137,7 @@ impl StarlarkDep {
         providers: ProviderMap,
         root_repo_name: &str,
     ) -> Self {
-        let repo_display = if label.repo.is_root() && !root_repo_name.is_empty() {
-            root_repo_name.to_string()
-        } else {
-            label.repo.as_str().to_string()
-        };
+        let repo_display = resolve_repo_display(&label, root_repo_name);
         Self {
             label,
             sub_target,
@@ -179,10 +168,11 @@ impl Display for StarlarkLabel {
 
 impl Display for StarlarkDep {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match &self.sub_target {
-            Some(sub) => write!(f, "dep({}[{sub}])", self.label.canonical()),
-            None => write!(f, "dep({})", self.label.canonical()),
-        }
+        write!(
+            f,
+            "dep({})",
+            format_label_with_subtarget(&self.label, self.sub_target.as_deref())
+        )
     }
 }
 
@@ -365,11 +355,11 @@ fn label_methods(builder: &mut MethodsBuilder) {
 
 #[starlark_module]
 fn dynamic_input_methods(builder: &mut MethodsBuilder) {
-    fn read_string(this: Value<'_>) -> starlark::Result<String> {
+    fn read_string<'v>(this: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let handle = this
             .downcast_ref::<DynamicInputArtifact>()
             .expect("artifact_value");
-        Ok(handle.content.clone())
+        Ok(heap.alloc(handle.content.as_str()))
     }
 
     fn read_json<'v>(this: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
@@ -380,6 +370,23 @@ fn dynamic_input_methods(builder: &mut MethodsBuilder) {
             serde_json::from_str(&handle.content).map_err(starlark::Error::new_other)?;
         Ok(json_to_starlark(&parsed, heap))
     }
+}
+
+pub(crate) fn format_label_with_subtarget(
+    label: &CanonicalLabel,
+    sub_target: Option<&str>,
+) -> String {
+    match sub_target {
+        Some(sub) => format!("{}[{sub}]", label.canonical()),
+        None => label.canonical(),
+    }
+}
+
+fn resolve_repo_display(label: &CanonicalLabel, root_repo_name: &str) -> String {
+    if label.repo.is_root() && !root_repo_name.is_empty() {
+        return root_repo_name.to_string();
+    }
+    label.repo.as_str().to_string()
 }
 
 fn provider_id_from_key(key: Value<'_>) -> Result<CanonicalProviderId> {

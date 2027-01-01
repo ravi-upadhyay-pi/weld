@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use serde_json::Value as JsonValue;
 use starlark::values::Heap;
 use starlark::values::Value;
 use starlark::values::ValueLike;
@@ -44,29 +43,17 @@ pub fn starlark_to_raw_attr(value: Value<'_>) -> Result<RawAttrValue> {
         return Ok(select.to_raw_attr());
     }
     if let Some(list) = ListRef::from_value(value) {
-        return Ok(RawAttrValue::List(
-            list.iter()
-                .map(starlark_to_raw_attr)
-                .collect::<Result<Vec<_>>>()?,
-        ));
+        return convert_raw_attr_items(list.iter());
     }
     if let Some(tuple) = TupleRef::from_value(value) {
-        return Ok(RawAttrValue::List(
-            tuple
-                .iter()
-                .map(starlark_to_raw_attr)
-                .collect::<Result<Vec<_>>>()?,
-        ));
+        return convert_raw_attr_items(tuple.iter());
     }
     if let Some(dict) = DictRef::from_value(value) {
-        let mut entries = BTreeMap::new();
-        for (key, val) in dict.iter() {
-            let key_str = key
-                .unpack_str()
-                .ok_or_else(|| anyhow!("attribute dict key must be string, got '{key}'"))?;
-            entries.insert(key_str.to_string(), starlark_to_raw_attr(val)?);
-        }
-        return Ok(RawAttrValue::Dict(entries));
+        return Ok(RawAttrValue::Dict(convert_str_dict(
+            dict,
+            "attribute dict",
+            starlark_to_raw_attr,
+        )?));
     }
     bail!(
         "unsupported BUILD attribute value of type '{}'",
@@ -88,12 +75,9 @@ pub fn raw_attr_to_starlark<'v>(raw: &RawAttrValue, heap: Heap<'v>) -> Value<'v>
                 .collect::<Vec<_>>(),
         ),
         RawAttrValue::Dict(entries) => {
-            let mut dict = Dict::default();
-            for (key, val) in entries {
-                let key_val = heap.alloc(key.as_str()).get_hashed().expect("str hashes");
-                dict.insert_hashed(key_val, raw_attr_to_starlark(val, heap));
-            }
-            heap.alloc(dict)
+            alloc_str_dict(entries.iter().map(|(k, v)| (k.as_str(), v)), heap, |val| {
+                raw_attr_to_starlark(val, heap)
+            })
         }
         RawAttrValue::Select(expr) => heap.alloc(SelectValue::from_expr(expr.clone())),
         RawAttrValue::Concat(parts) => heap.alloc(SelectValue {
@@ -132,10 +116,10 @@ pub fn starlark_to_provider_value(value: Value<'_>) -> Result<ProviderValue> {
     if let Some(tset) = value.downcast_ref::<TSetValue>() {
         return Ok(ProviderValue::TSet(tset.data.clone()));
     }
-    if let Some(proj) = value.downcast_ref::<TSetJsonProjection>() {
-        return Ok(ProviderValue::List(
-            proj.values.iter().map(json_to_provider_value).collect(),
-        ));
+    if value.downcast_ref::<TSetJsonProjection>().is_some() {
+        bail!(
+            "tset_json_projection cannot be stored in a provider because doing so drops its tracked inputs; pass the transitive_set instead"
+        );
     }
     if let Some(instance) = value.downcast_ref::<ProviderInstance>() {
         return Ok(ProviderValue::Provider {
@@ -159,14 +143,11 @@ pub fn starlark_to_provider_value(value: Value<'_>) -> Result<ProviderValue> {
         ));
     }
     if let Some(dict) = DictRef::from_value(value) {
-        let mut entries = BTreeMap::new();
-        for (key, val) in dict.iter() {
-            let key_str = key
-                .unpack_str()
-                .ok_or_else(|| anyhow!("provider dict key must be string, got '{key}'"))?;
-            entries.insert(key_str.to_string(), starlark_to_provider_value(val)?);
-        }
-        return Ok(ProviderValue::Dict(entries));
+        return Ok(ProviderValue::Dict(convert_str_dict(
+            dict,
+            "provider dict",
+            starlark_to_provider_value,
+        )?));
     }
     if let Some(structure) = StructRef::from_value(value) {
         let mut fields = BTreeMap::new();
@@ -223,17 +204,14 @@ pub fn provider_value_to_starlark<'v>(value: &ProviderValue, heap: Heap<'v>) -> 
                 .collect::<Vec<_>>(),
         )),
         ProviderValue::Dict(entries) => {
-            let mut dict = Dict::default();
-            for (key, val) in entries {
-                let hashed = heap.alloc(key.as_str()).get_hashed().expect("str hashes");
-                dict.insert_hashed(hashed, provider_value_to_starlark(val, heap));
-            }
-            heap.alloc(dict)
+            alloc_str_dict(entries.iter().map(|(k, v)| (k.as_str(), v)), heap, |val| {
+                provider_value_to_starlark(val, heap)
+            })
         }
         ProviderValue::Struct(fields) => {
-            let pairs: Vec<(String, Value<'v>)> = fields
+            let pairs: Vec<(&str, Value<'v>)> = fields
                 .iter()
-                .map(|(key, val)| (key.clone(), provider_value_to_starlark(val, heap)))
+                .map(|(key, val)| (key.as_str(), provider_value_to_starlark(val, heap)))
                 .collect();
             heap.alloc(AllocStruct(pairs))
         }
@@ -269,30 +247,44 @@ pub fn unpack_i64(value: Value<'_>) -> Option<i64> {
     if let Some(num) = value.unpack_i32() {
         return Some(i64::from(num));
     }
-    value
-        .to_str()
-        .parse::<i64>()
-        .ok()
-        .filter(|_| value.get_type() == "int")
+    if value.get_type() != "int" {
+        return None;
+    }
+    value.to_str().parse::<i64>().ok()
 }
 
-fn json_to_provider_value(value: &JsonValue) -> ProviderValue {
-    match value {
-        JsonValue::Null => ProviderValue::None,
-        JsonValue::Bool(flag) => ProviderValue::Bool(*flag),
-        JsonValue::Number(num) => match num.as_i64() {
-            Some(int_val) => ProviderValue::Int(int_val),
-            None => ProviderValue::Str(num.to_string()),
-        },
-        JsonValue::String(text) => ProviderValue::Str(text.clone()),
-        JsonValue::Array(items) => {
-            ProviderValue::List(items.iter().map(json_to_provider_value).collect())
-        }
-        JsonValue::Object(entries) => ProviderValue::Dict(
-            entries
-                .iter()
-                .map(|(key, val)| (key.clone(), json_to_provider_value(val)))
-                .collect(),
-        ),
+pub(crate) fn alloc_str_dict<'a, 'v, V>(
+    entries: impl IntoIterator<Item = (&'a str, V)>,
+    heap: Heap<'v>,
+    mut convert: impl FnMut(V) -> Value<'v>,
+) -> Value<'v> {
+    let mut dict = Dict::default();
+    for (key, val) in entries {
+        let hashed = heap.alloc(key).get_hashed().expect("str hashes");
+        dict.insert_hashed(hashed, convert(val));
     }
+    heap.alloc(dict)
+}
+
+fn convert_raw_attr_items<'v>(items: impl Iterator<Item = Value<'v>>) -> Result<RawAttrValue> {
+    Ok(RawAttrValue::List(
+        items
+            .map(starlark_to_raw_attr)
+            .collect::<Result<Vec<_>>>()?,
+    ))
+}
+
+fn convert_str_dict<T>(
+    dict: DictRef<'_>,
+    context: &str,
+    mut convert: impl FnMut(Value<'_>) -> Result<T>,
+) -> Result<BTreeMap<String, T>> {
+    let mut entries = BTreeMap::new();
+    for (key, val) in dict.iter() {
+        let key_str = key
+            .unpack_str()
+            .ok_or_else(|| anyhow!("{context} key must be string, got '{key}'"))?;
+        entries.insert(key_str.to_string(), convert(val)?);
+    }
+    Ok(entries)
 }

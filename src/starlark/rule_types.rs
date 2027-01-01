@@ -7,36 +7,22 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use anyhow::anyhow;
-use serde_json::Value as JsonValue;
 use starlark::any::ProvidesStaticType;
-use starlark::collections::SmallMap;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::environment::MethodsStatic;
 use starlark::eval::Arguments;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
-use starlark::values::FrozenHeapRef;
-use starlark::values::FrozenValue;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
+use starlark::values::OwnedFrozenValue;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
-use starlark::values::dict::DictRef;
 use starlark::values::starlark_value;
-use starlark::values::structs::AllocStruct;
 
-use crate::config::Arch;
-use crate::config::HostInfo;
-use crate::config::Os;
 use crate::model::RawAttrValue;
 use crate::model::RuleId;
 use crate::model::SelectExpr;
 use crate::starlark::attr_schema::AttrSpec;
 use crate::starlark::conv_attr::concat_raw_values;
 use crate::starlark::conv_attr::starlark_to_raw_attr;
-use crate::starlark::conv_cmd_json::json_to_starlark;
-use crate::starlark::conv_cmd_json::starlark_to_json;
 use crate::starlark::eval::invoke_rule_decl;
 use crate::starlark::eval::require_eval_extra;
 use crate::starlark::impl_simple_alloc;
@@ -56,8 +42,7 @@ pub struct RuleValue {
 /// Opaque frozen holder allowing a rule implementation function to be invoked across modules.
 #[derive(Debug, Default)]
 pub struct FrozenFuncHolder {
-    pub frozen_value: OnceLock<FrozenValue>,
-    pub frozen_heap: OnceLock<FrozenHeapRef>,
+    inner: OnceLock<OwnedFrozenValue>,
 }
 
 /// Conditional attribute selector (`select({...})`) supporting `+` concatenation.
@@ -66,18 +51,10 @@ pub struct SelectValue {
     pub raw: RawAttrValue,
 }
 
-/// Namespace object returned by `json` global (`encode`, `decode`).
-#[derive(Debug, Clone, Copy, ProvidesStaticType, NoSerialize)]
-pub struct JsonNamespace;
-
-unsafe impl Send for FrozenFuncHolder {}
-unsafe impl Sync for FrozenFuncHolder {}
-
 impl FrozenFuncHolder {
-    /// Stores the resolved frozen callable and keeps its owning heap alive.
-    pub fn bind(&self, value: FrozenValue, heap_ref: FrozenHeapRef) {
-        let _ = self.frozen_value.set(value);
-        let _ = self.frozen_heap.set(heap_ref);
+    /// Stores the resolved frozen callable together with its owning heap reference.
+    pub fn bind(&self, value: OwnedFrozenValue) {
+        let _ = self.inner.set(value);
     }
 
     /// Invokes the frozen Starlark callable on `eval` with positional arguments.
@@ -86,9 +63,13 @@ impl FrozenFuncHolder {
         eval: &mut Evaluator<'v, '_, '_>,
         args: &[Value<'v>],
     ) -> starlark::Result<Value<'v>> {
-        let func = self.frozen_value.get().ok_or_else(|| {
-            starlark::Error::new_other(anyhow!("frozen callable was never bound"))
-        })?;
+        let func = self
+            .inner
+            .get()
+            .ok_or_else(|| starlark::Error::new_other(anyhow!("frozen callable was never bound")))?
+            .value()
+            .unpack_frozen()
+            .ok_or_else(|| starlark::Error::new_other(anyhow!("bound callable was not frozen")))?;
         eval.eval_function(func.to_value(), args, &[])
     }
 }
@@ -120,6 +101,28 @@ impl SelectValue {
     pub fn to_raw_attr(&self) -> RawAttrValue {
         self.raw.clone()
     }
+
+    fn concat_with<'v>(
+        &self,
+        other: Value<'v>,
+        heap: Heap<'v>,
+        self_first: bool,
+    ) -> Option<starlark::Result<Value<'v>>> {
+        let converted = starlark_to_raw_attr(other).map_err(starlark::Error::new_other);
+        match converted {
+            Ok(val) => {
+                let (left, right) = if self_first {
+                    (self.raw.clone(), val)
+                } else {
+                    (val, self.raw.clone())
+                };
+                Some(Ok(heap.alloc(SelectValue {
+                    raw: concat_raw_values(left, right),
+                })))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
 }
 
 impl Display for RuleValue {
@@ -134,12 +137,6 @@ impl Display for RuleValue {
 impl Display for SelectValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "select({:?})", self.raw)
-    }
-}
-
-impl Display for JsonNamespace {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("json")
     }
 }
 
@@ -158,35 +155,15 @@ impl<'v> StarlarkValue<'v> for RuleValue {
 #[starlark_value(type = "select")]
 impl<'v> StarlarkValue<'v> for SelectValue {
     fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
-        let right = starlark_to_raw_attr(rhs).map_err(starlark::Error::new_other);
-        match right {
-            Ok(val) => Some(Ok(heap.alloc(SelectValue {
-                raw: concat_raw_values(self.raw.clone(), val),
-            }))),
-            Err(err) => Some(Err(err)),
-        }
+        self.concat_with(rhs, heap, true)
     }
 
     fn radd(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
-        let left = starlark_to_raw_attr(lhs).map_err(starlark::Error::new_other);
-        match left {
-            Ok(val) => Some(Ok(heap.alloc(SelectValue {
-                raw: concat_raw_values(val, self.raw.clone()),
-            }))),
-            Err(err) => Some(Err(err)),
-        }
+        self.concat_with(lhs, heap, false)
     }
 }
 
-#[starlark_value(type = "json_namespace")]
-impl<'v> StarlarkValue<'v> for JsonNamespace {
-    fn get_methods() -> Option<&'static Methods> {
-        static RES: MethodsStatic = MethodsStatic::new("json_namespace", json_methods);
-        Some(RES.methods())
-    }
-}
-
-impl_simple_alloc!(RuleValue, SelectValue, JsonNamespace);
+impl_simple_alloc!(RuleValue, SelectValue);
 
 /// Captures a callable onto the active module so freezing binds it together with its owning heap.
 pub fn capture_callable<'v>(
@@ -198,58 +175,4 @@ pub fn capture_callable<'v>(
     let slot_name = extra.register_pending_callable(holder.clone());
     eval.module().set(&slot_name, value);
     Ok(holder)
-}
-
-/// Allocates a `struct(...)` holding host OS and CPU boolean flags.
-pub fn alloc_host_info_struct<'v>(host: HostInfo, heap: Heap<'v>) -> Value<'v> {
-    let os_struct = heap.alloc(AllocStruct([
-        ("is_linux", Value::new_bool(host.os == Os::Linux)),
-        ("is_macos", Value::new_bool(host.os == Os::MacOs)),
-        ("is_windows", Value::new_bool(host.os == Os::Windows)),
-    ]));
-    let arch_struct = heap.alloc(AllocStruct([
-        ("is_x86_64", Value::new_bool(host.arch == Arch::X86_64)),
-        ("is_aarch64", Value::new_bool(host.arch == Arch::Aarch64)),
-    ]));
-    heap.alloc(AllocStruct([("os", os_struct), ("arch", arch_struct)]))
-}
-
-/// Extracts a `SmallMap<String, Value>` from a Starlark dict argument.
-pub fn unpack_string_dict<'v>(
-    value: Value<'v>,
-    context: &str,
-) -> Result<SmallMap<String, Value<'v>>> {
-    let dict = DictRef::from_value(value).ok_or_else(|| anyhow!("{context} expects a dict"))?;
-    let mut out = SmallMap::with_capacity(dict.len());
-    for (key, val) in dict.iter() {
-        let key_str = key
-            .unpack_str()
-            .ok_or_else(|| anyhow!("{context} key must be a string"))?;
-        out.insert(key_str.to_string(), val);
-    }
-    Ok(out)
-}
-
-#[starlark_module]
-fn json_methods(builder: &mut MethodsBuilder) {
-    fn encode<'v>(
-        #[starlark(this)] _this: Value<'v>,
-        value: Value<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<String> {
-        let extra = require_eval_extra(eval)?;
-        let mut sink = Vec::new();
-        let encoded = starlark_to_json(value, &mut sink, &|id| extra.resolve_tset_node(id))
-            .map_err(starlark::Error::new_other)?;
-        serde_json::to_string(&encoded).map_err(starlark::Error::new_other)
-    }
-
-    fn decode<'v>(
-        #[starlark(this)] _this: Value<'v>,
-        raw: &str,
-        heap: Heap<'v>,
-    ) -> starlark::Result<Value<'v>> {
-        let parsed: JsonValue = serde_json::from_str(raw).map_err(starlark::Error::new_other)?;
-        Ok(json_to_starlark(&parsed, heap))
-    }
 }

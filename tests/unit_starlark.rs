@@ -22,8 +22,7 @@ use crate::model::ProviderValue;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::TraversalOrder;
-use crate::starlark::conv_cmd_json::project_tset_args;
-use crate::starlark::conv_cmd_json::project_tset_json;
+use crate::starlark::conv_cmd_json::project_tset_json_with_inputs;
 
 struct TestHost {
     config: HashMap<(String, String), String>,
@@ -331,16 +330,16 @@ fn tset_projections_preserve_preorder_and_json_entries() {
     };
     let resolve = |id: &str| nodes.get(id).cloned();
 
-    // Act: project args and json in preorder and postorder.
-    let args = project_tset_args(&tset, "p", TraversalOrder::Preorder, &resolve);
-    let json = project_tset_json(&tset, "j", TraversalOrder::Postorder, &resolve);
+    // Act: project json with inputs in postorder.
+    let (json, inputs) =
+        project_tset_json_with_inputs(&tset, "j", TraversalOrder::Postorder, &resolve);
 
-    // Assert: ordering matches the requested DAG traversal.
-    assert_eq!(args.parts.len(), 2);
+    // Assert: ordering matches the requested DAG traversal and empty inputs stay empty.
     assert_eq!(
         json,
         vec![serde_json::json!("leaf"), serde_json::json!("root")]
     );
+    assert!(inputs.is_empty());
 }
 
 #[test]
@@ -1387,4 +1386,573 @@ fn bzl_exports_reordering_across_side_effect_invalidates_exports() {
 
     // Assert: statement order is hashed whenever module_init is non-empty, invalidating Y.
     assert_ne!(d1.get("Y"), d2.get("Y"));
+}
+
+fn alloc_src_attr<'v>(
+    heap: starlark::values::Heap<'v>,
+    repo: &RepoId,
+    path: &str,
+    package: &str,
+) -> Result<Value<'v>> {
+    Ok(heap.alloc(AllocStruct([(
+        "src",
+        heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+            repo: repo.clone(),
+            path: path.to_string(),
+            package: package.to_string(),
+        })),
+    )])))
+}
+
+#[test]
+fn cmd_args_hidden_self_does_not_deadlock_and_rejects_bad_item() {
+    // Arrange: rule invoking c.hidden(c), c.hidden([c]), and failing c.hidden(src, "bad").
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _self_impl(ctx):
+    src = ctx.attrs.src
+    c = cmd_args(src)
+    c.hidden(c)
+    c.hidden([c])
+    return [DefaultInfo(default_output = src), RunInfo(args = c)]
+
+def _partial_impl(ctx):
+    src = ctx.attrs.src
+    c = cmd_args()
+    c.hidden(src, "not_an_artifact")
+    return [DefaultInfo(default_output = src), RunInfo(args = c)]
+
+self_hidden = rule(impl = _self_impl, attrs = {"src": attrs.source()})
+bad_hidden = rule(impl = _partial_impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("h.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "h.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    // Act: evaluate self-referential hidden and failing hidden calls.
+    let ok_out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "self_hidden").unwrap(),
+        &owner,
+        Some(frozen.clone()),
+        |heap| alloc_src_attr(heap, &repo, "pkg/a.txt", "pkg"),
+        &host,
+    )
+    .unwrap();
+    let bad_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "bad_hidden").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| alloc_src_attr(heap, &repo, "pkg/a.txt", "pkg"),
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: self hidden completes without deadlocking (1 from c.hidden(c) + 2 from c.hidden([c]) including prior hidden).
+    let Some(ProviderValue::CmdArgs(spec)) = ok_out
+        .analysis
+        .providers
+        .get(&CanonicalProviderId::run_info())
+        .and_then(|map| map.get("args"))
+    else {
+        panic!("expected CmdArgs");
+    };
+    assert_eq!(spec.hidden.len(), 3);
+    assert!(bad_err.to_string().contains("cmd_args.hidden"), "{bad_err}");
+}
+
+#[test]
+fn actions_download_and_map_negative_integers_return_error() {
+    // Arrange: rules passing negative size_bytes to download_file and negative max_batch_size to map.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _neg_download(ctx):
+    out = ctx.actions.declare_output("file.bin")
+    ctx.actions.download_file(out, url = "https://example.invalid/f", size_bytes = -1)
+    return [DefaultInfo(default_output = out)]
+
+def _neg_map(ctx):
+    ctx.actions.map("cases", discover = ["ls"], run = ["echo"], max_batch_size = -5)
+    return [DefaultInfo()]
+
+neg_dl = rule(impl = _neg_download, attrs = {})
+neg_map = rule(impl = _neg_map, attrs = {})
+"#;
+    let (ast, _) = parse_module("neg.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "neg.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate both invalid rules.
+    let dl_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "neg_dl").unwrap(),
+        &owner,
+        Some(frozen.clone()),
+        |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+        &host,
+    )
+    .err()
+    .unwrap();
+    let map_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "neg_map").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: both negative integer arguments fail explicitly.
+    assert!(dl_err.to_string().contains("size_bytes"), "{dl_err}");
+    assert!(map_err.to_string().contains("max_batch_size"), "{map_err}");
+}
+
+#[test]
+fn dynamic_callback_map_and_nested_dynamic_return_error() {
+    // Arrange: a frozen .bzl module with callbacks attempting actions.map and actions.dynamic_output.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def call_map(ctx, inputs, outputs):
+    ctx.actions.map("m", discover = ["ls"], run = ["echo"])
+
+def call_dyn(ctx, inputs, outputs):
+    ctx.actions.dynamic_output(dynamic = [], f = call_map)
+"#;
+    let (ast, _) = parse_module("dyn.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "dyn.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let rule_id = crate::model::RuleId {
+        repo,
+        bzl_path: "dyn.bzl".to_string(),
+        name: "r".to_string(),
+    };
+    let map_cb = lookup_bzl_callable(&frozen, "call_map").unwrap();
+    let dyn_cb = lookup_bzl_callable(&frozen, "call_dyn").unwrap();
+
+    // Act: evaluate both callbacks inside dynamic execution mode.
+    let map_err = eval_dynamic_callback(
+        &owner,
+        rule_id.clone(),
+        frozen.clone(),
+        map_cb,
+        &[],
+        &[],
+        &BTreeMap::new(),
+        1,
+        &host,
+    )
+    .err()
+    .unwrap();
+    let dyn_err = eval_dynamic_callback(
+        &owner,
+        rule_id,
+        frozen,
+        dyn_cb,
+        &[],
+        &[],
+        &BTreeMap::new(),
+        1,
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: unsupported calls inside dynamic_output error instead of dropping specs.
+    assert!(map_err.to_string().contains("dynamic_output"), "{map_err}");
+    assert!(dyn_err.to_string().contains("dynamic_output"), "{dyn_err}");
+}
+
+#[test]
+fn provider_non_field_spec_and_positional_args_return_error() {
+    // Arrange: .bzl modules exercising invalid provider() dict specs and positional provider calls.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bad_spec_bzl = r#"Bad = provider(fields = {"x": 123})"#;
+    let pos_bzl = r#"
+MyInfo = provider(fields = ["x"])
+def _impl(ctx):
+    return [DefaultInfo(), MyInfo(123)]
+r = rule(impl = _impl, attrs = {})
+"#;
+    let (bad_ast, _) = parse_module("bad.bzl", bad_spec_bzl, &repo, "", true, &host).unwrap();
+    let (pos_ast, _) = parse_module("pos.bzl", pos_bzl, &repo, "", true, &host).unwrap();
+    let (pos_frozen, _) =
+        eval_bzl_module(&repo, "pos.bzl", "", pos_ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate invalid field spec and positional provider invocation.
+    let spec_err = eval_bzl_module(&repo, "bad.bzl", "", bad_ast, &HashMap::new(), &host)
+        .err()
+        .unwrap();
+    let pos_err = eval_rule_impl(
+        &lookup_bzl_rule(&pos_frozen, "r").unwrap(),
+        &owner,
+        Some(pos_frozen),
+        |heap| Ok(heap.alloc(AllocStruct([] as [(&str, Value<'_>); 0]))),
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: both invalid provider usages are rejected.
+    assert!(
+        spec_err.to_string().contains("provider_field()"),
+        "{spec_err}"
+    );
+    assert!(
+        pos_err.to_string().to_lowercase().contains("positional"),
+        "{pos_err}"
+    );
+}
+
+#[test]
+fn build_file_rule_positional_args_and_invalid_public_visibility_return_error() {
+    // Arrange: BUILD files with positional rule args and PUBLIC mixed with a non-string entry.
+    let dir = tempdir().unwrap();
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let (pos_ast, _) = parse_module(
+        "BUILD",
+        "export_file(\"extra\", name = \"a\", src = \"a.txt\")",
+        &repo,
+        "",
+        false,
+        &host,
+    )
+    .unwrap();
+    let (vis_ast, _) = parse_module(
+        "BUILD",
+        "export_file(name = \"a\", src = \"a.txt\", visibility = [\"PUBLIC\", 123])",
+        &repo,
+        "",
+        false,
+        &host,
+    )
+    .unwrap();
+
+    // Act: evaluate both invalid BUILD files.
+    let pos_err = eval_build_file(&repo, "", dir.path(), pos_ast, &HashMap::new(), &host)
+        .err()
+        .unwrap();
+    let vis_err = eval_build_file(&repo, "", dir.path(), vis_ast, &HashMap::new(), &host)
+        .err()
+        .unwrap();
+
+    // Assert: positional args and trailing invalid visibility entries both fail.
+    assert!(
+        pos_err.to_string().to_lowercase().contains("positional"),
+        "{pos_err}"
+    );
+    assert!(vis_err.to_string().contains("strings"), "{vis_err}");
+}
+
+#[test]
+fn provider_rejects_tset_json_projection_to_preserve_inputs() {
+    // Arrange: rule attempting to store a tset JSON projection directly inside a provider field.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+Holder = provider(fields = ["entries"])
+def _j(v):
+    return v
+_Set = transitive_set(json_projections = {"j": _j})
+def _impl(ctx):
+    ts = ctx.actions.tset(_Set, value = ctx.attrs.src)
+    return [DefaultInfo(), Holder(entries = ts.project_as_json("j"))]
+r = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("proj.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "proj.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate rule storing TSetJsonProjection in a provider.
+    let err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: repo.clone(),
+                    path: "a.txt".to_string(),
+                    package: String::new(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: storing the projection in a provider fails with a clear message.
+    assert!(err.to_string().contains("tset_json_projection"), "{err}");
+}
+
+#[test]
+fn json_serialization_rejects_absolute_cmd_args_and_tset_errors() {
+    // Arrange: rules passing absolute cmd_args to write_json and unserializable tset values to json.encode.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+_Raw = transitive_set()
+def _abs_impl(ctx):
+    out = ctx.actions.declare_output("out.json")
+    ctx.actions.write_json(out, {"cmd": cmd_args(ctx.attrs.src, absolute = True)})
+    return [DefaultInfo(default_output = out)]
+
+def _tset_abs_impl(ctx):
+    ts = ctx.actions.tset(_Raw, value = cmd_args(ctx.attrs.src, absolute = True))
+    _ = json.encode(ts)
+    return [DefaultInfo()]
+
+abs_rule = rule(impl = _abs_impl, attrs = {"src": attrs.source()})
+tset_abs_rule = rule(impl = _tset_abs_impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("j.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "j.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    // Act: evaluate both JSON serialization failures.
+    let abs_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "abs_rule").unwrap(),
+        &owner,
+        Some(frozen.clone()),
+        |heap| alloc_src_attr(heap, &repo, "a.txt", ""),
+        &host,
+    )
+    .err()
+    .unwrap();
+    let tset_err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "tset_abs_rule").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| alloc_src_attr(heap, &repo, "a.txt", ""),
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: both errors propagate instead of emitting relative paths or dropping nodes.
+    assert!(abs_err.to_string().contains("absolute"), "{abs_err}");
+    assert!(tset_err.to_string().contains("absolute"), "{tset_err}");
+}
+
+#[test]
+fn bzl_exports_shadowed_attrs_and_pure_callable_invalidate_exports() {
+    // Arrange: .bzl modules shadowing `attrs` (local and module-level) and `struct` with mutators.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let local_v1 = r#"
+REG = {}
+def _h(attrs):
+    attrs.put(REG, "k", "v1")
+_ = _h(x)
+"#;
+    let local_v2 = r#"
+REG = {}
+def _h(attrs):
+    attrs.put(REG, "k", "v2")
+_ = _h(x)
+"#;
+    let mod_attrs_v1 = r#"
+REG = {}
+def _m(d, k, v):
+    d[k] = v
+attrs = struct(put = _m)
+_ = attrs.put(REG, "k", "v1")
+"#;
+    let mod_attrs_v2 = r#"
+REG = {}
+def _m(d, k, v):
+    d[k] = v
+attrs = struct(put = _m)
+_ = attrs.put(REG, "k", "v2")
+"#;
+    let mod_struct_v1 = r#"
+REG = {}
+def _m(d, k, v):
+    d[k] = v
+struct = _m
+_ = struct(REG, "k", "v1")
+"#;
+    let mod_struct_v2 = r#"
+REG = {}
+def _m(d, k, v):
+    d[k] = v
+struct = _m
+_ = struct(REG, "k", "v2")
+"#;
+    let digest = |src: &str| {
+        let (ast, loads) = parse_module("m.bzl", src, &repo, "", true, &host).unwrap();
+        extract_bzl_exports(&ast, &loads, &BTreeMap::new())
+            .finalize_digests(&[])
+            .unwrap()
+    };
+
+    // Act: compute export digests for each shadowed v1/v2 pair.
+    let (l1, l2) = (digest(local_v1), digest(local_v2));
+    let (a1, a2) = (digest(mod_attrs_v1), digest(mod_attrs_v2));
+    let (s1, s2) = (digest(mod_struct_v1), digest(mod_struct_v2));
+
+    // Assert: shadowing pure builtins causes mutating calls to fold into module_init.
+    assert_ne!(l1.get("REG"), l2.get("REG"));
+    assert_ne!(a1.get("REG"), a2.get("REG"));
+    assert_ne!(s1.get("REG"), s2.get("REG"));
+}
+
+#[test]
+fn glob_dir_prefix_and_consecutive_slashes_match_correctly() {
+    // Arrange: directory tree matching trailing-slash include/exclude and consecutive slashes.
+    let dir = tempdir().unwrap();
+    write_text(&dir.path().join("src/a.rs"), "");
+    write_text(&dir.path().join("src/nested/b.rs"), "");
+    write_text(&dir.path().join("build_out/gen.rs"), "");
+    write_text(&dir.path().join("a/b/c.txt"), "");
+
+    // Act: run globs with trailing-slash include/exclude and double-slash include.
+    let dir_prefix = run_glob(
+        dir.path(),
+        "",
+        &["src/".to_string(), "build_out/".to_string()],
+        &["build_*/".to_string()],
+    )
+    .unwrap();
+    let double_slash = run_glob(dir.path(), "", &["a//b/c.txt".to_string()], &[]).unwrap();
+
+    // Assert: trailing slashes match subtrees and consecutive slashes do not prune matches.
+    assert_eq!(dir_prefix.files, vec!["src/a.rs", "src/nested/b.rs"]);
+    assert_eq!(double_slash.files, vec!["a/b/c.txt"]);
+}
+
+#[test]
+fn eval_bzl_module_with_names_excludes_callback_slots() {
+    // Arrange: a .bzl file defining a rule (which registers a synthetic callback slot).
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+my_rule = rule(impl = _impl, attrs = {})
+"#;
+    let (ast, _) = parse_module("m.bzl", bzl, &repo, "", true, &host).unwrap();
+
+    // Act: evaluate module returning all binding names.
+    let (_, names, _) =
+        eval_bzl_module_with_names(&repo, "m.bzl", "", ast, &HashMap::new(), &host).unwrap();
+
+    // Assert: synthetic callback slot names are filtered out of returned names.
+    assert!(names.contains(&"my_rule".to_string()));
+    assert!(!names.iter().any(|name| name.starts_with("__weld_cb_")));
+}
+
+#[test]
+fn unpack_i64_and_dynamic_input_read_string_behave_correctly() {
+    // Arrange: Starlark strings, ints, and a DynamicInputArtifact handle on a temp heap.
+    let mut results = None;
+
+    // Act: inspect unpack_i64 across types and call DynamicInputArtifact.read_string().
+    Module::with_temp_heap(|module| {
+        let heap = module.heap();
+        let str_num = conv_attr::unpack_i64(heap.alloc("42"));
+        let int_num = conv_attr::unpack_i64(heap.alloc(42i32));
+        let handle = heap.alloc(DynamicInputArtifact::new(
+            ArtifactId::Source {
+                repo: RepoId::root(),
+                path: "in.txt".to_string(),
+                package: String::new(),
+            },
+            "hello".to_string(),
+        ));
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        let read_fn = handle.get_attr("read_string", heap).unwrap().unwrap();
+        let content = eval.eval_function(read_fn, &[], &[]).unwrap();
+        results = Some((str_num, int_num, content.unpack_str().map(str::to_string)));
+    });
+
+    // Assert: string "42" is rejected, int 42 unpacks, and read_string returns exact content.
+    assert_eq!(results, Some((None, Some(42), Some("hello".to_string()))));
+}
+
+#[test]
+fn expand_env_does_not_duplicate_hidden_inputs() {
+    // Arrange: a rule invoking ctx._expand_env with srcs and multiple env entries.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    env = ctx._expand_env(
+        {"A": "1", "B": "$(SRCS)"},
+        srcs = [ctx.attrs.src],
+        deps = [],
+        tools = [],
+        outs = {},
+        ordered_outs = [],
+    )
+    return [DefaultInfo(), TestInfo(name = "t", command = cmd_args("true"), env = env)]
+r = rule(impl = _impl, attrs = {"src": attrs.source()})
+"#;
+    let (ast, _) = parse_module("env.bzl", bzl, &repo, "", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "env.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        |heap| {
+            Ok(heap.alloc(AllocStruct([(
+                "src",
+                heap.alloc(StarlarkArtifact::new(ArtifactId::Source {
+                    repo: repo.clone(),
+                    path: "a.txt".to_string(),
+                    package: String::new(),
+                })),
+            )])))
+        },
+        &host,
+    )
+    .unwrap();
+
+    // Assert: env entries do not duplicate srcs in hidden while macro expansion still references src.
+    let test_info = out
+        .analysis
+        .providers
+        .get(&CanonicalProviderId::test_info())
+        .unwrap();
+    let Some(ProviderValue::Dict(env)) = test_info.get("env") else {
+        panic!("expected env dict");
+    };
+    let Some(ProviderValue::CmdArgs(a_spec)) = env.get("A") else {
+        panic!("expected CmdArgs for A");
+    };
+    let Some(ProviderValue::CmdArgs(b_spec)) = env.get("B") else {
+        panic!("expected CmdArgs for B");
+    };
+    assert!(a_spec.hidden.is_empty());
+    assert!(b_spec.hidden.is_empty());
+    assert_eq!(b_spec.parts.len(), 1);
 }

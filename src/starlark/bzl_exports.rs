@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::iter::once;
 
 use anyhow::Result;
-use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 use starlark::syntax::AstModule;
@@ -33,7 +32,6 @@ use starlark::syntax::ast::ParameterP;
 use starlark::syntax::ast::StmtP;
 
 use crate::fs_util::hex_encode;
-use crate::fs_util::sha256_bytes;
 use crate::model::RepoId;
 
 const MUTATING_METHODS: &[&str] = &[
@@ -93,6 +91,7 @@ struct BindingSummary {
     is_local_def: bool,
     may_mutate_any: bool,
     has_unknown_call: bool,
+    calls_attrs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +100,7 @@ struct PendingAssignInit {
     refs: BTreeSet<String>,
     called_idents: BTreeSet<String>,
     has_unknown_call: bool,
+    calls_attrs: bool,
 }
 
 #[derive(Default)]
@@ -109,12 +109,14 @@ struct EffectFlags {
     may_mutate_any: bool,
     called_idents: BTreeSet<String>,
     has_unknown_call: bool,
+    calls_attrs: bool,
 }
 
 #[derive(Default)]
 struct TopLevelCalls {
     called_idents: BTreeSet<String>,
     has_unknown_call: bool,
+    calls_attrs: bool,
 }
 
 impl BzlExportIndex {
@@ -123,103 +125,108 @@ impl BzlExportIndex {
         &self,
         config_digest_entries: &[(Option<&str>, &str, &str, Option<String>)],
     ) -> Result<BTreeMap<String, String>> {
+        let attrs_shadowed = self.bindings.contains_key("attrs");
         let mut init_hashes = self.module_init_hashes.clone();
         let mut init_refs = self.module_init_refs.clone();
         for pending in &self.pending_assign_checks {
             if pending.has_unknown_call
+                || (pending.calls_attrs && attrs_shadowed)
                 || pending
                     .called_idents
                     .iter()
-                    .any(|callee| self.callee_may_mutate(callee))
+                    .any(|callee| self.callee_may_mutate(callee, attrs_shadowed))
             {
                 init_hashes.push(pending.digest.clone());
                 init_refs.extend(pending.refs.iter().cloned());
             }
         }
-        let mut init_closure = BTreeSet::new();
-        self.expand_closure(init_refs.into_iter(), &mut init_closure);
-        let init_binding_digests: Vec<(&str, &[String])> = init_closure
-            .iter()
-            .filter_map(|sym| {
-                self.bindings
-                    .get(sym)
-                    .map(|entry| (sym.as_str(), entry.own_hashes.as_slice()))
-            })
-            .collect();
+        let init_binding_digests = self.closure_entries(init_refs.iter().map(String::as_str));
         let order_hashes: &[String] = if self.has_rebinding || !init_hashes.is_empty() {
             &self.top_level_stmt_hashes
         } else {
             &[]
         };
-        let module_init_digest = sha256_bytes(&serde_json::to_vec(&json!({
-            "init": init_hashes,
-            "refs": init_binding_digests,
-            "config": config_digest_entries,
-            "order": order_hashes,
-        }))?);
+        let mut init_hasher = AstHasher::new();
+        init_hasher.tag("module_init");
+        init_hasher.str_slice(&init_hashes);
+        init_hasher.binding_entries(&init_binding_digests);
+        init_hasher.config_entries(config_digest_entries);
+        init_hasher.str_slice(order_hashes);
+        let module_init_digest = init_hasher.finish();
         let mut out = BTreeMap::new();
         for name in self.bindings.keys() {
-            let mut closure = BTreeSet::new();
-            self.expand_closure(once(name.clone()), &mut closure);
-            let entries: Vec<(&str, &[String])> = closure
-                .iter()
-                .filter_map(|sym| {
-                    self.bindings
-                        .get(sym)
-                        .map(|entry| (sym.as_str(), entry.own_hashes.as_slice()))
-                })
-                .collect();
-            let digest = sha256_bytes(&serde_json::to_vec(&json!({
-                "module_init": module_init_digest,
-                "bindings": entries,
-            }))?);
-            out.insert(name.clone(), digest);
+            let entries = self.closure_entries(once(name.as_str()));
+            let mut hasher = AstHasher::new();
+            hasher.tag("export");
+            hasher.str(&module_init_digest);
+            hasher.binding_entries(&entries);
+            out.insert(name.clone(), hasher.finish());
         }
         Ok(out)
     }
 
-    fn callee_may_mutate(&self, name: &str) -> bool {
-        let mut queue = VecDeque::from([name.to_string()]);
+    fn callee_may_mutate(&self, name: &str, attrs_shadowed: bool) -> bool {
+        let mut queue = VecDeque::from([name]);
         let mut visited = BTreeSet::new();
         while let Some(sym) = queue.pop_front() {
-            if !visited.insert(sym.clone()) {
+            if !visited.insert(sym) {
                 continue;
             }
-            let Some(entry) = self.bindings.get(&sym) else {
+            let Some(entry) = self.bindings.get(sym) else {
+                if PURE_CALLABLES.contains(&sym) {
+                    continue;
+                }
                 return true;
             };
-            if !entry.is_local_def || entry.may_mutate_any || entry.has_unknown_call {
+            if !entry.is_local_def
+                || entry.may_mutate_any
+                || entry.has_unknown_call
+                || (entry.calls_attrs && attrs_shadowed)
+            {
                 return true;
             }
             for callee in &entry.called_idents {
-                if !visited.contains(callee) {
-                    queue.push_back(callee.clone());
+                if !visited.contains(callee.as_str()) {
+                    queue.push_back(callee.as_str());
                 }
             }
         }
         false
     }
 
-    fn expand_closure<I>(&self, seeds: I, visited: &mut BTreeSet<String>)
-    where
-        I: IntoIterator<Item = String>,
-    {
+    fn closure_entries<'a>(
+        &'a self,
+        seeds: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(&'a str, &'a [String])> {
+        let mut visited = BTreeSet::new();
         let mut queue = VecDeque::new();
         for seed in seeds {
-            if self.bindings.contains_key(&seed) && visited.insert(seed.clone()) {
-                queue.push_back(seed);
+            if let Some((key, _)) = self.bindings.get_key_value(seed)
+                && visited.insert(key.as_str())
+            {
+                queue.push_back(key.as_str());
             }
         }
         while let Some(name) = queue.pop_front() {
-            let Some(entry) = self.bindings.get(&name) else {
+            let Some(entry) = self.bindings.get(name) else {
                 continue;
             };
             for dep in &entry.free_refs {
-                if self.bindings.contains_key(dep) && visited.insert(dep.clone()) {
-                    queue.push_back(dep.clone());
+                if let Some((key, _)) = self.bindings.get_key_value(dep.as_str())
+                    && visited.insert(key.as_str())
+                {
+                    queue.push_back(key.as_str());
                 }
             }
         }
+        visited
+            .into_iter()
+            .filter_map(|sym| {
+                self.bindings
+                    .get_key_value(sym)
+                    .map(|(key, entry)| (key.as_str(), entry.own_hashes.as_slice()))
+            })
+            .collect()
     }
 
     fn add_binding(
@@ -248,11 +255,32 @@ impl BzlExportIndex {
         entry.is_local_def |= is_local_def;
         entry.may_mutate_any |= flags.may_mutate_any;
         entry.has_unknown_call |= flags.has_unknown_call;
+        entry.calls_attrs |= flags.calls_attrs;
     }
 
     fn add_module_init(&mut self, hash: String, refs: BTreeSet<String>) {
         self.module_init_hashes.push(hash);
         self.module_init_refs.extend(refs);
+    }
+
+    fn record_effect_check(
+        &mut self,
+        digest: &str,
+        refs: &BTreeSet<String>,
+        mutates_global: bool,
+        calls: TopLevelCalls,
+    ) {
+        if mutates_global {
+            self.add_module_init(digest.to_string(), refs.clone());
+        } else if calls.has_unknown_call || calls.calls_attrs || !calls.called_idents.is_empty() {
+            self.pending_assign_checks.push(PendingAssignInit {
+                digest: digest.to_string(),
+                refs: refs.clone(),
+                called_idents: calls.called_idents,
+                has_unknown_call: calls.has_unknown_call,
+                calls_attrs: calls.calls_attrs,
+            });
+        }
     }
 }
 
@@ -334,16 +362,7 @@ fn record_top_level_def(def: &DefP<AstNoPayload>, index: &mut BzlExportIndex) {
     );
     let digest = hasher.finish();
     index.top_level_stmt_hashes.push(digest.clone());
-    if flags.mutates_global {
-        index.add_module_init(digest.clone(), refs.clone());
-    } else if param_calls.has_unknown_call || !param_calls.called_idents.is_empty() {
-        index.pending_assign_checks.push(PendingAssignInit {
-            digest: digest.clone(),
-            refs: refs.clone(),
-            called_idents: param_calls.called_idents,
-            has_unknown_call: param_calls.has_unknown_call,
-        });
-    }
+    index.record_effect_check(&digest, &refs, flags.mutates_global, param_calls);
     index.add_binding(def.name.node.ident.clone(), digest, refs, true, &flags);
 }
 
@@ -379,18 +398,20 @@ fn record_top_level_assign(assign: &AssignP<AstNoPayload>, index: &mut BzlExport
         &mut flags,
         Some(&mut calls),
     );
-    if flags.mutates_global {
-        index.add_module_init(digest.clone(), refs.clone());
-    } else if calls.has_unknown_call || !calls.called_idents.is_empty() {
-        index.pending_assign_checks.push(PendingAssignInit {
-            digest: digest.clone(),
-            refs: refs.clone(),
-            called_idents: calls.called_idents,
-            has_unknown_call: calls.has_unknown_call,
-        });
-    }
-    for name in bound_names {
-        index.add_binding(name, digest.clone(), refs.clone(), false, &flags);
+    index.record_effect_check(&digest, &refs, flags.mutates_global, calls);
+    let last_idx = bound_names.len().saturating_sub(1);
+    let mut digest = Some(digest);
+    let mut refs = Some(refs);
+    for (idx, name) in bound_names.into_iter().enumerate() {
+        let (item_digest, item_refs) = if idx == last_idx {
+            (digest.take().expect("digest"), refs.take().expect("refs"))
+        } else {
+            (
+                digest.as_ref().expect("digest").clone(),
+                refs.as_ref().expect("refs").clone(),
+            )
+        };
+        index.add_binding(name, item_digest, item_refs, false, &flags);
     }
 }
 
@@ -667,13 +688,45 @@ fn mark_if_mutates_nonlocal(
     }
 }
 
-fn is_known_pure_callee(callee: &AstExpr) -> bool {
-    match &callee.node {
-        ExprP::Identifier(ident) => PURE_CALLABLES.contains(&ident.node.ident.as_str()),
-        ExprP::Dot(base, _) => {
-            matches!(&base.node, ExprP::Identifier(ident) if ident.node.ident == "attrs")
+fn is_builtin_attrs_dot(callee: &AstExpr, locals: &BTreeSet<String>) -> bool {
+    matches!(
+        &callee.node,
+        ExprP::Dot(base, _)
+            if matches!(&base.node, ExprP::Identifier(ident) if ident.node.ident == "attrs" && !locals.contains("attrs"))
+    )
+}
+
+fn mark_unknown_call(flags: &mut EffectFlags, top_calls: Option<&mut TopLevelCalls>) {
+    flags.has_unknown_call = true;
+    if let Some(calls) = top_calls {
+        calls.has_unknown_call = true;
+    }
+}
+
+fn record_call_effects(
+    callee: &AstExpr,
+    locals: &BTreeSet<String>,
+    flags: &mut EffectFlags,
+    top_calls: Option<&mut TopLevelCalls>,
+) {
+    if is_builtin_attrs_dot(callee, locals) {
+        flags.calls_attrs = true;
+        if let Some(calls) = top_calls {
+            calls.calls_attrs = true;
         }
-        _ => false,
+        return;
+    }
+    let ExprP::Identifier(ident) = &callee.node else {
+        mark_unknown_call(flags, top_calls);
+        return;
+    };
+    if locals.contains(&ident.node.ident) {
+        mark_unknown_call(flags, top_calls);
+        return;
+    }
+    flags.called_idents.insert(ident.node.ident.clone());
+    if let Some(calls) = top_calls {
+        calls.called_idents.insert(ident.node.ident.clone());
     }
 }
 
@@ -721,26 +774,7 @@ fn collect_expr_refs(
                     flags.mutates_global = true;
                 }
             }
-            if !is_known_pure_callee(callee) {
-                if let ExprP::Identifier(ident) = &callee.node {
-                    if locals.contains(&ident.node.ident) {
-                        flags.has_unknown_call = true;
-                        if let Some(calls) = top_calls.as_deref_mut() {
-                            calls.has_unknown_call = true;
-                        }
-                    } else {
-                        flags.called_idents.insert(ident.node.ident.clone());
-                        if let Some(calls) = top_calls.as_deref_mut() {
-                            calls.called_idents.insert(ident.node.ident.clone());
-                        }
-                    }
-                } else {
-                    flags.has_unknown_call = true;
-                    if let Some(calls) = top_calls.as_deref_mut() {
-                        calls.has_unknown_call = true;
-                    }
-                }
-            }
+            record_call_effects(callee, locals, flags, top_calls.as_deref_mut());
             collect_expr_refs(callee, locals, refs, flags, top_calls.as_deref_mut());
             for arg in &call_args.args {
                 collect_expr_refs(arg.expr(), locals, refs, flags, top_calls.as_deref_mut());
@@ -897,6 +931,31 @@ impl AstHasher {
 
     fn finish(self) -> String {
         hex_encode(&self.hasher.finalize())
+    }
+
+    fn str_slice(&mut self, values: &[String]) {
+        self.len(values.len());
+        for value in values {
+            self.str(value);
+        }
+    }
+
+    fn binding_entries(&mut self, entries: &[(&str, &[String])]) {
+        self.len(entries.len());
+        for (name, hashes) in entries {
+            self.str(name);
+            self.str_slice(hashes);
+        }
+    }
+
+    fn config_entries(&mut self, entries: &[(Option<&str>, &str, &str, Option<String>)]) {
+        self.len(entries.len());
+        for (repo, section, key, value) in entries {
+            self.opt(repo, |hasher, item| hasher.str(item));
+            self.str(section);
+            self.str(key);
+            self.opt(value, |hasher, item| hasher.str(item));
+        }
     }
 
     fn hash_stmt(&mut self, stmt: &AstStmt) {

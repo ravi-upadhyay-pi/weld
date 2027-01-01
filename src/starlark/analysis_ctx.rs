@@ -24,12 +24,12 @@ use starlark::values::dict::Dict;
 use starlark::values::dict::DictRef;
 use starlark::values::starlark_value;
 
-use crate::model::CanonicalLabel;
 use crate::starlark::actions::AnalysisCollector;
 use crate::starlark::actions::StarlarkActions;
 use crate::starlark::artifact::StarlarkLabel;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::eval::require_eval_extra;
+use crate::starlark::expand::PreparedExpandInputs;
 use crate::starlark::expand::expand_command_value;
 
 /// Unified Starlark `ctx` object passed to `rule(impl = ...)` and `dynamic_output` callbacks.
@@ -102,18 +102,6 @@ unsafe impl<'v> Trace<'v> for StarlarkAnalysisCtx<'v> {
     }
 }
 
-/// Extracts `(label, collector)` from a `StarlarkAnalysisCtx`.
-pub fn require_analysis_ctx(
-    value: Value<'_>,
-) -> starlark::Result<(CanonicalLabel, Arc<AnalysisCollector>)> {
-    let ctx = value
-        .downcast_ref::<StarlarkAnalysisCtx<'_>>()
-        .ok_or_else(|| {
-            starlark::Error::new_other(anyhow!("expected analysis ctx, got '{}'", value.get_type()))
-        })?;
-    Ok((ctx.label.label.clone(), ctx.collector.clone()))
-}
-
 #[starlark_module]
 fn ctx_methods(builder: &mut MethodsBuilder) {
     #[allow(clippy::too_many_arguments)]
@@ -127,11 +115,11 @@ fn ctx_methods(builder: &mut MethodsBuilder) {
         ordered_outs: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let (label, collector) = require_analysis_ctx(this)?;
+        let ctx = require_analysis_ctx(this)?;
         let extra = require_eval_extra(eval)?;
         let spec = expand_command_value(
-            &label,
-            &collector,
+            &ctx.label.label,
+            &ctx.collector,
             extra.host,
             cmd,
             srcs,
@@ -156,31 +144,44 @@ fn ctx_methods(builder: &mut MethodsBuilder) {
         ordered_outs: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let (label, collector) = require_analysis_ctx(this)?;
+        let ctx = require_analysis_ctx(this)?;
         let extra = require_eval_extra(eval)?;
         let dict = DictRef::from_value(env)
             .ok_or_else(|| starlark::Error::new_other(anyhow!("env must be a dict")))?;
         let mut out_dict = Dict::default();
-        for (key, val) in dict.iter() {
-            let key_str = key
-                .unpack_str()
-                .ok_or_else(|| starlark::Error::new_other(anyhow!("env key must be string")))?;
-            let spec = expand_command_value(
-                &label,
-                &collector,
-                extra.host,
-                val,
-                srcs,
-                deps,
-                tools,
-                outs,
-                ordered_outs,
-                false,
-            )
-            .map_err(starlark::Error::new_other)?;
-            let hashed = eval.heap().alloc(key_str).get_hashed().expect("str hashes");
+        if dict.is_empty() {
+            return Ok(eval.heap().alloc(out_dict));
+        }
+        let prepared = PreparedExpandInputs::new(
+            &ctx.label.label,
+            &ctx.collector,
+            extra.host,
+            srcs,
+            deps,
+            tools,
+            outs,
+            ordered_outs,
+        );
+        prepared.record_tool_host_files();
+        for (hashed, val) in dict.iter_hashed() {
+            if hashed.key().unpack_str().is_none() {
+                return Err(starlark::Error::new_other(anyhow!(
+                    "env key must be string"
+                )));
+            }
+            let spec = prepared
+                .expand(val, false, false)
+                .map_err(starlark::Error::new_other)?;
             out_dict.insert_hashed(hashed, eval.heap().alloc(CmdArgsValue::from_spec(spec)));
         }
         Ok(eval.heap().alloc(out_dict))
     }
+}
+
+fn require_analysis_ctx<'v>(value: Value<'v>) -> starlark::Result<&'v StarlarkAnalysisCtx<'v>> {
+    value
+        .downcast_ref::<StarlarkAnalysisCtx<'v>>()
+        .ok_or_else(|| {
+            starlark::Error::new_other(anyhow!("expected analysis ctx, got '{}'", value.get_type()))
+        })
 }

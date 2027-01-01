@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,6 +63,8 @@ use crate::starlark::providers::ProviderInstance;
 use crate::starlark::providers::ProviderType;
 use crate::starlark::rule_types::FrozenFuncHolder;
 use crate::starlark::rule_types::RuleValue;
+
+pub(crate) const CALLBACK_SLOT_PREFIX: &str = "__weld_cb_";
 
 const RESERVED_RULE_ATTRS: &[&str] = &[
     "name",
@@ -185,11 +188,11 @@ impl<'a> EvalExtra<'a> {
     /// Drains newly constructed `TSetNode`s in creation (topological) order.
     pub fn take_pending_tset_nodes(&self) -> Vec<(String, Arc<TSetNode>)> {
         let mut map = self.pending_tset_nodes.borrow_mut();
-        let order = self.pending_tset_order.borrow_mut();
+        let mut order = self.pending_tset_order.borrow_mut();
         let mut out = Vec::with_capacity(order.len());
-        for id in order.iter() {
-            if let Some(node) = map.remove(id) {
-                out.push((id.clone(), node));
+        for id in order.drain(..) {
+            if let Some(node) = map.remove(&id) {
+                out.push((id, node));
             }
         }
         out
@@ -198,23 +201,21 @@ impl<'a> EvalExtra<'a> {
     /// Allocates a module-private slot name to preserve a callable across module freezing.
     pub fn register_pending_callable(&self, holder: Arc<FrozenFuncHolder>) -> String {
         let mut pending = self.pending_callables.borrow_mut();
-        let slot_name = format!("__weld_cb_{}", pending.len());
+        let slot_name = format!("{CALLBACK_SLOT_PREFIX}{}", pending.len());
         pending.push((slot_name.clone(), holder));
         slot_name
     }
 
     /// Binds every captured callable holder to its frozen value and owning heap ref.
     pub fn bind_frozen_callables(&self, frozen: &FrozenModule) -> Result<()> {
-        let heap_ref = frozen.frozen_heap().clone();
         for (slot_name, holder) in self.pending_callables.borrow().iter() {
             let owned = frozen
                 .get(slot_name)
                 .map_err(|err| anyhow!("missing frozen callback '{slot_name}': {err}"))?;
-            let frozen_val = owned
-                .value()
-                .unpack_frozen()
-                .ok_or_else(|| anyhow!("callback '{slot_name}' was not frozen"))?;
-            holder.bind(frozen_val, heap_ref.clone());
+            if owned.value().unpack_frozen().is_none() {
+                bail!("callback '{slot_name}' was not frozen");
+            }
+            holder.bind(owned);
         }
         Ok(())
     }
@@ -345,7 +346,10 @@ pub fn eval_bzl_module_with_names(
         drop(eval);
         let all_names: Vec<String> = module
             .names_and_visibilities()
-            .map(|(name, _)| name.as_str().to_string())
+            .filter_map(|(name, _)| {
+                let text = name.as_str();
+                (!text.starts_with(CALLBACK_SLOT_PREFIX)).then(|| text.to_string())
+            })
             .collect();
         let frozen = module.freeze().map_err(|err| anyhow!("{err:?}"))?;
         Ok::<_, Error>((frozen, all_names))
@@ -457,14 +461,14 @@ where
     Ok(RuleEvalOutput {
         analysis: AnalysisResult {
             providers,
-            actions: collector.actions.lock().clone(),
-            maps: collector.maps.lock().clone(),
-            dynamics: collector.dynamics.lock().clone(),
+            actions: mem::take(&mut *collector.actions.lock()),
+            maps: mem::take(&mut *collector.maps.lock()),
+            dynamics: mem::take(&mut *collector.dynamics.lock()),
             incompatible: false,
             has_transitive_validations: false,
         },
         tset_nodes: extra.take_pending_tset_nodes(),
-        host_files: collector.host_files.lock().clone(),
+        host_files: mem::take(&mut *collector.host_files.lock()),
         config_reads: extra.config_reads.into_inner().into_iter().collect(),
     })
 }
@@ -516,11 +520,9 @@ pub fn eval_dynamic_callback(
         }
         let mut outputs_dict = Dict::default();
         for id in outputs {
-            let key = heap
-                .alloc(StarlarkArtifact::new(id.clone()))
-                .get_hashed()
-                .map_err(|err| anyhow!("{err}"))?;
-            outputs_dict.insert_hashed(key, heap.alloc(StarlarkArtifact::new(id.clone())));
+            let artifact = heap.alloc(StarlarkArtifact::new(id.clone()));
+            let key = artifact.get_hashed().map_err(|err| anyhow!("{err}"))?;
+            outputs_dict.insert_hashed(key, artifact);
         }
         let ctx_val = heap.alloc(StarlarkAnalysisCtx::new(
             StarlarkLabel::with_root_repo_name(owner.target.clone(), None, host.root_repo_name()),
@@ -541,9 +543,9 @@ pub fn eval_dynamic_callback(
         Ok::<(), Error>(())
     })?;
     Ok(DynamicEvalOutput {
-        actions: collector.actions.lock().clone(),
+        actions: mem::take(&mut *collector.actions.lock()),
         tset_nodes: extra.take_pending_tset_nodes(),
-        host_files: collector.host_files.lock().clone(),
+        host_files: mem::take(&mut *collector.host_files.lock()),
         config_reads: extra.config_reads.into_inner().into_iter().collect(),
     })
 }
@@ -561,6 +563,7 @@ pub fn invoke_rule_decl<'v>(
         )));
     }
     let rule_id = rule.canonical_id().map_err(starlark::Error::new_other)?;
+    args.no_positional_args(eval.heap())?;
     let named = args.names_map()?;
     let mut raw_attrs = BTreeMap::new();
     for (key, val) in named {
@@ -594,11 +597,8 @@ pub fn invoke_rule_decl<'v>(
         if raw_attrs.contains_key(attr_name) {
             continue;
         }
-        if spec.has_default {
-            raw_attrs.insert(
-                attr_name.clone(),
-                spec.default.clone().unwrap_or(RawAttrValue::None),
-            );
+        if let Some(default) = &spec.default {
+            raw_attrs.insert(attr_name.clone(), default.clone());
             continue;
         }
         if is_toolchain_dep_kind(&spec.kind) {
@@ -701,7 +701,7 @@ fn resolve_load_target(
 }
 
 fn stamp_binding_value(val: Value<'_>, export_name: &str, repo: &RepoId, bzl_path: &str) {
-    if export_name.starts_with("__weld_cb_") {
+    if export_name.starts_with(CALLBACK_SLOT_PREFIX) {
         return;
     }
     if let Some(rule) = val.downcast_ref::<RuleValue>() {
@@ -777,18 +777,23 @@ fn parse_visibility(raw: Option<RawAttrValue>, owner_repo: &RepoId) -> Result<Vi
     match val {
         RawAttrValue::None => Ok(Visibility::Private),
         RawAttrValue::List(items) => {
+            let mut has_public = false;
             let mut patterns = Vec::with_capacity(items.len());
             for item in items {
                 let RawAttrValue::Str(text) = item else {
                     bail!("visibility entries must be strings");
                 };
                 if text == "PUBLIC" {
-                    return Ok(Visibility::Public);
+                    has_public = true;
+                    continue;
                 }
                 patterns.push(text);
             }
             let vis = Visibility::Patterns(patterns);
             vis.validate(owner_repo)?;
+            if has_public {
+                return Ok(Visibility::Public);
+            }
             Ok(vis)
         }
         other => bail!("visibility must be a list of strings, got {other:?}"),

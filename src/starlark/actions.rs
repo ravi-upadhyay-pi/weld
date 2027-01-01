@@ -38,7 +38,6 @@ use crate::model::DynamicSpec;
 use crate::model::MapSpec;
 use crate::model::RepoId;
 use crate::model::RuleId;
-use crate::model::TSet;
 use crate::model::TSetNode;
 use crate::model::WriteContent;
 use crate::model::label::normalize_rel_path;
@@ -50,7 +49,9 @@ use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
 use crate::starlark::conv_cmd_json::collect_cmd_outputs;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::conv_cmd_json::starlark_to_json;
+use crate::starlark::conv_cmd_json::try_for_each_projected_spec;
 use crate::starlark::conv_cmd_json::value_to_cmd_args_spec;
+use crate::starlark::eval::CALLBACK_SLOT_PREFIX;
 use crate::starlark::eval::require_eval_extra;
 use crate::starlark::impl_simple_alloc;
 use crate::starlark::providers::TSetType;
@@ -70,6 +71,7 @@ pub struct AnalysisCollector {
     pub bound_outputs: Mutex<BTreeSet<String>>,
     pub next_action_idx: Mutex<u32>,
     pub next_dynamic_idx: Mutex<u32>,
+    is_dynamic: bool,
 }
 
 /// Starlark `ctx.actions` namespace registering build actions, tsets, maps, and dynamics.
@@ -92,6 +94,7 @@ impl AnalysisCollector {
             bound_outputs: Mutex::new(BTreeSet::new()),
             next_action_idx: Mutex::new(0),
             next_dynamic_idx: Mutex::new(0),
+            is_dynamic: false,
         }
     }
 
@@ -104,6 +107,7 @@ impl AnalysisCollector {
     ) -> Self {
         Self {
             next_action_idx: Mutex::new(next_action_idx),
+            is_dynamic: true,
             ..Self::new(owner, rule_id, bzl_module)
         }
     }
@@ -255,17 +259,16 @@ fn actions_methods(builder: &mut MethodsBuilder) {
     ) -> starlark::Result<Value<'v>> {
         let extra = require_eval_extra(eval)?;
         let mut inputs = Vec::new();
-        let encoded = starlark_to_json(value, &mut inputs, &|id| extra.resolve_tset_node(id))
-            .map_err(starlark::Error::new_other)?;
+        let encoded = starlark_to_json(value, with_inputs.then_some(&mut inputs), &|id| {
+            extra.resolve_tset_node(id)
+        })
+        .map_err(starlark::Error::new_other)?;
         let rendered = if pretty {
             serde_json::to_string_pretty(&encoded)
         } else {
             serde_json::to_string(&encoded)
         }
         .map_err(starlark::Error::new_other)?;
-        if !with_inputs {
-            inputs.clear();
-        }
         push_single_output_action(
             this,
             output,
@@ -323,11 +326,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             .map_err(starlark::Error::new_other)?;
         let resolve_tset = |id: &str| extra.resolve_tset_node(id);
         record_cmd_host_tools(&actions.collector, &cmd_spec, &resolve_tset);
-        for (env_key, spec) in &env_map {
-            if is_host_env_tracked(env_key) {
-                record_cmd_host_tools(&actions.collector, spec, &resolve_tset);
-            }
-        }
+        record_env_host_tools(&actions.collector, &env_map, &resolve_tset);
         actions
             .collector
             .push_action(
@@ -447,10 +446,20 @@ fn actions_methods(builder: &mut MethodsBuilder) {
                 "download_file requires at least one url"
             )));
         }
+        let parsed_size_bytes = size_bytes
+            .into_option()
+            .map(|n| {
+                u64::try_from(n).map_err(|_| {
+                    starlark::Error::new_other(anyhow!(
+                        "download_file size_bytes cannot be negative"
+                    ))
+                })
+            })
+            .transpose()?;
         let kind = ActionKind::DownloadFile {
             urls: all_urls,
             sha256: sha256.to_string(),
-            size_bytes: size_bytes.into_option().map(|n| n.max(0) as u64),
+            size_bytes: parsed_size_bytes,
             executable: is_executable,
             output_idx: 0,
         };
@@ -514,6 +523,14 @@ fn actions_methods(builder: &mut MethodsBuilder) {
     ) -> starlark::Result<NoneType> {
         let extra = require_eval_extra(eval)?;
         let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
+        if actions.collector.is_dynamic {
+            return Err(starlark::Error::new_other(anyhow!(
+                "actions.map cannot be called inside dynamic_output"
+            )));
+        }
+        let parsed_max_batch_size = usize::try_from(max_batch_size).map_err(|_| {
+            starlark::Error::new_other(anyhow!("actions.map max_batch_size cannot be negative"))
+        })?;
         let discover_cmd = value_to_cmd_args_spec(discover).map_err(starlark::Error::new_other)?;
         let run_cmd = value_to_cmd_args_spec(run).map_err(starlark::Error::new_other)?;
         let env_map =
@@ -521,11 +538,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         let resolve_tset = |id: &str| extra.resolve_tset_node(id);
         record_cmd_host_tools(&actions.collector, &discover_cmd, &resolve_tset);
         record_cmd_host_tools(&actions.collector, &run_cmd, &resolve_tset);
-        for (env_key, spec) in &env_map {
-            if is_host_env_tracked(env_key) {
-                record_cmd_host_tools(&actions.collector, spec, &resolve_tset);
-            }
-        }
+        record_env_host_tools(&actions.collector, &env_map, &resolve_tset);
         actions.collector.maps.lock().push(MapSpec {
             map_name: name.to_string(),
             discover_cmd,
@@ -539,7 +552,7 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             )
             .map_err(starlark::Error::new_other)?,
             batch,
-            max_batch_size: max_batch_size.max(0) as usize,
+            max_batch_size: parsed_max_batch_size,
             is_test,
         });
         Ok(NoneType)
@@ -555,6 +568,11 @@ fn actions_methods(builder: &mut MethodsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
         let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
+        if actions.collector.is_dynamic {
+            return Err(starlark::Error::new_other(anyhow!(
+                "actions.dynamic_output cannot be called inside dynamic_output"
+            )));
+        }
         let mut dyn_inputs = unpack_artifact_list(NoneOr::Other(dynamic), "dynamic_output dynamic")
             .map_err(starlark::Error::new_other)?;
         dyn_inputs.extend(
@@ -620,9 +638,7 @@ fn push_single_output_action<'v>(
     heap: Heap<'v>,
 ) -> starlark::Result<Value<'v>> {
     let actions = this.downcast_ref::<StarlarkActions>().expect("actions");
-    let out_id = resolve_or_declare_output(&actions.collector, output, is_dir)
-        .map_err(starlark::Error::new_other)?;
-    let (declared, action_idx) = declared_output_and_idx(&out_id, &actions.collector.owner)
+    let (out_id, declared, action_idx) = resolve_single_output(&actions.collector, output, is_dir)
         .map_err(starlark::Error::new_other)?;
     actions
         .collector
@@ -685,7 +701,7 @@ fn resolve_callback_target<'v>(
     if let Some(module) = &collector.bzl_module {
         for name in module.names() {
             let text = name.as_str();
-            if text.starts_with("__weld_cb_") {
+            if text.starts_with(CALLBACK_SLOT_PREFIX) {
                 continue;
             }
             if let Ok((owned, _)) = module.get_any_visibility(text)
@@ -727,18 +743,13 @@ fn spec_uses_absolute(
             root_id,
             name,
             order,
-        } => {
-            let tset = TSet {
-                root_id: root_id.clone(),
-            };
-            tset.traverse(*order, resolve_tset)
-                .into_iter()
-                .any(|(_, node)| {
-                    node.args_projections
-                        .get(name)
-                        .is_some_and(|proj| spec_uses_absolute(proj, resolve_tset))
-                })
-        }
+        } => try_for_each_projected_spec(root_id, name, *order, resolve_tset, |proj| {
+            if spec_uses_absolute(proj, resolve_tset) {
+                bail!("uses absolute");
+            }
+            Ok(())
+        })
+        .is_err(),
         _ => false,
     })
 }
@@ -761,43 +772,30 @@ fn unpack_env_specs(
     Ok(env_map)
 }
 
-fn resolve_or_declare_output(
+fn resolve_single_output(
     collector: &AnalysisCollector,
     output: Value<'_>,
     is_dir: bool,
-) -> Result<ArtifactId> {
-    if let Some(art) = output.downcast_ref::<StarlarkArtifact>() {
-        if let ArtifactId::Declared {
-            owner,
-            short_path,
-            is_dir: art_is_dir,
-            ..
-        } = &art.id
-        {
-            if owner != &collector.owner {
-                bail!(
-                    "cannot bind output artifact '{}' owned by '{}' on target '{}'",
-                    short_path,
-                    owner.target.canonical(),
-                    collector.owner.target.canonical()
-                );
-            }
-            if *art_is_dir != is_dir {
-                bail!(
-                    "output artifact '{}' declared with dir={art_is_dir}, expected dir={is_dir}",
-                    short_path
-                );
-            }
-        }
-        return Ok(art.id.clone());
+) -> Result<(ArtifactId, DeclaredOutput, u32)> {
+    let out_id = if let Some(art) = output.downcast_ref::<StarlarkArtifact>() {
+        art.id.clone()
+    } else if let Some(path) = output.unpack_str() {
+        collector.declare_output(path, is_dir)?
+    } else {
+        bail!(
+            "output expects string or artifact, got '{}'",
+            output.get_type()
+        );
+    };
+    let (declared, action_idx) = declared_output_and_idx(&out_id, &collector.owner)?;
+    if declared.is_dir != is_dir {
+        bail!(
+            "output artifact '{}' declared with dir={}, expected dir={is_dir}",
+            declared.short_path,
+            declared.is_dir
+        );
     }
-    if let Some(path) = output.unpack_str() {
-        return collector.declare_output(path, is_dir);
-    }
-    bail!(
-        "output expects string or artifact, got '{}'",
-        output.get_type()
-    )
+    Ok((out_id, declared, action_idx))
 }
 
 fn declared_output_and_idx(
@@ -849,6 +847,18 @@ fn unpack_artifact_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<A
     list.iter()
         .map(|item| require_artifact(item, context))
         .collect()
+}
+
+fn record_env_host_tools(
+    collector: &AnalysisCollector,
+    env_map: &BTreeMap<String, CmdArgsSpec>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+) {
+    for (env_key, spec) in env_map {
+        if is_host_env_tracked(env_key) {
+            record_cmd_host_tools(collector, spec, resolve_tset);
+        }
+    }
 }
 
 fn record_cmd_host_tools(

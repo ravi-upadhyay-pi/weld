@@ -49,7 +49,6 @@ use crate::starlark::rule_types::FrozenFuncHolder;
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize)]
 pub struct ProviderFieldSpec {
     pub default: Option<ProviderValue>,
-    pub has_default: bool,
     pub doc: String,
 }
 
@@ -200,6 +199,7 @@ impl<'v> StarlarkValue<'v> for ProviderType {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        args.no_positional_args(eval.heap())?;
         let map = args.names_map()?;
         let mut fields = self.defaults.clone();
         for (name, val) in map {
@@ -327,7 +327,7 @@ pub fn build_tset_node<'v>(
                 let projected = func.call(eval, &[val]).map_err(|err| anyhow!("{err}"))?;
                 let extra = require_eval_extra(eval).map_err(|err| anyhow!("{err}"))?;
                 let mut proj_inputs = Vec::new();
-                let json_val = starlark_to_json(projected, &mut proj_inputs, &|id| {
+                let json_val = starlark_to_json(projected, Some(&mut proj_inputs), &|id| {
                     extra.resolve_tset_node(id)
                 })?;
                 json_projections.insert(name.clone(), JsonData::from_serde_json(&json_val));
@@ -415,62 +415,50 @@ fn normalize_builtin_provider_fields(
         return Ok(());
     };
     if *id == CanonicalProviderId::default_info() {
-        return normalize_default_info_fields(fields);
-    }
-    if *id == CanonicalProviderId::run_info() {
-        if let Some(args) = fields.get("args")
-            && !matches!(args, ProviderValue::None)
-        {
-            let spec = provider_value_to_cmd_args_spec(args)?;
-            fields.insert("args".to_string(), ProviderValue::CmdArgs(spec));
-        }
+        normalize_default_info_fields(fields);
         return Ok(());
     }
+    if *id == CanonicalProviderId::run_info() {
+        return normalize_cmd_args_field(fields, "args");
+    }
     if *id == CanonicalProviderId::test_info() {
-        if let Some(command) = fields.get("command")
-            && !matches!(command, ProviderValue::None)
-        {
-            let spec = provider_value_to_cmd_args_spec(command)?;
-            fields.insert("command".to_string(), ProviderValue::CmdArgs(spec));
-        }
-        if let Some(ProviderValue::Dict(env_entries)) = fields.get("env").cloned() {
-            let mut normalized = BTreeMap::new();
-            for (key, val) in env_entries {
-                let spec = provider_value_to_cmd_args_spec(&val)?;
-                normalized.insert(key, ProviderValue::CmdArgs(spec));
+        normalize_cmd_args_field(fields, "command")?;
+        if let Some(ProviderValue::Dict(env_entries)) = fields.get_mut("env") {
+            for val in env_entries.values_mut() {
+                *val = ProviderValue::CmdArgs(provider_value_to_cmd_args_spec(val)?);
             }
-            fields.insert("env".to_string(), ProviderValue::Dict(normalized));
         }
     }
     Ok(())
 }
 
-fn normalize_default_info_fields(fields: &mut BTreeMap<String, ProviderValue>) -> Result<()> {
-    let default_output = fields
-        .get("default_output")
-        .cloned()
-        .unwrap_or(ProviderValue::None);
-    let default_outputs = fields
-        .get("default_outputs")
-        .cloned()
-        .unwrap_or(ProviderValue::None);
-    match (&default_output, &default_outputs) {
-        (ProviderValue::Artifact(art), ProviderValue::None) => {
-            fields.insert(
-                "default_outputs".to_string(),
-                ProviderValue::List(vec![ProviderValue::Artifact(art.clone())]),
-            );
+fn normalize_cmd_args_field(fields: &mut BTreeMap<String, ProviderValue>, key: &str) -> Result<()> {
+    if let Some(value) = fields.get_mut(key)
+        && !matches!(value, ProviderValue::None)
+    {
+        *value = ProviderValue::CmdArgs(provider_value_to_cmd_args_spec(value)?);
+    }
+    Ok(())
+}
+
+fn normalize_default_info_fields(fields: &mut BTreeMap<String, ProviderValue>) {
+    let default_outputs_empty = match fields.get("default_outputs") {
+        None | Some(ProviderValue::None) => true,
+        Some(ProviderValue::List(items)) => items.is_empty(),
+        _ => false,
+    };
+    match (fields.get("default_output"), fields.get("default_outputs")) {
+        (Some(ProviderValue::Artifact(art)), _) if default_outputs_empty => {
+            let single = ProviderValue::List(vec![ProviderValue::Artifact(art.clone())]);
+            fields.insert("default_outputs".to_string(), single);
         }
-        (ProviderValue::Artifact(art), ProviderValue::List(items)) if items.is_empty() => {
-            fields.insert(
-                "default_outputs".to_string(),
-                ProviderValue::List(vec![ProviderValue::Artifact(art.clone())]),
-            );
+        (None | Some(ProviderValue::None), Some(ProviderValue::List(items)))
+            if items.len() == 1 =>
+        {
+            let first = items[0].clone();
+            fields.insert("default_output".to_string(), first);
         }
-        (ProviderValue::None, ProviderValue::List(items)) if items.len() == 1 => {
-            fields.insert("default_output".to_string(), items[0].clone());
-        }
-        (_, ProviderValue::None) => {
+        (_, None | Some(ProviderValue::None)) => {
             fields.insert(
                 "default_outputs".to_string(),
                 ProviderValue::List(Vec::new()),
@@ -490,5 +478,4 @@ fn normalize_default_info_fields(fields: &mut BTreeMap<String, ProviderValue>) -
             ProviderValue::Dict(BTreeMap::new()),
         );
     }
-    Ok(())
 }
