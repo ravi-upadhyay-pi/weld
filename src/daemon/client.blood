@@ -1,0 +1,72 @@
+namespace weld.daemon
+
+/// Only a failed connection may fall back to local execution. Never replay a sent request.
+pub fn request(root: str, cwd: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { weld.error.WeldError } {
+    if runtime_dir().is_empty() { return .None }
+    let message = Request { operation: "run", cwd: cwd.clone(), args: args.clone() }
+    let .Some(response) = exchange(root, message)? else { return .None }
+    .Some(render(move response)?)
+}
+
+priv fn render(move response: Response) -> str needs { std.sys.Stdio } fails { weld.error.WeldError } {
+    if response.failed {
+        std.sys.Stdio.write_out_or_broken_pipe(response.report) catch { e => fail weld.error.from_io("stdout", e) }
+        fail weld.error.msg(response.output)
+    }
+    response.output
+}
+
+pub fn control(root: str, command: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } fails { weld.error.WeldError } {
+    if command != "start" && command != "stop" && command != "status" {
+        fail weld.error.msg("expected daemon start, status, stop or serve")
+    }
+    let operation = if command == "stop" { "stop" } else { "status" }
+    let probe = Request { operation }
+    if runtime_dir().is_empty() { fail weld.error.msg("daemon requires Unix") }
+    if exchange(root, probe)? is .Some(reply) { return reply.output }
+    if command != "start" { return "daemon not running\n" }
+    spawn(root) catch { e => fail weld.error.from_io("daemon start", e) }
+    for _ in 0..100 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        if exchange(root, probe)? is .Some(reply) { return reply.output }
+    }
+    fail weld.error.msg("daemon did not start; try 'weld daemon serve' for details")
+}
+
+priv fn exchange(root: str, message: Request) -> Option<Response>
+    needs { std.sys.Unix, std.sys.Net } fails { weld.error.WeldError } {
+    let path = socket(root)
+    let fd = std.sys.Unix.connect(path) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            if err.kind is .Other(code) && code == std.os.ECONNREFUSED { return .None }
+            fail weld.error.from_io(path, err)
+        }
+    }
+    defer close(move fd)
+    try {
+        check_peer(fd)?
+        send(fd, message)?
+        .Some(receive<Response>(fd, 67108864)?)
+    } catch { e => fail weld.error.from_io(path, e) }
+}
+
+priv fn spawn(root: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command {
+        cwd: root.clone(), args: ["daemon", "serve"], ..std.sys.command(std.sys.Process.self_path()?)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    let result = std.sys.IoChild.detach(move child)
+    match move result {
+        .Ok(_) => ()
+        .Err(err) => {
+            let std.sys.IoDetachError { child: running, error } = move err
+            std.sys.IoChild.abort(move running)
+            fail error
+        }
+    }
+}

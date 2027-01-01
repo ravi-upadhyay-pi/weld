@@ -1,0 +1,73 @@
+namespace weld.exec.sandbox
+
+/// Set the working directory, scratch paths and explicit environment without
+/// inheriting the host's PATH. This does not enforce filesystem isolation.
+pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
+    let dir = root.clone()
+    if cwd is .Some(path) && path != "." && !path.is_empty() {
+        dir = weld.exec.staging.within(root, "$root/${weld.model.label.normalize_rel_path(path)?}")?
+    }
+    let prefix = if dir == root { "" } else { "$root/" }
+    let argv = render(spec, prefix, tsets)?
+    if argv.is_empty() { fail weld.error.msg("command expanded to empty argv") }
+    let vars: Map<str, str> = Map.new()
+    vars.insert("TMPDIR", scratch.clone())
+    vars.insert("WELD_SCRATCH_PATH", scratch.clone())
+    for entry in env {
+        let name = entry.name
+        if name.is_empty() || name.contains("=") { fail weld.error.msg("invalid environment key '$name'") }
+        vars.insert(name.clone(), std.text.join(render(entry.value, prefix, tsets)?, "\n"))
+    }
+    let entries: Vec<str> = []
+    vars.for_each { key, value => entries.push("$key=$value") }
+    let cmd = std.sys.command(program(root, argv[0], vars.lookup("PATH") ?? "")?)
+    cmd.args = argv.slice(1, argv.len())
+    cmd.cwd = dir
+    cmd.env = .Some(entries)
+    if timeout_ms is .Some(ms) {
+        if ms > std.u64.MAX / 1000000 { fail weld.error.msg("action timeout too large") }
+        cmd.timeout_ns = ms * 1000000
+    }
+    cmd
+}
+
+priv fn program(root: str, name: str, search: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if name.starts_with("/") { return name.clone() }
+    let staged = "$root/${weld.model.label.normalize_rel_path(name)?}"
+    if executable(staged) { return staged }
+    if !name.contains("/") && !name.contains("\\") {
+        for dir in search.split(":") {
+            if dir.starts_with("/") && executable("$dir/$name") { return "$dir/$name" }
+        }
+    }
+    fail weld.error.msg("tool '$name' not executable in staged inputs or explicit PATH")
+}
+
+priv fn executable(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File && (stat.mode & 0o111) != 0
+}
+
+priv fn render(spec: weld.model.action.CmdSpec, prefix: str, tsets: Map<str, weld.model.action.TSetNode>) -> Vec<str> fails { weld.error.WeldError } {
+    let args: Vec<str> = []
+    for part in spec.parts {
+        match part {
+            .Literal(s) => args.push(s.clone())
+            .Artifact(id) => args.push("$prefix${weld.exec.staging.relative(id)?}")
+            .TSetRef(id) => {
+                let seen: Set<str> = Set.new()
+                let stack: Vec<str> = [id.clone()]
+                while !stack.is_empty() {
+                    let key = stack.pop() ?? ""
+                    if !seen.insert(key.clone()) { continue }
+                    let .Some(node) = tsets.get_view(key) else { fail weld.error.msg("missing transitive set '$key'") }
+                    for item in node.items { args.push("$prefix${weld.exec.staging.relative(item)?}") }
+                    for i in 0..node.children.len() { stack.push(node.children[node.children.len() - i - 1].clone()) }
+                }
+            }
+        }
+    }
+    args
+}

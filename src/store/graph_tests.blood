@@ -1,0 +1,122 @@
+namespace weld.store.graph
+
+priv fn valid(key: str) -> weld.model.key.NodeRecord {
+    weld.model.key.NodeRecord { key: key.clone(), kind: .Package, state: .Valid, value_rev: 5, value_json: "'quoted'", updated_run_id: 7 }
+}
+
+priv fn dep(key: str, ordinal: u64) -> weld.model.key.Edge {
+    weld.model.key.Edge { dep_key: key.clone(), ordinal, observed_rev: 5 }
+}
+
+test "checkpoint switches dependencies even for equal values" {
+    provide { std.sys.MemFs } {
+        let db = open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        checkpoint(mut db, [], [Entry { node: valid("choice"), edges: [dep("left", 0)] }, Entry { node: valid("target"), edges: [dep("choice", 0)] }], "one")?
+
+        checkpoint(mut db, [], [Entry { node: valid("choice"), edges: [dep("right", 0)] }], "two")?
+        checkpoint(mut db, ["left"], [], "three")?
+
+        assert node(mut db, "target")? == .Some(valid("target"))
+        checkpoint(mut db, ["right"], [], "four")?
+        assert node(mut db, "target")? is .Some(t) && t.state is .Suspect
+    }
+}
+
+test "checkpoint persists downstream marks and snapshot restores ordered observations" {
+    provide { std.sys.MemFs } {
+        let _ = {
+            let db = open("/graph.db")?
+            defer bsqlite.Database.close(move db)
+            checkpoint(mut db, [], [
+                Entry { node: valid("a") },
+                Entry { node: valid("b"), edges: [dep("z", 1), dep("a", 0)] },
+                Entry { node: valid("c"), edges: [dep("b", 0)] }
+            ], "base")?
+            checkpoint(mut db, ["a"], [], "next")?
+        }
+
+        let reopened = open("/graph.db")?
+        defer bsqlite.Database.close(move reopened)
+        let saved = snapshot(mut reopened)?
+        checkpoint(mut reopened, [], [Entry { node: valid("x") }], "other")?
+        restore(mut reopened, saved)?
+
+        assert saved.baseline == "next"
+        assert saved.entries[0].node.state is .Dirty
+        assert saved.entries[1].node.state is .Suspect
+        assert saved.entries[2].node.state is .Suspect
+        assert saved.entries[1].edges == [dep("a", 0), dep("z", 1)]
+        assert snapshot(mut reopened)? == saved
+    }
+}
+
+test "checkpoint rolls back the entire run when an edge ordinal is duplicated" {
+    provide { std.sys.MemFs } {
+        let db = open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        checkpoint(mut db, [], [Entry { node: valid("x"), edges: [dep("a", 0)] }], "before")?
+        let before = snapshot(mut db)?
+
+        let bad = Entry { node: valid("x"), edges: [dep("b", 0), dep("c", 0)] }
+        let result = try checkpoint(mut db, ["x"], [Entry { node: valid("y") }, bad], "after")
+
+        assert result.is_err()
+        assert snapshot(mut db)? == before
+    }
+}
+
+test "compressed snapshot restores a checkpoint and rejects corrupt input without changes" {
+    provide { std.sys.MemFs } {
+        let db = open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        checkpoint(mut db, [], [Entry { node: valid("x"), edges: [dep("a", 0)] }], "base")?
+        let before = snapshot(mut db)?
+        save_snapshot(mut db, "/copy.z")?
+
+        checkpoint(mut db, ["a"], [], "next")?
+        load_snapshot(mut db, "/copy.z")?
+        std.sys.write_text("/copy.z", "corrupt")?
+
+        let rejected: Option<()> = try load_snapshot(mut db, "/copy.z")
+        assert rejected.is_none()
+        assert snapshot(mut db)? == before
+    }
+}
+
+priv fn source(name: str, path: str) -> weld.model.key.NodeRecord {
+    let key = weld.model.key.Key.SourceFile { repo: weld.model.label.RepoId { name: name.clone() }, rel_path: path.clone() }
+    let record = valid(key.encode())
+    record.kind = .SourceFile
+    move record
+}
+
+test "dirty sources select only affected paths and cold repositories" {
+    provide { std.sys.MemFs } {
+        let db = open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        let file = source("", "lib/a")
+        let cold = source("dep", "README")
+        checkpoint(mut db, [], [
+            Entry { node: file.clone() }, Entry { node: cold.clone() },
+            Entry { node: source("", "lib2/a") }, Entry { node: source("other", "lib/a") },
+            Entry { node: valid("package") }
+        ], "base")?
+        let delta = weld.changes.Delta {}
+        delta.changed.insert("", ["lib"])
+        let _ = delta.cold.insert("dep")
+
+        let keys = dirty_sources(mut db, delta)?
+
+        assert keys.len() == 2 && keys.contains(file.key) && keys.contains(cold.key)
+    }
+}
+
+test "dirty sources skip the database for an empty delta" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/uninitialized.db")?
+        defer bsqlite.Database.close(move db)
+
+        assert dirty_sources(mut db, weld.changes.Delta {})?.is_empty()
+    }
+}

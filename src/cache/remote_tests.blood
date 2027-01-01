@@ -1,0 +1,54 @@
+namespace weld.cache.remote
+
+priv fn download_spec() -> weld.model.action.ActionSpec {
+    weld.model.action.ActionSpec {
+        category: "download", identifier: "tool",
+        kind: .Download { url: "file:///tool", sha256: weld.model.digest.sha256_hex("tool"), size_bytes: .Some(4) },
+        outputs: [weld.model.action.DeclaredOutput { short_path: "bin/tool", is_dir: false, executable: true }],
+    }
+}
+
+test "remote metadata must cover exactly the declared outputs" {
+    let spec = download_spec()
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    let tool = weld.model.action.ArtifactValue.File { digest: weld.model.digest.digest_bytes("tool"), executable: true }
+
+    outputs.insert("other", tool.clone())
+    assert (try validate(spec, outputs)).is_err()
+    outputs.insert("bin/tool", tool.clone())
+    assert (try validate(spec, outputs)).is_err()
+    let _ = outputs.remove("other")
+    validate(spec, outputs)?
+}
+
+test "remote metadata rejects incompatible type and missing executable mode" {
+    let spec = download_spec()
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+
+    outputs.insert("bin/tool", .Directory { manifest: weld.model.digest.TreeManifest { entries: [] } })
+    assert (try validate(spec, outputs)).is_err()
+    outputs.insert("bin/tool", .File { digest: weld.model.digest.digest_bytes("tool"), executable: false })
+    assert (try validate(spec, outputs)).is_err()
+}
+
+test "remote download cannot substitute another blob for the pinned content" {
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    outputs.insert("bin/tool", .File { digest: weld.model.digest.digest_bytes("fake"), executable: true })
+
+    assert (try validate(download_spec(), outputs)).is_err()
+}
+
+test "hydrate skips verified local files and symlink targets" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cas = temp.join("cas")?
+        let client = weld.cache.reapi.Client.connect("localhost:1", "", false)?
+        let manifest = weld.model.digest.TreeManifest { entries: [
+            weld.model.digest.TreeEntry { rel_path: "bin/tool", digest: weld.cache.local.put_bytes(cas, "tool")?, executable: true },
+            weld.model.digest.TreeEntry { rel_path: "link", digest: weld.model.digest.digest_bytes("bin/tool"), executable: false, symlink_target: .Some("bin/tool") },
+        ] }
+
+        assert hydrate(client, cas, .Directory { manifest })?
+    }
+}

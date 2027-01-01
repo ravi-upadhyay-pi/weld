@@ -1,0 +1,86 @@
+namespace weld.engine.plan
+
+priv fn request(roots: Map<str, str>, name: str, config: str) -> Plan needs { std.sys.Fs } fails { bsqlite.Error, weld.error.WeldError } {
+    let db = weld.store.graph.open("/graph.db")?
+    defer bsqlite.Database.close(move db)
+    let ledger = weld.engine.ledger.Ledger {}
+    let label = weld.model.label.parse_label(name, weld.model.label.RepoId.root(), "")?
+    let delta = weld.changes.Delta { baseline: name.clone() }
+    let plan = cached(mut db, mut ledger, roots, [label], config)?
+    ledger.flush(mut db, delta)?
+    plan
+}
+
+test "cached_reopen_restores_dependency_order_and_tests" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", """
+            genrule(name: "base", out: "file", cmd: "touch $$(out)")
+            test(name: "left", cmd: "cat $$(location :base)")
+            """)?
+        let cold = request(roots, "left", "cfg")?
+
+        let db = weld.store.graph.open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        let ledger = weld.engine.ledger.Ledger {}
+        assert weld.store.graph.snapshot(mut db)?.entries.len() == 1
+        let left = cold.actions[1].owner.target.clone()
+        let warm = cached(mut db, mut ledger, roots, [left], "cfg")?
+
+        assert warm.actions.len() == 2 && warm.actions[0].owner.target.name == "base"
+        assert warm.tests.contains(warm.actions[1].owner)
+        for step in cold.actions { assert cold.targets.get(step.owner)? == warm.targets.get(step.owner)? }
+        // A hit leaves the overlay empty; evaluating again would stage a new entry.
+        let overlay = weld.store.graph.open("/overlay.db")?
+        defer bsqlite.Database.close(move overlay)
+        ledger.flush(mut overlay, weld.changes.Delta {})?
+        assert weld.store.graph.snapshot(mut overlay)?.entries.is_empty()
+    }
+}
+
+test "cached_changed_module_while_target_skipped_invalidates_after_baseline_moves" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        roots.insert("lib", "/lib")
+        std.sys.Fs.make_dir_all("/app/sub")?
+        std.sys.Fs.make_dir_all("/lib")?
+        std.sys.write_text("/app/BUILD", """
+            load("@lib//:defs.weld", lib)
+            lib.make(name: "a")
+            """)?
+        std.sys.write_text("/app/sub/BUILD", "test(name: \"b\", cmd: \"true\")")?
+        std.sys.write_text("/lib/defs.weld", "rule make() {}")?
+        assert request(roots, "a", "cfg")?.actions.is_empty()
+
+        std.sys.write_text("/lib/defs.weld", "rule make() { return ctx.actions.write(out: \"x\", content: \"ok\") }")?
+        let _ = request(roots, "//sub:b", "cfg")?
+
+        assert request(roots, "a", "cfg")?.actions.len() == 1
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/defs.weld", "rule make() {}")?
+        roots.insert("lib", "/other")
+        assert request(roots, "a", "cfg")?.actions.is_empty()
+    }
+}
+
+test "cached_glob_membership_and_configuration_are_part_of_the_plan" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app/sub")?
+        std.sys.write_text("/app/BUILD", """
+            genrule(name: "main", srcs: glob(["**/*.txt"]), cmd: "true")
+            """)?
+        assert request(roots, "main", "cfg")?.actions[0].inputs.is_empty()
+
+        std.sys.write_text("/app/sub/new.txt", "")?
+
+        assert request(roots, "main", "cfg")?.actions[0].inputs.len() == 1
+        assert request(roots, "main", "next")?.actions[0].owner.config_id == "next"
+        std.sys.write_text("/app/sub/BUILD", "")?
+        assert request(roots, "main", "cfg")?.actions[0].inputs.is_empty()
+    }
+}

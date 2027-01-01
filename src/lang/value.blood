@@ -1,0 +1,135 @@
+namespace weld.lang.eval
+
+priv fn field(fields: Vec<(str, weld.model.provider.ProviderValue)>, key: str) -> Option<weld.model.provider.ProviderValue> {
+    for pair in fields {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn unknown(file: str, span: weld.lang.diag.Span, name: str, names: [str]) -> weld.lang.diag.Diagnostic {
+    let d = weld.lang.diag.diag(file, span, "unknown name '$name'")
+    if weld.lang.diag.did_you_mean(name, names) is .Some(candidate) {
+        d.hint = .Some("did you mean '$candidate'?")
+    }
+    d
+}
+
+priv fn member(file: str, span: weld.lang.diag.Span, value: weld.model.provider.ProviderValue, name: str) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let .Map(fields) = value else { fail weld.lang.diag.diag(file, span, "expected a record or map") }
+    if field(fields, name) is .Some(v) { return v }
+    let names: Vec<str> = []
+    for pair in fields { names.push(pair.0.clone()) }
+    fail unknown(file, span, name, names)
+}
+
+priv fn text(value: weld.model.provider.ProviderValue) -> str {
+    match value {
+        .Str(s) => s.clone()
+        .Int(n) => "$n"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null => "None"
+        _ => std.text.show(value)
+    }
+}
+
+priv fn binary(file: str, span: weld.lang.diag.Span, op: weld.lang.ast.BinaryOp, a: weld.model.provider.ProviderValue, b: weld.model.provider.ProviderValue) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    if op == .Eq { return .Bool(a == b) }
+    if op == .NotEq { return .Bool(a != b) }
+    if a is .Int(x) && b is .Int(y) {
+        let n: i64 = try {
+            match op {
+                .Add => x.checked_add(y)?
+                .Sub => x.checked_sub(y)?
+                .Mul => x.checked_mul(y)?
+                .Div => x.checked_div(y)?
+                .Mod => x.checked_rem(y)?
+                .Lt => return .Bool(x < y)
+                .LtEq => return .Bool(x <= y)
+                .Gt => return .Bool(x > y)
+                .GtEq => return .Bool(x >= y)
+                _ => fail weld.lang.diag.diag(file, span, "expected boolean operands")
+            }
+        } catch {
+            std.Overflow { .. } => fail weld.lang.diag.diag(file, span, "integer overflow")
+            std.DivByZero { .. } => fail weld.lang.diag.diag(file, span, "division by zero")
+            _ => ?
+        }
+        return .Int(n)
+    }
+    if a is .Str(x) && b is .Str(y) {
+        let order = std.text.cmp(x, y)
+        match op {
+            .Add => return .Str("$x$y")
+            .Lt => return .Bool(order == .Less)
+            .LtEq => return .Bool(order != .Greater)
+            .Gt => return .Bool(order == .Greater)
+            .GtEq => return .Bool(order != .Less)
+            _ => {}
+        }
+    }
+    if op == .Add && a is .List(xs) && b is .List(ys) {
+        let result = xs.clone()
+        for v in ys { result.push(v.clone()) }
+        return .List(move result)
+    }
+    fail weld.lang.diag.diag(file, span, "invalid operands for $op")
+}
+
+priv fn matches_type(module: weld.lang.ast.Module, ty: weld.lang.ast.TypeRef, value: weld.model.provider.ProviderValue) -> bool {
+    match ty {
+        .Any => true
+        .Bool => value is .Bool(_)
+        .Int => value is .Int(_)
+        .Str => value is .Str(_)
+        .File => value is .Str(_) || value is .Artifact(_)
+        .Dep => value is .Str(_) || value is .Map(_)
+        .Artifact => value is .Artifact(_) || value is .Map(_)
+        .Cmd => value is .List(_) || value is .Map(_) || value is .Str(_)
+        .Providers => value is .Map(_) || value is .List(_)
+        .Option { inner } => value is .Null || matches_type(module, inner.get(), value)
+        .List { elem } => {
+            let .List(items) = value else { return false }
+            for item in items { if !matches_type(module, elem.get(), item) { return false } }
+            true
+        }
+        .Map { key, val } => {
+            let .Map(fields) = value else { return false }
+            for pair in fields {
+                if !matches_type(module, key.get(), .Str(pair.0.clone())) || !matches_type(module, val.get(), pair.1) { return false }
+            }
+            true
+        }
+        .Named { name } => {
+            let .Map(fields) = value else { return false }
+            if field(fields, r"$type") == .Some(.Str(name.clone())) { return true }
+            let .Some(.Str(tag)) = field(fields, r"$tag") else { return false }
+            for item in module.items {
+                if item is .EnumDef { name: en, variants, .. } && en == name {
+                    for variant in variants { if variant.name == tag { return true } }
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn accepts(mut vars: Map<str, weld.model.provider.ProviderValue>, pat: weld.lang.ast.Pat, v: weld.model.provider.ProviderValue) -> bool {
+    match pat {
+        .Wildcard => true
+        .None => v is .Null
+        .Bool { value } => v == .Bool(value)
+        .Int { value } => v == .Int(value)
+        .Str { value } => v == .Str(value.clone())
+        .Ident { name } => { vars.insert(name.clone(), v.clone()); true }
+        .Tag { name, bindings } => {
+            let .Map(fields) = v else { return false }
+            if field(fields, r"$tag") != .Some(.Str(name.clone())) { return false }
+            for key in bindings {
+                let .Some(bound) = field(fields, key) else { return false }
+                vars.insert(key.clone(), move bound)
+            }
+            true
+        }
+    }
+}

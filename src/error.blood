@@ -1,0 +1,33 @@
+namespace weld.error
+
+/// Unified error type across Weldlang evaluation, build engine, cache, repo, and workspace commands.
+@derive(Eq, Show)
+pub enum WeldError {
+    Diag { diag: weld.lang.diag.Diagnostic, source: str }
+    Msg { message: str }
+    Io { context: str, message: str }
+}
+
+/// Builds a plain message error.
+pub fn msg(message: str) -> WeldError {
+    WeldError.Msg { message: message.clone() }
+}
+
+/// Builds a diagnostic error carrying the source file text for caret rendering.
+pub fn from_diag(diag: weld.lang.diag.Diagnostic, source: str) -> WeldError {
+    WeldError.Diag { diag: diag.clone(), source: source.clone() }
+}
+
+/// Wraps a `std.sys.IoError` with user-facing path/operation context.
+pub fn from_io(context: str, err: std.sys.IoError) -> WeldError {
+    WeldError.Io { context: context.clone(), message: err.kind.message() }
+}
+
+/// Renders a human-readable error message (with caret frame for Weldlang diagnostics).
+pub fn format_error(err: WeldError) -> str {
+    match err {
+        .Diag { diag, source } => weld.lang.diag.render(diag, source)
+        .Msg { message } => "error: $message\n"
+        .Io { context, message } => "error: $context: $message\n"
+    }
+}

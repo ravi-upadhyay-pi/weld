@@ -1,0 +1,36 @@
+namespace weld.model.provider
+
+/// Structured value carried by rule attributes and analysis providers.
+@derive(Eq, Show)
+pub enum ProviderValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Artifact(weld.model.action.ArtifactId)
+    List(Vec<ProviderValue>)
+    Map(Vec<(str, ProviderValue)>)
+}
+
+/// Target declaration emitted during package evaluation.
+@derive(Eq, Show)
+pub struct TargetDecl {
+    pub label: weld.model.label.CanonicalLabel
+    pub rule_module: str
+    pub rule_name: str
+    pub is_test: bool
+    pub attrs: Vec<(str, ProviderValue)>
+    pub deps: Vec<weld.model.label.CanonicalLabel>
+    pub visibility: Vec<str>
+    pub decl_hash: str
+}
+
+@derive(Eq, Show)
+pub struct AnalysisResult {
+    pub label: weld.model.label.ConfiguredLabel
+    pub providers: Vec<(str, ProviderValue)>
+    pub actions: Vec<weld.model.action.ActionSpec>
+    pub default_outputs: Vec<weld.model.action.ArtifactId>
+    pub tsets: Vec<weld.model.action.TSetNode>
+    pub compatible: bool = true
+}

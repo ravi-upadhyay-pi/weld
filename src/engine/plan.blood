@@ -1,0 +1,130 @@
+namespace weld.engine.plan
+
+pub struct Plan {
+    pub targets: Map<weld.model.label.ConfiguredLabel, weld.model.provider.AnalysisResult> = Map.new()
+    pub tests: Set<weld.model.label.ConfiguredLabel> = Set.new()
+    pub actions: Vec<Step> = []
+    // Retain a single module snapshot per owner, shared by all its callbacks.
+    pub modules: Map<weld.model.label.ConfiguredLabel, Vec<weld.lang.ast.Module>> = Map.new()
+}
+
+pub struct Step {
+    pub owner: weld.model.label.ConfiguredLabel
+    pub index: u32
+    pub inputs: Vec<weld.model.action.ArtifactId>
+}
+
+/// Targets are in dependency order. Within a rule, action handles can only
+/// refer to outputs of earlier calls or to the current action's own outputs.
+pub fn schedule(move plan: Plan) -> Plan fails { weld.error.WeldError } {
+    for owner in plan.targets.keys_view() {
+        let .Some(result) = plan.targets.get_view(owner) else { continue }
+        for i in 0..result.actions.len() {
+            let inputs = action_inputs(result, i)?
+            plan.actions.push(Step { owner: owner.clone(), index: i.to_u32(), inputs })
+        }
+    }
+    plan
+}
+
+/// Resolve the target closure without building the execution schedule.
+pub fn analyze(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Plan needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let graph = resolve(roots, labels, config)?
+    graph.plan
+}
+
+priv fn resolve(roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Graph needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let graph = Graph {}
+    for label in labels {
+        visit(mut graph, roots, weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() })?
+    }
+    graph
+}
+
+priv struct Graph {
+    inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}
+    plan: Plan = Plan {}
+    packages: Map<str, weld.engine.loading.Package> = Map.new()
+    active: Set<weld.model.label.ConfiguredLabel> = Set.new()
+}
+
+priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.ConfiguredLabel) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if graph.plan.targets.contains(owner) { return }
+    if !graph.active.insert(owner.clone()) { fail weld.error.msg("dependency cycle at ${owner.target.format()}") }
+    let label = owner.target
+    let key = "${label.repo.format()}//${label.pkg}"
+    if !graph.packages.contains(key) {
+        graph.packages.insert(key.clone(), weld.engine.loading.load_observed(roots, label.repo, label.pkg, mut graph.inputs)?)
+    }
+    let .Some(package) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
+    let target = package.targets.get(label.name) ?? fail weld.error.msg("unknown target '${label.format()}'")
+    let deps: Map<str, weld.model.provider.AnalysisResult> = Map.new()
+    for raw in target.deps {
+        let dep = weld.model.label.ConfiguredLabel { target: weld.model.label.parse_label(raw, label.repo, label.pkg)?, config_id: owner.config_id.clone() }
+        visit(mut graph, roots, dep)?
+        deps.insert(raw.clone(), graph.plan.targets.get(dep) ?? fail weld.error.msg("missing dependency '${dep.format()}'"))
+    }
+    let .Some(loaded) = graph.packages.get_view(key) else { fail weld.error.msg("missing package $key") }
+    for module in loaded.modules {
+        if module.file != target.module { continue }
+        let result = weld.engine.analysis.analyze(owner, target.call, module, loaded.modules, deps)?
+        for action in result.actions {
+            if action.kind is .Dynamic { .. } {
+                graph.plan.modules.insert(owner.clone(), loaded.modules.clone())
+                break
+            }
+        }
+        graph.plan.targets.insert(owner.clone(), move result)
+        if target.is_test { let _ = graph.plan.tests.insert(owner.clone()) }
+        let _ = graph.active.remove(owner)
+        return
+    }
+    fail weld.error.msg("missing rule module '${target.module}'")
+}
+
+pub fn action_inputs(result: weld.model.provider.AnalysisResult, index: u64) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
+    spec_inputs(result.label, index.to_u32(), result.actions[index], result.tsets)?
+}
+
+/// Collect referenced artifacts without treating the action's own outputs as inputs.
+pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: weld.model.action.ActionSpec, sets: Vec<weld.model.action.TSetNode>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
+    let ids: Set<weld.model.action.ArtifactId> = Set.new()
+    match spec.kind {
+        .Run { cmd, env, .. } => {
+            collect(mut ids, cmd, sets)?
+            for entry in env { collect(mut ids, entry.value, sets)? }
+        }
+        .Copy { src, .. } => { let _ = ids.insert(src.clone()) }
+        .Extract { archive, .. } => { let _ = ids.insert(archive.clone()) }
+        .Map { discover_cmd, batch_cmd, inputs } => {
+            for id in inputs { let _ = ids.insert(id.clone()) }
+            collect(mut ids, discover_cmd, sets)?
+            collect(mut ids, batch_cmd, sets)?
+        }
+        .Dynamic { inputs, .. } => { for id in inputs { let _ = ids.insert(id.clone()) } }
+        .Write { .. } | .Download { .. } => {}
+    }
+    let inputs: Vec<weld.model.action.ArtifactId> = []
+    for id in ids.items_view() {
+        if id is .Declared { owner, action_idx, .. } && owner == label && action_idx == index { continue }
+        if id is .Projected { owner, action_idx, .. } && owner == label && action_idx == index { continue }
+        inputs.push(id.clone())
+    }
+    inputs
+}
+
+priv fn collect(mut ids: Set<weld.model.action.ArtifactId>, cmd: weld.model.action.CmdSpec, sets: Vec<weld.model.action.TSetNode>) fails { weld.error.WeldError } {
+    let pending: Vec<str> = []
+    for part in cmd.parts {
+        if part is .Artifact(id) { let _ = ids.insert(id.clone()) }
+        if part is .TSetRef(key) { pending.push(key.clone()) }
+    }
+    let seen: Set<str> = Set.new()
+    while !pending.is_empty() {
+        let key = pending.pop() ?? break
+        if !seen.insert(key.clone()) { continue }
+        let node = sets.find { item => item.id == key } ?? fail weld.error.msg("missing transitive set '$key'")
+        for id in node.items { let _ = ids.insert(id.clone()) }
+        for child in node.children { pending.push(child.clone()) }
+    }
+}

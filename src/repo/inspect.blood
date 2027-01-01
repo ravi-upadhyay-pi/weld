@@ -1,0 +1,142 @@
+namespace weld.repo
+
+/// Report declared metadata without fetching dependencies or writing pins.
+pub fn inspect(d: Discovery, command: str, json: bool) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if command == "workspace" {
+        if d.workspace_root.is_empty() { fail weld.error.msg("no workspace() found") }
+        let report = status(d.workspace_root)?
+        if json { return "${std.json.encode(report)}\n" }
+        let text = "Workspace: ${report.root}\n"
+        if !report.members.is_empty() { text.push("  members: ${std.text.join(report.members, ", ")}\n") }
+        for repo in report.repos {
+            let state = if repo.exists { "ok" } else { "missing" }
+            text.push("  repo ${repo.name} [$state]: ${repo.path}\n")
+        }
+        for conflict in report.conflicts {
+            text.push("  conflict ${conflict.canonical_origin}\n")
+            for pin in conflict.pins { text.push("    ${pin.owner} (${pin.dep_name}): ${pin.rev}\n") }
+        }
+        return text
+    }
+    if d.repo_root.is_empty() { fail weld.error.msg("no repo() found") }
+    let m = manifest_at(d.repo_root)?
+    let report = Report { name: m.name.clone(), config: m.config.clone(), toolchains: m.toolchains.clone() }
+    if m.storage.remote_endpoint is .Some(address) { report.remote_cache = .Some(Cache { address: address.clone(), upload: m.upload, tls: m.tls }) }
+    for dep in m.deps {
+        report.deps.push(Dependency {
+            name: dep.name.clone(), kind: "git", url: .Some(dep.url.clone()), canonical_origin: .Some(origin(dep.url)),
+            rev: optional(dep.rev), branch: optional(dep.branch), branches: dep.branches.clone()
+        })
+    }
+    for name in m.locals.keys_view() {
+        report.deps.push(Dependency { name: name.clone(), kind: "path", path: m.locals.lookup(name) })
+    }
+    report.deps.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    if json { return "${std.json.encode(report)}\n" }
+    let out = "Repo: ${report.name}\n"
+    for dep in report.deps {
+        let target = dep.url.clone() ?? (dep.path.clone() ?? "")
+        let pin = dep.rev.clone() ?? (dep.branch.clone() ?? "")
+        out.push("  dep ${dep.name} (${dep.kind}): $target")
+        if !pin.is_empty() { out.push(" @$pin") }
+        out.push("\n")
+    }
+    if !report.toolchains.is_empty() { out.push("  toolchains: ${std.text.join(report.toolchains, ", ")}\n") }
+    if report.remote_cache is .Some(cache) { out.push("  remote_cache: ${cache.address} (upload=${cache.upload}, tls=${cache.tls})\n") }
+    out
+}
+
+priv fn optional(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+@derive(std.Json)
+priv struct Report {
+    name: str
+    deps: Vec<Dependency> = []
+    config: Map<str, Map<str, str>>
+    toolchains: Vec<str>
+    remote_cache: Option<Cache> = .None
+}
+
+@derive(std.Json)
+priv struct Cache {
+    address: str
+    upload: bool
+    tls: bool
+}
+
+@derive(std.Json)
+priv struct Dependency {
+    name: str
+    kind: str
+    url: Option<str> = .None
+    canonical_origin: Option<str> = .None
+    path: Option<str> = .None
+    rev: Option<str> = .None
+    branch: Option<str> = .None
+    branches: Map<str, str> = Map.new()
+}
+
+@derive(std.Json)
+priv struct Status {
+    root: str
+    members: Vec<str> = []
+    repos: Vec<Member> = []
+    conflicts: Vec<Conflict> = []
+}
+
+@derive(std.Json)
+priv struct Member {
+    name: str
+    path: str
+    exists: bool
+    repo_name: Option<str>
+}
+
+@derive(std.Json)
+priv struct Conflict {
+    canonical_origin: str
+    pins: Vec<ConflictPin>
+}
+
+@derive(std.Json, Eq, Ord)
+priv struct ConflictPin {
+    owner: str
+    dep_name: str
+    rev: str
+}
+
+priv fn status(root: str) -> Status needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let m = discover(root)?.manifest
+    let report = Status { root: root.clone(), members: m.members.clone() }
+    let seen: Set<str> = Set.new()
+    let groups: Map<str, Vec<ConflictPin>> = Map.new()
+    for name in m.locals.keys_view() {
+        let path = m.locals.get(name) ?? continue
+        let exists = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
+        let child = if exists { manifest_at(path)? } else { Manifest {} }
+        report.repos.push(Member { name: name.clone(), path: path.clone(), exists, repo_name: optional(child.name) })
+        if child.name.is_empty() || !seen.insert(path.clone()) { continue }
+        if m.members.is_empty() { report.members.push(child.name.clone()) }
+        for dep in child.deps {
+            if dep.rev.is_empty() { continue }
+            let id = origin(dep.url)
+            let values = groups.remove(id) ?? []
+            values.push(ConflictPin { owner: child.name.clone(), dep_name: dep.name.clone(), rev: dep.rev.clone() })
+            groups.insert(id, move values)
+        }
+    }
+    for id in groups.keys_view() {
+        let values = groups.get(id) ?? continue
+        let revisions: Set<str> = Set.new()
+        for pin in values { let _ = revisions.insert(pin.rev.clone()) }
+        if revisions.len() < 2 { continue }
+        values.sort()
+        report.conflicts.push(Conflict { canonical_origin: id.clone(), pins: values })
+    }
+    report.members.sort()
+    report.repos.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    report.conflicts.sort_by { a, b => std.text.cmp(a.canonical_origin, b.canonical_origin) }
+    report
+}

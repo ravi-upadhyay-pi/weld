@@ -1,0 +1,298 @@
+namespace weld.lang.lexer
+
+/// Kind of token emitted by the Weldlang single-pass lexer.
+@derive(Eq, Show)
+pub enum TokenKind {
+    // Literals and identifiers
+    Ident { name: str }
+    Int { value: i64 }
+    Str { value: str }
+    InterpStr { raw: str }
+    // Keywords
+    KwLoad
+    KwConst
+    KwStruct
+    KwEnum
+    KwFn
+    KwRule
+    KwTestRule
+    KwLet
+    KwFor
+    KwIn
+    KwIf
+    KwElse
+    KwMatch
+    KwReturn
+    KwTrue
+    KwFalse
+    KwNone
+    // Punctuation
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Comma
+    Colon
+    Dot
+    FatArrow
+    Arrow
+    // Operators
+    Eq
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Bang
+    AndAnd
+    OrOr
+    // Structural
+    Newline
+    Eof
+}
+
+/// One token paired with its exact `[start, end)` byte span in the source file.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: weld.lang.diag.Span
+}
+
+/// Lexes `source` into tokens, tracking exact spans and collapsing consecutive newlines.
+pub fn tokenize(file: str, source: str) -> Vec<Token> fails { weld.lang.diag.Diagnostic } {
+    if source.len() > std.u32.MAX.to_u64() {
+        fail weld.lang.diag.diag(file, weld.lang.diag.Span.empty(), "source exceeds span range")
+    }
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    let len = source.len()
+    while i < len {
+        let b = source.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            if !tokens.is_empty() && tokens[tokens.len() - 1].kind != TokenKind.Newline {
+                tokens.push(Token { kind: .Newline, span: span_u64(i, i + 1) })
+            }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < len && source.byte(i + 1) == '/' {
+            i += 2
+            while i < len && source.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < len && source.byte(i + 1) == '*' {
+            fail weld.lang.diag.diag_hint(
+                file
+                span_u64(i, i + 2)
+                "block comments '/* ... */' are not supported in Weldlang"
+                "use '//' line comments instead"
+            )
+        }
+        let start = i
+        let (kind, next_i) = if b == '"' {
+            lex_string(file, source, i)?
+        } else if std.text.is_ascii_digit(b) {
+            lex_int(file, source, i)?
+        } else if is_ident_start(b) {
+            i += 1
+            while i < len && is_ident_cont(source.byte(i)) {
+                i += 1
+            }
+            (keyword_or_ident(source[start..i].clone()), i)
+        } else {
+            lex_punct(file, source, i)?
+        }
+        tokens.push(Token { kind, span: span_u64(start, next_i) })
+        i = next_i
+    }
+    tokens.push(Token { kind: .Eof, span: span_u64(len, len) })
+    tokens
+}
+
+/// Returns true when `b` can start an identifier.
+pub fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+/// Returns true when `b` can continue an identifier.
+pub fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn keyword_or_ident(move word: str) -> TokenKind {
+    match word {
+        "load" => .KwLoad
+        "const" => .KwConst
+        "struct" => .KwStruct
+        "enum" => .KwEnum
+        "fn" => .KwFn
+        "rule" => .KwRule
+        "test_rule" => .KwTestRule
+        "let" => .KwLet
+        "for" => .KwFor
+        "in" => .KwIn
+        "if" => .KwIf
+        "else" => .KwElse
+        "match" => .KwMatch
+        "return" => .KwReturn
+        "true" => .KwTrue
+        "false" => .KwFalse
+        "None" => .KwNone
+        _ => .Ident { name: move word }
+    }
+}
+
+priv fn lex_int(file: str, source: str, start: u64) -> (TokenKind, u64) fails { weld.lang.diag.Diagnostic } {
+    let i = start + 1
+    while i < source.len() && (std.text.is_ascii_digit(source.byte(i)) || source.byte(i) == '_') {
+        i += 1
+    }
+    let digits = source[start..i].clone()
+    let value = std.num.parse_i64(digits.replace("_", "")) catch {
+        _ => fail weld.lang.diag.diag(file, span_u64(start, i), "integer literal out of 64-bit range")
+    }
+    (.Int { value }, i)
+}
+
+priv fn lex_string(file: str, source: str, start: u64) -> (TokenKind, u64) fails { weld.lang.diag.Diagnostic } {
+    let len = source.len()
+    if start + 2 < len && source.byte(start + 1) == '"' && source.byte(start + 2) == '"' {
+        return lex_triple_string(file, source, start)?
+    }
+    let i = start + 1
+    let out = std.bytes.Bytes.new()
+    let has_interp = false
+    while i < len {
+        let b = source.byte(i)
+        if b == '"' {
+            let end = i + 1
+            let kind = if has_interp {
+                TokenKind.InterpStr { raw: source[(start + 1)..i].clone() }
+            } else {
+                TokenKind.Str { value: std.text.from_utf8_lossy(out) }
+            }
+            return (kind, end)
+        }
+        if b == '\n' {
+            fail weld.lang.diag.diag_hint(
+                file
+                span_u64(start, i)
+                "unterminated string literal"
+                "close with '\"' or use '\"\"\"...\"\"\"' for multiline strings"
+            )
+        }
+        if b == '\\' {
+            if i + 1 >= len {
+                fail weld.lang.diag.diag(file, span_u64(start, len), "unterminated escape sequence")
+            }
+            let esc = source.byte(i + 1)
+            push_escape(file, span_u64(i, i + 2), esc, mut out)?
+            i += 2
+            continue
+        }
+        if b == '$' && i + 1 < len && (source.byte(i + 1) == '{' || is_ident_start(source.byte(i + 1))) {
+            has_interp = true
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    fail weld.lang.diag.diag(file, span_u64(start, len), "unterminated string literal")
+}
+
+priv fn lex_triple_string(file: str, source: str, start: u64) -> (TokenKind, u64) fails { weld.lang.diag.Diagnostic } {
+    let len = source.len()
+    let body_start = start + 3
+    if body_start < len && source.byte(body_start) == '\r' {
+        body_start += 1
+    }
+    if body_start < len && source.byte(body_start) == '\n' {
+        body_start += 1
+    }
+    let i = body_start
+    while i + 2 < len {
+        if source.byte(i) == '"' && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+            let value = source[body_start..i].clone()
+            let end = i + 3
+            return (.Str { value }, end)
+        }
+        i += 1
+    }
+    fail weld.lang.diag.diag(file, span_u64(start, len), "unterminated multiline string literal")
+}
+
+/// Decodes one `\` escape character into `out` (shared by lexer and string-interpolation parser).
+pub fn push_escape(
+    file: str,
+    span: weld.lang.diag.Span,
+    esc: u8,
+    mut out: std.bytes.Bytes,
+) fails { weld.lang.diag.Diagnostic } {
+    match esc {
+        'n' => out.push_byte('\n')
+        'r' => out.push_byte('\r')
+        't' => out.push_byte('\t')
+        '\\' => out.push_byte('\\')
+        '"' => out.push_byte('"')
+        '$' => out.push_byte('$')
+        '0' => out.push_byte(0)
+        _ => fail weld.lang.diag.diag(file, span, "unknown escape sequence '\\${byte_str(esc)}'")
+    }
+}
+
+priv fn lex_punct(file: str, source: str, i: u64) -> (TokenKind, u64) fails { weld.lang.diag.Diagnostic } {
+    let b = source.byte(i)
+    let next: u8 = if i + 1 < source.len() { source.byte(i + 1) } else { 0 }
+    match b {
+        '(' => (.LParen, i + 1)
+        ')' => (.RParen, i + 1)
+        '[' => (.LBracket, i + 1)
+        ']' => (.RBracket, i + 1)
+        '{' => (.LBrace, i + 1)
+        '}' => (.RBrace, i + 1)
+        ',' => (.Comma, i + 1)
+        ':' => (.Colon, i + 1)
+        '.' => (.Dot, i + 1)
+        '+' => (.Plus, i + 1)
+        '*' => (.Star, i + 1)
+        '/' => (.Slash, i + 1)
+        '%' => (.Percent, i + 1)
+        '-' => if next == '>' { (.Arrow, i + 2) } else { (.Minus, i + 1) }
+        '=' => if next == '=' { (.EqEq, i + 2) } else if next == '>' { (.FatArrow, i + 2) } else { (.Eq, i + 1) }
+        '!' => if next == '=' { (.BangEq, i + 2) } else { (.Bang, i + 1) }
+        '<' => if next == '=' { (.LtEq, i + 2) } else { (.Lt, i + 1) }
+        '>' => if next == '=' { (.GtEq, i + 2) } else { (.Gt, i + 1) }
+        '&' => if next == '&' { (.AndAnd, i + 2) } else { fail weld.lang.diag.diag_hint(file, span_u64(i, i + 1), "unexpected '&'", "use '&&' for logical and") }
+        '|' => if next == '|' { (.OrOr, i + 2) } else { fail weld.lang.diag.diag_hint(file, span_u64(i, i + 1), "unexpected '|'", "use '||' for logical or") }
+        _ => {
+            let end = i + 1
+            while end < source.len() && !source.is_char_boundary(end) {
+                end += 1
+            }
+            fail weld.lang.diag.diag(file, span_u64(i, end), "unexpected character '${source[i..end]}'")
+        }
+    }
+}
+
+priv fn span_u64(start: u64, end: u64) -> weld.lang.diag.Span {
+    weld.lang.diag.Span.new(start.to_u32(), end.to_u32())
+}
+
+priv fn byte_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    std.text.from_utf8_lossy(buf)
+}

@@ -1,0 +1,171 @@
+namespace weld.engine.mapped
+
+priv fn shell(script: str) -> weld.model.action.CmdSpec {
+    weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(script.clone())] }
+}
+
+priv fn mapped_action(batch: str) -> weld.model.action.ActionSpec {
+    let discover_cmd = shell(r#"echo '{"cases":[{"id":"a","fingerprint":"1"},{"id":"b","fingerprint":"2"}]}' > "$WELD_MANIFEST""#)
+    let kind = weld.model.action.ActionKind.Map { discover_cmd, batch_cmd: shell(batch), inputs: [] }
+    weld.model.action.ActionSpec { category: "test", identifier: "map", kind, outputs: [] }
+}
+
+priv fn test_owner() -> weld.model.label.ConfiguredLabel {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "suite" }
+    weld.model.label.ConfiguredLabel { target, config_id: "cfg" }
+}
+
+test "run retries failed cases without rerunning passes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"if /bin/grep -q '"a"' "$WELD_REQUEST"; then
+            echo '{"results":[{"id":"b","outcome":"fail","stderr":"oops"},{"id":"a","outcome":"pass","duration_ms":5}]}' > "$WELD_REPORT"
+            exit 1
+        fi
+        echo '{"results":[{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
+
+        let first = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})?
+        let second = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})?
+
+        assert !first.passed && first.cases[1].output == "oops"
+        assert second.passed && second.cases[0].cached && !second.cases[1].cached
+        assert second.cases[0].duration_ms == 5
+    }
+}
+
+test "run scopes cached passes to the configured owner" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let owner = test_owner()
+        let _ = run(owner, spec, temp.path(), temp.path(), weld.cli.Options {})?
+
+        let repeat = run(owner, spec, temp.path(), temp.path(), weld.cli.Options {})?
+        owner.config_id = "different"
+        let other = run(owner, spec, temp.path(), temp.path(), weld.cli.Options {})?
+
+        assert repeat.cases[0].cached && repeat.cases[1].cached
+        assert !other.cases[0].cached && !other.cases[1].cached
+    }
+}
+
+test "run rejects incomplete batches before caching any pass" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"echo '{"results":[{"id":"a","outcome":"pass"}]}' > "$WELD_REPORT""#)
+
+        let result = try run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})
+
+        assert result.is_err()
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}
+
+test "run invalidates only cases whose fingerprint or input changed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let batch = shell(r#"if /bin/grep -q '"a"' "$WELD_REQUEST"; then
+            echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT"
+        else
+            echo '{"results":[{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT"
+        fi"#)
+        let discover = shell(r#"/bin/cat cases > "$WELD_MANIFEST""#)
+        let input = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "data" }
+        let kind = weld.model.action.ActionKind.Map { discover_cmd: discover, batch_cmd: batch, inputs: [input] }
+        let spec = weld.model.action.ActionSpec { category: "test", identifier: "map", kind, outputs: [] }
+        let path = "${temp.path()}/cases"
+        let cases = r#"{"cases":[{"id":"a","fingerprint":"1"},{"id":"b","fingerprint":"2","inputs":["data"]}]}"#
+        std.sys.write_text("${temp.path()}/data", "first")?
+        std.sys.write_text(path, cases)?
+        let _ = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})?
+
+        std.sys.write_text(path, cases.replace("2", "3"))?
+        let report = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})?
+
+        assert report.cases[0].cached && !report.cases[1].cached
+
+        std.sys.write_text("${temp.path()}/data", "second")?
+        let modified = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})?
+
+        assert modified.cases[0].cached && !modified.cases[1].cached
+    }
+}
+
+test "run exact case overrides substring filter and rejects unknown cases" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"echo '{"results":[{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let options = weld.cli.Options { case_filter: "b", filter: "a" }
+
+        let report = run(test_owner(), spec, temp.path(), temp.path(), options)?
+        options.case_filter = "missing"
+        let missing = try run(test_owner(), spec, temp.path(), temp.path(), options)
+
+        assert report.cases.len() == 1 && report.cases[0].key == "b"
+        let .Err(error) = missing else { fail weld.error.msg("expected unknown case error") }
+        assert weld.error.format_error(error).contains("unknown test case 'missing'")
+    }
+}
+
+test "run substring filter skips nonmatching cases and allows no matches" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let discover_cmd = shell(r#"echo '{"cases":[{"id":"suite.one","fingerprint":"1"},{"id":"suite.two","fingerprint":"1"}]}' > "$WELD_MANIFEST""#)
+        let batch_cmd = shell(r#"echo '{"results":[{"id":"suite.one","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let kind = weld.model.action.ActionKind.Map { discover_cmd, batch_cmd, inputs: [] }
+        let spec = weld.model.action.ActionSpec { category: "test", identifier: "map", kind, outputs: [] }
+
+        let report = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options { filter: "one" })?
+        let empty = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options { filter: "none" })?
+
+        assert report.cases.len() == 1 && report.cases[0].key == "suite.one"
+        assert empty.passed && empty.cases.is_empty()
+    }
+}
+
+test "run forced failure invalidates previous pass" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"if [ -f fail ]; then
+            echo '{"results":[{"id":"a","outcome":"fail"}]}' > "$WELD_REPORT"
+        else
+            echo '{"results":[{"id":"a","outcome":"pass"}]}' > "$WELD_REPORT"
+        fi"#)
+        let options = weld.cli.Options { case_filter: "a" }
+        let first = run(test_owner(), spec, temp.path(), temp.path(), options)?
+        std.sys.write_text("${temp.path()}/fail", "")?
+
+        options.rerun = true
+        let forced = run(test_owner(), spec, temp.path(), temp.path(), options)?
+        options.rerun = false
+        let repeat = run(test_owner(), spec, temp.path(), temp.path(), options)?
+
+        assert first.passed && !forced.passed && !forced.cases[0].cached
+        assert !repeat.passed && !repeat.cases[0].cached
+    }
+}
+
+test "run aborted rerun invalidates only selected passes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"if [ -f abort ]; then exit 2; fi
+        echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let _ = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})?
+        std.sys.write_text("${temp.path()}/abort", "")?
+
+        let aborted = try run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options { case_filter: "a", rerun: true })
+        let retry = try run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options { case_filter: "a" })
+        let untouched = run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options { case_filter: "b" })?
+
+        assert aborted.is_err() && retry.is_err()
+        assert untouched.cases[0].cached
+    }
+}

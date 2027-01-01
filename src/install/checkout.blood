@@ -1,0 +1,24 @@
+namespace weld.install
+
+/// Clone into a fresh caller-owned temporary directory and select the repository to build.
+pub fn checkout(opt: weld.cli.Options, dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if opt.git.is_empty() || opt.rev.starts_with("-") { fail weld.error.msg("invalid Git source or revision") }
+    let rel = relative_dir(opt.subdir)?
+    let root = std.sys.Fs.resolve("$dir/repo") catch { e => fail weld.error.from_io(dir, e) }
+    git("", ["clone", "--no-checkout", "--", opt.git.clone(), root.clone()])?
+    git(root, ["checkout", if opt.rev.is_empty() { "HEAD" } else { opt.rev.clone() }, "--"])?
+    let path = weld.exec.staging.within(root, "$root/$rel")?
+    let info = std.sys.Fs.stat(path) catch { e => fail weld.error.from_io(path, e) }
+    if info.kind != .Dir { fail weld.error.msg("not a directory: $path") }
+    path
+}
+
+priv fn relative_dir(subdir: str) -> str fails { weld.error.WeldError } {
+    if subdir.is_empty() || subdir == "." { "." } else { weld.model.label.normalize_rel_path(subdir)? }
+}
+
+priv fn git(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { weld.error.WeldError } {
+    let cmd = std.sys.Command { cwd: cwd.clone(), args: args.clone(), ..std.sys.command("git") }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail weld.error.from_io("git", e) }
+    if !(out.status is .Code(0)) { fail weld.error.msg("git ${args[0]} failed: ${out.stderr.trim()}") }
+}

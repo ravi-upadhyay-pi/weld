@@ -1,0 +1,163 @@
+namespace weld.store.graph
+
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub node: weld.model.key.NodeRecord
+    pub edges: Vec<weld.model.key.Edge> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Snapshot {
+    pub entries: Vec<Entry>
+    pub baseline: str
+}
+
+pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer bsqlite.Database.close(move db)
+    db.transaction() { mut tx =>
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind INTEGER, state INTEGER, rev INTEGER, payload TEXT, run INTEGER)")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS node_keys ON nodes(kind, id)")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS edges (owner TEXT, dep TEXT, ordinal INTEGER, rev INTEGER, PRIMARY KEY(owner, ordinal))")?
+        let _ = tx.exec("CREATE INDEX IF NOT EXISTS consumers ON edges(dep)")?
+        let _ = tx.exec("CREATE TABLE IF NOT EXISTS baseline (id INTEGER PRIMARY KEY, value TEXT)")?
+    }?
+    move db
+}
+
+pub fn node(mut db: bsqlite.Database, key: str) -> Option<weld.model.key.NodeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT * FROM nodes WHERE id=?", [bsqlite.OwnedVal.text(key)])?
+    let .Some(row) = rows.get(0) else { return .None }
+    .Some(decode(row)?)
+}
+
+pub fn edges(mut db: bsqlite.Database, key: str) -> Vec<weld.model.key.Edge> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT dep, ordinal, rev FROM edges WHERE owner=? ORDER BY ordinal", [bsqlite.OwnedVal.text(key)])?
+    let result: Vec<weld.model.key.Edge> = []
+    for row in rows.rows {
+        result.push(weld.model.key.Edge { dep_key: text(row, 0)?, ordinal: number(row, 1)?, observed_rev: number(row, 2)? })
+    }
+    move result
+}
+
+/// Match path changes against source keys only, without loading node payloads.
+pub fn dirty_sources(mut db: bsqlite.Database, delta: weld.changes.Delta) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if delta.changed.len() == 0 && delta.cold.len() == 0 { return [] }
+    let kind = weld.model.key.KeyKind.SourceFile.as_i64()
+    let rows = db.query_params("SELECT id FROM nodes WHERE kind=?", [.Int(kind)])?
+    let result: Vec<str> = []
+    for row in rows.rows {
+        let id = text(row, 0)?
+        let key = weld.model.key.Key.decode(id) catch { _ => fail bsqlite.Error.Corrupt }
+        let .SourceFile { repo, rel_path } = key else { fail .Corrupt }
+        if delta.affects(repo.name, rel_path) { result.push(move id) }
+    }
+    move result
+}
+
+/// Publish a command's change marks, recomputed entries and checkout baseline atomically.
+pub fn checkpoint(mut db: bsqlite.Database, roots: [str], updates: [Entry], baseline: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction() { mut tx =>
+        mark(mut tx, roots)?
+        publish(mut tx, updates, baseline)?
+    }?
+}
+
+pub fn baseline(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT value FROM baseline WHERE id=1")?
+    let .Some(row) = rows.get(0) else { return "" }
+    text(row, 0)?
+}
+
+pub fn snapshot(mut db: bsqlite.Database) -> Snapshot needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction() { mut tx =>
+        let entries: Vec<Entry> = []
+        let rows = tx.query("SELECT * FROM nodes ORDER BY id")?
+        for row in rows.rows {
+            let record = decode(row)?
+            let deps = edges(mut tx, record.key)?
+            entries.push(Entry { node: move record, edges: move deps })
+        }
+        Snapshot { entries: move entries, baseline: baseline(mut tx)? }
+    }?
+}
+
+pub fn restore(mut db: bsqlite.Database, saved: Snapshot) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction() { mut tx =>
+        let _ = tx.exec("DELETE FROM edges")?
+        let _ = tx.exec("DELETE FROM nodes")?
+        publish(mut tx, saved.entries, saved.baseline)?
+    }?
+}
+
+priv fn publish(mut db: bsqlite.Database, updates: [Entry], value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for entry in updates { write(mut db, entry.node, entry.edges)? }
+    let _ = db.exec_params("INSERT OR REPLACE INTO baseline VALUES(1, ?)", [bsqlite.OwnedVal.text(value)])?
+}
+
+/// Always replace observations, even when the value revision is unchanged.
+priv fn write(mut db: bsqlite.Database, record: weld.model.key.NodeRecord, deps: [weld.model.key.Edge]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = bsqlite.OwnedVal.text(record.key)
+    let state: i64 = match record.state { .Valid => 0, .Suspect => 1, .Dirty => 2 }
+    let _ = db.exec_params("INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?)", [
+        id.clone(), .Int(record.kind.as_i64()), .Int(state), integer(record.value_rev)?,
+        bsqlite.OwnedVal.text(record.value_json), integer(record.updated_run_id)?
+    ])?
+    let _ = db.exec_params("DELETE FROM edges WHERE owner=?", [id.clone()])?
+    for edge in deps {
+        let _ = db.exec_params("INSERT INTO edges VALUES(?,?,?,?)", [
+            id.clone(), bsqlite.OwnedVal.text(edge.dep_key), integer(edge.ordinal)?, integer(edge.observed_rev)?
+        ])?
+    }
+}
+
+/// Mark roots dirty and their transitive consumers suspect without weakening existing marks.
+priv fn mark(mut db: bsqlite.Database, roots: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    for root in roots {
+        if !seen.insert(root.clone()) { continue }
+        let _ = db.exec_params("UPDATE nodes SET state=2 WHERE id=?", [bsqlite.OwnedVal.text(root)])?
+        pending.push(root.clone())
+    }
+    while !pending.is_empty() {
+        let key = pending.pop() ?? ""
+        let rows = db.query_params("SELECT owner FROM edges WHERE dep=?", [bsqlite.OwnedVal.text(key)])?
+        for row in rows.rows {
+            let owner = text(row, 0)?
+            if !seen.insert(owner.clone()) { continue }
+            let _ = db.exec_params("UPDATE nodes SET state=1 WHERE id=? AND state=0", [bsqlite.OwnedVal.text(owner)])?
+            pending.push(move owner)
+        }
+    }
+}
+
+priv fn decode(row: bsqlite.OutRow) -> weld.model.key.NodeRecord fails { bsqlite.Error } {
+    let .Some(kind) = weld.model.key.KeyKind.from_i64(number(row, 1)?.to_i64()) else { fail .Corrupt }
+    let state: weld.model.key.NodeState = match number(row, 2)? {
+        0 => .Valid
+        1 => .Suspect
+        2 => .Dirty
+        _ => fail .Corrupt
+    }
+    weld.model.key.NodeRecord {
+        key: text(row, 0)?, kind, state, value_rev: number(row, 3)?,
+        value_json: text(row, 4)?, updated_run_id: number(row, 5)?
+    }
+}
+
+priv fn text(row: bsqlite.OutRow, index: u64) -> str fails { bsqlite.Error } {
+    let .Some(value) = row.vals[index].as_str() else { fail .Corrupt }
+    move value
+}
+
+priv fn number(row: bsqlite.OutRow, index: u64) -> u64 fails { bsqlite.Error } {
+    let .Some(value) = row.vals[index].as_i64() else { fail .Corrupt }
+    if value < 0 { fail .Corrupt }
+    value.to_u64()
+}
+
+priv fn integer(value: u64) -> bsqlite.OwnedVal fails { bsqlite.Error } {
+    if value > std.i64.MAX.to_u64() { fail .IntegerOverflow }
+    .Int(value.to_i64())
+}

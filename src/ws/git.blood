@@ -1,0 +1,101 @@
+namespace weld.ws
+
+priv fn status(root: str, remote: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    let out = std.text.Builder.new()
+    for name in members(root)? {
+        let dir = std.path.join(root, name)
+        out.push_line("$name:")
+        out.push_line(git(dir, ["status", "--short", "--branch"])?.trim())
+        for branch in git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])?.lines() {
+            let upstream = "refs/remotes/$remote/$branch"
+            let counts = if resolves(dir, upstream) {
+                git(dir, ["rev-list", "--left-right", "--count", "refs/heads/$branch...$upstream"])?.trim().split("\t")
+            } else { [] }
+            let state = if counts.len() == 2 { "ahead ${counts[0]} behind ${counts[1]}" } else { "not on $remote" }
+            out.push_line("  $branch: $state")
+        }
+    }
+    out.finish()
+}
+
+priv fn members(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(root)? {
+        if entry.kind is .Dir && std.sys.Fs.exists("$root/${entry.name}/.git")? { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn clone_source(gh: Gh, target: str, user: Option<str>, https: bool) -> (str, str) fails { weld.error.WeldError } {
+    let end = std.text.rskip_bytes(target, target.len(), { b => b == '/' })
+    let start = std.text.rskip_bytes(target, end, { b => b != '/' && b != ':' })
+    let leaf = target[start..end].clone()
+    let name = std.text.strip_suffix(leaf, ".git") ?? leaf.clone()
+    child("", name)?
+    if start > 0 { return (name, target.clone()) }
+    let owner = user ?? gh.owner.clone()
+    if owner.is_empty() { fail weld.error.msg("supply --user or configure gh.owner") }
+    let slug = "$owner/$name.git"
+    (name, if https || gh.protocol == "https" { "https://${gh.host}/$slug" } else { "git@${gh.host}:$slug" })
+}
+
+priv fn setup(dir: str, config: Config) needs { std.sys.Process } fails { weld.error.WeldError } {
+    let branch = config.ws_branch.clone()
+    if !branch.is_empty() {
+        git(dir, ["check-ref-format", "--branch", branch.clone()])?
+        if resolves(dir, "refs/heads/$branch") || resolves(dir, "refs/remotes/origin/$branch") {
+            git(dir, ["switch", branch])?
+        } else {
+            git(dir, ["switch", "-c", branch])?
+        }
+    }
+    if config.vcs == "but" { let _ = invoke(dir, "but", ["setup"])? }
+}
+
+/// Never remove a primary checkout that still owns other worktrees.
+priv fn primary(root: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    let dir = child(root, name)?
+    if std.sys.Fs.stat(dir)?.kind != std.sys.FileKind.Dir || std.sys.Fs.stat("$dir/.git")?.kind != std.sys.FileKind.Dir {
+        fail weld.error.msg("$name is not a standalone Git checkout")
+    }
+    if !linked(dir)?.is_empty() { fail weld.error.msg("$name has linked worktrees") }
+    dir
+}
+
+priv fn guard(dir: str, force: bool, linked_checkout: bool) needs { std.sys.Process } fails { weld.error.WeldError } {
+    if force { return }
+    let commits: Vec<str> = if linked_checkout {
+        ["rev-list", "--max-count=1", "HEAD", "--not", "--remotes", "--branches"]
+    } else {
+        ["rev-list", "--max-count=1", "HEAD", "--all", "--not", "--remotes"]
+    }
+    // A recursive checkout deletion also removes ignored files such as local .env files.
+    let files = git(dir, ["status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"])?
+    if !files.is_empty() {
+        fail weld.error.msg("$dir has modified, untracked or ignored files; back them up or use --force to discard them")
+    }
+    if !git(dir, ["stash", "list"])?.is_empty() {
+        fail weld.error.msg("$dir has stashes; save them or use --force to discard them")
+    }
+    if !git(dir, commits)?.is_empty() {
+        fail weld.error.msg("$dir has unpushed commits; push first or use --force to discard them")
+    }
+}
+
+priv fn resolves(dir: str, ref: str) -> bool needs { std.sys.Process } {
+    (try git(dir, ["rev-parse", "--verify", "--quiet", "$ref^{commit}"])).is_ok()
+}
+
+priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
+    invoke(dir, "git", args)?
+}
+
+priv fn invoke(dir: str, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
+    let cmd = std.sys.Command { cwd: dir.clone(), args: args.clone(), ..std.sys.command(program) }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail weld.error.from_io(program, e) }
+    if out.status != std.sys.Exit.Code(0) {
+        fail weld.error.msg("$program failed in $dir: ${out.stderr.trim()}")
+    }
+    out.stdout
+}

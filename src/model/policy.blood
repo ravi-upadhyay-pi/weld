@@ -1,0 +1,72 @@
+namespace weld.model.policy
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Os {
+    Linux
+    MacOs
+    Windows
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Arch {
+    X86_64
+    Aarch64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExecPlatform {
+    pub os: Os
+    pub arch: Arch
+}
+
+pub fn ExecPlatform.host() -> ExecPlatform {
+    let os: Os = match std.os.target() {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        _ => .Linux
+    }
+    let arch: Arch = match std.os.host_cpu() {
+        .Aarch64 => .Aarch64
+        .X86_64 => .X86_64
+    }
+    ExecPlatform { os, arch }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SandboxMode {
+    Auto
+    Strict
+    Off
+}
+
+/// Controls which action outputs are uploaded to remote caches.
+@derive(Copy, Eq, Hash, Show)
+pub enum CacheUploadScope {
+    Frontier
+    All
+}
+
+/// Controls which content-addressed blobs are retained locally.
+@derive(Copy, Eq, Hash, Show)
+pub enum CasRetention {
+    All
+    Frontier
+}
+
+/// Strategy used to detect workspace file modifications.
+@derive(Copy, Eq, Hash, Show)
+pub enum WatcherMode {
+    Auto
+    Git
+    Watch
+    Cold
+}
+
+@derive(Eq, Show)
+pub struct StorageConfig {
+    pub cas_retention: CasRetention = .All
+    pub upload_scope: CacheUploadScope = .Frontier
+    pub stale_days: u64 = 14
+    pub remote_endpoint: Option<str> = .None
+    pub remote_instance: str = ""
+}

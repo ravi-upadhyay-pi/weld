@@ -1,0 +1,53 @@
+namespace weld.model.report
+
+/// Aggregate execution statistics for a build or test invocation.
+@derive(Eq, Show, std.Json)
+pub struct Stats {
+    pub baseline: str = ""
+    pub targets_built: u64 = 0
+    pub targets_clean: u64 = 0
+    pub early_cutoffs: u64 = 0
+    pub actions_executed: u64 = 0
+    pub cache_local_hits: u64 = 0
+    pub cache_remote_hits: u64 = 0
+    pub cache_lookups: u64 = 0
+    pub evictions_recovered: u64 = 0
+    pub duration_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TestCaseVerdict {
+    pub key: str
+    pub passed: bool
+    pub cached: bool
+    pub duration_ms: u64
+    pub output: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TestReport {
+    pub label: weld.model.label.CanonicalLabel
+    pub passed: bool
+    pub cases: Vec<TestCaseVerdict>
+    pub duration_ms: u64
+}
+
+/// Output artifact materialized into the workspace output tree.
+@derive(Eq, Show)
+pub struct BuiltOutput {
+    pub label: weld.model.label.CanonicalLabel
+    pub rel_path: str
+    pub abs_path: str
+}
+
+/// Top-level structured response for a CLI command.
+@derive(Eq, Show)
+pub struct CommandReport {
+    pub command: str
+    pub ok: bool
+    pub targets: Vec<str>
+    pub materialized: Vec<BuiltOutput>
+    pub tests: Vec<TestReport>
+    pub stats: Stats
+    pub error: Option<str> = .None
+}

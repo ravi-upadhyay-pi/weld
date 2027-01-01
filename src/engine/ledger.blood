@@ -1,0 +1,34 @@
+namespace weld.engine.ledger
+
+/// The command overlay is published together with the checkout baseline.
+pub struct Ledger {
+    entries: Map<str, weld.store.graph.Entry> = Map.new()
+}
+
+pub fn Ledger.read(mut ledger: Ledger, mut db: bsqlite.Database, key: weld.model.key.Key) -> Option<weld.model.key.NodeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = key.encode()
+    if ledger.entries.get_view(id) is .Some(entry) { return .Some(entry.node.clone()) }
+    weld.store.graph.node(mut db, id)?
+}
+
+pub fn Ledger.record(mut ledger: Ledger, key: weld.model.key.Key, previous: Option<weld.model.key.NodeRecord>, payload: str, deps: Vec<weld.model.key.Edge>) -> weld.model.key.Edge {
+    let id = key.encode()
+    let revision: u64 = if previous is .Some(old) {
+        if old.value_json == payload { old.value_rev } else { old.value_rev + 1 }
+    } else { 1 }
+    let node = weld.model.key.NodeRecord {
+        key: id.clone(), kind: key.kind(), state: .Valid, value_rev: revision,
+        value_json: payload.clone(), updated_run_id: 0
+    }
+    ledger.entries.insert(id.clone(), weld.store.graph.Entry { node, edges: deps.clone() })
+    weld.model.key.Edge { dep_key: id, ordinal: 0, observed_rev: revision }
+}
+
+pub fn Ledger.flush(move ledger: Ledger, mut db: bsqlite.Database, delta: weld.changes.Delta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let updates: Vec<weld.store.graph.Entry> = []
+    for key in ledger.entries.keys_view() {
+        if ledger.entries.lookup(key) is .Some(entry) { updates.push(move entry) }
+    }
+    let dirty = weld.store.graph.dirty_sources(mut db, delta)?
+    weld.store.graph.checkpoint(mut db, dirty, updates, delta.baseline)?
+}

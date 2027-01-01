@@ -1,0 +1,215 @@
+namespace weld.cli
+
+pub struct Options {
+    pub globals: Globals = Globals {}
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub passthrough: Vec<str> = []
+    pub help: str = ""
+    pub watch: bool = false
+    pub watch_notify: bool = false
+    pub show_outputs: bool = false
+    pub materialize: bool = true
+    pub force: bool = false
+    pub list: bool = false
+    pub rerun: bool = false
+    pub name: str = ""
+    pub bin_dir: str = ""
+    pub git: str = ""
+    pub rev: str = ""
+    pub subdir: str = ""
+    pub out: str = ""
+    pub case_filter: str = ""
+    pub filter: str = ""
+    pub stale: str = ""
+    pub dir: str = ""
+}
+
+/// Build, test, run and query Weld targets.
+@derive(cli.Command)
+@cli.Command(name: "weld", version: "0.2.0", after_help: "Targets: //:app, //pkg:name, :local, //pkg/..., //..., @repo//...")
+priv struct Invocation {
+    command: Command
+    globals: Globals
+}
+
+@derive(cli.Command)
+pub struct Globals {
+    @cli.Command(short: "j", help: "Maximum number of parallel workers.")
+    pub jobs: u64 = 0
+    @cli.Command(short: "c", value_name: "SECTION.KEY=VALUE")
+    pub config: Vec<str> = []
+    @cli.Command(long: "override", value_name: "REPO=PATH")
+    pub overrides: Vec<str> = []
+    pub repo: str = ""
+    pub locked: bool = false
+    pub offline: bool = false
+    pub no_daemon: bool = false
+    pub json: bool = false
+    pub remote_cache: str = ""
+    @cli.Command(long: "remote-cache-upload")
+    pub upload: bool = false
+    @cli.Command(long: "remote-cache-upload-scope")
+    pub upload_scope: str = ""
+    pub ui: str = "auto"
+    pub persistence: str = ""
+    pub watcher: str = ""
+    pub sandbox: str = ""
+    pub stats_json: str = ""
+}
+
+@derive(cli.Command)
+priv enum Command {
+    /// Build and materialize outputs.
+    Build {
+        @cli.Command(positional: true) targets: Vec<str>
+        @cli.Command(alias: "show-output") show_outputs: bool
+        out: Option<str>
+        materialize: bool
+        @cli.Command(conflicts: "materialize out show_outputs") no_materialize: bool
+        watch: bool
+    }
+    /// Run the selected tests.
+    Test {
+        @cli.Command(positional: true) targets: Vec<str>
+        @cli.Command(long: "case") case_filter: Option<str>
+        filter: Option<str>
+        rerun: bool
+        watch: bool
+    }
+    /// Build and run an executable. Pass program arguments after --.
+    Run {
+        @cli.Command(positional: true) target: str
+        watch: bool
+        @cli.Command(require: "watch") watch_notify: bool
+    }
+    /// Install a runnable target or list installed tools.
+    Install {
+        @cli.Command(positional: true) target: Option<str>
+        git: Option<str>
+        @cli.Command(require: "git") rev: Option<str>
+        @cli.Command(require: "git") subdir: Option<str>
+        name: Option<str>
+        bin_dir: Option<str>
+        force: bool
+        @cli.Command(conflicts: "target git rev subdir name force") list: bool
+    }
+    /// Remove an installed tool.
+    Uninstall { @cli.Command(positional: true) name: str, bin_dir: Option<str> }
+    /// Query declared targets.
+    Uquery { @cli.Command(positional: true) expr: str }
+    /// Query configured targets.
+    Cquery { @cli.Command(positional: true) expr: str }
+    /// Query declared actions.
+    Aquery { @cli.Command(positional: true) expr: str }
+    /// Remove outputs, or prune stale cache entries.
+    Clean {
+        @cli.Command(default_missing: "config", value_name: "DAYS") stale: Option<str>
+        @cli.Command(positional: true, require: "stale") days: Option<str>
+    }
+    /// Resolve dependencies and write WELD.lock.
+    Lock
+    /// Refresh branch-tracked dependencies.
+    Update { @cli.Command(positional: true) deps: Vec<str> }
+    /// Manage a multi-repo workspace.
+    Ws
+    /// Inspect repository metadata.
+    Repo { @cli.Command(positional: true) action: str, dir: Option<str> }
+    /// Inspect workspace status.
+    Workspace { @cli.Command(positional: true) action: str, dir: Option<str> }
+    /// Save, restore or flush a graph checkpoint.
+    State { @cli.Command(positional: true) action: str, @cli.Command(positional: true) path: Option<str> }
+    /// Start, stop or inspect the daemon.
+    Daemon { @cli.Command(positional: true) action: str }
+}
+
+/// Parse argv without the executable. The workspace CLI owns its entire tail.
+pub fn parse(args: Vec<str>) -> Options fails { weld.error.WeldError } {
+    let spec = cli.describe<Invocation>("")
+    if args.is_empty() { return Options { help: cli.help(spec, cli.ROOT_CMD, .Long) } }
+    let start: u64 = 0
+    while start < args.len() && args[start].starts_with("-") {
+        start += 1 + cli.next_value_words_bytes(spec, args[start])
+    }
+    let cmd = args.get(start) ?? ""
+    let end = args.len()
+    if cmd == "ws" { end = start + 1 }
+    if cmd == "run" {
+        for i in start..args.len() {
+            if args[i] == "--" { end = i; break }
+        }
+    }
+    let input = args.slice(0, end)
+    if cmd == "help" {
+        input = args.slice(start + 1, end)
+        input.push("--help")
+    }
+    let parsed = cli.parse_spec<Invocation>(move spec, input) catch {
+        usage => {
+            if usage.code == 0 { return Options { help: usage.message.clone() } }
+            fail weld.error.msg(usage.message.trim())
+        }
+    }
+    let o = options(parsed.command)?
+    if o.command == "ws" { o.args = args.slice(end, args.len()) }
+    if o.command == "run" && end < args.len() { o.passthrough = args.slice(end + 1, args.len()) }
+    o.globals = parsed.globals.clone()
+    validate(o)?
+    o
+}
+
+priv fn options(command: Command) -> Options fails { weld.error.WeldError } {
+    match command {
+        .Build { targets, show_outputs, out, no_materialize, watch, .. } => Options { command: "build", args: targets.clone(), show_outputs, out: (out ?? "").clone(), materialize: !no_materialize, watch }
+        .Test { targets, case_filter, filter, rerun, watch } => Options { command: "test", args: targets.clone(), case_filter: (case_filter ?? "").clone(), filter: (filter ?? "").clone(), rerun, watch }
+        .Run { target, watch, watch_notify } => Options { command: "run", args: [target.clone()], watch, watch_notify }
+        .Install { target, git, rev, subdir, name, bin_dir, force, list } => {
+            let targets: Vec<str> = []
+            if target is .Some(t) { targets.push(t.clone()) }
+            if !list && targets.is_empty() { fail weld.error.msg("install requires a target or --list") }
+            Options { command: "install", args: targets, git: (git ?? "").clone(), rev: (rev ?? "").clone(), subdir: (subdir ?? "").clone(), name: (name ?? "").clone(), bin_dir: (bin_dir ?? "").clone(), force, list }
+        }
+        .Uninstall { name, bin_dir } => Options { command: "uninstall", args: [name.clone()], bin_dir: (bin_dir ?? "").clone() }
+        .Uquery { expr } => Options { command: "uquery", args: [expr.clone()] }
+        .Cquery { expr } => Options { command: "cquery", args: [expr.clone()] }
+        .Aquery { expr } => Options { command: "aquery", args: [expr.clone()] }
+        .Clean { stale, days } => {
+            if days.is_some() && (stale ?? "") != "config" { fail weld.error.msg("duplicate --stale days") }
+            let value = (days ?? (stale ?? "")).clone()
+            if stale.is_some() && value != "config" && (std.num.parse_u64(value) ?? std.u64.MAX) > 4294967295 {
+                fail weld.error.msg("invalid --stale value '$value': expected non-negative integer days")
+            }
+            Options { command: "clean", stale: value }
+        }
+        .Lock => Options { command: "lock" }
+        .Update { deps } => Options { command: "update", args: deps.clone() }
+        .Ws => Options { command: "ws" }
+        .Repo { action, dir } if action == "inspect" => Options { command: "repo", args: [action.clone()], dir: (dir ?? "").clone() }
+        .Workspace { action, dir } if action == "status" => Options { command: "workspace", args: [action.clone()], dir: (dir ?? "").clone() }
+        .State { action, path } if action == "flush" && path.is_none() => Options { command: "state", args: [action.clone()] }
+        .State { action, path } if (action == "save" || action == "restore") && path.is_some() => Options { command: "state", args: [action.clone(), (path ?? "").clone()] }
+        .Daemon { action } if action == "start" || action == "stop" || action == "status" || action == "serve" => Options { command: "daemon", args: [action.clone()] }
+        _ => fail weld.error.msg("invalid subcommand or arguments; see 'weld --help'")
+    }
+}
+
+priv fn validate(o: Options) fails { weld.error.WeldError } {
+    if (o.command == "build" || o.command == "test") && o.args.is_empty() { fail weld.error.msg("${o.command} requires a target") }
+    check_choice("ui", o.globals.ui, ["auto", "interactive", "agent", "ci", "quiet"])?
+    check_choice("watcher", o.globals.watcher, ["auto", "os", "vcs"])?
+    check_choice("sandbox", o.globals.sandbox, ["auto", "off"])?
+    check_choice("persistence", o.globals.persistence, ["always", "on-demand", "on-success"])?
+    check_choice("remote-cache-upload-scope", o.globals.upload_scope, ["frontier", "all"])?
+    if !o.globals.stats_json.is_empty() {
+        let supported = match o.command {
+            "build" | "test" | "run" | "uquery" | "cquery" | "aquery" => true
+            "install" => !o.list
+            _ => false
+        }
+        if !supported { fail weld.error.msg("--stats-json requires build, test, run, install, uquery, cquery, or aquery") }
+    }
+}
+
+priv fn check_choice(key: str, value: str, choices: Vec<str>) fails { weld.error.WeldError } {
+    if !value.is_empty() && !choices.contains(value) { fail weld.error.msg("invalid --$key value '$value': expected ${std.text.join(choices, " or ")}") }
+}

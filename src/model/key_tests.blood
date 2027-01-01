@@ -1,0 +1,17 @@
+namespace weld.model.key
+
+test "key encoding round-trips configured actions" {
+    verify.property(seed: 42, trials: 64) { mut t =>
+        let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "build" }
+        let owner = weld.model.label.ConfiguredLabel { target, config_id: t.draw<str>() }
+        let key = Key.ActionExec { owner, action_idx: t.draw<u32>() }
+
+        (try Key.decode(key.encode())) is .Ok(decoded) && decoded == key
+    }
+}
+
+test "key decoding rejects trailing data" {
+    let key = Key.RepoManifest { repo: weld.model.label.RepoId.root() }
+
+    assert (try Key.decode("${key.encode()}!")).is_err()
+}

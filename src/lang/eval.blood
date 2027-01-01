@@ -1,0 +1,405 @@
+namespace weld.lang.eval
+
+/// Evaluated declaration or action. Positional arguments use decimal indices.
+@derive(Eq, Show)
+pub struct Call {
+    pub name: str
+    pub module: str = ""
+    pub args: Vec<(str, weld.model.provider.ProviderValue)>
+    pub span: weld.lang.diag.Span
+}
+
+pub struct Output {
+    pub calls: Vec<Call>
+    pub value: weld.model.provider.ProviderValue
+}
+
+/// Evaluate one BUILD phase. Loaded modules are keyed by their load paths.
+pub fn calls(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>) -> Vec<Call> fails { weld.lang.diag.Diagnostic } {
+    evaluate(module, modules, State {})?
+}
+
+/// Evaluate a BUILD body against a sorted snapshot of package-relative files.
+pub fn package_calls(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, files: Vec<str>) -> Vec<Call> fails { weld.lang.diag.Diagnostic } {
+    evaluate(module, modules, State { files: .Some(files.clone()) })?
+}
+
+priv fn evaluate(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, move initial: State) -> Vec<Call> fails { weld.lang.diag.Diagnostic } {
+    let state = initial
+    let vars: Map<str, weld.model.provider.ProviderValue> = Map.new()
+    for item in module.items {
+        if item is .Stmt { stmt } {
+            if state.statement(modules, module, mut vars, stmt)? is .Some(_) {
+                fail weld.lang.diag.diag(module.file, weld.lang.diag.Span.empty(), "return outside function")
+            }
+        }
+    }
+    state.calls
+}
+
+/// Run the rule for one configured target, recording actions in declaration order.
+pub fn rule(module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, owner: weld.model.label.ConfiguredLabel) -> Output fails { weld.lang.diag.Diagnostic } {
+    let state = State { owner: .Some(owner.clone()) }
+    for item in module.items {
+        if item is .RuleDef { name: id, params, body, span, .. } && id == name {
+            let bound = state.bind(modules, module, params, args, Site { file: module.file.clone(), span }, true)?
+            let vars: Map<str, weld.model.provider.ProviderValue> = Map.new()
+            for pair in bound { vars.insert(pair.0.clone(), pair.1.clone()) }
+            vars.insert("ctx", .Map([("attrs", .Map(move bound)), ("name", .Str(owner.target.name.clone()))]))
+            let value = state.block(modules, module, vars, body, true)? ?? weld.model.provider.ProviderValue.Null
+            return Output { calls: state.calls, value }
+        }
+    }
+    fail weld.lang.diag.diag(module.file, weld.lang.diag.Span.empty(), "unknown rule '$name'")
+}
+
+// Keep argument diagnostics in the caller, even for a loaded definition.
+priv struct Site {
+    file: str
+    span: weld.lang.diag.Span
+    args: Vec<weld.lang.diag.Span> = []
+}
+
+priv struct State {
+    files: Option<Vec<str>> = .None
+    owner: Option<weld.model.label.ConfiguredLabel> = .None
+    calls: Vec<Call> = []
+    stack: Vec<(str, str)> = []
+}
+
+priv fn State.block(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, scope: Map<str, weld.model.provider.ProviderValue>, body: Vec<weld.lang.ast.Stmt>, tail: bool) -> Option<weld.model.provider.ProviderValue> fails { weld.lang.diag.Diagnostic } {
+    let vars = scope.clone()
+    for i in 0..body.len() {
+        if tail && i + 1 == body.len() && body[i] is .Expr { expr, .. } {
+            return .Some(s.expr(modules, m, vars, expr)?)
+        }
+        if s.statement(modules, m, mut vars, body[i])? is .Some(v) { return .Some(move v) }
+    }
+    .None
+}
+
+priv fn State.statement(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, mut vars: Map<str, weld.model.provider.ProviderValue>, stmt: weld.lang.ast.Stmt) -> Option<weld.model.provider.ProviderValue> fails { weld.lang.diag.Diagnostic } {
+    match stmt {
+        .Let { name, ty, value, .. } => {
+            let v = s.expr(modules, m, vars, value)?
+            check_type(m, m.file, value.span, ty, v)?
+            vars.insert(name.clone(), move v)
+        }
+        .Expr { expr, .. } => { let _ = s.expr(modules, m, vars, expr)? }
+        .Return { value, .. } => {
+            if value is .Some(e) { return .Some(s.expr(modules, m, vars, e)?) }
+            return .Some(.Null)
+        }
+        .For { var_name, iter, body, .. } => {
+            let .List(items) = s.expr(modules, m, vars, iter)? else { fail weld.lang.diag.diag(m.file, iter.span, "expected a list") }
+            let inner = vars.clone()
+            for item in items {
+                inner.insert(var_name.clone(), item.clone())
+                if s.block(modules, m, inner, body, false)? is .Some(v) { return .Some(move v) }
+            }
+        }
+        .If { cond, then_body, else_body, .. } => {
+            if s.condition(modules, m, vars, cond)? { return s.block(modules, m, vars, then_body, false)? }
+            return s.block(modules, m, vars, else_body, false)?
+        }
+    }
+    .None
+}
+
+priv fn check_type(m: weld.lang.ast.Module, file: str, span: weld.lang.diag.Span, ty: weld.lang.ast.TypeRef, v: weld.model.provider.ProviderValue) fails { weld.lang.diag.Diagnostic } {
+    if !matches_type(m, ty, v) { fail weld.lang.diag.diag(file, span, "expected $ty") }
+}
+
+priv fn State.condition(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, vars: Map<str, weld.model.provider.ProviderValue>, expr: weld.lang.ast.Expr) -> bool fails { weld.lang.diag.Diagnostic } {
+    let .Bool(b) = s.expr(modules, m, vars, expr)? else { fail weld.lang.diag.diag(m.file, expr.span, "expected a boolean") }
+    b
+}
+
+priv fn State.expr(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, vars: Map<str, weld.model.provider.ProviderValue>, e: weld.lang.ast.Expr) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let span = e.span
+    match e.kind {
+        .None => .Null
+        .Int { value } => .Int(value)
+        .Bool { value } => .Bool(value)
+        .Str { value } => .Str(value.clone())
+        .Ident { name } => {
+            if vars.lookup(name) is .Some(v) { return v }
+            s.constant(modules, m, name, span, vars.keys_view())?
+        }
+        .Interp { parts } => {
+            let result = ""
+            for part in parts {
+                match part {
+                    .Lit { text: literal } => result.push(literal)
+                    .Expr { expr } => result.push(text(s.expr(modules, m, vars, expr)?))
+                }
+            }
+            .Str(move result)
+        }
+        .List { items } => {
+            let values: Vec<weld.model.provider.ProviderValue> = []
+            for item in items { values.push(s.expr(modules, m, vars, item)?) }
+            .List(move values)
+        }
+        .Map { entries } => {
+            let fields: Vec<(str, weld.model.provider.ProviderValue)> = []
+            for pair in entries {
+                let key = if pair.0.kind is .Ident { name } && !vars.contains(name) { name } else {
+                    let .Str(k) = s.expr(modules, m, vars, pair.0)? else { fail weld.lang.diag.diag(m.file, pair.0.span, "expected string map key") }
+                    k
+                }
+                put(mut fields, key, s.expr(modules, m, vars, pair.1)?, m.file, pair.0.span)?
+            }
+            .Map(move fields)
+        }
+        .Tag { name, fields } => s.record(modules, m, vars, name, fields, span, true)?
+        .StructLit { name, fields } => s.record(modules, m, vars, name, fields, span, false)?
+        .Field { target, name } => {
+            if target.get().kind is .Ident { name: alias } && !vars.contains(alias) && loaded(modules, m, alias, span)? is .Some(module) {
+                return s.constant(modules, modules[module], name, span, [])?
+            }
+            member(m.file, span, s.expr(modules, m, vars, target.get())?, name)?
+        }
+        .Index { target, index } => {
+            let container = s.expr(modules, m, vars, target.get())?
+            let i = s.expr(modules, m, vars, index.get())?
+            if i is .Str(key) { return member(m.file, span, container, key)? }
+            if container is .List(items) && i is .Int(n) && n >= 0 && items.get_cloned(n.to_u64()) is .Some(v) { return v }
+            fail weld.lang.diag.diag(m.file, index.get().span, "invalid index")
+        }
+        .Call { callee, args } => {
+            let name = path(m.file, callee.get())?
+            let values: Vec<(str, weld.model.provider.ProviderValue)> = []
+            let site = Site { file: m.file.clone(), span }
+            for i in 0..args.len() {
+                site.args.push(args[i].span)
+                let key = args[i].name.clone() ?? "$i"
+                put(mut values, key, s.expr(modules, m, vars, args[i].value)?, m.file, args[i].span)?
+            }
+            s.invoke(modules, m, name, values, site)?
+        }
+        .Unary { op, expr } => {
+            if op == .Not { return .Bool(!s.condition(modules, m, vars, expr.get())?) }
+            binary(m.file, span, .Sub, .Int(0), s.expr(modules, m, vars, expr.get())?)?
+        }
+        .Binary { op, left, right } => {
+            if op == .And { return .Bool(s.condition(modules, m, vars, left.get())? && s.condition(modules, m, vars, right.get())?) }
+            if op == .Or { return .Bool(s.condition(modules, m, vars, left.get())? || s.condition(modules, m, vars, right.get())?) }
+            let a = s.expr(modules, m, vars, left.get())?
+            binary(m.file, span, op, a, s.expr(modules, m, vars, right.get())?)?
+        }
+        .If { cond, then_expr, else_expr } => {
+            if s.condition(modules, m, vars, cond.get())? { return s.expr(modules, m, vars, then_expr.get())? }
+            s.expr(modules, m, vars, else_expr.get())?
+        }
+        .Match { subject, arms } => {
+            let value = s.expr(modules, m, vars, subject.get())?
+            for arm in arms {
+                let local = vars.clone()
+                if accepts(mut local, arm.pat, value) { return s.expr(modules, m, local, arm.body)? }
+            }
+            fail weld.lang.diag.diag(m.file, span, "no matching pattern")
+        }
+        .ListComp { body, var_name, iter, filter } => {
+            let .List(items) = s.expr(modules, m, vars, iter.get())? else { fail weld.lang.diag.diag(m.file, iter.get().span, "expected a list") }
+            let values: Vec<weld.model.provider.ProviderValue> = []
+            let local = vars.clone()
+            for item in items {
+                local.insert(var_name.clone(), item.clone())
+                if filter is .Some(f) && !s.condition(modules, m, local, f.get())? { continue }
+                values.push(s.expr(modules, m, local, body.get())?)
+            }
+            .List(move values)
+        }
+    }
+}
+
+priv fn put(mut fields: Vec<(str, weld.model.provider.ProviderValue)>, key: str, move value: weld.model.provider.ProviderValue, file: str, span: weld.lang.diag.Span) fails { weld.lang.diag.Diagnostic } {
+    if field(fields, key).is_some() { fail weld.lang.diag.diag(file, span, "duplicate argument '$key'") }
+    fields.push((key.clone(), move value))
+}
+
+priv fn path(file: str, e: weld.lang.ast.Expr) -> str fails { weld.lang.diag.Diagnostic } {
+    match e.kind {
+        .Ident { name } => name.clone()
+        .Field { target, name } => "${path(file, target.get())?}.$name"
+        _ => fail weld.lang.diag.diag(file, e.span, "expected a named function")
+    }
+}
+
+priv fn loaded(modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, alias: str, span: weld.lang.diag.Span) -> Option<u64> fails { weld.lang.diag.Diagnostic } {
+    for item in m.items {
+        if item is .Load { alias: id, path: file, .. } && id == alias {
+            for i in 0..modules.len() { if modules[i].file == file { return .Some(i) } }
+            fail weld.lang.diag.diag(m.file, span, "missing module '$file'")
+        }
+    }
+    .None
+}
+
+priv fn State.enter(mut s: State, m: weld.lang.ast.Module, name: str, span: weld.lang.diag.Span) fails { weld.lang.diag.Diagnostic } {
+    let key = (m.file.clone(), name.clone())
+    if s.stack.contains(key) { fail weld.lang.diag.diag(m.file, span, "recursive definition '$name'") }
+    s.stack.push(move key)
+}
+
+priv fn State.constant(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, span: weld.lang.diag.Span, locals: [str]) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let names: Vec<str> = []
+    for key in locals { names.push(key.clone()) }
+    for item in m.items {
+        if item is .Const { name: id, ty, value, .. } {
+            if id == name {
+                s.enter(m, name, span)?
+                let v = s.expr(modules, m, Map.new(), value)?
+                let _ = s.stack.pop() ?? ("", "")
+                check_type(m, m.file, value.span, ty, v)?
+                return v
+            }
+            names.push(id.clone())
+        }
+    }
+    fail unknown(m.file, span, name, names)
+}
+
+priv fn State.record(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, vars: Map<str, weld.model.provider.ProviderValue>, name: str, fields: Vec<weld.lang.ast.FieldInit>, span: weld.lang.diag.Span, tag: bool) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let values: Vec<(str, weld.model.provider.ProviderValue)> = []
+    let site = Site { file: m.file.clone(), span }
+    for f in fields {
+        put(mut values, f.name, s.expr(modules, m, vars, f.value)?, m.file, f.span)?
+        site.args.push(f.span)
+    }
+    if !tag && name == "Gh" { return .Map(move values) }
+    for item in m.items {
+        if !tag && item is .StructDef { name: id, fields: params, .. } && id == name {
+            values = s.bind(modules, m, params, values, site, false)?
+            break
+        }
+        if tag && item is .EnumDef { variants, .. } {
+            for variant in variants {
+                if variant.name == name {
+                    values = s.bind(modules, m, variant.fields, values, site, false)?
+                    break
+                }
+            }
+        }
+    }
+    let marker = if tag { r"$tag" } else { r"$type" }
+    values.push((move marker, .Str(name.clone())))
+    .Map(move values)
+}
+
+priv fn State.bind(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, params: Vec<weld.lang.ast.Param>, args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site, target: bool) -> Vec<(str, weld.model.provider.ProviderValue)> fails { weld.lang.diag.Diagnostic } {
+    let names: Vec<str> = []
+    for p in params { names.push(p.name.clone()) }
+    let values: Vec<(str, weld.model.provider.ProviderValue)> = []
+    for i in 0..args.len() {
+        let span = site.args.get_cloned(i) ?? site.span
+        let key = args[i].0
+        let id = if key == "$i" && i < params.len() { params[i].name.clone() } else { key.clone() }
+        if !names.contains(id) && !(target && (id == "name" || id == "visibility")) {
+            fail unknown(site.file, span, id, names)
+        }
+        put(mut values, id, args[i].1.clone(), site.file, span)?
+    }
+    let scope: Map<str, weld.model.provider.ProviderValue> = Map.new()
+    for p in params {
+        if field(values, p.name).is_none() {
+            let .Some(expr) = p.default else { fail weld.lang.diag.diag(site.file, site.span, "missing argument '${p.name}'") }
+            s.enter(m, "default at ${p.span.start}", expr.span)?
+            values.push((p.name.clone(), s.expr(modules, m, scope, expr)?))
+            let _ = s.stack.pop() ?? ("", "")
+        }
+        let v = field(values, p.name) ?? weld.model.provider.ProviderValue.Null
+        let span = site.span
+        for i in 0..site.args.len() { if values[i].0 == p.name { span = site.args[i]; break } }
+        check_type(m, site.file, span, p.ty, v)?
+        scope.insert(p.name.clone(), move v)
+    }
+    values
+}
+
+priv fn State.invoke(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    if name == "glob" {
+        let .Some(files) = s.files else { fail weld.lang.diag.diag(site.file, site.span, "glob requires package evaluation") }
+        return glob(files, args, site)?
+    }
+    let parts = name.split(".")
+    if parts.len() == 2 && loaded(modules, m, parts[0], site.span)? is .Some(module) {
+        return s.dispatch(modules, modules[module], parts[1], name, args, site, true)?
+    }
+    s.dispatch(modules, m, name, name, args, site, false)?
+}
+
+priv fn State.dispatch(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, id: str, name: str, args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site, imported: bool) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let span = site.span
+    let names: Vec<str> = []
+    for item in m.items {
+        if item is .FnDef { name: key, params, body, ret_ty, .. } {
+            if key == id {
+                s.enter(m, id, span)?
+                let bound = s.bind(modules, m, params, args, site, false)?
+                let scope: Map<str, weld.model.provider.ProviderValue> = Map.new()
+                for pair in bound { scope.insert(pair.0.clone(), pair.1.clone()) }
+                let result = s.block(modules, m, scope, body, true) catch { d => fail d.with_note(site.file, span, "calling $id") }
+                let _ = s.stack.pop() ?? ("", "")
+                let v = result ?? weld.model.provider.ProviderValue.Null
+                check_type(m, site.file, span, ret_ty, v)?
+                return v
+            }
+            names.push(key.clone())
+        }
+        if item is .RuleDef { name: key, params, .. } {
+            if key == id {
+                let bound = s.bind(modules, m, params, args, site, true)?
+                s.calls.push(Call { name: name.clone(), module: m.file.clone(), args: bound, span })
+                return .Null
+            }
+            names.push(key.clone())
+        }
+    }
+    if imported { fail unknown(site.file, span, id, names) }
+    let action_idx = s.calls.len().to_u32()
+    s.calls.push(Call { name: name.clone(), args: args.clone(), span })
+    if s.owner is .Some(owner) && field(args, "out") is .Some(.Str(short_path)) {
+        return .Artifact(.Declared { owner: owner.clone(), action_idx, short_path })
+    }
+    .Null
+}
+
+priv fn glob(files: [str], args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let include: Vec<walk.Glob> = []
+    let exclude: Vec<walk.Glob> = []
+    let supplied = false
+    for i in 0..args.len() {
+        let (key, value) = args[i]
+        let span = site.args[i]
+        let patterns: Vec<weld.model.provider.ProviderValue> = match value {
+            .List(items) => items.clone()
+            .Str(_) => [value.clone()]
+            _ => fail weld.lang.diag.diag(site.file, span, "glob expects strings or lists of strings")
+        }
+        let omit = key == "exclude" || key == "1"
+        if !omit {
+            if supplied || (key != "0" && key != "include") { fail weld.lang.diag.diag(site.file, span, "invalid glob argument '$key'") }
+            supplied = true
+        }
+        for pattern in patterns {
+            let .Str(p) = pattern else { fail weld.lang.diag.diag(site.file, span, "expected a string pattern") }
+            let g = walk.Glob.parse(p)
+            // Unlike ignore rules, a package glob is always relative to the package root.
+            g.anchored = true
+            if omit { exclude.push(move g) } else { include.push(move g) }
+        }
+    }
+    if !supplied { fail weld.lang.diag.diag(site.file, site.span, "missing glob include pattern") }
+    let result: Vec<weld.model.provider.ProviderValue> = []
+    for file in files {
+        if matches_any(include, file) && !matches_any(exclude, file) { result.push(.Str(file.clone())) }
+    }
+    .List(move result)
+}
+
+priv fn matches_any(patterns: [walk.Glob], file: str) -> bool {
+    for pattern in patterns { if pattern.matches(file, .File) { return true } }
+    false
+}

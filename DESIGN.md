@@ -2,7 +2,9 @@
 
 Weld should produce the same result in a fresh checkout and in a workspace with prior state. A saved graph is an optimization. Losing it must not change which targets exist, which tests pass, or which bytes a build produces.
 
-This document defines the contract. The README describes the implemented subset.
+This is the design contract, not a claim that the Blood alpha implements every
+optimization below. See the [README](README.md) for current behavior. The
+three stores are logical roles: the local graph also holds action results.
 
 ## Three questions, three stores
 
@@ -59,41 +61,33 @@ A valid mixed test report can preserve passing verdicts locally. Retry failures 
 
 ## Module map
 
-Layer stack (strictly acyclic, top-to-bottom):
+Follow a build of `//examples/catalog:index` through the Blood implementation:
 
-```text
-fs_util
-  -> model
-    -> config
-      -> store, cache
-        -> exec, changes
-          -> starlark
-            -> repo
-              -> cli
-                -> engine
-                  -> daemon
-                    -> main
-```
-
-Extension traits:
-
-- `GraphStore` (`src/store/mod.rs`): graph reads/writes, `begin_run`, `rollback_uncommitted`, `commit`, and `commit_with_hook`.
-- `CasStore`, `ActionCache`, `ArtifactCache`, `RemoteCache` (`src/cache/mod.rs`): local and pluggable remote cache boundaries beneath `LayeredCache`.
-- `ChangeSource` (`src/changes/mod.rs`): delta reconciliation, file/dir observation, `filter_ignored_paths`, `record_new_sources`, and watcher invalidation; `WatchChangeSource` wraps any fallback `Arc<dyn ChangeSource>`.
-- `PersistenceTrigger` (`src/model/policy.rs`): pluggable flush policy implemented by `PersistencePolicy`.
-- `RepoResolver` (`src/repo/mod.rs`) and `ActionExecutor` (`src/exec/mod.rs`).
-
-Modules:
-
-- `src/fs_util.rs`: leaf filesystem, hashing, `FileStamp`, private cache dir, path, symlink validation, and glob helpers.
-- `src/model/`: core types (`label.rs` incl. `ConfigId`, `artifact.rs` incl. `validate_manifest_symlinks`, `decl.rs` incl. VCS-agnostic `Baseline`, `key.rs`, `policy.rs`, `action.rs`, `provider.rs`, `report.rs`).
-- `src/config/`: configuration resolution, `select()` evaluation (`select.rs`), and toolchain matching (`toolchain.rs`).
-- `src/store/`: `GraphStore` trait and `GraphSession` RAM overlay (`mod.rs`), reader pool & DB fingerprint (`pool.rs`), schema/SQLite helpers (`schema.rs`, `sqlite.rs`), and snapshot transfer (`snapshot.rs`).
-- `src/cache/`: layered CAS/AC and `RemoteCache` trait (`mod.rs`), local blob store (`local.rs`), binary action cache (`action_cache.rs`), persisted stat stamps (`stamps.rs`), immutable `TreeCache` (`tree.rs`), and cleartext `h2c` REAPI v2 client (`h2c.rs`, `hpack.rs`, `proto.rs`, `reapi.rs`, `reapi_codec.rs`, `reapi_transfer.rs`).
-- `src/changes/`: `ChangeSource` trait (`mod.rs`), Git delta & `GitBaseline` (`git.rs`), disk observers (`observe.rs`), and native OS watchers (`watch/mod.rs`, `watch/linux.rs`, `watch/macos.rs`).
-- `src/exec/`: action execution, staging, archive extraction, builtin ops, and mapped-test protocol.
-- `src/starlark/`: Starlark dialect, builtins, evaluator, and span-free per-export `.bzl` digest extractor (`bzl_exports.rs`).
-- `src/repo/`: `RepoGraph`, `RepoResolver`, and `find_repo_root` (`mod.rs`), resolver state machine (`resolve.rs`), manifest/lock parsing (`manifest.rs`), Git fetching (`git_fetch.rs`), and read-only inspection/conflict diagnostics (`inspect.rs`).
-- `src/cli/`: argument parsing (`mod.rs`), UI mode detection (`ui.rs`), client-side `UiEvent` renderer (`progress.rs`), and stdout/stderr formatters (`render.rs`).
-- `src/engine/`: runtime/session wiring (`mod.rs`), DAG action execution (`action_dag.rs`, `exec_action.rs`), queries (`query/mod.rs`, `query/parser.rs`, `query/graph.rs`), batched materialization (`materialize.rs`), testing (`testing.rs`, `mapped_test.rs`), and bounded nested scheduler (`scheduler.rs`).
-- `src/daemon/`: Unix-socket facade (`mod.rs`), framed wire protocol (`protocol.rs`), thin client (`client.rs`), and resident server (`server.rs`).
+1. [Dispatch](src/main.blood) parses [CLI options](src/cli/args.blood),
+   discovers the checkout, and optionally forwards the request to the
+   [Unix daemon](src/daemon/client.blood). [Watch mode](src/daemon/watch.blood)
+   repeats the command after filesystem events.
+2. [Discovery](src/repo/discover.blood) walks upward through `BUILD` files.
+   The [language front end](src/lang/cone.blood) separates repository settings
+   from target declarations. [Resolution](src/repo/resolve.blood) applies local
+   overrides before Git pins. Only [lock and update](src/repo/lock.blood)
+   write `WELD.lock`. [Workspace commands](src/ws/commands.blood) manage checkouts.
+3. [Loading](src/engine/loading.blood) evaluates the catalog package and its
+   `.weld` imports. [Analysis](src/engine/analysis.blood) turns rule calls into
+   providers and actions. The [planner](src/engine/plan.blood) orders the tool
+   build before the index action. [Queries](src/engine/query.blood) inspect
+   targets and actions without executing them.
+4. The [session](src/engine/session.blood) reconciles the [checkout baseline](src/changes/reconcile.blood)
+   and visits actions in plan order. It fingerprints the action and its inputs,
+   checks the previous result and optional [remote cache](src/cache/remote.blood),
+   and verifies that the output bytes are available. The [plan cache](src/engine/plan_cache.blood)
+   checks definitions and glob membership before reusing analysis. The
+   [scheduler](src/engine/scheduler.blood) groups independent local actions by depth.
+5. On a miss, [staging](src/exec/staging.blood) prepares declared inputs for
+   [local execution](src/exec/local.blood). The [content store](src/cache/local.blood)
+   captures outputs. [Mapped tests](src/engine/mapped.blood) use a separate
+   local pass cache. [Run and install](src/install/run.blood) consume `RunInfo`.
+6. The [ledger](src/engine/ledger.blood) records source and action values and
+   direct edges. It checkpoints them with the baseline in the [SQLite graph](src/store/graph.blood).
+   [Snapshots](src/store/snapshot.blood) transfer graph records, not the
+   content store. [Retention](src/cache/retention.blood) decides which bytes to keep.

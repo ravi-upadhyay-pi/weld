@@ -1,0 +1,97 @@
+namespace weld.repo
+
+pub struct Discovery {
+    pub repo_root: str = ""
+    pub current_pkg: str = ""
+    pub workspace_root: str = ""
+    pub config: weld.ws.Config = weld.ws.Config {}
+    pub manifest: Manifest = Manifest {}
+}
+
+priv struct Header {
+    calls: Vec<weld.lang.eval.Call> = []
+    repo: bool = false
+    workspace: bool = false
+    hash: str = ""
+}
+
+/// The nearest repo is active; workspace siblings override checked-in paths,
+/// then personal overrides apply from the workspace down to the repo.
+pub fn discover(cwd: str) -> Discovery needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let d = Discovery {}
+    let dir = std.path.normalize(cwd)
+    let repo = Header {}
+    while !dir.is_empty() {
+        let h = header(dir, "BUILD")?
+        let selected = h.repo && d.repo_root.is_empty()
+        if selected {
+            d.repo_root = dir.clone()
+            if dir != std.path.normalize(cwd) { d.current_pkg = std.path.relative(dir, cwd) }
+            repo = h.clone()
+        }
+        if h.workspace {
+            d.workspace_root = dir.clone()
+            if !selected { apply(mut d, dir, h, false)? }
+            break
+        }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir { break }
+        dir = parent
+    }
+    let root = d.repo_root.clone()
+    let ws = d.workspace_root.clone()
+    if !root.is_empty() { apply(mut d, root, repo, false)? }
+    if !ws.is_empty() {
+        siblings(mut d.manifest, ws)?
+        apply(mut d, ws, header(ws, ".weld.local")?, true)?
+    }
+    if !root.is_empty() && root != ws { apply(mut d, root, header(root, ".weld.local")?, true)? }
+    d
+}
+
+pub fn workspace(dir: str) -> weld.ws.Config needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let h = header(dir, "BUILD")?
+    if !h.workspace { fail weld.error.msg("$dir/BUILD: expected workspace()") }
+    let d = Discovery {}
+    apply(mut d, dir, h, false)?
+    d.config
+}
+
+priv fn siblings(mut m: Manifest, root: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let entries = std.sys.Fs.list(root) catch { e => fail weld.error.from_io(root, e) }
+    let seen: Set<str> = Set.new()
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let dir = std.path.join(root, entry.name)
+        let h = header(dir, "BUILD")?
+        for call in h.calls {
+            if call.name != "repo" { continue }
+            let name = required(call, "name", "0")?
+            if !seen.insert(name.clone()) { fail weld.error.msg("duplicate workspace repo '$name'") }
+            m.locals.insert(name, dir.clone())
+        }
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
+    if !exists { return "" }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail weld.error.msg("$path: invalid UTF-8")
+        e => fail weld.error.from_io(path, e)
+    }
+}
+
+priv fn header(dir: str, file: str) -> Header needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let path = std.path.join(dir, file)
+    let source = read(path)?
+    if source.is_empty() { return Header {} }
+    let module = weld.lang.parser.parse_module(path, source) catch { e => fail weld.error.from_diag(e, source) }
+    let split = weld.lang.cone.split_unified_build(module)
+    if file == ".weld.local" && split.manifest_items.len() != module.items.len() {
+        fail weld.error.msg("$path: expected local overrides")
+    }
+    module.items = split.manifest_items
+    let calls = weld.lang.eval.calls(module, []) catch { e => fail weld.error.from_diag(e, source) }
+    Header { calls, repo: split.has_repo, workspace: split.has_workspace, hash: split.manifest_hash }
+}

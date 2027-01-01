@@ -1,0 +1,32 @@
+namespace weld.exec.sandbox
+
+test "command requires explicit PATH and preserves the scratch directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-command")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let scratch = "$root/tmp"
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("echo"), .Literal("one argument")] }
+        let path = weld.model.action.CmdSpec { parts: [.Literal("/bin")] }
+
+        let result = command(root, scratch, cmd, [weld.model.action.EnvVar { name: "PATH", value: path }], .None, .Some(50), Map.new())?
+
+        assert result.program == "/bin/echo"
+        assert result.args == ["one argument"]
+        assert result.timeout_ns == 50000000
+        assert result.env == .Some(["TMPDIR=$scratch", "WELD_SCRATCH_PATH=$scratch", "PATH=/bin"])
+        assert (try command(root, scratch, cmd, [], .None, .None, Map.new())).is_err()
+    }
+}
+
+test "render deduplicates transitive set nodes in preorder" {
+    let src = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "src" }
+    let nodes: Map<str, weld.model.action.TSetNode> = Map.new()
+    nodes.insert("root", weld.model.action.TSetNode { id: "root", items: [], children: ["child", "child"] })
+    nodes.insert("child", weld.model.action.TSetNode { id: "child", items: [src], children: [] })
+    let cmd = weld.model.action.CmdSpec { parts: [.Literal("first"), .TSetRef("root")] }
+
+    let args = render(cmd, "", nodes)?
+
+    assert args == ["first", "src"]
+}

@@ -1,0 +1,109 @@
+namespace weld.cache.reapi
+
+priv struct Directory {
+    files: proto.Writer = proto.Writer.new()
+    dirs: Map<str, u64> = Map.new()
+    links: proto.Writer = proto.Writer.new()
+}
+
+priv fn encode_tree(manifest: weld.model.digest.TreeManifest) -> Vec<u8> fails { weld.error.WeldError } {
+    weld.cache.tree.validate(manifest)?
+    let dirs: Vec<Directory> = [Directory {}]
+    let entries = manifest.entries.clone()
+    entries.sort()
+    for entry in entries {
+        let parts = entry.rel_path.split("/")
+        if parts.len() > 129 || weld.model.label.normalize_rel_path(entry.rel_path)? != entry.rel_path {
+            fail weld.error.msg("noncanonical REAPI tree path '${entry.rel_path}'")
+        }
+        let index: u64 = 0
+        for i in 0..(parts.len() - 1) {
+            if dirs[index].dirs.lookup(parts[i]) is .Some(child) {
+                index = child
+            } else {
+                let child = dirs.len()
+                dirs[index].dirs.insert(parts[i].clone(), child)
+                dirs.push(Directory {})
+                index = child
+            }
+        }
+        let name = parts[parts.len() - 1]
+        if entry.symlink_target is .Some(target) {
+            let link = proto.Writer.new()
+            link.string(1, name)
+            link.string(2, target)
+            dirs[index].links.message(3, link.view_of())
+        } else {
+            dirs[index].files.message(1, named_digest(name, entry.digest, entry.executable))
+        }
+    }
+    let children = proto.Writer.new()
+    let tree = proto.Writer.new()
+    tree.message(1, encode_dir(dirs, 0, mut children)?)
+    tree.raw(children.view_of())
+    tree.finish()
+}
+
+priv fn encode_dir(dirs: Vec<Directory>, index: u64, mut children: proto.Writer) -> Vec<u8> fails { weld.error.WeldError } {
+    let out = proto.Writer.new()
+    out.raw(dirs[index].files.view_of())
+    let names: Vec<str> = []
+    for name in dirs[index].dirs.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names {
+        let .Some(child) = dirs[index].dirs.lookup(name) else { fail malformed() }
+        let bytes = encode_dir(dirs, child, mut children)?
+        children.message(2, bytes)
+        out.message(2, named_digest(name, weld.model.digest.digest_bytes(bytes), false))
+    }
+    out.raw(dirs[index].links.view_of())
+    out.finish()
+}
+
+priv fn decode_tree(data: [u8]) -> weld.model.digest.TreeManifest fails { weld.error.WeldError } {
+    let dirs: Map<weld.model.digest.Digest, Vec<u8>> = Map.new()
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() == 2 {
+            let dir = r.bytes(data, f) catch { _ => fail malformed() }
+            dirs.insert(weld.model.digest.digest_bytes(dir), move dir)
+        }
+    }
+    let entries: Vec<weld.model.digest.TreeEntry> = []
+    let remaining: u64 = 250000
+    collect_dir(field_bytes(data, 1)?, "", 0, dirs, mut remaining, mut entries)?
+    entries.sort()
+    let manifest = weld.model.digest.TreeManifest { entries }
+    weld.cache.tree.validate(manifest)?
+    manifest
+}
+
+priv fn collect_dir(data: [u8], prefix: str, depth: u64, dirs: Map<weld.model.digest.Digest, Vec<u8>>, mut remaining: u64, mut entries: Vec<weld.model.digest.TreeEntry>) fails { weld.error.WeldError } {
+    if depth > 128 { fail weld.error.msg("REAPI tree too deep") }
+    let names: Set<str> = Set.new()
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() > 3 { continue }
+        if remaining == 0 { fail weld.error.msg("REAPI tree too large") }
+        remaining -= 1
+        let node = r.bytes_view(data, f) catch { _ => fail malformed() }
+        let name = text(node, 1)?
+        if name.contains("/") || weld.model.label.normalize_rel_path(name)? != name || !names.insert(name.clone()) {
+            fail weld.error.msg("invalid REAPI node '$name'")
+        }
+        let rel_path = "$prefix$name"
+        if f.number() == 3 {
+            let target = text(node, 2)?
+            let digest = weld.model.digest.digest_bytes(target)
+            entries.push(weld.model.digest.TreeEntry { rel_path, digest, executable: false, symlink_target: .Some(target) })
+        } else {
+            let digest = decode_digest(field_bytes(node, 2)?)?
+            if f.number() == 1 {
+                entries.push(weld.model.digest.TreeEntry { rel_path, digest, executable: number_field(node, 4)? != 0 })
+            } else {
+                let .Some(child) = dirs.get_view(digest) else { fail weld.error.msg("missing REAPI subdirectory '$rel_path'") }
+                collect_dir(child.view_of(), "$rel_path/", depth + 1, dirs, mut remaining, mut entries)?
+            }
+        }
+    }
+}

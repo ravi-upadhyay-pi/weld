@@ -1,0 +1,71 @@
+namespace weld.exec.download
+
+/// Executes cache-first downloads and expands declared archive inputs into the CAS.
+pub fn execute(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, digest: str, offline: bool) -> weld.model.action.ActionResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    if spec.outputs.len() != 1 { fail weld.error.msg("expected one download or extract output") }
+    let output = spec.outputs[0]
+    let value: weld.model.action.ArtifactValue = match spec.kind {
+        .Download { url, sha256, size_bytes } => {
+            if output.is_dir { fail weld.error.msg("download requires a file output") }
+            let blob = if weld.cache.local.find_blob(cas, sha256, size_bytes)? is .Some(hit) {
+                weld.model.digest.Digest { sha256: sha256.clone(), size_bytes: hit.len() }
+            } else {
+                if offline { fail weld.error.msg("download '$sha256' missed cache while --offline is set") }
+                weld.cache.local.put_bytes(cas, verified(url, sha256, size_bytes)?)?
+            }
+            .File { digest: blob, executable: output.executable }
+        }
+        .Extract { archive, strip_prefix } => {
+            if !output.is_dir { fail weld.error.msg("extract requires a directory output") }
+            let .Some(.File { digest: source, .. }) = inputs.get_view(archive) else {
+                fail weld.error.msg("missing archive file input")
+            }
+            let bytes = weld.cache.local.get_bytes(cas, source)?
+            .Directory { manifest: weld.exec.archive.extract(cas, bytes, strip_prefix)? }
+        }
+        _ => fail weld.error.msg("expected download or extract action")
+    }
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    outputs.insert(output.short_path.clone(), move value)
+    weld.model.action.ActionResult { outputs, stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
+}
+
+/// Returns bytes only after verifying the declared size and content hash.
+pub fn verified(url: str, sha256: str, size_bytes: Option<u64>) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    if !weld.model.digest.is_valid_sha256(sha256) {
+        fail weld.error.msg("invalid download sha256")
+    }
+    let data = if url.starts_with("file:///") {
+        std.sys.Fs.read(url[7..url.len()].clone()) catch { err => fail weld.error.from_io("read $url", err) }
+    } else {
+        provide { http.DnsLookup } {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {
+                fetch(url, size_bytes)?
+            }
+        }
+    }
+    if size_bytes is .Some(expected) && data.len() != expected {
+        fail weld.error.msg("size mismatch for $url: expected $expected, got ${data.len()}")
+    }
+    let actual = weld.model.digest.sha256_hex(data)
+    if actual != sha256 {
+        fail weld.error.msg("sha256 mismatch for $url: expected $sha256, got $actual")
+    }
+    data
+}
+
+priv fn fetch(url: str, size_bytes: Option<u64>) -> Vec<u8> needs { http.Client } fails { weld.error.WeldError } {
+    let request = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 30000, total_ms: 600000 })
+        .with_max_response_bytes(std.num.max(size_bytes ?? 1073741824, 1))
+    let response = http.execute_with_redirects(request, http.RedirectConfig {}) catch {
+        http.ClientError.Request { kind, .. } => fail weld.error.msg("download $url failed: ${std.text.show(kind)}")
+        http.ClientError.Response { status, .. } => fail weld.error.msg("download $url failed: HTTP $status")
+    }
+    if !response.is_ok() { fail weld.error.msg("download $url failed: HTTP ${response.status}") }
+    std.mem.take(mut response.body)
+}

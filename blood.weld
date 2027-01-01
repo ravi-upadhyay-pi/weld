@@ -1,0 +1,22 @@
+rule toolchain(compiler: File, std: File) {
+    return [BloodInfo { compiler: compiler, std: std }]
+}
+
+rule binary(toolchain: Dep, cwd: str, srcs: Vec<File>) {
+    let blood = toolchain.BloodInfo
+    let bin = ctx.actions.run(
+        cmd: [blood.compiler, "build", "--dev", "-o", "$(out)"],
+        env: {
+            PATH: "/usr/local/bin:/usr/bin:/bin",
+            HOME: ".",
+            BLOOD_PKG_CACHE: ".blood/pkg-cache",
+            BLOOD_OFFLINE: "1",
+        },
+        cwd: cwd,
+        inputs: srcs,
+        tools: [blood.std],
+        out: ctx.name,
+        executable: true,
+    )
+    return [DefaultInfo { outputs: [bin] }, RunInfo { args: [bin] }]
+}

@@ -1,0 +1,163 @@
+namespace weld.lang.ast
+
+/// Optional schema type annotation on `const`, `let`, `struct` fields, `fn` params, and `rule` params.
+@derive(Eq, Show)
+pub enum TypeRef {
+    Any
+    Bool
+    Int
+    Str
+    File
+    Dep
+    Artifact
+    Cmd
+    Providers
+    List { elem: Box<TypeRef> }
+    Map { key: Box<TypeRef>, val: Box<TypeRef> }
+    Option { inner: Box<TypeRef> }
+    Named { name: str }
+}
+
+/// Unary operator in Weldlang expressions.
+@derive(Copy, Eq, Hash, Show)
+pub enum UnaryOp {
+    Not
+    Neg
+}
+
+/// Binary operator in Weldlang expressions.
+@derive(Copy, Eq, Hash, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Eq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    And
+    Or
+}
+
+/// Segment inside an interpolated string literal (`"hi $x (${y + 1})"`).
+@derive(Eq, Show)
+pub enum InterpPart {
+    Lit { text: str }
+    Expr { expr: Expr }
+}
+
+/// Positional or keyword call argument (`arg` or `name: arg`).
+@derive(Eq, Show)
+pub struct CallArg {
+    pub name: Option<str>
+    pub value: Expr
+    pub span: weld.lang.diag.Span
+}
+
+/// Named field initializer in a struct or enum-tag literal (`field: value`).
+@derive(Eq, Show)
+pub struct FieldInit {
+    pub name: str
+    pub value: Expr
+    pub span: weld.lang.diag.Span
+}
+
+/// Pattern matched in `match expr { pat => body }`.
+@derive(Eq, Show)
+pub enum Pat {
+    Wildcard
+    Bool { value: bool }
+    Int { value: i64 }
+    Str { value: str }
+    None
+    Tag { name: str, bindings: Vec<str> }
+    Ident { name: str }
+}
+
+/// One arm of a `match` expression.
+@derive(Eq, Show)
+pub struct MatchArm {
+    pub pat: Pat
+    pub body: Expr
+    pub span: weld.lang.diag.Span
+}
+
+/// Expression kind in the Weldlang AST.
+@derive(Eq, Show)
+pub enum ExprKind {
+    None
+    Bool { value: bool }
+    Int { value: i64 }
+    Str { value: str }
+    Interp { parts: Vec<InterpPart> }
+    Ident { name: str }
+    Tag { name: str, fields: Vec<FieldInit> }
+    List { items: Vec<Expr> }
+    Map { entries: Vec<(Expr, Expr)> }
+    StructLit { name: str, fields: Vec<FieldInit> }
+    Field { target: Box<Expr>, name: str }
+    Index { target: Box<Expr>, index: Box<Expr> }
+    Call { callee: Box<Expr>, args: Vec<CallArg> }
+    Unary { op: UnaryOp, expr: Box<Expr> }
+    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> }
+    If { cond: Box<Expr>, then_expr: Box<Expr>, else_expr: Box<Expr> }
+    Match { subject: Box<Expr>, arms: Vec<MatchArm> }
+    ListComp { body: Box<Expr>, var_name: str, iter: Box<Expr>, filter: Option<Box<Expr>> }
+}
+
+/// Expression node carrying its exact source span.
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: weld.lang.diag.Span
+}
+
+/// Statement inside a function, rule, `for`/`if` block, or `BUILD` body.
+@derive(Eq, Show)
+pub enum Stmt {
+    Let { name: str, ty: TypeRef, value: Expr, span: weld.lang.diag.Span }
+    For { var_name: str, iter: Expr, body: Vec<Stmt>, span: weld.lang.diag.Span }
+    If { cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt>, span: weld.lang.diag.Span }
+    Return { value: Option<Expr>, span: weld.lang.diag.Span }
+    Expr { expr: Expr, span: weld.lang.diag.Span }
+}
+
+/// Parameter declaration on `fn`, `rule`, or `struct` field.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub ty: TypeRef
+    pub default: Option<Expr>
+    pub span: weld.lang.diag.Span
+}
+
+/// Variant definition inside an `enum`.
+@derive(Eq, Show)
+pub struct EnumVariant {
+    pub name: str
+    pub fields: Vec<Param>
+    pub span: weld.lang.diag.Span
+}
+
+/// Top-level declaration or `BUILD` statement in a parsed Weldlang file.
+@derive(Eq, Show)
+pub enum Item {
+    Load { path: str, alias: str, span: weld.lang.diag.Span }
+    Const { name: str, ty: TypeRef, value: Expr, span: weld.lang.diag.Span }
+    StructDef { name: str, fields: Vec<Param>, span: weld.lang.diag.Span }
+    EnumDef { name: str, variants: Vec<EnumVariant>, span: weld.lang.diag.Span }
+    FnDef { name: str, params: Vec<Param>, ret_ty: TypeRef, body: Vec<Stmt>, span: weld.lang.diag.Span }
+    RuleDef { name: str, params: Vec<Param>, body: Vec<Stmt>, is_test: bool, span: weld.lang.diag.Span }
+    Stmt { stmt: Stmt }
+}
+
+/// Parsed Weldlang file (`BUILD`, `.weld.local`, or `*.weld` rule module).
+@derive(Eq, Show)
+pub struct Module {
+    pub file: str
+    pub items: Vec<Item>
+}

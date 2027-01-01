@@ -2,7 +2,12 @@ name: Presubmit
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [blood-migration]
+  workflow_call:
+    inputs:
+      upload:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -10,27 +15,47 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            asset: weld-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+            asset: weld-linux-aarch64
+          - runner: macos-15
+            platform: macos-arm64
+            sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+            asset: weld-macos-aarch64
     runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      MSYS_NO_PATHCONV: "1"
-      MSYS2_ARG_CONV_EXCL: "*"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: ravi-upadhyay-pi/setup-ci/weld@main
+      - name: Install Blood
         env:
-          POST_JOB_STATUS: ${{ job.status }}
-      - name: Build and test Weld
+          VERSION: 0.0.22
         run: |
-          weld build //...
-          weld test //...
-      - name: Verify self-hosted catalog example
+          cd "$RUNNER_TEMP"
+          archive="blood-$VERSION-${{ matrix.platform }}.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$VERSION/$archive" -o "$archive"
+          echo "${{ matrix.sha256 }}  $archive" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint src
+      - run: blood test --engine native
+      - name: Build and smoke-test release binary
         run: |
-          weld run //:weld -- build //examples/catalog:index
-          weld run //:weld -- test //examples/catalog:check
-          weld run //:weld -- test //examples/catalog:check --rerun
+          binary="$RUNNER_TEMP/${{ matrix.asset }}"
+          blood build --release -o "$binary"
+          "$binary" --version
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/${{ matrix.asset }}
+          if-no-files-found: error

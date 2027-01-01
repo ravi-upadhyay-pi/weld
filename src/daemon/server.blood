@@ -1,0 +1,64 @@
+namespace weld.daemon
+
+/// Serialize commands per repository. A broken client must not take down the listener.
+pub fn serve(root: str, run: (str, Vec<str>) -> Response) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.os.Libc
+} fails { weld.error.WeldError } {
+    let path = socket(root)
+    let lock = acquire(path) catch { e => fail weld.error.from_io(path, e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let listener = std.sys.Unix.listen_with_mode(path, 16, 0o600) catch { e => fail weld.error.from_io(path, e) }
+    defer { let _ = (try std.sys.Fs.remove(path)).ok() }
+    defer close(move listener)
+    loop {
+        let fd = std.sys.Unix.accept(listener) catch { e => fail weld.error.from_io(path, e) }
+        defer close(move fd)
+        if (try check_peer(fd)).is_err() { continue }
+        let .Ok(message) = try receive<Request>(fd, 4194304) else { continue }
+        let reply = match message.operation {
+            "status" => Response { output: "daemon running (pid ${std.sys.Process.pid()})\n" }
+            "stop" => Response { output: "daemon stopped\n" }
+            "run" => run(message.cwd, message.args)
+            _ => Response { output: "unknown daemon operation", failed: true }
+        }
+        let _ = (try send(fd, reply)).ok()
+        if message.operation == "stop" { return "" }
+    }
+}
+
+/// Hold the lock for the listener's lifetime, including removal of stale socket files.
+priv fn acquire(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) catch { _ => fail invalid() }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        e => { if !(e.kind is .Exists) { fail e } }
+    }
+    let info = std.os.lstat(dir) catch { e => fail std.sys.io_of(e.code, dir) }
+    if std.sys.stat_mode(info) != 0o40700 || std.os.current_euid() != .Some(std.sys.stat_uid(info)) {
+        fail std.sys.IoError { path: dir, kind: .Denied }
+    }
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    if std.sys.Fs.exists(path)? && (std.sys.Fs.stat(path)?.mode & 0o170000) == 0o140000 {
+        std.sys.Fs.remove(path)?
+    }
+    move lock
+}
+
+/// Call within the same per-request Stdio.Capture layer as the command itself.
+pub fn capture(move result: Result<str, weld.error.WeldError>) -> Response needs { std.sys.Stdio.CaptureControl } {
+    match move result {
+        .Ok(output) => Response { output }
+        .Err(e) => Response {
+            output: diagnostic(e), failed: true,
+            report: std.sys.Stdio.Capture.stdout_text() catch {
+                std.Malformed { .. } => return Response { output: "daemon received non-UTF-8 test output", failed: true }
+            }
+        }
+    }
+}
+
+priv fn diagnostic(e: weld.error.WeldError) -> str {
+    let text = weld.error.format_error(e).trim()
+    if text.starts_with("error: ") { text[7..text.len()].clone() } else { text }
+}

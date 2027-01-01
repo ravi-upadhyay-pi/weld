@@ -1,0 +1,165 @@
+namespace weld.ws
+
+@derive(Eq, Show)
+pub struct Config {
+    pub vcs: str = "git"
+    pub main_branch: str = "main"
+    pub ws_branch: str = ""
+    pub gh: Gh = Gh {}
+    pub parent: str = ""
+    pub worktree: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Gh {
+    pub owner: str = ""
+    pub host: str = "github.com"
+    pub protocol: str = "ssh"
+    pub visibility: str = "private"
+    pub license: str = ""
+    pub template: str = ""
+}
+
+/// Manage the Git checkouts in a Weld workspace.
+@derive(cli.Command)
+@cli.Command(name: "weld ws")
+pub enum Command {
+    /// Create a new workspace directory and BUILD file.
+    Init {
+        @cli.Command(positional: true)
+        name: str
+        but: bool
+        owner: Option<str>
+        host: Option<str>
+        protocol: Option<str>
+        visibility: Option<str>
+        license: Option<str>
+        template: Option<str>
+        main_branch: Option<str>
+        ws_branch: Option<str>
+    }
+    /// Clone a local path, URL or GitHub repository.
+    Add {
+        @cli.Command(positional: true)
+        target: str
+        @cli.Command(short: "u")
+        user: Option<str>
+        https: bool
+    }
+    /// Remove a checkout; --force discards local changes.
+    Remove {
+        @cli.Command(positional: true)
+        repo: str
+        @cli.Command(short: "f")
+        force: bool
+    }
+    /// Show local branches, remote tracking and changed files.
+    Status {
+        @cli.Command(short: "r", default: "origin")
+        remote: str
+    }
+    /// Manage linked workspace checkouts.
+    Worktree(WorktreeCommand)
+    /// Create, rename or delete GitHub repositories.
+    Gh(GhCommand)
+}
+
+/// `root` is the workspace directory, or the current directory for init.
+pub fn run(root: str, config: Config, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let cmd = if args.is_empty() {
+        Command.Status { remote: "origin" }
+    } else {
+        cli.parse_spec<Command>(cli.describe<Command>("weld ws"), args) catch {
+            usage => {
+                if usage.code == 0 { return usage.message }
+                fail weld.error.msg(usage.message)
+            }
+        }
+    }
+    execute(root, config, cmd) catch {
+        std.sys.IoError { kind, path } => fail weld.error.from_io(path, std.sys.IoError { kind, path: path.clone() })
+        e => fail e
+    }
+}
+
+priv fn execute(root: str, config: Config, cmd: Command) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    match cmd {
+        .Init { name, but, owner, host, protocol, visibility, license, template, main_branch, ws_branch } => {
+            let gh = Gh {
+                owner: owner.clone() ?? "", host: host.clone() ?? "github.com", protocol: protocol.clone() ?? "ssh",
+                visibility: visibility.clone() ?? "private", template: template.clone() ?? "", license: license.clone() ?? ""
+            }
+            validate(gh)?
+            create(child(root, name)?, Config {
+                vcs: if but { "but" } else { "git" }, gh, main_branch: main_branch.clone() ?? "main", ws_branch: ws_branch.clone() ?? ""
+            })?
+            "Initialized workspace $name\n"
+        }
+        .Status { remote } => status(root, remote)?
+        .Add { target, user, https } => {
+            let source = clone_source(config.gh, target, user, https)?
+            let dest = child(root, source.0)?
+            absent(dest)?
+            let args: Vec<str> = ["clone"]
+            if config.vcs == "but" { args.push("--ref-format=files") }
+            args.push("--")
+            args.push(source.1.clone())
+            args.push(dest.clone())
+            git(root, args)?
+            setup(dest, config)?
+            "Added ${source.0}\n"
+        }
+        .Remove { repo, force } => {
+            let dir = primary(root, repo)?
+            guard(dir, force, false)?
+            std.sys.Fs.remove_tree(dir)?
+            "Removed $repo\n"
+        }
+        .Worktree(command) => worktree(root, config, command)?
+        .Gh(command) => github(root, config, command)?
+    }
+}
+
+priv fn validate(gh: Gh) fails { weld.error.WeldError } {
+    if gh.protocol != "ssh" && gh.protocol != "https" { fail weld.error.msg("expected ssh or https") }
+    if gh.visibility != "private" && gh.visibility != "public" && gh.visibility != "internal" {
+        fail weld.error.msg("expected private, public or internal visibility")
+    }
+}
+
+priv fn create(dir: str, config: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(dir)?
+    std.sys.write_text("$dir/BUILD", manifest(config))?
+}
+
+priv fn manifest(config: Config) -> str {
+    let gh = config.gh.clone()
+    let custom = gh != (Gh {})
+    let opts: Vec<str> = []
+    for (key, value) in [("owner", gh.owner), ("host", gh.host), ("protocol", gh.protocol), ("visibility", gh.visibility), ("license", gh.license), ("template", gh.template)] {
+        if !value.is_empty() { opts.push("$key: ${quote(value)}") }
+    }
+    let fields: Vec<str> = ["vcs: ${quote(config.vcs)}", "main_branch: ${quote(config.main_branch)}"]
+    if !config.ws_branch.is_empty() { fields.push("ws_branch: ${quote(config.ws_branch)}") }
+    if custom { fields.push("gh: Gh { ${std.text.join(opts, ", ")} }") }
+    if !config.parent.is_empty() {
+        fields.push("parent: ${quote(config.parent)}")
+        fields.push("worktree: ${quote(config.worktree)}")
+    }
+    "workspace(${std.text.join(fields, ", ")})\n"
+}
+
+priv fn quote(value: str) -> str {
+    std.json.encode(value).replace(r"$", r"\$")
+}
+
+priv fn child(root: str, name: str) -> str fails { weld.error.WeldError } {
+    if name.is_empty() || name.starts_with(".") || name.starts_with("-") || name.contains("/") || name.contains("\\") || name.contains(":") || name.contains("\n") {
+        fail weld.error.msg("invalid workspace member '$name'")
+    }
+    std.path.join(root, name)
+}
+
+priv fn absent(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, weld.error.WeldError } {
+    if std.sys.Fs.exists(dir)? { fail weld.error.msg("$dir already exists") }
+}

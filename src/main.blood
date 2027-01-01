@@ -1,0 +1,155 @@
+namespace weld
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let output = dispatch(std.os.args()) catch {
+            err => {
+                std.sys.Stdio.eprintln(weld.error.format_error(err).trim())
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out_or_broken_pipe(output) catch {
+            err => {
+                std.sys.Stdio.eprintln(err.kind.message())
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn dispatch(args: Vec<str>) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc }
+    fails { weld.error.WeldError } {
+    let opt = weld.cli.parse(args)?
+    if !opt.help.is_empty() { return opt.help.clone() }
+    if !opt.globals.config.is_empty() { fail weld.error.msg("configuration overrides are not supported by Weldlang yet") }
+    if opt.globals.offline && (opt.command == "lock" || opt.command == "update" || !opt.git.is_empty()) {
+        fail weld.error.msg("this command requires resolving Git refs; remove --offline")
+    }
+    let cwd = std.sys.Fs.resolve(if opt.globals.repo.is_empty() { "." } else { opt.globals.repo.clone() }) catch { err => fail weld.error.from_io("current directory", err) }
+    if opt.command == "ws" {
+        let sub = opt.args.get(0) ?? ""
+        if sub == "init" || sub == "--help" || sub == "-h" { return weld.ws.run(cwd, weld.ws.Config {}, opt.args)? }
+        let d = weld.repo.discover(cwd)?
+        if d.workspace_root.is_empty() { fail weld.error.msg("no workspace found; run 'weld ws init <name>' first") }
+        return weld.ws.run(d.workspace_root, d.config, opt.args)?
+    }
+    if opt.command == "install" && opt.list { return weld.install.list(opt.bin_dir)? }
+    if opt.command == "uninstall" { return weld.install.uninstall(opt.args[0], opt.bin_dir)? }
+    if opt.command == "install" && !opt.git.is_empty() {
+        let temp = std.r#test.TempDir.with_prefix("weld-install") catch { e => fail weld.error.from_io("install", e) }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = weld.install.checkout(opt, temp.path())?
+        return execute(weld.repo.discover(dir)?, opt)?
+    }
+    if opt.command == "repo" || opt.command == "workspace" {
+        let dir = if opt.dir.is_empty() { cwd.clone() } else { std.path.join(cwd, opt.dir) }
+        return weld.repo.inspect(weld.repo.discover(dir)?, opt.command, opt.globals.json)?
+    }
+    let d = weld.repo.discover(cwd)?
+    if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
+    if opt.command == "daemon" {
+        if opt.args[0] == "serve" {
+            return weld.daemon.serve(d.repo_root) { dir, argv =>
+                provide { std.sys.Stdio.Capture } { weld.daemon.capture(try invoke(dir, argv)) }
+            }?
+        }
+        return weld.daemon.control(d.repo_root, opt.args[0])?
+    }
+    if opt.watch {
+        let roots = repositories(d, opt.globals)?
+        return weld.daemon.watch(roots) { try invoke(cwd, args) }?
+    }
+    if opt.out.is_empty() && opt.globals.stats_json.is_empty() && opt.globals.overrides.is_empty() && !opt.globals.no_daemon && (opt.command == "build" || opt.command == "test" || opt.command.ends_with("query")) {
+        if weld.daemon.request(d.repo_root, cwd, args)? is .Some(output) { return output }
+    }
+    execute(d, opt)?
+}
+
+priv fn invoke(cwd: str, args: Vec<str>) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { weld.error.WeldError } {
+    execute(weld.repo.discover(cwd)?, weld.cli.parse(args)?)?
+}
+
+priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { weld.error.WeldError } {
+    if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
+    match opt.command {
+        "state" if opt.args[0] == "flush" => return "Graph writes are synchronous.\n"
+        "state" => return state(d.repo_root, opt.args[0], opt.args[1])?
+        "lock" | "update" => return weld.repo.lock(d, opt.command == "update", opt.args)?
+        "clean" if !opt.stale.is_empty() => {
+            let days = if opt.stale == "config" { d.manifest.storage.stale_days } else { std.num.parse_u64(opt.stale) ?? fail weld.error.msg("invalid age") }
+            return prune(d, .Some(days))?
+        }
+        "clean" => {
+            let dir = "${d.repo_root}/weld-out"
+            if std.sys.Fs.exists(dir) catch { e => fail weld.error.from_io(dir, e) } {
+                std.sys.Fs.remove_tree(dir) catch { e => fail weld.error.from_io(dir, e) }
+            }
+            return ""
+        }
+        "uquery" | "cquery" | "aquery" => return weld.engine.query.run(repositories(d, opt.globals)?, d.current_pkg, opt.command, opt.args[0])?
+        "build" | "test" | "run" | "install" => {}
+        _ => fail weld.error.msg("unsupported command: ${opt.command}")
+    }
+    let built = weld.engine.session.execute(d, repositories(d, opt.globals)?, opt)?
+    if d.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(d, .None)? }
+    if built.runnable is .Some(target) {
+        if opt.command == "run" { return weld.install.run(d.repo_root, target, opt.passthrough)? }
+        return weld.install.install(d.repo_root, target, opt)?
+    }
+    if !opt.out.is_empty() {
+        if built.outputs.len() != 1 { fail weld.error.msg("--out requires one output file") }
+        let bytes = std.sys.Fs.read(built.outputs[0]) catch { e => fail weld.error.from_io(built.outputs[0], e) }
+        std.sys.Fs.write_atomic(opt.out, bytes) catch { e => fail weld.error.from_io(opt.out, e) }
+    }
+    weld.cli.render(built, opt)?
+}
+
+priv fn repositories(d: weld.repo.Discovery, globals: weld.cli.Globals) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
+    let changed = d.clone()
+    for value in globals.overrides {
+        let pair = std.text.split_once(value, "=") ?? fail weld.error.msg("expected REPO=PATH")
+        let repo = weld.model.label.RepoId.parse(pair.before)?
+        if repo.is_root() || pair.after.is_empty() { fail weld.error.msg("expected REPO=PATH") }
+        let path = std.sys.Fs.resolve(pair.after) catch { e => fail weld.error.from_io(pair.after, e) }
+        changed.manifest.locals.insert(repo.name, path)
+    }
+    let roots = weld.repo.resolve(changed, globals)?
+    roots.insert("", d.repo_root.clone())
+    roots
+}
+
+priv fn state(root: str, command: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if root.is_empty() { fail weld.error.msg("state requires a repository") }
+    if command != "save" && command != "restore" { fail weld.error.msg("expected state save or restore") }
+    let destination = if command == "save" { path.clone() } else { "$root/weld-out/graph.db" }
+    if std.sys.Fs.exists(destination) catch { e => fail weld.error.from_io(destination, e) } {
+        fail weld.error.msg("refusing to overwrite $destination")
+    }
+    try {
+        std.sys.Fs.make_dir_all("$root/weld-out")?
+        let db = weld.store.graph.open("$root/weld-out/graph.db")?
+        defer bsqlite.Database.close(move db)
+        if command == "save" {
+            weld.store.graph.save_snapshot(mut db, path)?
+        } else {
+            weld.store.graph.load_snapshot(mut db, path)?
+        }
+        ""
+    } catch {
+        std.sys.IoError { kind, path: file } => fail weld.error.msg("$file: ${kind.message()}")
+        e => fail weld.error.msg("graph $command failed: $e")
+    }
+}
+
+priv fn prune(d: weld.repo.Discovery, days: Option<u64>) -> str needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
+    let repos: Set<str> = Set.new()
+    for name in d.manifest.locals.keys_view() { let _ = repos.insert(name.clone()) }
+    weld.cache.retention.prune(d.repo_root, repos, d.manifest.storage.cas_retention is .Frontier, days)?
+}

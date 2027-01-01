@@ -1,0 +1,83 @@
+namespace weld.model.digest
+
+/// Content hash (64 lowercase hex SHA-256) and byte length of a file or directory manifest.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct Digest {
+    pub sha256: str
+    pub size_bytes: u64
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn digest_bytes(bytes: [u8]) -> Digest {
+    Digest { sha256: sha256_hex(bytes), size_bytes: bytes.len() }
+}
+
+pub fn is_valid_sha256(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+/// Lightweight filesystem stat fingerprint for change-detection fast paths.
+@derive(Copy, Eq, Show)
+pub struct FileStamp {
+    pub size_bytes: u64
+    pub mtime_ns: i64
+    pub executable: bool
+}
+
+@derive(Eq, Ord, Show, std.Json)
+pub struct TreeEntry {
+    pub rel_path: str
+    pub digest: Digest
+    pub executable: bool
+    pub symlink_target: Option<str> = .None
+}
+
+/// Directory artifact manifest whose canonical digest sorts entries by `rel_path`.
+@derive(Eq, Show, std.Json)
+pub struct TreeManifest {
+    pub entries: Vec<TreeEntry>
+}
+
+pub fn TreeManifest.canonical_digest(manifest: TreeManifest) -> Digest {
+    let sorted = manifest.entries.clone()
+    sorted.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    let hasher = std.crypto.Sha256.new()
+    let total_bytes: u64 = 0
+    for entry in sorted {
+        hash_entry(mut hasher, entry)
+        total_bytes = saturating_add_u64(total_bytes, entry.digest.size_bytes)
+    }
+    Digest { sha256: std.enc.hex_32(hasher.finish()), size_bytes: total_bytes }
+}
+
+priv fn hash_entry(mut hasher: std.crypto.Sha256, entry: TreeEntry) {
+    hash_field(mut hasher, entry.rel_path)
+    hash_field(mut hasher, entry.digest.sha256)
+    let meta = std.bytes.Bytes.new()
+    meta.push_u64_le(entry.digest.size_bytes)
+    meta.push_byte(if entry.executable { 1 } else { 0 })
+    match entry.symlink_target {
+        .Some(target) => {
+            meta.push_byte(1)
+            meta.push_u64_le(target.len())
+            meta.push_str(target)
+        }
+        .None => meta.push_byte(0)
+    }
+    hasher.update(meta.view_of())
+}
+
+priv fn hash_field(mut hasher: std.crypto.Sha256, value: str) {
+    let len_buf = std.bytes.Bytes.with_capacity(8)
+    len_buf.push_u64_le(value.len())
+    hasher.update(len_buf.view_of())
+    let raw: [u8] = value
+    hasher.update(raw)
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}

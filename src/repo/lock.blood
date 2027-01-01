@@ -1,0 +1,127 @@
+namespace weld.repo
+
+@derive(std.Json)
+priv struct Pin {
+    name: str
+    url: str
+    rev: str
+}
+
+/// Preserve existing pins unless explicitly updating them. Never consult local
+/// overlays when generating a lockfile for other developers and CI.
+pub fn lock(d: Discovery, update: bool, names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if d.repo_root.is_empty() { fail weld.error.msg("lock requires a repo()") }
+    let deps = d.manifest.deps.clone()
+    deps.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for name in names {
+        let found = false
+        for dep in deps { if dep.name == name { found = true } }
+        if !found { fail weld.error.msg("unknown git dependency '$name'") }
+    }
+    let old = pins(d.repo_root)?
+    let next: Vec<Pin> = []
+    for dep in deps {
+        let refresh = update && (names.is_empty() || names.contains(dep.name))
+        let rev = if !dep.rev.is_empty() { dep.rev.clone() }
+        else if !refresh && pinned(old, dep) is .Some(existing) { existing }
+        else { upstream(d.repo_root, dep)? }
+        next.push(Pin { name: dep.name.clone(), url: dep.url.clone(), rev })
+    }
+    let path = std.path.join(d.repo_root, "WELD.lock")
+    let text = "${std.json.encode(next)}\n"
+    if read(path)? != text {
+        std.sys.Fs.write_atomic(path, text) catch { e => fail weld.error.from_io(path, e) }
+    }
+    text
+}
+
+/// Resolve local overlays first; materialize remote checkouts by immutable id.
+pub fn resolve(d: Discovery, globals: weld.cli.Globals) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let graph = Graph { locked: globals.locked, offline: globals.offline, root: d.repo_root.clone(), overrides: d.manifest.locals.clone() }
+    visit(mut graph, d.repo_root, d.manifest, "")?
+    graph.paths
+}
+
+priv fn checkout(root: str, url: str, rev: str, offline: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    let base = std.path.join(root, "weld-out/repos/${weld.model.digest.sha256_hex(origin(url))}")
+    let dir = "$base/$rev"
+    if std.sys.Fs.exists(dir)? {
+        verify_checkout(dir, rev)?
+        return dir
+    }
+    if offline { fail weld.error.msg("offline: missing checkout for $rev") }
+    std.sys.Fs.make_dir_all(base)?
+    let stage = "$dir.partial"
+    std.sys.Fs.create_dir(stage)?
+    errdefer { std.sys.Fs.remove_tree(stage) ?? () }
+    let _ = git(root, ["clone", "--no-checkout", "--", url.clone(), stage.clone()])?
+    let _ = git(stage, ["checkout", "--detach", rev.clone()])?
+    verify_checkout(stage, rev)?
+    std.sys.Fs.rename(stage, dir)?
+    dir
+}
+
+/// Never repair a checkout in place: a dirty tree may contain user work.
+priv fn verify_checkout(dir: str, rev: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    if !std.sys.Fs.exists("$dir/.git")? { fail weld.error.msg("not a Git checkout: $dir") }
+    let head = git(dir, ["rev-parse", "--verify", "HEAD"])?.trim()
+    if head != rev { fail weld.error.msg("checkout $dir at $head, expected $rev") }
+    let changes = git(dir, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "--ignored"])?
+    if !changes.is_empty() { fail weld.error.msg("dirty checkout: $dir") }
+}
+
+priv fn pins(root: str) -> Map<str, Pin> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let text = read(std.path.join(root, "WELD.lock"))?
+    let result: Map<str, Pin> = Map.new()
+    if text.is_empty() { return result }
+    let values = std.json.decode<Vec<Pin>>(text) catch { e => fail weld.error.msg("invalid WELD.lock: $e") }
+    for pin in values {
+        if !valid_rev(pin.rev) || result.contains(pin.name) { fail weld.error.msg("invalid pin for ${pin.name}") }
+        result.insert(pin.name.clone(), pin.clone())
+    }
+    result
+}
+
+priv fn pinned(old: Map<str, Pin>, dep: GitDep) -> Option<str> {
+    let .Some(pin) = old.lookup(dep.name) else { return .None }
+    if origin(dep.url) != origin(pin.url) || (!dep.rev.is_empty() && dep.rev != pin.rev) { return .None }
+    .Some(pin.rev)
+}
+
+priv fn valid_rev(rev: str) -> bool {
+    (rev.len() == 40 || rev.len() == 64) && std.enc.is_lower_hex(rev)
+}
+
+priv fn upstream(root: str, dep: GitDep) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
+    if dep.branch.is_empty() && dep.branches.len() == 0 { fail weld.error.msg("${dep.name} needs a branch or rev") }
+    let active = if dep.branches.len() > 0 { git(root, ["branch", "--show-current"])?.trim() } else { "" }
+    for branch in candidates(dep, active) {
+        let ref = if branch.is_empty() { "HEAD" } else { "refs/heads/$branch" }
+        let response = git(root, ["ls-remote", "--", dep.url.clone(), ref.clone()])?
+        for line in response.lines() {
+            let fields = line.split("\t")
+            if fields.len() == 2 && fields[1] == ref && valid_rev(fields[0]) { return fields[0].clone() }
+        }
+    }
+    fail weld.error.msg("no matching branch for ${dep.name}")
+}
+
+priv fn candidates(dep: GitDep, active: str) -> Vec<str> {
+    if dep.branches.len() == 0 { return [dep.branch.clone()] }
+    if active != "default" && dep.branches.lookup(active) is .Some(branch) { return [branch] }
+    let refs: Vec<str> = []
+    if !active.is_empty() && dep.branches.lookup("*") is .Some(wildcard) {
+        refs.push(wildcard.replace("*", active))
+    }
+    if dep.branches.lookup("default") is .Some(fallback) { refs.push(fallback) }
+    refs
+}
+
+priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
+    let cmd = std.sys.Command { cwd: root.clone(), args: args.clone(), ..std.sys.command("git") }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail weld.error.from_io("git", e) }
+    if out.status != std.sys.Exit.Code(0) {
+        fail weld.error.msg("git ${args[0]}: ${out.stderr.trim()}")
+    }
+    out.stdout
+}

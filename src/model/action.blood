@@ -1,0 +1,113 @@
+namespace weld.model.action
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum ArtifactId {
+    Source { repo: weld.model.label.RepoId, rel_path: str }
+    Declared { owner: weld.model.label.ConfiguredLabel, action_idx: u32, short_path: str }
+    Projected { owner: weld.model.label.ConfiguredLabel, action_idx: u32, short_path: str, sub_path: str }
+}
+
+/// Computes the canonical repository- or output-tree-relative path for this artifact.
+pub fn ArtifactId.canonical_rel_path(id: ArtifactId) -> str {
+    match id {
+        .Source { repo, rel_path } => {
+            if repo.is_root() {
+                return rel_path.clone()
+            }
+            "weld-out/ext/${short_hash(repo.name)}/$rel_path"
+        }
+        .Declared { owner, short_path, .. } => "${output_prefix(owner)}/$short_path"
+        .Projected { owner, short_path, sub_path, .. } => {
+            if sub_path.is_empty() {
+                return "${output_prefix(owner)}/$short_path"
+            }
+            "${output_prefix(owner)}/$short_path/$sub_path"
+        }
+    }
+}
+
+/// Content identity produced by an action output.
+@derive(Eq, Show, std.Json)
+pub enum ArtifactValue {
+    File { digest: weld.model.digest.Digest, executable: bool }
+    Directory { manifest: weld.model.digest.TreeManifest }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CmdArgPart {
+    Literal(str)
+    Artifact(ArtifactId)
+    TSetRef(str)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CmdSpec {
+    pub parts: Vec<CmdArgPart>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnvVar {
+    pub name: str
+    pub value: CmdSpec
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ActionKind {
+    Run { cmd: CmdSpec, env: Vec<EnvVar>, cwd: Option<str> = .None, timeout_ms: Option<u64> = .None }
+    Write { content: str, executable: bool }
+    Copy { src: ArtifactId, executable: bool }
+    Download { url: str, sha256: str, size_bytes: Option<u64> = .None }
+    Extract { archive: ArtifactId, strip_prefix: str }
+    Dynamic { inputs: Vec<ArtifactId>, func_module: str, func_name: str }
+    Map { discover_cmd: CmdSpec, batch_cmd: CmdSpec, inputs: Vec<ArtifactId> }
+}
+
+/// Output declared by an action prior to execution.
+@derive(Eq, Show, std.Json)
+pub struct DeclaredOutput {
+    pub short_path: str
+    pub is_dir: bool
+    pub executable: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActionSpec {
+    pub category: str
+    pub identifier: str
+    pub kind: ActionKind
+    pub outputs: Vec<DeclaredOutput>
+    pub local_only: bool = false
+}
+
+@derive(std.Json)
+pub struct ActionResult {
+    pub outputs: Map<str, ArtifactValue>
+    pub stdout: str
+    pub stderr: str
+    pub exit_code: i32
+    pub digest: str
+}
+
+/// Node in a deduplicated transitive set DAG referenced by command specs.
+@derive(Eq, Show, std.Json)
+pub struct TSetNode {
+    pub id: str
+    pub items: Vec<ArtifactId>
+    pub children: Vec<str>
+}
+
+priv fn output_prefix(owner: weld.model.label.ConfiguredLabel) -> str {
+    let cfg_hash = short_hash(owner.config_id)
+    let repo_hash = short_hash(owner.target.repo.name)
+    if owner.target.pkg.is_empty() {
+        return "weld-out/gen/$cfg_hash/$repo_hash/0/_root/${owner.target.name}"
+    }
+    let depth = owner.target.pkg.split("/").len()
+    "weld-out/gen/$cfg_hash/$repo_hash/$depth/${owner.target.pkg}/${owner.target.name}"
+}
+
+priv fn short_hash(value: str) -> str {
+    let raw: [u8] = value
+    let full = weld.model.digest.sha256_hex(raw)
+    full[0..16].clone()
+}

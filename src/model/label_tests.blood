@@ -1,0 +1,16 @@
+namespace weld.model.label
+
+test "normalized labels round-trip in root and external repositories" {
+    let root = RepoId.root()
+    for raw in ["//:app", "@tools//a/./b//:app", "//pkg/lib", ":app"] {
+        let label = parse_label(raw, root, "pkg")?
+
+        assert parse_label(label.format(), root, "")? == label
+    }
+}
+
+test "relative paths reject traversal with either separator" {
+    for raw in ["pkg/../file", r"pkg\..\file"] {
+        assert (try normalize_rel_path(raw)).is_err()
+    }
+}

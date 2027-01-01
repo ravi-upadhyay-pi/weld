@@ -8,48 +8,12 @@ permissions:
   contents: read
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            asset: weld-linux-x86_64
-          - runner: ubuntu-24.04-arm
-            asset: weld-linux-aarch64
-          - runner: macos-15
-            asset: weld-macos-aarch64
-          - runner: windows-latest
-            asset: weld-windows-x86_64.exe
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      MSYS_NO_PATHCONV: "1"
-      MSYS2_ARG_CONV_EXCL: "*"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: ravi-upadhyay-pi/setup-ci/weld@main
-        with:
-          cache-key-prefix: weld-release
-        env:
-          POST_JOB_STATUS: ${{ job.status }}
-      - name: Build release Weld binary
-        run: |
-          mkdir -p "${{ runner.temp }}/release-assets"
-          weld -c rust.opt_level=3 build --out "${{ runner.temp }}/release-assets/${{ matrix.asset }}" //:weld
-      - name: Smoke-test release binary
-        run: |
-          "${{ runner.temp }}/release-assets/${{ matrix.asset }}" --version
-          "${{ runner.temp }}/release-assets/${{ matrix.asset }}" test //examples/catalog:check --rerun
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ runner.temp }}/release-assets/${{ matrix.asset }}
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/presubmit.yml
+    with:
+      upload: true
   publish:
-    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     needs: [build]
     runs-on: ubuntu-latest
     permissions:

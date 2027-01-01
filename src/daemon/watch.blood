@@ -1,0 +1,18 @@
+namespace weld.daemon
+
+/// Keep monitoring during each build, including failed builds that need an edit to recover.
+pub fn watch(roots: Map<str, str>, run: () -> Result<str, weld.error.WeldError>) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { weld.error.WeldError } {
+    let watcher = weld.changes.open(roots)?
+    defer watch.Watch.close(move watcher)
+    while true {
+        match run() {
+            .Ok(output) => std.sys.Stdio.write_out(output) catch { e => fail weld.error.from_io("stdout", e) }
+            .Err(e) => std.sys.Stdio.eprintln(weld.error.format_error(e).trim())
+        }
+        while !weld.changes.wait_batch(mut watcher, 60000)? {}
+        std.sys.Clock.sleep(std.time.millis(100))
+        let _ = weld.changes.wait_batch(mut watcher, 0)?
+    }
+    ""
+}

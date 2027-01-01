@@ -1,0 +1,54 @@
+namespace weld.cache.tree
+
+/// No manifest leaf may be a parent of another leaf, including via a symlink.
+pub fn validate(manifest: weld.model.digest.TreeManifest) fails { weld.error.WeldError } {
+    let leaves: Set<str> = Set.new()
+    let links: Map<str, str> = Map.new()
+    for entry in manifest.entries {
+        let path = entry.rel_path.clone()
+        if weld.model.label.normalize_rel_path(path)? != path || !leaves.insert(path.clone()) {
+            fail weld.error.msg("invalid or duplicate tree path: $path")
+        }
+        if entry.symlink_target is .Some(target) {
+            if target.is_empty() || target.starts_with("/") || target.contains("\\") || target.contains("\0") || entry.digest != weld.model.digest.digest_bytes(target) {
+                fail weld.error.msg("invalid link at $path")
+            }
+            links.insert(path, target.clone())
+        }
+    }
+    for entry in manifest.entries {
+        let parts = entry.rel_path.split("/")
+        let _ = parts.pop() catch { _ => fail weld.error.msg("empty tree path") }
+        let prefix = ""
+        for part in parts {
+            prefix.push(part)
+            if leaves.contains(prefix) { fail weld.error.msg("tree leaf used as directory: $prefix") }
+            prefix.push("/")
+        }
+        if entry.symlink_target is .Some(target) { resolve(links, mut parts, target)? }
+    }
+}
+
+/// Expand intermediate links before interpreting subsequent parent components.
+priv fn resolve(links: Map<str, str>, mut parts: Vec<str>, target: str) fails { weld.error.WeldError } {
+    let pending = target.split("/")
+    pending.reverse()
+    let hops: u64 = 0
+    while !pending.is_empty() {
+        let segment = pending.pop() ?? ""
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." {
+            if (try parts.pop()).is_err() { fail weld.error.msg("link escapes output tree: $target") }
+            continue
+        }
+        parts.push(segment)
+        if links.lookup(std.text.join(parts, "/")) is .Some(next) {
+            hops += 1
+            if hops > 40 { fail weld.error.msg("cyclic or excessive symlink chain: $target") }
+            let _ = parts.pop() catch { _ => fail weld.error.msg("empty link path: $target") }
+            let segments = next.split("/")
+            segments.reverse()
+            for part in segments { pending.push(part.clone()) }
+        }
+    }
+}

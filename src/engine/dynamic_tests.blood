@@ -1,0 +1,79 @@
+namespace weld.engine.dynamic
+
+priv fn owner() -> weld.model.label.ConfiguredLabel {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "lib" }
+    weld.model.label.ConfiguredLabel { target, config_id: "cfg" }
+}
+
+priv fn spec(inputs: Vec<weld.model.action.ArtifactId>) -> weld.model.action.ActionSpec {
+    let kind = weld.model.action.ActionKind.Dynamic { inputs: inputs.clone(), func_module: "BUILD", func_name: "generate" }
+    let output = weld.model.action.DeclaredOutput { short_path: "out", executable: false, is_dir: false }
+    weld.model.action.ActionSpec { category: "dynamic", identifier: "lib", kind, outputs: [output], local_only: true }
+}
+
+test "expand_reads_declared_CAS_files_in_order_from_loaded_modules" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/helper.weld", "fn prefix(text: str) -> str { return \"DYN:\" + text }")?
+        std.sys.write_text("/app/rules.weld", """
+            load("helper.weld", helper)
+            rule generate(inputs: Vec<str>, outputs: Vec<str>) {
+                ctx.actions.write(out: outputs[0], content: helper.prefix(inputs[0]) + inputs[1])
+            }
+            """)?
+        std.sys.write_text("/app/BUILD", """
+            load("rules.weld", rules)
+            rule build() {
+                let mid = ctx.actions.write(out: "mid", content: "x")
+                return ctx.actions.dynamic(inputs: [mid, "src"], out: "out", func_module: "rules", func_name: "generate")
+            }
+            build(name: "lib")
+            """)?
+        let label = owner()
+        let plan = weld.engine.plan.schedule(weld.engine.plan.analyze(roots, [label.target.clone()], "cfg")?)?
+        std.sys.write_text("/app/helper.weld", "no longer valid")?
+        let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+        inputs.insert(plan.actions[1].inputs[1].clone(), .File { digest: weld.cache.local.put_bytes("/cas", "y")?, executable: false })
+        inputs.insert(plan.actions[1].inputs[0].clone(), .File { digest: weld.cache.local.put_bytes("/cas", "x")?, executable: false })
+        let result = plan.targets.get(label)?
+
+        let action = expand(label, result.actions[1], "/cas", inputs, 1, plan.modules.get(label)?)?
+
+        assert action.kind == .Write { content: "DYN:xy", executable: false }
+        assert action.outputs == result.actions[1].outputs
+    }
+}
+
+test "expand_run_keeps_output_index_and_local_only" {
+    provide { std.sys.MemFs } {
+        let module = weld.lang.parser.parse_module("BUILD", """
+            rule generate(inputs: Vec<str>, outputs: Vec<str>) {
+                ctx.actions.run(out: outputs[0], cmd: ["touch", "$$(out)"])
+            }
+            """)?
+
+        let action = expand(owner(), spec([]), "/cas", Map.new(), 7, [module])?
+
+        assert action.local_only
+        assert action.kind is .Run { cmd, .. } && cmd.parts[1] == .Artifact(.Declared { owner: owner(), action_idx: 7, short_path: "out" })
+    }
+}
+
+test "expand_rejects_schema_changes_extra_actions_and_undeclared_inputs" {
+    provide { std.sys.MemFs } {
+        for body in [
+            "",
+            r#"ctx.actions.write(out: "other", content: "")"#,
+            r#"ctx.actions.write(out: "out", content: "", executable: true)"#,
+            r#"ctx.actions.write(out: "out", content: "") ctx.actions.write(out: "extra", content: "")"#,
+            r#"ctx.actions.copy(out: "out", src: "secret")"#,
+            r#"ctx.actions.dynamic(out: "out", func_name: "generate")"#,
+        ] {
+            let module = weld.lang.parser.parse_module("BUILD", "rule generate(inputs: Vec<str>, outputs: Vec<str>) { $body }")?
+
+            assert (try expand(owner(), spec([]), "/cas", Map.new(), 0, [module])).is_err()
+        }
+    }
+}

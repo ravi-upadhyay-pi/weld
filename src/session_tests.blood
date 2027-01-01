@@ -1,0 +1,84 @@
+namespace weld
+
+@derive(std.Json)
+priv struct SessionReport {
+    ok: bool
+    outputs: Vec<str>
+    tests: Vec<weld.model.report.TestReport>
+    stats: weld.model.report.Stats
+}
+
+priv fn write_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$root/input", "good")?
+    std.sys.write_text("$root/BUILD", """
+        repo("app")
+        genrule(name: "generate", srcs: ["input"], out: "result", cmd: "sed 's/^/generated: /' input > $$(out)")
+        test(name: "check", cmd: "grep -q good $$(location :generate) || { echo mismatch; exit 1; }")
+        """)?
+}
+
+priv fn session_args(root: str, command: str, target: str) -> Vec<str> {
+    ["--repo", root.clone(), "--no-daemon", "--json", command.clone(), target.clone()]
+}
+
+priv fn successful_report(args: Vec<str>) -> SessionReport
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc }
+    fails { weld.error.WeldError, std.json.Bad } {
+    let json = dispatch(args) catch { e => {
+        std.sys.Stdio.eprintln(weld.error.format_error(e))
+        fail e
+    } }
+    std.json.decode<SessionReport>(json)?
+}
+
+test "dispatch_build_reuses_valid_outputs_and_recovers_evicted_blobs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Arrange: build a real source-backed output.
+        let temp = std.r#test.TempDir.with_prefix("weld-build")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        write_repo(root)?
+        let args = session_args(root, "build", "//:generate")
+
+        // Act: repeat the build, then remove only the content store.
+        let cold = successful_report(args)?
+        let warm = successful_report(args)?
+        std.sys.Fs.remove_tree("$root/weld-out/cas")?
+        let recovered = successful_report(args)?
+
+        // Assert: the graph alone cannot supply a missing output.
+        assert cold.stats.actions_executed == 1 && cold.stats.cache_local_hits == 0
+        assert warm.stats.actions_executed == 0 && warm.stats.cache_local_hits == 1
+        assert recovered.stats.actions_executed == 1 && recovered.stats.cache_local_hits == 0
+        assert recovered.stats.evictions_recovered == 1
+        assert std.sys.Fs.read_text(recovered.outputs[0])? == "generated: good"
+    }
+}
+
+test "dispatch_test_source_edit_invalidates_passing_verdict" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Arrange: cache a passing test of the generated file.
+        let temp = std.r#test.TempDir.with_prefix("weld-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        write_repo(root)?
+        let args = session_args(root, "test", "//:check")
+        let cold = successful_report(args)?
+        let warm = successful_report(args)?
+
+        // Act: change the source without changing its size.
+        std.sys.write_text("$root/input", "oops")?
+        provide { std.sys.Stdio.Capture } {
+            let result = try dispatch(args)
+
+            // Assert: a failed test writes its JSON report before returning an error.
+            assert cold.ok && cold.tests[0].passed && !cold.tests[0].cases[0].cached
+            assert warm.ok && warm.tests[0].cases[0].cached
+            assert result.err() == .Some(weld.error.msg("tests failed"))
+            let failed = std.json.decode<SessionReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert !failed.ok && !failed.tests[0].passed
+            let verdict = failed.tests[0].cases[0]
+            assert !verdict.passed && !verdict.cached && verdict.output.contains("mismatch")
+        }
+    }
+}

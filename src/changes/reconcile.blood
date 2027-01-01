@@ -1,0 +1,152 @@
+namespace weld.changes
+
+pub struct Delta {
+    pub baseline: str = ""
+    pub changed: Map<str, Vec<str>> = Map.new()
+    pub cold: Set<str> = Set.new()
+}
+
+/// Directory observations see changed descendants, and changed directories cover every child.
+pub fn Delta.affects(delta: Delta, repo: str, rel_path: str) -> bool {
+    if delta.cold.contains(repo) { return true }
+    let .Some(paths) = delta.changed.get_view(repo) else { return false }
+    for path in paths.view_of() {
+        if within(path, rel_path) || within(rel_path, path) { return true }
+    }
+    false
+}
+
+priv fn within(path: str, parent: str) -> bool {
+    parent.is_empty() || parent == "." || (path.starts_with(parent) &&
+        (path.len() == parent.len() || parent.ends_with("/") || path.byte(parent.len()) == '/'))
+}
+
+@derive(std.Json)
+priv struct Checkout {
+    root: str
+    head: str = ""
+    dirty: Vec<str> = []
+    files: Map<str, str> = Map.new()
+}
+
+/// Paths are relative to each root. A cold root has no trustworthy path delta.
+pub fn reconcile(roots: Map<str, str>, baseline: str) -> Delta
+    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let saved = std.json.decode<Map<str, Checkout>>(baseline) ?? Map.new()
+    let next: Map<str, Checkout> = Map.new()
+    let delta = Delta {}
+    for name in roots.keys_view() {
+        let .Some(root) = roots.lookup(name) else { continue }
+        let current = inspect(root)?
+        let paths = candidates(saved.remove(name), current)
+        if paths is .Some(changes) {
+            if !changes.is_empty() { delta.changed.insert(name.clone(), changes) }
+        } else { let _ = delta.cold.insert(name.clone()) }
+        next.insert(name.clone(), current)
+    }
+    for name in saved.keys_view() { let _ = delta.cold.insert(name.clone()) }
+    delta.baseline = std.json.encode(next)
+    delta
+}
+
+priv fn inspect(root: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if checkout(root) is .Some(state) { return state }
+    // After restart no native watcher can vouch for edits made while offline.
+    let files: Map<str, str> = Map.new()
+    scan(root, "", mut files) catch { e => fail weld.error.from_io(root, e) }
+    Checkout { root: root.clone(), files }
+}
+
+priv fn candidates(saved: Option<Checkout>, current: Checkout) -> Option<Vec<str>> needs { std.sys.Process } {
+    let .Some(old) = saved else { return .None }
+    if old.root != current.root || old.head.is_empty() != current.head.is_empty() { return .None }
+    let paths: Set<str> = Set.new()
+    if current.head.is_empty() {
+        for path in old.files.keys_view() {
+            if !current.files.contains(path) { let _ = paths.insert(path.clone()) }
+        }
+        for path in current.files.keys_view() {
+            if current.files.lookup(path) != old.files.lookup(path) { let _ = paths.insert(path.clone()) }
+        }
+    } else {
+        // A reverted edit disappears from the new status but still invalidates its consumers.
+        for path in old.dirty { let _ = paths.insert(path.clone()) }
+        for path in current.dirty { let _ = paths.insert(path.clone()) }
+        if old.head != current.head {
+            if !valid_head(old.head) { return .None }
+            let .Some(commits) = diff(current.root, [old.head.clone(), current.head.clone()]) else { return .None }
+            collect(mut paths, commits)
+        }
+    }
+    .Some(sorted(paths))
+}
+
+priv fn checkout(root: str) -> Option<Checkout> needs { std.sys.Process } {
+    let .Some(rev) = git(root, ["rev-parse", "--verify", "HEAD"]) else { return .None }
+    let head = rev.trim()
+    if !valid_head(head) { return .None }
+    let .Some(edits) = diff(root, [head.clone()]) else { return .None }
+    let .Some(added) = git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]) else { return .None }
+    // An explicitly declared input can live below an ignored directory. Keep just its prefix.
+    let .Some(ignored) = git(root, ["ls-files", "--others", "--ignored", "--directory", "--exclude-standard", "-z", "--", "."]) else { return .None }
+    let dirty: Set<str> = Set.new()
+    collect(mut dirty, edits)
+    collect(mut dirty, added)
+    collect(mut dirty, ignored)
+    .Some(Checkout { root: root.clone(), head, dirty: sorted(dirty) })
+}
+
+priv fn valid_head(head: str) -> bool {
+    (head.len() == 40 || head.len() == 64) && std.enc.is_lower_hex(head)
+}
+
+priv fn git(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command { cwd: root.clone(), args: args.clone(), ..std.sys.command("git") }
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
+    if out.status == std.sys.Exit.Code(0) { .Some(out.stdout) } else { .None }
+}
+
+priv fn diff(root: str, revisions: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-c", "core.fileMode=true", "diff", "--relative", "--name-only", "--no-renames", "--ignore-submodules=none", "-z"]
+    for rev in revisions { args.push(rev.clone()) }
+    args.push("--")
+    args.push(".")
+    git(root, args)
+}
+
+priv fn excluded() -> Vec<str> { [".git", ".weld", "weld-out", "buck-out"] }
+
+priv fn collect(mut paths: Set<str>, raw: str) {
+    let skip = excluded()
+    for path in raw.split("\0") {
+        if path.is_empty() || (path.split("/").any { part => skip.contains(part) }) { continue }
+        let _ = paths.insert(path.clone())
+    }
+}
+
+priv fn sorted(paths: Set<str>) -> Vec<str> {
+    let result: Vec<str> = []
+    for path in paths.items_view() { result.push(path.clone()) }
+    result.sort()
+    result
+}
+
+priv fn scan(root: str, prefix: str, mut files: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skip = excluded()
+    for entry in std.sys.Fs.list(std.path.join(root, prefix))? {
+        if skip.contains(entry.name) { continue }
+        let rel = std.path.join(prefix, entry.name)
+        let path = std.path.join(root, rel)
+        let info = std.sys.Fs.stat(path)?
+        let stamp = match info.kind {
+            .Dir => {
+                scan(root, rel, mut files)?
+                "dir"
+            }
+            .Symlink => "link:${std.sys.Fs.read_link(path)?}"
+            .File => "${info.mode}:${weld.model.digest.sha256_hex(std.sys.Fs.read(path)?)}"
+            .Other => continue
+        }
+        files.insert(rel, stamp)
+    }
+}

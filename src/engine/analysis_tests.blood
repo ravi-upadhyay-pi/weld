@@ -1,0 +1,130 @@
+namespace weld.engine.analysis
+
+priv fn owner_for(name: str) -> weld.model.label.ConfiguredLabel {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "lib", name: name.clone() }
+    weld.model.label.ConfiguredLabel { target, config_id: "cfg" }
+}
+
+test "analysis preserves action indices across a rule and returns only selected outputs" {
+    let rules = weld.lang.parser.parse_module("rules.weld", """
+        rule build(src: File) {
+            let mid = ctx.actions.copy(src: src, out: "mid")
+            return ctx.actions.run(cmd: ["/bin/cp", mid, "$$(out)"], out: "final", timeout_ms: 42)
+        }
+        """)?
+    let build = weld.lang.parser.parse_module("BUILD", """
+        load("rules.weld", r)
+        r.build(name: "lib", src: "x.txt")
+        """)?
+    let calls = weld.lang.eval.calls(build, [rules.clone()])?
+    let owner = owner_for("lib")
+
+    let result = analyze(owner, calls[0], rules, [], Map.new())?
+
+    assert result.actions[0].kind is .Copy { src: .Source { rel_path, .. }, .. } && rel_path == "lib/x.txt"
+    assert result.default_outputs == [.Declared { owner: owner.clone(), action_idx: 1, short_path: "final" }]
+    assert result.actions[1].kind is .Run { cmd, timeout_ms, .. } && timeout_ms == .Some(42) && cmd.parts[1] == .Artifact(.Declared { owner, action_idx: 0, short_path: "mid" }) && cmd.parts[2] == .Artifact(result.default_outputs[0].clone())
+}
+
+test "shell placeholders use declared dependency artifacts rather than interpolating paths" {
+    let build = weld.lang.parser.parse_module("BUILD", """
+        genrule(name: "a", cmd: "echo ok > $$(out)", out: "foo bar")
+        genrule(name: "b", cmd: "cat $$(location :a) > $$(out)", out: "b")
+        """)?
+    let calls = weld.lang.eval.calls(build, [])?
+    let dep = analyze(owner_for("a"), calls[0], build, [], Map.new())?
+    let deps: Map<str, weld.model.provider.AnalysisResult> = Map.new()
+    deps.insert(":a", dep.clone())
+
+    let result = analyze(owner_for("b"), calls[1], build, [], deps)?
+
+    let .Run { cmd, env, .. } = result.actions[0].kind else { assert false; return }
+    assert env[1].value.parts == [.Artifact(dep.default_outputs[0].clone())]
+    assert cmd.parts[2] == .Literal(r#"cat "$WELD_PATH_1" > "$WELD_PATH_0""#)
+}
+
+test "analysis rejects traversal, repeated paths and missing dependencies" {
+    let build = weld.lang.parser.parse_module("BUILD", """
+        genrule(cmd: "x", out: "../file")
+        genrule(cmd: "x", outs: ["dup", "dup"])
+        genrule(cmd: ["$$(exe :missing)"])
+        """)?
+    for call in weld.lang.eval.calls(build, [])? {
+        assert (try analyze(owner_for("bad"), call, build, [], Map.new())).is_err()
+    }
+}
+
+test "typed dependencies expose providers and default outputs to rules" {
+    let module = weld.lang.parser.parse_module("BUILD", """
+        rule publish() {
+            let bin = ctx.actions.write(out: "bin", content: "hello", executable: true)
+            return [DefaultInfo { outputs: [bin] }, Info { mode: true }]
+        }
+        rule consume(by_name: Map<str, Dep>) {
+            let dep = by_name.tool
+            return ctx.actions.copy(src: dep.outputs[0], out: "copy", executable: dep.Info.mode)
+        }
+        publish(name: "tool")
+        consume(name: "app", by_name: {tool: ":tool"})
+        """)?
+    let calls = weld.lang.eval.calls(module, [])?
+    let dep = analyze(owner_for("tool"), calls[0], module, [], Map.new())?
+    let deps: Map<str, weld.model.provider.AnalysisResult> = Map.new()
+    deps.insert(":tool", dep.clone())
+
+    let result = analyze(owner_for("app"), calls[1], module, [], deps)?
+
+    assert result.actions[0].kind == .Copy { src: dep.default_outputs[0].clone(), executable: true }
+}
+
+test "archive and deferred actions retain input artifacts and callback location" {
+    let module = weld.lang.parser.parse_module("BUILD", """
+        rule discover() {
+            let zip = ctx.actions.download(out: "pkg.zip", url: "https://example.org/pkg.zip", sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            let tree = ctx.actions.extract(archive: zip, out: "tree")
+            ctx.actions.map(inputs: [tree], discover_cmd: ["discover"], batch_cmd: ["batch"])
+            ctx.actions.dynamic(inputs: [tree], func_name: "build")
+        }
+        discover(name: "pkg")
+        """)?
+    let calls = weld.lang.eval.calls(module, [])?
+
+    let result = analyze(owner_for("pkg"), calls[0], module, [], Map.new())?
+
+    assert result.actions[1].outputs[0].is_dir
+    assert result.actions[1].kind is .Extract { archive, .. } && archive == result.default_outputs[0]
+    assert result.actions[2].kind is .Map { inputs, .. } && inputs == [result.default_outputs[1].clone()]
+    assert result.actions[3].kind == .Dynamic { inputs: [result.default_outputs[1].clone()], func_module: "BUILD", func_name: "build" }
+}
+
+test "analysis suggests correct action paths and fields" {
+    for (body, hint) in [
+        (r#"ctx.actons.write(out: "x", content: "ok")"#, "ctx.actions.write"),
+        (r#"ctx.actions.write(out: "x", content: "ok", executble: true)"#, "executable"),
+        (r#"ctx.actions.run(cmd: "true", timout_ms: 2)"#, "timeout_ms"),
+    ] {
+        let module = weld.lang.parser.parse_module("BUILD", "rule sample() { $body } sample()")?
+        let calls = weld.lang.eval.calls(module, [])?
+
+        let result = try analyze(owner_for("bad"), calls[0], module, [], Map.new())
+
+        assert result is .Err(e) && weld.error.format_error(e).contains("did you mean '$hint'?")
+    }
+}
+
+test "tools and data stage artifacts separately from source arguments" {
+    let module = weld.lang.parser.parse_module("BUILD", """
+        genrule(name: "tool", cmd: "true", out: "binary")
+        test(name: "test", cmd: "true", tools: [":tool"], data: ["file"])
+        """)?
+    let calls = weld.lang.eval.calls(module, [])?
+    let dep = analyze(owner_for("tool"), calls[0], module, [], Map.new())?
+    let deps: Map<str, weld.model.provider.AnalysisResult> = Map.new()
+    deps.insert(":tool", dep.clone())
+
+    let result = analyze(owner_for("test"), calls[1], module, [], deps)?
+
+    let .Run { env, .. } = result.actions[0].kind else { assert false; return }
+    assert env[0].name == "TOOLS" && env[0].value.parts == [.Artifact(dep.default_outputs[0].clone())]
+    assert env[1].name == "DATA" && env[1].value.parts == [.Artifact(.Source { repo: weld.model.label.RepoId.root(), rel_path: "lib/file" })]
+}

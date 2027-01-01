@@ -1,0 +1,143 @@
+namespace weld.model.key
+
+/// Compact category identifier for persisted build-graph nodes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KeyKind {
+    RepoManifest
+    WeldModuleDef
+    SourceFile
+    Glob
+    Package
+    TargetDecl
+    TargetAnalysis
+    ActionExec
+    DynamicAction
+    MapDiscover
+    MapBatch
+    TestRun
+}
+
+pub fn KeyKind.as_i64(kind: KeyKind) -> i64 {
+    match kind {
+        .RepoManifest => 0
+        .WeldModuleDef => 1
+        .SourceFile => 2
+        .Glob => 3
+        .Package => 4
+        .TargetDecl => 5
+        .TargetAnalysis => 6
+        .ActionExec => 7
+        .DynamicAction => 8
+        .MapDiscover => 9
+        .MapBatch => 10
+        .TestRun => 11
+    }
+}
+
+pub fn KeyKind.from_i64(raw: i64) -> Option<KeyKind> {
+    match raw {
+        0 => .Some(.RepoManifest)
+        1 => .Some(.WeldModuleDef)
+        2 => .Some(.SourceFile)
+        3 => .Some(.Glob)
+        4 => .Some(.Package)
+        5 => .Some(.TargetDecl)
+        6 => .Some(.TargetAnalysis)
+        7 => .Some(.ActionExec)
+        8 => .Some(.DynamicAction)
+        9 => .Some(.MapDiscover)
+        10 => .Some(.MapBatch)
+        11 => .Some(.TestRun)
+        _ => .None
+    }
+}
+
+/// Typed identifier of every node in the incremental build graph.
+@derive(Eq, Hash, Show, std.Json)
+pub enum Key {
+    RepoManifest { repo: weld.model.label.RepoId }
+    WeldModuleDef { repo: weld.model.label.RepoId, path: str, symbol: str }
+    SourceFile { repo: weld.model.label.RepoId, rel_path: str }
+    Glob { repo: weld.model.label.RepoId, pkg: str, pattern: str }
+    Package { repo: weld.model.label.RepoId, pkg: str }
+    TargetDecl { label: weld.model.label.CanonicalLabel }
+    TargetAnalysis { label: weld.model.label.ConfiguredLabel }
+    ActionExec { owner: weld.model.label.ConfiguredLabel, action_idx: u32 }
+    DynamicAction { owner: weld.model.label.ConfiguredLabel, dynamic_idx: u32 }
+    MapDiscover { owner: weld.model.label.ConfiguredLabel, map_name: str }
+    MapBatch { owner: weld.model.label.ConfiguredLabel, map_name: str, batch_id: str }
+    TestRun { label: weld.model.label.ConfiguredLabel, case_key: str }
+}
+
+pub fn Key.kind(key: Key) -> KeyKind {
+    match key {
+        .RepoManifest { .. } => .RepoManifest
+        .WeldModuleDef { .. } => .WeldModuleDef
+        .SourceFile { .. } => .SourceFile
+        .Glob { .. } => .Glob
+        .Package { .. } => .Package
+        .TargetDecl { .. } => .TargetDecl
+        .TargetAnalysis { .. } => .TargetAnalysis
+        .ActionExec { .. } => .ActionExec
+        .DynamicAction { .. } => .DynamicAction
+        .MapDiscover { .. } => .MapDiscover
+        .MapBatch { .. } => .MapBatch
+        .TestRun { .. } => .TestRun
+    }
+}
+
+/// JSON field and variant names are part of the persisted key.
+pub fn Key.encode(key: Key) -> str {
+    std.json.encode(key)
+}
+
+pub fn Key.decode(raw: str) -> Key fails { weld.error.WeldError } {
+    std.json.decode<Key>(raw) catch {
+        std.json.Bad { .. } => fail weld.error.msg("invalid encoded key '$raw'")
+    }
+}
+
+/// Formats a concise human-readable key label for diagnostics and cycle traces.
+pub fn Key.display_short(key: Key) -> str {
+    match key {
+        .RepoManifest { repo } => "repo:${repo.format()}//"
+        .WeldModuleDef { repo, path, symbol } => "def:${repo.format()}//$path:$symbol"
+        .SourceFile { repo, rel_path } => "source:${repo.format()}//$rel_path"
+        .Glob { repo, pkg, pattern } => "glob:${repo.format()}//$pkg:$pattern"
+        .Package { repo, pkg } => "pkg:${repo.format()}//$pkg"
+        .TargetDecl { label } => "decl:${label.format()}"
+        .TargetAnalysis { label } => "analysis:${label.format()}"
+        .ActionExec { owner, action_idx } => "action:${owner.format()}#$action_idx"
+        .DynamicAction { owner, dynamic_idx } => "dynamic:${owner.format()}#$dynamic_idx"
+        .MapDiscover { owner, map_name } => "map_discover:${owner.format()}:$map_name"
+        .MapBatch { owner, map_name, batch_id } => "map_batch:${owner.format()}:$map_name:$batch_id"
+        .TestRun { label, case_key } => "test:${label.format()}:$case_key"
+    }
+}
+
+/// Validity state of a persisted computation node.
+@derive(Copy, Eq, Show, std.Json)
+pub enum NodeState {
+    Valid
+    Suspect
+    Dirty
+}
+
+/// Directed dependency edge recording the observed value revision of `dep_key`.
+@derive(Eq, Show, std.Json)
+pub struct Edge {
+    pub dep_key: str
+    pub ordinal: u64
+    pub observed_rev: u64
+}
+
+/// Persisted node metadata and serialized JSON payload.
+@derive(Eq, Show, std.Json)
+pub struct NodeRecord {
+    pub key: str
+    pub kind: KeyKind
+    pub state: NodeState
+    pub value_rev: u64
+    pub value_json: str
+    pub updated_run_id: u64
+}

@@ -1,0 +1,57 @@
+namespace weld.exec.local
+
+priv fn test_owner() -> weld.model.label.ConfiguredLabel {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "target" }
+    weld.model.label.ConfiguredLabel { target, config_id: "cfg" }
+}
+
+priv fn action(kind: weld.model.action.ActionKind) -> weld.model.action.ActionSpec {
+    let output = weld.model.action.DeclaredOutput { short_path: "dir/result", is_dir: false, executable: false }
+    weld.model.action.ActionSpec { category: "test", identifier: "sample", kind: kind.clone(), outputs: [output] }
+}
+
+test "execute stages a written input and captures the declared output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-cas")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cas = temp.path()
+        let owner = test_owner()
+        let write = action(.Write { content: "sample", executable: false })
+        let written = execute(cas, owner, write, Map.new(), Map.new(), "write")?
+        let source = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "source file" }
+        let dest = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: 1, short_path: "dir/result" }
+        let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+        inputs.insert(source.clone(), written.outputs.get("dir/result")?)
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/cp"), .Artifact(source), .Artifact(dest)] }
+
+        let result = execute(cas, owner, action(.Run { cmd, env: [] }), inputs, Map.new(), "run")?
+
+        assert result.exit_code == 0
+        assert result.outputs.get("dir/result")? == written.outputs.get("dir/result")?
+    }
+}
+
+test "execute returns failure streams without publishing outputs" {
+    provide { std.sys.Host } {
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal("echo failure >&2; exit 9")] }
+
+        let result = execute("", test_owner(), action(.Run { cmd, env: [] }), Map.new(), Map.new(), "run")?
+
+        assert result.exit_code == 9
+        assert result.stderr == "failure\n"
+        assert result.outputs.is_empty()
+    }
+}
+
+test "execute copies a file by digest and sets executable mode" {
+    provide { std.sys.Host } {
+        let src = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "source" }
+        let digest = weld.model.digest.digest_bytes("hello")
+        let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+        inputs.insert(src.clone(), .File { digest: digest.clone(), executable: false })
+
+        let result = execute("", test_owner(), action(.Copy { src, executable: true }), inputs, Map.new(), "copy")?
+
+        assert result.outputs.get("dir/result")? == .File { digest, executable: true }
+    }
+}

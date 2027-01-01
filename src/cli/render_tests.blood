@@ -1,0 +1,51 @@
+namespace weld.cli
+
+test "render_quiet_keeps_requested_paths_only" {
+    provide { std.sys.Host } {
+        let build = weld.engine.session.Build { outputs: ["/out/one", "/out/two"] }
+
+        assert render(build, Options { command: "build", globals: Globals { ui: "quiet" } })? == ""
+        assert render(build, Options { command: "build", globals: Globals { ui: "quiet" }, show_outputs: true })? == "/out/one\n/out/two\n"
+    }
+}
+
+test "render_agent_omits_ci_metrics" {
+    provide { std.sys.Host } {
+        let build = weld.engine.session.Build { stats: weld.model.report.Stats { actions_executed: 3 } }
+
+        assert render(build, Options { command: "build", globals: Globals { ui: "agent" } })? == "build ok\n"
+        assert render(build, Options { command: "build", globals: Globals { ui: "ci" } })?.contains("3 actions")
+    }
+}
+
+test "render_failed_test_reports_json_and_fails" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let label = weld.model.label.CanonicalLabel.new(weld.model.label.RepoId.root(), "pkg", "suite")?
+            let verdict = weld.model.report.TestCaseVerdict { key: "case", passed: false, cached: false, duration_ms: 2, output: "mismatch\n" }
+            let report = weld.model.report.TestReport { label, passed: false, cases: [verdict], duration_ms: 2 }
+            let build = weld.engine.session.Build { tests: [report] }
+
+            let result = try render(build, Options { command: "test", globals: Globals { json: true } })
+
+            assert result.is_err()
+            let json = std.json.decode<JsonReport>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert !json.ok && json.tests == build.tests
+        }
+    }
+}
+
+test "render_interactive_lists_cached_cases_while_ci_summarizes" {
+    provide { std.sys.Host } {
+        let label = weld.model.label.CanonicalLabel.new(weld.model.label.RepoId.root(), "pkg", "suite")?
+        let verdict = weld.model.report.TestCaseVerdict { key: "case", passed: true, cached: true, duration_ms: 2, output: "" }
+        let report = weld.model.report.TestReport { label, passed: true, cases: [verdict], duration_ms: 2 }
+        let build = weld.engine.session.Build { tests: [report] }
+
+        let ci = render(build, Options { command: "test", globals: Globals { ui: "ci" } })?
+        let interactive = render(build, Options { command: "test", globals: Globals { ui: "interactive" } })?
+
+        assert ci.contains("PASS //pkg:suite") && !ci.contains("PASS case")
+        assert interactive.contains("PASS case (cached)") && interactive.contains("1/1 passed")
+    }
+}

@@ -1,0 +1,202 @@
+namespace weld.repo
+
+pub struct Manifest {
+    pub name: str = ""
+    pub locals: Map<str, str> = Map.new()
+    pub deps: Vec<GitDep> = []
+    pub storage: weld.model.policy.StorageConfig = weld.model.policy.StorageConfig {}
+    pub sandbox: weld.model.policy.SandboxMode = .Auto
+    pub header_hash: str = ""
+    pub toolchains: Vec<str> = []
+    pub members: Vec<str> = []
+    pub config: Map<str, Map<str, str>> = Map.new()
+    pub upload: bool = false
+    pub tls: bool = false
+}
+
+pub struct GitDep {
+    pub name: str
+    pub url: str
+    pub rev: str = ""
+    pub branch: str = ""
+    pub branches: Map<str, str> = Map.new()
+}
+
+priv fn apply(mut d: Discovery, dir: str, h: Header, local: bool) fails { weld.error.WeldError } {
+    if h.calls.is_empty() { return }
+    let hash = "${d.manifest.header_hash}${h.hash}"
+    d.manifest.header_hash = weld.model.digest.sha256_hex(hash)
+    let configured = false
+    for call in h.calls {
+        if local && call.name != "local_repo" && call.name != "cache" && call.name != "storage" {
+            fail weld.error.msg("$dir/.weld.local: ${call.name} is not a local override")
+        }
+        match call.name {
+            "workspace" => {
+                if configured { fail weld.error.msg("$dir/BUILD: duplicate workspace()") }
+                configured = true
+                d.config = configuration(call)?
+                for (key, value) in call.args {
+                    if key == "members" { d.manifest.members = strings(key, value)? }
+                }
+            }
+            "repo" => {
+                if !d.manifest.name.is_empty() { fail weld.error.msg("$dir/BUILD: duplicate repo()") }
+                d.manifest.name = required(call, "name", "0")?
+                for (key, value) in call.args {
+                    if key == "toolchains" { d.manifest.toolchains = strings(key, value)? }
+                    if key == "config" { d.manifest.config = settings(value)? }
+                }
+            }
+            "local_repo" => {
+                let path = required(call, "path", "1")?
+                d.manifest.locals.insert(required(call, "name", "0")?, std.path.normalize(std.path.join(dir, path)))
+            }
+            "git_dep" => {
+                let dep = dependency(call)?
+                for prev in d.manifest.deps {
+                    if prev.name == dep.name { fail weld.error.msg("duplicate git_dep '${dep.name}'") }
+                }
+                d.manifest.deps.push(move dep)
+            }
+            "storage" | "cache" => storage(mut d.manifest, call)?
+            "sandbox" => d.manifest.sandbox = match required(call, "mode", "0")? {
+                "auto" => .Auto
+                "strict" => .Strict
+                "off" => .Off
+                _ => fail weld.error.msg("sandbox mode must be auto, strict or off")
+            }
+            _ => fail weld.error.msg("unsupported header '${call.name}'")
+        }
+    }
+}
+
+priv fn required(call: weld.lang.eval.Call, key: str, pos: str) -> str fails { weld.error.WeldError } {
+    let result = ""
+    for (name, value) in call.args {
+        if name != key && name != pos { continue }
+        if !result.is_empty() { fail weld.error.msg("${call.name}: duplicate '$key'") }
+        result = string(key, value)?
+        if result.is_empty() { fail weld.error.msg("${call.name}: empty '$key'") }
+    }
+    if result.is_empty() { fail weld.error.msg("${call.name}: missing '$key'") }
+    if key == "name" { let _ = weld.model.label.RepoId.parse(result)? }
+    result
+}
+
+priv fn string(key: str, value: weld.model.provider.ProviderValue) -> str fails { weld.error.WeldError } {
+    let .Str(s) = value else { fail weld.error.msg("expected string '$key'") }
+    s.clone()
+}
+
+priv fn configuration(call: weld.lang.eval.Call) -> weld.ws.Config fails { weld.error.WeldError } {
+    let cfg = weld.ws.Config {}
+    for (key, value) in call.args {
+        if key == "members" { continue }
+        if key == "gh" {
+            let .Map(fields) = value else { fail weld.error.msg("expected Gh record") }
+            for (field, v) in fields {
+                let s = string(field, v)?
+                match field {
+                    "owner" => cfg.gh.owner = s
+                    "protocol" => cfg.gh.protocol = s
+                    "host" => cfg.gh.host = s
+                    "visibility" => cfg.gh.visibility = s
+                    "template" => cfg.gh.template = s
+                    "license" => cfg.gh.license = s
+                    _ => fail weld.error.msg("unknown Gh field '$field'")
+                }
+            }
+            continue
+        }
+        let s = string(key, value)?
+        match key {
+            "vcs" => cfg.vcs = s
+            "main_branch" => cfg.main_branch = s
+            "ws_branch" => cfg.ws_branch = s
+            "parent" => cfg.parent = s
+            "worktree" => cfg.worktree = s
+            _ => fail weld.error.msg("unknown workspace field '$key'")
+        }
+    }
+    cfg
+}
+
+priv fn dependency(call: weld.lang.eval.Call) -> GitDep fails { weld.error.WeldError } {
+    let dep = GitDep { name: required(call, "name", "0")?, url: required(call, "url", "1")? }
+    let selected = false
+    for (key, v) in call.args {
+        if key == "0" || key == "1" || key == "name" || key == "url" { continue }
+        if selected { fail weld.error.msg("git_dep: choose one of rev, branch or branches") }
+        selected = true
+        match key {
+            "rev" => {
+                dep.rev = string(key, v)?
+                if !valid_rev(dep.rev) { fail weld.error.msg("git_dep: expected a full commit hash") }
+            }
+            "branch" => dep.branch = required(call, "branch", "branch")?
+            "branches" => {
+                let .Map(fields) = v else { fail weld.error.msg("expected branches map") }
+                for (name, branch) in fields { dep.branches.insert(name.clone(), string(name, branch)?) }
+            }
+            _ => fail weld.error.msg("unknown git_dep field '$key'")
+        }
+    }
+    dep
+}
+
+priv fn strings(key: str, value: weld.model.provider.ProviderValue) -> Vec<str> fails { weld.error.WeldError } {
+    let .List(values) = value else { fail weld.error.msg("expected list '$key'") }
+    let result: Vec<str> = []
+    for entry in values { result.push(string(key, entry)?) }
+    result
+}
+
+priv fn settings(value: weld.model.provider.ProviderValue) -> Map<str, Map<str, str>> fails { weld.error.WeldError } {
+    let .Map(sections) = value else { fail weld.error.msg("expected config map") }
+    let result: Map<str, Map<str, str>> = Map.new()
+    for (name, section) in sections {
+        let .Map(fields) = section else { fail weld.error.msg("expected config section '$name'") }
+        let entries: Map<str, str> = Map.new()
+        for (key, v) in fields {
+            let text = match v {
+                .Int(n) => "$n"
+                .Bool(b) => "$b"
+                _ => string(key, v)?
+            }
+            entries.insert(key.clone(), move text)
+        }
+        result.insert(name.clone(), move entries)
+    }
+    result
+}
+
+priv fn storage(mut m: Manifest, call: weld.lang.eval.Call) fails { weld.error.WeldError } {
+    let config = m.storage.clone()
+    for (key, value) in call.args {
+        match key {
+            "cas_retention" => config.cas_retention = match string(key, value)? {
+                "all" => .All
+                "frontier" => .Frontier
+                _ => fail weld.error.msg("cas_retention must be all or frontier")
+            }
+            "upload_scope" => config.upload_scope = match string(key, value)? {
+                "all" => .All
+                "frontier" => .Frontier
+                _ => fail weld.error.msg("upload_scope must be all or frontier")
+            }
+            "stale_days" => {
+                if value is .Int(n) && n >= 0 { config.stale_days = n.to_u64() }
+                else { fail weld.error.msg("expected nonnegative stale_days") }
+            }
+            "0" | "address" | "endpoint" | "remote_endpoint" => config.remote_endpoint = .Some(string(key, value)?)
+            "upload" | "tls" => {
+                let .Bool(enabled) = value else { fail weld.error.msg("expected boolean '$key'") }
+                if key == "upload" { m.upload = enabled } else { m.tls = enabled }
+            }
+            "instance" | "remote_instance" => config.remote_instance = string(key, value)?
+            _ => fail weld.error.msg("unknown ${call.name} field '$key'")
+        }
+    }
+    m.storage = config
+}

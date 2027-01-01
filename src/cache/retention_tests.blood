@@ -1,0 +1,112 @@
+namespace weld.cache.retention
+
+priv fn source(repo: str, name: str) -> weld.model.key.Key {
+    .SourceFile { repo: weld.model.label.RepoId { name: repo.clone() }, rel_path: name.clone() }
+}
+
+priv fn action(repo: str, name: str) -> weld.model.key.Key {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId { name: repo.clone() }, pkg: "", name: name.clone() }
+    .ActionExec { owner: weld.model.label.ConfiguredLabel { target, config_id: "test" }, action_idx: 0 }
+}
+
+priv fn blob(text: str) -> weld.model.action.ArtifactValue needs { std.sys.Fs } fails { weld.error.WeldError } {
+    .File { digest: weld.cache.local.put_bytes("/repo/weld-out/cas", text)?, executable: false }
+}
+
+priv fn entry(key: weld.model.key.Key, value: weld.model.action.ArtifactValue, deps: Vec<weld.model.key.Key>) -> weld.store.graph.Entry {
+    let payload = if key.kind() == .ActionExec {
+        let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+        outputs.insert("file", value.clone())
+        std.json.encode(weld.model.action.ActionResult { outputs, stdout: "", stderr: "", exit_code: 0, digest: "hash" })
+    } else { std.json.encode(value) }
+    let node = weld.model.key.NodeRecord { key: key.encode(), kind: key.kind(), state: .Valid, value_rev: 1, value_json: payload, updated_run_id: 0 }
+    let edges: Vec<weld.model.key.Edge> = []
+    for dep in deps {
+        let ordinal = edges.len()
+        edges.push(weld.model.key.Edge { dep_key: dep.encode(), ordinal, observed_rev: 1 })
+    }
+    weld.store.graph.Entry { node, edges }
+}
+
+test "frontier retains workspace, root and direct external inputs but not transitive inputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cas = "/repo/weld-out/cas"
+        let app = blob("app")?
+        let consumer = blob("consumer")?
+        let lib = blob("lib")?
+        let src = blob("src")?
+        let hidden = blob("hidden")?
+        let workspace: Set<str> = Set.new()
+        let _ = workspace.insert("workspace")
+        let entries = [
+            entry(action("", "app"), app, []),
+            entry(action("workspace", "consumer"), consumer, [action("ext", "lib"), source("ext", "src")]),
+            entry(action("ext", "lib"), lib, [source("ext", "hidden")]),
+            entry(source("ext", "src"), src, []),
+            entry(source("ext", "hidden"), hidden, [])
+        ]
+        let _ = {
+            let db = weld.store.graph.open("/repo/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
+        }
+
+        let _ = prune("/repo", workspace, false, .Some(0))?
+        assert weld.cache.local.available(cas, hidden)?
+        let _ = prune("/repo", workspace, true, .None)?
+
+        assert weld.cache.local.available(cas, app)?
+        assert weld.cache.local.available(cas, consumer)?
+        assert weld.cache.local.available(cas, lib)?
+        assert weld.cache.local.available(cas, src)?
+        assert !weld.cache.local.available(cas, hidden)?
+    }
+}
+
+test "stale zero prunes orphans immediately while positive days protect fresh blobs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let value = blob("orphan")?
+        let repos: Set<str> = Set.new()
+        let cas = "/repo/weld-out/cas"
+
+        let _ = prune("/repo", repos, false, .Some(14))?
+        assert weld.cache.local.available(cas, value)?
+        let _ = prune("/repo", repos, false, .Some(0))?
+
+        assert !weld.cache.local.available(cas, value)?
+        assert !std.sys.Fs.exists("/repo/weld-out/graph.db")?
+    }
+}
+
+test "positive stale age removes old blobs but leaves non-CAS entries alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let value = blob("old")?
+        let cas = "/repo/weld-out/cas"
+        let hash = weld.model.digest.sha256_hex("old")
+        let extra = "$cas/sha256/${hash[0..2]}/note"
+        std.sys.write_text(extra, "keep")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(15 * 86400))
+
+        let _ = prune("/repo", Set.new(), false, .Some(14))?
+
+        assert !weld.cache.local.available(cas, value)?
+        assert std.sys.Fs.read_text(extra)? == "keep"
+    }
+}
+
+test "prune refuses a symlinked CAS directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("repo")?
+        let outside = temp.join("outside")?
+        let digest = weld.cache.local.put_bytes(outside, "protected")?
+        std.sys.Fs.make_dir_all("$root/weld-out")?
+        std.sys.Fs.symlink(outside, "$root/weld-out/cas")?
+
+        let result = try prune(root, Set.new(), false, .Some(0))
+
+        assert result.is_err()
+        assert weld.cache.local.get_bytes(outside, digest)? == std.bytes.of_str("protected")
+    }
+}

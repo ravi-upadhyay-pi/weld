@@ -1,0 +1,62 @@
+namespace weld.engine.plan
+
+/// Reuse an ordered analysis closure, never action results or dynamic callbacks.
+pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Plan
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if labels.is_empty() { return Plan {} }
+    let request = weld.lang.cone.blake3_hex("${std.json.encode(roots)}:${std.json.encode(labels)}:$config")
+    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v1:$request" } }
+    let old = ledger.read(mut db, key) catch { e => fail weld.error.msg("read analysis: $e") }
+    if old is .Some(node) && node.state is .Valid {
+        if (try std.json.decode<Snapshot>(node.value_json)) is .Ok(saved) && saved.inputs.current() {
+            return schedule(restore(move saved))?
+        }
+    }
+    let graph = resolve(roots, labels, config)?
+    if graph.plan.modules.len() != 0 { return schedule(graph.plan)? }
+    for label in graph.plan.targets.keys_view() {
+        // Arbitrary provider maps contain tuples without a lossless JSON representation.
+        if graph.plan.targets.get_view(label) is .Some(result) && !result.providers.is_empty() { return schedule(graph.plan)? }
+    }
+    let saved = Snapshot { inputs: graph.inputs, targets: [] }
+    // Drain in reverse order so restore can move each target into the plan with pop().
+    while graph.plan.targets.len() != 0 {
+        let label = graph.plan.targets.keys_view()[graph.plan.targets.len() - 1].clone()
+        let result = graph.plan.targets.remove(label) ?? fail weld.error.msg("missing analysis for ${label.format()}")
+        saved.targets.push(SavedTarget {
+            is_test: graph.plan.tests.contains(label), label, actions: result.actions,
+            outputs: result.default_outputs, tsets: result.tsets, compatible: result.compatible
+        })
+    }
+    let _ = ledger.record(key, old, std.json.encode(saved), [])
+    schedule(restore(move saved))?
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    inputs: weld.engine.loading.Inputs
+    targets: Vec<SavedTarget>
+}
+
+@derive(std.Json)
+priv struct SavedTarget {
+    label: weld.model.label.ConfiguredLabel
+    is_test: bool
+    actions: Vec<weld.model.action.ActionSpec>
+    outputs: Vec<weld.model.action.ArtifactId>
+    tsets: Vec<weld.model.action.TSetNode>
+    compatible: bool
+}
+
+priv fn restore(move saved: Snapshot) -> Plan {
+    let plan = Plan {}
+    while !saved.targets.is_empty() {
+        let result = saved.targets.pop() ?? break
+        if result.is_test { let _ = plan.tests.insert(result.label.clone()) }
+        plan.targets.insert(result.label.clone(), weld.model.provider.AnalysisResult {
+            label: result.label, providers: [], actions: result.actions,
+            default_outputs: result.outputs, tsets: result.tsets, compatible: result.compatible
+        })
+    }
+    plan
+}

@@ -1,0 +1,90 @@
+namespace weld.cache.reapi
+
+test "REAPI endpoints are explicit cleartext host and port pairs" {
+    let client = Client.connect("grpc://localhost:8980", "/ci/", false)?
+
+    assert client.url == "http://localhost:8980"
+    assert client.instance == "ci"
+    assert (try Client.connect("https://cache:443", "", false)).is_err()
+    assert (try Client.connect("cache:443", "", true)).is_err()
+    assert (try Client.connect("cache", "", false)).is_err()
+}
+
+test "REAPI action hit fetches trees but leaves file contents remote" {
+    let digest = weld.model.digest.digest_bytes("binary")
+    let key = weld.model.digest.digest_bytes("action")
+    let manifest = weld.model.digest.TreeManifest { entries: [
+        weld.model.digest.TreeEntry { rel_path: "bin/app", digest: digest.clone(), executable: true },
+        weld.model.digest.TreeEntry { rel_path: "link", digest: weld.model.digest.digest_bytes("bin/app"), executable: false, symlink_target: .Some("bin/app") },
+    ] }
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    outputs.insert("app", .File { digest, executable: true })
+    outputs.insert("out", .Directory { manifest })
+    let result = weld.model.action.ActionResult { outputs, digest: key.sha256.clone(), stdout: "", stderr: "", exit_code: 0 }
+
+    let upload = encode_result(result)?
+    let hit = decode_result(upload.body, key) { d => .Ok(upload.trees.lookup(d)) }?
+    let miss = decode_result(upload.body, key) { _ => .Ok(.None) }?
+
+    assert upload.blobs.len() == 2
+    assert hit is .Some(value) && value.outputs == result.outputs && value.digest == key.sha256
+    assert miss.is_none()
+}
+
+test "REAPI failed actions are misses" {
+    let key = weld.model.digest.digest_bytes("action")
+    let bytes: Vec<u8> = [32, 1]
+
+    let result = decode_result(bytes, key) { _ => .Ok(.None) }?
+
+    assert result.is_none()
+}
+
+test "REAPI item NOT_FOUND is a miss even without a digest" {
+    let d = weld.model.digest.digest_bytes("lost")
+    let missing: Vec<u8> = [10, 4, 26, 2, 8, 5]
+    let denied: Vec<u8> = [10, 4, 26, 2, 8, 7]
+
+    assert read_item(missing, d)?.is_none()
+    assert (try read_item(denied, d)).is_err()
+}
+
+test "REAPI tree rejects a traversal node" {
+    let root = proto.Writer.new()
+    root.message(1, named_digest("..", weld.model.digest.digest_bytes("bad"), false))
+    let tree = proto.Writer.new()
+    tree.message(1, root.view_of())
+
+    assert (try decode_tree(tree.view_of())).is_err()
+}
+
+test "REAPI capabilities select SHA-256 and use field four for batch size" {
+    let caps: Vec<u8> = [10, 7, 10, 1, 1, 24, 3, 32, 42]
+    let unsupported: Vec<u8> = [10, 2, 8, 2]
+
+    assert decode_limit(caps)? == 42
+    assert (try decode_limit(unsupported)).is_err()
+}
+
+test "REAPI rejects noncanonical output aliases" {
+    let key = weld.model.digest.digest_bytes("action")
+    let result = proto.Writer.new()
+    result.message(2, named_digest("bin/./tool", weld.model.digest.digest_bytes("tool"), false))
+
+    let hit = try decode_result(result.view_of(), key) { _ => .Ok(.None) }
+
+    assert hit.is_err()
+}
+
+test "REAPI rejects top-level output symlinks including deprecated fields" {
+    let key = weld.model.digest.digest_bytes("action")
+    let fields: Vec<u32> = [10, 11, 12]
+    for field in fields {
+        let result = proto.Writer.new()
+        result.message(proto.FieldNumber(field), "")
+
+        let hit = try decode_result(result.view_of(), key) { _ => .Ok(.None) }
+
+        assert hit.is_err()
+    }
+}

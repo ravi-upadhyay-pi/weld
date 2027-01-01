@@ -1,0 +1,23 @@
+namespace weld.changes
+
+pub fn open(roots: Map<str, str>) -> watch.Watch
+    needs { std.os.Libc, std.sys.Fs } fails { weld.error.WeldError } {
+    let config = watch.Config { ignore: excluded(), gitignore: false, coalesce_ms: 0 }
+    let watcher = watch.Watch.open(move config) catch { e => fail weld.error.from_io("watch", e) }
+    errdefer watch.Watch.close(move watcher)
+    for name in roots.keys_view() {
+        let .Some(root) = roots.lookup(name) else { continue }
+        if watcher.attach(root).is_none() { fail weld.error.msg("cannot watch $root") }
+    }
+    move watcher
+}
+
+pub fn wait_batch(mut watcher: watch.Watch, wait_ms: u64) -> bool
+    needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { weld.error.WeldError } {
+    let errors = watcher.watch_errors()
+    let events: Vec<watch.Event> = []
+    let count = watcher.next_batch(mut events, wait_ms) catch { e => fail weld.error.from_io("watch", e) }
+    let overflow: Vec<watch.Overflow> = []
+    let lost = watcher.take_overflow(mut overflow)
+    count != 0 || lost != 0 || watcher.watch_errors() != errors
+}

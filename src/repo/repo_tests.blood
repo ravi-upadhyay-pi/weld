@@ -1,0 +1,204 @@
+namespace weld.repo
+
+/// Reject any network operation and simulate mutations in two cached trees.
+priv layer Checkout: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        let parts = cmd.cwd.split("/")
+        let rev = parts[parts.len() - 1]
+        let stdout = if cmd.args.contains("rev-parse") {
+            if rev.starts_with("cccc") { "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" } else { "$rev\n" }
+        } else if cmd.args.contains("status") {
+            if rev.starts_with("dddd") { " M BUILD\n" } else { "" }
+        } else { return std.sys.Output { status: .Code(1), stdout: "", stderr: "unexpected Git operation" } }
+        std.sys.Output { status: .Code(0), stdout, stderr: "" }
+    }
+    ..
+}
+
+test "resolve_offline_rejects_drifted_head_and_dirty_checkout" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
+        for (rev, reason) in [("cccccccccccccccccccccccccccccccccccccccc", "expected"), ("dddddddddddddddddddddddddddddddddddddddd", "dirty")] {
+            let dir = "/app/weld-out/repos/${weld.model.digest.sha256_hex("example")}/$rev"
+            std.sys.Fs.make_dir_all("$dir/.git")?
+            std.sys.write_text("/app/BUILD", "repo(\"app\")\ngit_dep(\"lib\", \"example\", rev: \"$rev\")")?
+            let d = discover("/app")?
+
+            let .Err(err) = try resolve(d, weld.cli.Globals { offline: true }) else { assert false; return }
+
+            assert weld.error.format_error(err).contains(reason)
+            assert std.sys.Fs.exists(dir)?
+        }
+    }
+}
+
+test "discover_workspace_overlays_and_config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/app/pkg")?
+        std.sys.Fs.make_dir_all("/ws/util")?
+        std.sys.write_text("/ws/BUILD", "workspace(gh: Gh { owner: \"alice\" }, ws_branch: \"dev\")")?
+        std.sys.write_text("/ws/util/BUILD", "repo(\"lib\")")?
+        std.sys.write_text("/ws/app/BUILD", """
+            load("@lib//:rules.weld", rules)
+            let name = "app"
+            repo(name: name)
+            storage(stale_days: 7)
+            rules.build(name: "main")
+            """)?
+        std.sys.write_text("/ws/app/pkg/BUILD", "build(name: \"pkg\")")?
+
+        let d = discover("/ws/app/pkg")?
+
+        assert d.repo_root == "/ws/app"
+        assert d.current_pkg == "pkg"
+        assert d.workspace_root == "/ws"
+        assert d.config.gh.owner == "alice"
+        assert workspace("/ws")?.ws_branch == "dev"
+        assert d.manifest.name == "app"
+        assert d.manifest.storage.stale_days == 7
+        assert d.manifest.locals.get("lib")? == "/ws/util"
+    }
+}
+
+test "discover_personal_overrides_win" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/lib")?
+        std.sys.write_text("/ws/BUILD", "workspace()")?
+        std.sys.write_text("/ws/lib/BUILD", "repo(\"lib\")")?
+        std.sys.write_text("/ws/.weld.local", "local_repo(\"lib\", \"other\")")?
+        std.sys.write_text("/ws/lib/.weld.local", "local_repo(\"lib\", \"../mine\")")?
+
+        let d = discover("/ws/lib")?
+
+        assert d.manifest.locals.get("lib")? == "/ws/mine"
+    }
+}
+
+test "lock_explicit_pin_round_trip" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
+        let rev = "0123456789abcdef0123456789abcdef01234567"
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", "repo(\"app\")\ngit_dep(\"lib\", \"example\", rev: \"$rev\")")?
+        let d = discover("/app")?
+
+        assert (try resolve(d, weld.cli.Globals { locked: true, offline: true })).is_err()
+        let dir = "/app/weld-out/repos/${weld.model.digest.sha256_hex("example")}/$rev"
+        std.sys.Fs.make_dir_all("$dir/.git")?
+        assert resolve(d, weld.cli.Globals { locked: true, offline: true })?.get("lib")? == dir
+        assert !std.sys.Fs.exists("/app/WELD.lock")?
+        let text = lock(d, false, [])?
+
+        assert text.contains(rev)
+        assert pins("/app")?.get("lib")?.rev == rev
+        assert text == lock(d, true, ["lib"])?
+        assert (try lock(d, true, ["unknown"])).is_err()
+    }
+}
+
+test "branch_map_exact_never_falls_back" {
+    let dep = GitDep { name: "lib", url: "example" }
+    dep.branches.insert("release", "stable")
+    dep.branches.insert("*", "*")
+    dep.branches.insert("default", "main")
+
+    assert candidates(dep, "release") == ["stable"]
+    assert candidates(dep, "feature") == ["feature", "main"]
+    assert candidates(dep, "") == ["main"]
+}
+
+test "lock_preserves_existing_branch_pins_after_failed_update" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let rev = "0123456789abcdef0123456789abcdef01234567"
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", """
+            repo("app")
+            git_dep("lib", "example", branches: {"*": "*", "default": "main"})
+            """)?
+        let saved: Vec<Pin> = [Pin { name: "lib", url: "example", rev }]
+        let text = "${std.json.encode(saved)}\n"
+        std.sys.write_text("/app/WELD.lock", text)?
+        let d = discover("/app")?
+
+        assert lock(d, false, [])? == text
+        assert (try lock(d, true, ["lib"])).is_err()
+        assert read("/app/WELD.lock")? == text
+    }
+}
+
+test "resolve_unpinned_branch_never_mutates_lockfile" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", "repo(\"app\")\ngit_dep(\"lib\", \"example\", branch: \"main\")")?
+        let d = discover("/app")?
+
+        let result = try resolve(d, weld.cli.Globals {})
+        assert result.is_err()
+        if result is .Err(e) { assert weld.error.format_error(e).contains("run weld lock") }
+        assert !std.sys.Fs.exists("/app/WELD.lock")?
+    }
+}
+
+test "resolve_transitive_paths_rejects_ambiguous_alias" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.Fs.make_dir_all("/app/util")?
+        std.sys.write_text("/app/BUILD", "repo(\"app\")\nlocal_repo(\"lib\", \"lib\")")?
+        std.sys.write_text("/app/lib/BUILD", "repo(\"lib\")\nlocal_repo(\"util\", \"../util\")")?
+        let d = discover("/app")?
+
+        assert resolve(d, weld.cli.Globals { locked: true, offline: true })?.get("util")? == "/app/util"
+        std.sys.write_text("/app/util/BUILD", "repo(\"util\")\nlocal_repo(\"lib\", \"elsewhere\")")?
+        assert (try resolve(d, weld.cli.Globals { locked: true, offline: true })).is_err()
+    }
+}
+
+test "inspect_declared_metadata_and_conflicting_origins" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/app")?
+        std.sys.Fs.make_dir_all("/ws/util")?
+        std.sys.write_text("/ws/BUILD", "workspace()\nlocal_repo(\"missing\", \"elsewhere\")")?
+        std.sys.write_text("/ws/app/BUILD", """
+            repo("app", toolchains: ["//tc:rust"], config: {"mode": {"opt": true}})
+            cache("example", upload: true, tls: false)
+            git_dep("shared", "git@github.com:Org/Shared.git", rev: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            """)?
+        std.sys.write_text("/ws/util/BUILD", """
+            repo("util")
+            git_dep("other", "https://github.com/Org/Shared.git", rev: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            """)?
+        let d = discover("/ws/app")?
+
+        let repo = std.json.decode<Report>(inspect(d, "repo", true)?)?
+        let ws = std.json.decode<Status>(inspect(d, "workspace", true)?)?
+
+        assert repo.toolchains == ["//tc:rust"]
+        assert repo.config.get("mode")?.get("opt")? == "true"
+        assert repo.deps.len() == 1
+        assert ws.members == ["app", "util"]
+        assert ws.conflicts[0].canonical_origin == "github.com/Org/Shared"
+        assert ws.conflicts[0].pins.len() == 2
+        assert inspect(d, "workspace", false)?.contains("missing [missing]")
+        assert inspect(d, "repo", false)?.contains("remote_cache: example")
+    }
+}
+
+test "resolve_unifies_aliases_and_checks_locked_drift" {
+    provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
+        let rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let dir = "/app/weld-out/repos/${weld.model.digest.sha256_hex("github.com/Org/Shared")}/$rev"
+        std.sys.Fs.make_dir_all("$dir/.git")?
+        std.sys.write_text("/app/BUILD", """
+            repo("app")
+            git_dep("first", "https://github.com/Org/Shared.git", rev: "$rev")
+            git_dep("second", "git@github.com:Org/Shared.git", branch: "main")
+            """)?
+        let saved: Vec<Pin> = [Pin { name: "first", url: "https://github.com/Org/Shared.git", rev: rev.clone() }]
+        std.sys.write_text("/app/WELD.lock", std.json.encode(saved))?
+        let d = discover("/app")?
+
+        let resolved = resolve(d, weld.cli.Globals { locked: true, offline: true })?
+
+        assert resolved.get("first")? == resolved.get("second")?
+        std.sys.write_text("/app/WELD.lock", std.json.encode(saved).replace(rev, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))?
+        assert (try resolve(d, weld.cli.Globals { locked: true, offline: true })).is_err()
+    }
+}

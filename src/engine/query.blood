@@ -1,0 +1,154 @@
+namespace weld.engine.query
+
+/// Evaluate a query without executing actions. Output is sorted and duplicate-free.
+pub fn run(roots: Map<str, str>, pkg: str, command: str, expression: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let query = Query { roots: roots.clone(), pkg: pkg.clone(), command: command.clone(), tokens: tokenize(expression)? }
+    let result = evaluate(mut query, 0)?
+    if query.pos != query.tokens.len() { fail weld.error.msg("unexpected trailing token '${query.tokens[query.pos]}' in query") }
+    let output = ""
+    match result {
+        .Paths(paths) => {
+            let sorted = paths.items()
+            sorted.sort()
+            for path in sorted { output.push("$path\n") }
+        }
+        .Nodes(nodes) => {
+            let sorted = nodes.items()
+            sorted.sort()
+            for key in sorted {
+                output.push(key.label.format())
+                if command == "aquery" {
+                    let node = query.graph.get_view(key) ?? fail weld.error.msg("missing action")
+                    output.push(" #${key.index} ${node.kind} ${node.identifier}")
+                }
+                output.push("\n")
+            }
+        }
+    }
+    output
+}
+
+priv struct Query {
+    pub roots: Map<str, str>
+    pub pkg: str
+    pub command: str
+    pub tokens: Vec<str>
+    pub pos: u64 = 0
+    pub packages: Map<str, weld.engine.loading.Package> = Map.new()
+    pub graph: Map<Key, Node> = Map.new()
+}
+
+priv enum Value {
+    Nodes(Set<Key>)
+    Paths(Set<str>)
+}
+
+// Intersection binds more tightly than left-associative union and difference.
+priv fn evaluate(mut q: Query, minimum: u64) -> Value needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let left = primary(mut q)?
+    while q.pos < q.tokens.len() {
+        let op = q.tokens[q.pos].clone()
+        let precedence: u64 = match op { "+" | "-" => 1, "^" => 2, _ => break }
+        if precedence < minimum { break }
+        q.pos += 1
+        let right = evaluate(mut q, precedence + 1)?
+        if left is .Nodes(a) && right is .Nodes(b) { left = .Nodes(combine(a.clone(), b.clone(), op)) }
+        else if left is .Paths(a) && right is .Paths(b) { left = .Paths(combine(a.clone(), b.clone(), op)) }
+        else { fail weld.error.msg("cannot combine action set with path set in aquery") }
+    }
+    left
+}
+
+priv fn combine<T: Eq + Hash>(move a: Set<T>, move b: Set<T>, op: str) -> Set<T> {
+    match op {
+        "+" => Set.union(move a, move b)
+        "-" => Set.difference(move a, b)
+        _ => Set.intersection(move a, move b)
+    }
+}
+
+priv fn primary(mut q: Query) -> Value needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if accept(mut q, "(") {
+        let inner = evaluate(mut q, 0)?
+        expect(mut q, ")")?
+        return inner
+    }
+    let name = word(mut q)?
+    if !accept(mut q, "(") { return .Nodes(expand(mut q, [name])?) }
+    if name == "set" {
+        let patterns: Vec<str> = []
+        while !accept(mut q, ")") {
+            if !accept(mut q, ",") { patterns.push(word(mut q)?) }
+        }
+        return .Nodes(expand(mut q, patterns)?)
+    }
+    let pattern = ""
+    match name {
+        "kind" => { pattern = word(mut q)?; expect(mut q, ",")? }
+        "inputs" | "outputs" => {
+            if q.command != "aquery" { fail weld.error.msg("'$name()' is only supported in aquery, not ${q.command}") }
+        }
+        "deps" | "rdeps" => {}
+        _ => fail weld.error.msg("unknown ${q.command} function '$name'")
+    }
+    let .Nodes(first) = evaluate(mut q, 0)? else { fail weld.error.msg("'$name()' expects an action set, got artifact paths") }
+    let targets: Set<Key> = Set.new()
+    if name == "rdeps" {
+        expect(mut q, ",")?
+        let .Nodes(second) = evaluate(mut q, 0)? else { fail weld.error.msg("rdeps expects an action set") }
+        targets = second
+    }
+    let depth = std.u64.MAX
+    if (name == "deps" || name == "rdeps") && accept(mut q, ",") {
+        let raw = word(mut q)?
+        depth = std.num.parse_u64(raw) ?? fail weld.error.msg("invalid depth '$raw': expected non-negative integer")
+    }
+    expect(mut q, ")")?
+    if name == "deps" { return .Nodes(traverse(mut q, first, depth, .None)?) }
+    if name == "rdeps" { return .Nodes(reverse_deps(mut q, first, targets, depth)?) }
+    select(mut q, name, pattern, first)?
+}
+
+priv fn accept(mut q: Query, token: str) -> bool {
+    if q.pos >= q.tokens.len() || q.tokens[q.pos] != token { return false }
+    q.pos += 1
+    true
+}
+
+priv fn expect(mut q: Query, token: str) fails { weld.error.WeldError } {
+    if !accept(mut q, token) { fail weld.error.msg("expected '$token' in query") }
+}
+
+priv fn word(mut q: Query) -> str fails { weld.error.WeldError } {
+    let text = q.tokens.get(q.pos) ?? fail weld.error.msg("unexpected end of query expression")
+    q.pos += 1
+    match text {
+        "(" | ")" | "," | "-" | "+" | "^" => fail weld.error.msg("expected word, got '$text' in query")
+        _ => if text.starts_with("'") || text.starts_with("\"") { text[1..text.len() - 1].clone() } else { text.clone() }
+    }
+}
+
+priv fn tokenize(text: str) -> Vec<str> fails { weld.error.WeldError } {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let start = i
+        let c = text.byte(i)
+        i += 1
+        if std.text.is_ascii_space(c) { continue }
+        if c == '\'' || c == '"' {
+            while i < text.len() && text.byte(i) != c { i += 1 }
+            if i == text.len() { fail weld.error.msg("unterminated quote in query expression") }
+            i += 1
+        } else if !delimiter(c) && c != '+' && c != '-' && c != '^' {
+            // Operators within labels (e.g. :my-test) are part of the name.
+            while i < text.len() && !delimiter(text.byte(i)) { i += 1 }
+        }
+        tokens.push(text[start..i].clone())
+    }
+    tokens
+}
+
+priv fn delimiter(c: u8) -> bool {
+    std.text.is_ascii_space(c) || c == '(' || c == ')' || c == ',' || c == '\'' || c == '"'
+}
