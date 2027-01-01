@@ -1,0 +1,91 @@
+load("//rules:cc.weld", cc)
+
+cc.toolchain(
+    name: "gcc",
+    cc: "gcc",
+    cxx: "g++",
+    ar: "ar",
+)
+
+cc.library(
+    name: "math_c",
+    srcs: ["math.c"],
+    hdrs: ["math.h"],
+    defines: ["MATH_SCALE=2"],
+    tc: ":gcc",
+)
+
+cc.library(
+    name: "greeter_cpp",
+    srcs: ["greeter.cc"],
+    hdrs: ["greeter.h"],
+    deps: [":math_c"],
+    flags: ["-std=c++17"],
+    tc: ":gcc",
+)
+
+cc.binary(
+    name: "hello",
+    srcs: ["main.c"],
+    deps: [":greeter_cpp"],
+    tc: ":gcc",
+)
+
+cc.test(
+    name: "hello_test",
+    srcs: ["hello_test.cc"],
+    deps: [":greeter_cpp"],
+    flags: ["-std=c++17"],
+    tc: ":gcc",
+)
+
+// Diamond static-library graph: left calls leaf_a.c and right calls leaf_b.c
+// in libleaf.a, verifying GNU ld archive grouping resolves leaf_b after right.
+cc.library(
+    name: "leaf",
+    srcs: ["leaf_a.c", "leaf_b.c"],
+    hdrs: ["leaf.h"],
+    tc: ":gcc",
+)
+
+cc.library(
+    name: "left",
+    srcs: ["left.c"],
+    hdrs: ["left.h"],
+    deps: [":leaf"],
+    tc: ":gcc",
+)
+
+cc.library(
+    name: "right",
+    srcs: ["right.c"],
+    hdrs: ["right.h"],
+    deps: [":leaf"],
+    tc: ":gcc",
+)
+
+cc.test(
+    name: "diamond_test",
+    srcs: ["diamond_test.c"],
+    deps: [":left", ":right"],
+    tc: ":gcc",
+)
+
+genrule(
+    name: "gen_hdr",
+    cmd: "printf '#define GEN_VALUE 42\\n' > $(out)",
+    out: "gen.h",
+)
+
+cc.library(
+    name: "gen_hdr_lib",
+    hdrs: [":gen_hdr"],
+    tc: ":gcc",
+)
+
+cc.test(
+    name: "gen_hdr_test",
+    srcs: ["gen_hdr_test.c"],
+    deps: [":gen_hdr_lib"],
+    tc: ":gcc",
+)

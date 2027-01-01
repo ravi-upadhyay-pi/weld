@@ -1,0 +1,203 @@
+// Native Weldlang rules for local offline Go modules.
+// Requires Weld with action `runtime` profiles and `$(scratch)` env expansion.
+
+struct GoToolchainInfo {
+    go: Option<File> = None
+    goroot: Option<File> = None
+    go_bin: str = "go"
+    goroot_dir: str = ""
+    cgo: bool = false
+    path: str = "/usr/bin:/bin"
+}
+
+struct GoInfo {
+    go_mods: Vec<Artifact>
+    go_sums: Vec<Artifact>
+    srcs: Vec<Artifact>
+    archives: Vec<Artifact>
+}
+
+// Declares a Go toolchain. Pass staged `go` and `goroot` File inputs to hash
+// compiler bytes; omit them to use the host `go` via the fixed `go` runtime.
+rule toolchain(
+    go: Option<File> = None,
+    goroot: Option<File> = None,
+    go_bin: str = "go",
+    goroot_dir: str = "",
+    cgo: bool = false,
+    path: str = "/usr/bin:/bin",
+) {
+    return [GoToolchainInfo {
+        go: go,
+        goroot: goroot,
+        go_bin: go_bin,
+        goroot_dir: goroot_dir,
+        cgo: cgo,
+        path: path,
+    }]
+}
+
+// Compiles one Go package archive in offline module mode.
+rule library(
+    srcs: Vec<File>,
+    deps: Vec<Dep> = [],
+    go_mod: Option<File> = None,
+    go_sum: Option<File> = None,
+    pkg: str = ".",
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let info = prepare(go_mod, go_sum, srcs, deps, tc)
+    let out = ctx.actions.run(
+        cmd: [info.tool, "build", "-trimpath"] + flags + ["-o", "$(out)", pkg],
+        env: info.env,
+        cwd: info.mod_dir,
+        inputs: info.inputs,
+        tools: info.tools,
+        hidden: info.archives,
+        runtime: info.runtime,
+        out: "${ctx.name}.a",
+    )
+    let archives = tset(items: [out], children: [info.archives])
+    return [
+        DefaultInfo { outputs: [out] },
+        GoInfo {
+            go_mods: info.go_mods,
+            go_sums: info.go_sums,
+            srcs: info.srcs,
+            archives: archives,
+        },
+    ]
+}
+
+// Builds a runnable Go binary in offline module mode.
+rule binary(
+    srcs: Vec<File>,
+    deps: Vec<Dep> = [],
+    go_mod: Option<File> = None,
+    go_sum: Option<File> = None,
+    pkg: str = ".",
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let info = prepare(go_mod, go_sum, srcs, deps, tc)
+    let exe = ctx.actions.run(
+        cmd: [info.tool, "build", "-trimpath"] + flags + ["-o", "$(out)", pkg],
+        env: info.env,
+        cwd: info.mod_dir,
+        inputs: info.inputs,
+        tools: info.tools,
+        hidden: info.archives,
+        runtime: info.runtime,
+        out: ctx.name,
+        executable: true,
+    )
+    return [DefaultInfo { outputs: [exe] }, RunInfo { args: [exe] }]
+}
+
+// Runs `go test` for one package in offline module mode.
+test_rule test(
+    srcs: Vec<File>,
+    deps: Vec<Dep> = [],
+    go_mod: Option<File> = None,
+    go_sum: Option<File> = None,
+    pkg: str = ".",
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let info = prepare(go_mod, go_sum, srcs, deps, tc)
+    ctx.actions.run(
+        cmd: [info.tool, "test", "-trimpath"] + flags + [pkg],
+        env: info.env,
+        cwd: info.mod_dir,
+        inputs: info.inputs,
+        tools: info.tools,
+        hidden: info.archives,
+        runtime: info.runtime,
+    )
+}
+
+fn toolchain_info(tc: Option<ExecDep>) {
+    if tc != None {
+        return tc.GoToolchainInfo
+    }
+    return {
+        go: None,
+        goroot: None,
+        go_bin: "go",
+        goroot_dir: "",
+        cgo: false,
+        path: "/usr/bin:/bin",
+    }
+}
+
+fn runtime_profiles(info) -> Vec<str> {
+    let profiles = if info.go != None && info.goroot != None { [] } else { ["go"] }
+    if info.cgo {
+        return profiles + ["gcc"]
+    }
+    return profiles
+}
+
+fn build_env(tc_info) {
+    let goroot = if tc_info.goroot != None { tc_info.goroot } else { tc_info.goroot_dir }
+    let cgo = if tc_info.cgo { "1" } else { "0" }
+    if goroot != "" {
+        return {
+            PATH: tc_info.path,
+            HOME: "$(scratch)/home",
+            GOCACHE: "$(scratch)/gocache",
+            GOPATH: "$(scratch)/gopath",
+            GOMODCACHE: "$(scratch)/gomodcache",
+            GOTOOLCHAIN: "local",
+            GOPROXY: "off",
+            GOSUMDB: "off",
+            GO111MODULE: "on",
+            CGO_ENABLED: cgo,
+            GOROOT: goroot,
+        }
+    }
+    return {
+        PATH: tc_info.path,
+        HOME: "$(scratch)/home",
+        GOCACHE: "$(scratch)/gocache",
+        GOPATH: "$(scratch)/gopath",
+        GOMODCACHE: "$(scratch)/gomodcache",
+        GOTOOLCHAIN: "local",
+        GOPROXY: "off",
+        GOSUMDB: "off",
+        GO111MODULE: "on",
+        CGO_ENABLED: cgo,
+    }
+}
+
+fn prepare(go_mod: Option<File>, go_sum: Option<File>, srcs: Vec<File>, deps: Vec<Dep>, tc: Option<ExecDep>) {
+    let tc_info = toolchain_info(tc)
+    let mod_items = if go_mod != None { [go_mod] } else { [] }
+    let sum_items = if go_sum != None { [go_sum] } else { [] }
+    let dep_mods = [dep.GoInfo.go_mods for dep in deps]
+    let dep_sums = [dep.GoInfo.go_sums for dep in deps]
+    let dep_srcs = [dep.GoInfo.srcs for dep in deps]
+    let dep_archives = [dep.GoInfo.archives for dep in deps]
+    let go_mods = tset(items: mod_items, children: dep_mods)
+    let go_sums = tset(items: sum_items, children: dep_sums)
+    let all_srcs = tset(items: srcs, children: dep_srcs)
+    let archives = tset(children: dep_archives)
+    if go_mods == [] {
+        fail("go target requires go_mod or a dependency that provides GoInfo.go_mods")
+    }
+    let active_mod = if go_mod != None { go_mod } else { go_mods[0] }
+    let staged_tools = (if tc_info.go != None { [tc_info.go] } else { [] }) + (if tc_info.goroot != None { [tc_info.goroot] } else { [] })
+    return {
+        tool: if tc_info.go != None { tc_info.go } else { tc_info.go_bin },
+        tools: staged_tools,
+        runtime: runtime_profiles(tc_info),
+        env: build_env(tc_info),
+        mod_dir: active_mod.dirname,
+        inputs: tset(children: [go_mods, go_sums, all_srcs]),
+        "go_mods": go_mods,
+        "go_sums": go_sums,
+        "srcs": all_srcs,
+        "archives": archives,
+    }
+}

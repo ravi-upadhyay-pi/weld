@@ -1,0 +1,40 @@
+// Copy to BUILD (with a root BUILD declaring `repo(...)`) to build and test.
+load("//rules:go.weld", go)
+
+go.toolchain(name: "go", goroot_dir: "/usr/lib/go")
+
+go.library(
+    name: "format",
+    go_mod: "go.mod",
+    pkg: "./format",
+    srcs: ["format/format.go"],
+    tc: ":go",
+)
+
+go.library(
+    name: "greet",
+    go_mod: "go.mod",
+    pkg: "./greet",
+    srcs: ["greet/greet.go"],
+    deps: [":format"],
+    tc: ":go",
+)
+
+go.binary(
+    name: "hello",
+    go_mod: "go.mod",
+    pkg: "./cmd/hello",
+    srcs: ["cmd/hello/main.go"],
+    deps: [":greet"],
+    tc: ":go",
+)
+
+go.test(
+    name: "greet_test",
+    go_mod: "go.mod",
+    pkg: "./greet",
+    srcs: ["greet/greet_test.go"],
+    deps: [":greet"],
+    flags: ["-v"],
+    tc: ":go",
+)

@@ -1,0 +1,28 @@
+load("//rules:zig.weld", zig)
+
+zig.toolchain(
+    name: "zig",
+    toolchain_type: "zig",
+)
+
+zig.library(
+    name: "math",
+    tc: ":zig",
+    root: "src/math.zig",
+    srcs: ["src/helper.zig"],
+)
+
+zig.binary(
+    name: "hello",
+    tc: ":zig",
+    root: "src/main.zig",
+    deps: [":math"],
+    flags: ["-O", "ReleaseSafe"],
+)
+
+zig.test(
+    name: "math_test",
+    tc: ":zig",
+    root: "tests/math_test.zig",
+    deps: [":math"],
+)

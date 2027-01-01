@@ -1,0 +1,52 @@
+load("//rules:jvm.weld", jvm)
+
+jvm.toolchain(
+    name: "jdk",
+    jdk: "toolchain/jdk",
+    kotlinc_home: "toolchain/kotlinc",
+)
+
+jvm.java_library(
+    name: "greeter",
+    srcs: ["src/main/java/example/Greeter.java"],
+    tc: ":jdk",
+)
+
+jvm.java_binary(
+    name: "hello",
+    main_class: "example.Main",
+    srcs: ["src/main/java/example/Main.java"],
+    deps: [":greeter"],
+    tc: ":jdk",
+)
+
+jvm.java_test(
+    name: "greeter_test",
+    main_class: "example.GreeterTest",
+    srcs: ["src/test/java/example/GreeterTest.java"],
+    deps: [":greeter"],
+    tc: ":jdk",
+)
+
+jvm.kotlin_library(
+    name: "format",
+    srcs: ["src/main/kotlin/example/Format.kt"],
+    deps: [":greeter"],
+    tc: ":jdk",
+)
+
+jvm.kotlin_binary(
+    name: "hello_kt",
+    main_class: "example.MainKt",
+    srcs: ["src/main/kotlin/example/Main.kt"],
+    deps: [":format"],
+    tc: ":jdk",
+)
+
+jvm.kotlin_test(
+    name: "format_test",
+    main_class: "example.FormatTest",
+    srcs: ["src/test/kotlin/example/FormatTest.kt"],
+    deps: [":format"],
+    tc: ":jdk",
+)

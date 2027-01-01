@@ -1,0 +1,275 @@
+// Reusable C and C++ build rules for Weld.
+//
+// Targets:
+//   cc.toolchain(name, cc, cxx, ar, cflags, cxxflags, ldflags, runtime, group_archives)
+//   cc.library(name, srcs, hdrs, includes, defines, flags, link_flags, deps, tc, cc, cxx, ar, runtime)
+//   cc.binary(name, srcs, hdrs, includes, defines, flags, link_flags, deps, tc, cc, cxx, ar, runtime)
+//   cc.test(name, srcs, hdrs, includes, defines, flags, link_flags, deps, data, args, tc, cc, cxx, ar, runtime)
+
+const TOOL_PATH = "/usr/bin"
+const DEFAULT_RUNTIME = ["gcc"]
+
+struct CcToolchainInfo {
+    cc: str = "cc"
+    cxx: str = "c++"
+    ar: str = "ar"
+    cflags: Vec<str> = []
+    cxxflags: Vec<str> = []
+    ldflags: Vec<str> = []
+    runtime: Vec<str> = DEFAULT_RUNTIME
+    group_archives: bool = true
+}
+
+struct CcInfo {
+    headers: Vec<Artifact> = []
+    include_dirs: Vec<str> = []
+    defines: Vec<str> = []
+    archives: Vec<Artifact> = []
+    link_flags: Vec<str> = []
+    needs_cxx: bool = false
+}
+
+rule toolchain(
+    cc: str = "cc",
+    cxx: str = "c++",
+    ar: str = "ar",
+    cflags: Vec<str> = [],
+    cxxflags: Vec<str> = [],
+    ldflags: Vec<str> = [],
+    runtime: Vec<str> = DEFAULT_RUNTIME,
+    group_archives: bool = true,
+) {
+    return [CcToolchainInfo {
+        cc: cc,
+        cxx: cxx,
+        ar: ar,
+        cflags: cflags,
+        cxxflags: cxxflags,
+        ldflags: ldflags,
+        runtime: runtime,
+        group_archives: group_archives,
+    }]
+}
+
+rule library(
+    srcs: Vec<File> = [],
+    hdrs: Vec<File> = [],
+    includes: Vec<str> = [],
+    defines: Vec<str> = [],
+    flags: Vec<str> = [],
+    link_flags: Vec<str> = [],
+    deps: Vec<Dep> = [],
+    tc: Option<ExecDep> = None,
+    cc: Option<str> = None,
+    cxx: Option<str> = None,
+    ar: Option<str> = None,
+    runtime: Option<Vec<str>> = None,
+) {
+    let info = resolve_toolchain(tc, cc, cxx, ar, runtime)
+    let all_headers = tset(items: hdrs, children: [dep.CcInfo.headers for dep in deps])
+    let all_includes = collect_includes(ctx.label.package, hdrs, includes, deps)
+    let all_defines = tset(items: defines, children: [dep.CcInfo.defines for dep in deps])
+    let objs = compile_objects(ctx.name, srcs, all_headers, all_includes, all_defines, flags, info)
+    let own_archives = if objs == [] { [] } else { [archive_objects(ctx.name, objs, info)] }
+    return [
+        DefaultInfo { outputs: if own_archives == [] { hdrs } else { own_archives } },
+        CcInfo {
+            headers: all_headers,
+            include_dirs: all_includes,
+            defines: all_defines,
+            archives: tset(items: own_archives, children: [dep.CcInfo.archives for dep in deps]),
+            link_flags: tset(items: link_flags, children: [dep.CcInfo.link_flags for dep in deps]),
+            needs_cxx: uses_cxx(srcs, deps),
+        },
+    ]
+}
+
+rule binary(
+    srcs: Vec<File> = [],
+    hdrs: Vec<File> = [],
+    includes: Vec<str> = [],
+    defines: Vec<str> = [],
+    flags: Vec<str> = [],
+    link_flags: Vec<str> = [],
+    deps: Vec<Dep> = [],
+    tc: Option<ExecDep> = None,
+    cc: Option<str> = None,
+    cxx: Option<str> = None,
+    ar: Option<str> = None,
+    runtime: Option<Vec<str>> = None,
+) {
+    let exe = build_executable(ctx.name, ctx.label.package, srcs, hdrs, includes, defines, flags, link_flags, deps, tc, cc, cxx, ar, runtime)
+    return [DefaultInfo { outputs: [exe] }, RunInfo { args: [exe] }]
+}
+
+test_rule test(
+    srcs: Vec<File> = [],
+    hdrs: Vec<File> = [],
+    includes: Vec<str> = [],
+    defines: Vec<str> = [],
+    flags: Vec<str> = [],
+    link_flags: Vec<str> = [],
+    deps: Vec<Dep> = [],
+    data: Vec<File> = [],
+    args: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+    cc: Option<str> = None,
+    cxx: Option<str> = None,
+    ar: Option<str> = None,
+    runtime: Option<Vec<str>> = None,
+) {
+    let exe = build_executable(ctx.name, ctx.label.package, srcs, hdrs, includes, defines, flags, link_flags, deps, tc, cc, cxx, ar, runtime)
+    ctx.actions.run(category: "cc_test", identifier: ctx.name, cmd: [exe] + args, hidden: data)
+    return [DefaultInfo { outputs: [exe] }, RunInfo { args: [exe] + args }]
+}
+
+fn build_executable(
+    name: str,
+    pkg: str,
+    srcs: Vec<File>,
+    hdrs: Vec<File>,
+    includes: Vec<str>,
+    defines: Vec<str>,
+    flags: Vec<str>,
+    link_flags: Vec<str>,
+    deps: Vec<Dep>,
+    tc: Option<ExecDep>,
+    cc: Option<str>,
+    cxx: Option<str>,
+    ar: Option<str>,
+    runtime: Option<Vec<str>>,
+) -> Artifact {
+    let info = resolve_toolchain(tc, cc, cxx, ar, runtime)
+    let all_headers = tset(items: hdrs, children: [dep.CcInfo.headers for dep in deps])
+    let all_includes = collect_includes(pkg, hdrs, includes, deps)
+    let all_defines = tset(items: defines, children: [dep.CcInfo.defines for dep in deps])
+    let objs = compile_objects(name, srcs, all_headers, all_includes, all_defines, flags, info)
+    let archives = tset(items: [], children: [dep.CcInfo.archives for dep in deps])
+    let all_link_flags = tset(items: link_flags, children: [dep.CcInfo.link_flags for dep in deps])
+    return link_executable(name, objs, archives, all_link_flags, uses_cxx(srcs, deps), info)
+}
+
+fn compile_objects(
+    name: str,
+    srcs: Vec<File>,
+    headers: Vec<Artifact>,
+    include_dirs: Vec<str>,
+    defines: Vec<str>,
+    flags: Vec<str>,
+    info: CcToolchainInfo,
+) -> Vec<Artifact> {
+    let include_flags = ["-I$dir" for dir in include_dirs]
+    let define_flags = ["-D$def" for def in defines]
+    return [compile_one(name, src, headers, include_flags, define_flags, flags, info) for src in srcs]
+}
+
+fn compile_one(
+    name: str,
+    src: File,
+    headers: Vec<Artifact>,
+    include_flags: Vec<str>,
+    define_flags: Vec<str>,
+    flags: Vec<str>,
+    info: CcToolchainInfo,
+) -> Artifact {
+    let cpp = is_cpp(src)
+    let compiler = if cpp { info.cxx } else { info.cc }
+    let tc_flags = if cpp { info.cxxflags } else { info.cflags }
+    return ctx.actions.run(
+        category: "cc_compile",
+        identifier: "$name:${src.short_path}",
+        cmd: [compiler, "-c", src, "-o", "$(out)"] + tc_flags + include_flags + define_flags + flags,
+        hidden: headers,
+        env: { PATH: TOOL_PATH },
+        runtime: info.runtime,
+        out: "objs/${src.short_path}.o",
+    )
+}
+
+fn archive_objects(name: str, objs: Vec<Artifact>, info: CcToolchainInfo) -> Artifact {
+    return ctx.actions.run(
+        category: "cc_archive",
+        identifier: "$name:lib$name.a",
+        cmd: [info.ar, "rcs", "$(out)"] + objs,
+        env: { PATH: TOOL_PATH },
+        runtime: info.runtime,
+        out: "lib$name.a",
+    )
+}
+
+fn link_executable(
+    name: str,
+    objs: Vec<Artifact>,
+    archives: Vec<Artifact>,
+    link_flags: Vec<str>,
+    cpp: bool,
+    info: CcToolchainInfo,
+) -> Artifact {
+    let linker = if cpp { info.cxx } else { info.cc }
+    // GNU ld scans archives left-to-right; grouping handles diamond and cyclic deps.
+    let grouped = if archives == [] || !info.group_archives {
+        archives
+    } else {
+        ["-Wl,--start-group"] + archives + ["-Wl,--end-group"]
+    }
+    return ctx.actions.run(
+        category: "cc_link",
+        identifier: name,
+        cmd: [linker] + info.ldflags + objs + grouped + link_flags + ["-o", "$(out)"],
+        env: { PATH: TOOL_PATH },
+        runtime: info.runtime,
+        out: name,
+        executable: true,
+    )
+}
+
+fn resolve_toolchain(
+    tc: Option<ExecDep>,
+    cc: Option<str>,
+    cxx: Option<str>,
+    ar: Option<str>,
+    runtime: Option<Vec<str>>,
+) -> CcToolchainInfo {
+    let base = match tc { None => CcToolchainInfo {}, dep => dep.CcToolchainInfo }
+    return CcToolchainInfo {
+        cc: match cc { None => base.cc, value => value },
+        cxx: match cxx { None => base.cxx, value => value },
+        ar: match ar { None => base.ar, value => value },
+        cflags: base.cflags,
+        cxxflags: base.cxxflags,
+        ldflags: base.ldflags,
+        runtime: match runtime { None => base.runtime, value => value },
+        group_archives: base.group_archives,
+    }
+}
+
+fn collect_includes(pkg: str, hdrs: Vec<File>, includes: Vec<str>, deps: Vec<Dep>) -> Vec<str> {
+    let hdr_dirs = [if hdr.dirname == "" { "." } else { hdr.dirname } for hdr in hdrs]
+    let explicit_dirs = [join_pkg(pkg, dir) for dir in includes]
+    return tset(items: hdr_dirs + explicit_dirs, children: [dep.CcInfo.include_dirs for dep in deps])
+}
+
+fn join_pkg(pkg: str, dir: str) -> str {
+    if pkg == "" {
+        return if dir == "" { "." } else { dir }
+    }
+    if dir == "" || dir == "." {
+        return pkg
+    }
+    return "$pkg/$dir"
+}
+
+fn is_cpp(src: File) -> bool {
+    let ext = src.extension
+    return ext == ".cc" || ext == ".cpp" || ext == ".cxx" || ext == ".C" || ext == ".cp" || ext == ".c++"
+}
+
+fn uses_cxx(srcs: Vec<File>, deps: Vec<Dep>) -> bool {
+    for src in srcs {
+        if is_cpp(src) { return true }
+    }
+    for dep in deps {
+        if dep.CcInfo.needs_cxx { return true }
+    }
+    return false
+}
