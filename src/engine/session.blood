@@ -36,9 +36,15 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     defer bsqlite.Database.close(move db)
     let baseline = weld.store.graph.baseline(mut db) catch { e => fail weld.error.msg("load baseline: $e") }
     let delta = weld.changes.reconcile(roots, baseline)?
-    let strict = d.manifest.sandbox is .Strict || options.globals.sandbox == "strict"
-    let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict }
+    let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict: false }
     let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config)?
+    for owner in plan.targets.keys_view() {
+        let target = plan.targets.get_view(owner) ?? continue
+        if (target.actions.any { action => action.kind is .Run { .. } || action.kind is .Map { .. } || action.kind is .Dynamic { .. } }) {
+            session.strict = weld.exec.sandbox.enabled(d.manifest.sandbox, options.globals.sandbox)?
+            break
+        }
+    }
     if options.command == "test" { validate_tests(plan, labels, config.id, options)? }
     let endpoint = if options.globals.remote_cache.is_empty() { d.manifest.storage.remote_endpoint.clone() ?? "" } else { options.globals.remote_cache.clone() }
     if !options.globals.offline && !endpoint.is_empty() {

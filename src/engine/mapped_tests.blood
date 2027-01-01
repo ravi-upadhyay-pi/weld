@@ -169,3 +169,15 @@ test "run aborted rerun invalidates only selected passes" {
         assert untouched.cases[0].cached
     }
 }
+
+test "run_failed_batch_without_report_preserves_runner_diagnostic" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-map-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action("echo child-crashed >&2; exit 1")
+
+        let result = try run(test_owner(), spec, temp.path(), temp.path(), weld.cli.Options {})
+
+        assert result is .Err(e) && weld.error.format_error(e).contains("child-crashed")
+    }
+}

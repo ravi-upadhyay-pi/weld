@@ -161,7 +161,8 @@ priv fn invoke(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, env: [wel
     needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     let command = weld.exec.sandbox.command(cwd, scratch, cmd, env, .None, .None, Map.new(), strict)?
     let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
-    if out.status is .Code(n) && (n == 0 || (batch && n == 1)) { return n == 1 }
+    if out.status == .Code(0) { return false }
+    if batch && out.status == .Code(1) && (std.sys.Fs.exists("$scratch/report.json") ?? false) { return true }
     fail weld.error.msg("map tool '${command.program}' failed: ${out.stderr}")
 }
 

@@ -1,5 +1,19 @@
 namespace weld.exec.sandbox
 
+/// Probe namespace support before scheduling. Never retry an action outside its sandbox.
+pub fn enabled(policy: weld.model.policy.SandboxMode, requested: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
+    if policy is .Strict || requested == "strict" { return true }
+    if requested == "off" || (requested.is_empty() && policy is .Off) { return false }
+    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return false }
+    let probe = launcher()
+    probe.args.push("--")
+    probe.args.push("/bin/true")
+    let out = std.sys.Process.run_status(probe) catch { e => fail weld.error.from_io(probe.program, e) }
+    if out.status == .Code(0) { return true }
+    if out.stderr.contains("namespace") || out.stderr.contains("Operation not permitted") || out.stderr.contains("Permission denied") { return false }
+    fail weld.error.msg("cannot determine sandbox support: ${out.stderr}")
+}
+
 /// Set the working directory, scratch paths and explicit environment without
 /// inheriting the host's PATH. Strict actions always launch through bubblewrap.
 pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, strict: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -35,6 +49,10 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
         direct.env = .Some(entries)
         direct
     }
+    if std.os.target() is .Windows && cmd.program == "C:/Windows/System32/cmd.exe" && cmd.args.len() == 3 && cmd.args[0] == "/d" && cmd.args[1] == "/c" {
+        cmd.raw_win_args = .Some("/d /s /c \"${cmd.args[2]}\"")
+        cmd.args = []
+    }
     if timeout_ms is .Some(ms) {
         if ms > std.u64.MAX / 1000000 { fail weld.error.msg("action timeout too large") }
         cmd.timeout_ns = ms * 1000000
@@ -42,20 +60,24 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
     cmd
 }
 
-// Keep action environment variables out of the host launcher's process.
-priv fn isolated(root: str, scratch: str, dir: str, tool: str, argv: Vec<str>, vars: Map<str, str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let launcher = "/usr/bin/bwrap"
-    if !(std.os.target() is .Linux) || !executable(launcher) {
-        fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
-    }
-    let cmd = std.sys.command(launcher)
+priv fn launcher() -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/bwrap")
     cmd.env = .Some([])
     cmd.args = ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for path in ["/bin", "/lib", "/lib64", "/usr/bin", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache"] {
+    for path in ["/bin", "/lib", "/lib64", "/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/include", "/usr/share", "/usr/local/bin", "/usr/local/lib", "/etc/alternatives", "/etc/ld.so.cache"] {
         cmd.args.push("--ro-bind-try")
         cmd.args.push(path.clone())
         cmd.args.push(path.clone())
     }
+    cmd
+}
+
+// Keep action environment variables out of the host launcher's process.
+priv fn isolated(root: str, scratch: str, dir: str, tool: str, argv: Vec<str>, vars: Map<str, str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") {
+        fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
+    }
+    let cmd = launcher()
     for path in [root.clone(), scratch.clone()] {
         cmd.args.push("--bind")
         cmd.args.push(path.clone())

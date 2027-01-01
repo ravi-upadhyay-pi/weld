@@ -361,15 +361,9 @@ blood.toolchain(
 
 The [catalog](examples/catalog/BUILD) uses `//:blood` to compile a binary and
 adds its own index and test rules. These are working examples, not a general
-package manager. Rust-era `.bzl` rule sets need porting to the `.weld` language.
+package manager.
 
-## 9. Benchmarks vs. Buck2
-
-The published Weld versus Buck2 timings measured the **Rust implementation**,
-including the workloads that compiled Blood programs. They do not measure
-this rewrite. There is no corresponding Blood CLI comparison here.
-
-### Interpreting the results
+## 9. Measuring build performance
 
 Compare cold builds, warm no-ops, and edits separately. Keep hardware,
 toolchains, daemon state, and cache contents comparable. For example,
@@ -387,8 +381,10 @@ keep the entire build graph in memory.
 ## 11. When not to use Weld
 
 Choose another tool if you need a stable Starlark ecosystem, remote execution,
-TLS to the cache, or isolation for untrusted code. By default actions run
-in a staging directory without OS isolation.
+TLS to the cache, or isolation for untrusted code. The default `auto` mode
+uses bubblewrap on Linux when a namespace probe succeeds, and staging
+otherwise. `--sandbox off` requests staging only unless the project requires
+strict mode. Weld never retries a failed action without isolation.
 
 For stricter declared-input checking, use `sandbox(mode: "strict")` in
 `BUILD` or pass `--sandbox strict`. Either setting requires Linux,
@@ -397,7 +393,8 @@ fall back to direct execution. Run actions (including dynamic actions), map
 discovery and batch runners see the writable staged worktree and scratch,
 private `/tmp`, `/dev`, `/proc`, isolated networking and read-only system
 `/bin`, `/lib`, `/lib64`, `/usr/bin`, `/usr/lib`, `/usr/lib64`, and
-`/etc/ld.so.cache` where present. This is not a boundary for hostile builds.
+`/usr/libexec`, `/usr/include`, `/usr/share`, `/usr/local/bin`, `/usr/local/lib`,
+`/etc/alternatives`, and `/etc/ld.so.cache` where present. This is not a boundary for hostile builds.
 It does not sandbox Weld itself, repository operations, downloads or the
 program started by `weld run`.
 
