@@ -9,8 +9,10 @@ jobs:
     uses: ./.github/workflows/presubmit.yml
     with:
       upload: true
+  languages:
+    uses: ./.github/workflows/languages.yml
   publish:
-    needs: build
+    needs: [build, languages]
     runs-on: ubuntu-latest
     permissions:
       contents: write

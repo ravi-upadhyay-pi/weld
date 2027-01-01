@@ -130,7 +130,10 @@ should fail until you undo the edit or update the expected output.
 Use `uquery` for declarations, `cquery` for analyzed targets, and `aquery`
 for actions. `:index` names a target in the current package; `//...` selects
 targets recursively. Use `weld run //pkg:tool -- arg` to pass an argument to
-a runnable target. See `weld --help` for the full command list.
+a runnable target. `weld run --watch //pkg:tool` restarts the program after
+successful rebuilds. Add `--watch-notify` to keep it running and receive
+newline-delimited JSON events on stdin instead. `--show-outputs` prints a
+label and path per line; `--json` returns paths in `outputs`.
 
 ## 1. Persisted build graph and CI
 
@@ -182,7 +185,7 @@ test_rule suite(runner: File, srcs: Vec<File>) {
 1. Discovery writes JSON to the path in `WELD_MANIFEST`, for example
    `{"cases":[{"id":"parse","fingerprint":"v1","inputs":["sample.txt"]}]}`.
 2. Weld checks the fingerprint and listed inputs against locally cached passes.
-   It sends all misses in one batch through `WELD_REQUEST`, with `id` and
+   It sends misses through `WELD_REQUEST`, with `id` and
    `fingerprint` for each requested case.
 3. The runner writes `WELD_REPORT`, for example
    `{"results":[{"id":"parse","outcome":"pass"}]}`. Return exactly one
@@ -191,7 +194,10 @@ test_rule suite(runner: File, srcs: Vec<File>) {
 
 The rule must account for everything that can change a verdict, including
 shared helpers. Weld cannot infer those dependencies from test code. For
-short tests, discovery can cost more than rerunning the suite.
+short tests, discovery can cost more than rerunning the suite. Weld caches
+discovery by the full input digest. Set `max_batch_size` to bound each request
+or `batch: false` to run one case at a time. Both stages honor `env`,
+`timeout_ms` and `runtime`. `--rerun` forces fresh discovery and verdicts.
 
 ## 3. REAPI v2 caching and GitHub Actions
 
@@ -360,8 +366,47 @@ blood.toolchain(
 ```
 
 The [catalog](examples/catalog/BUILD) uses `//:blood` to compile a binary and
-adds its own index and test rules. These are working examples, not a general
-package manager.
+adds its own index and test rules. Other toolchains are opt-in: copy a
+fixture's `BUILD.example` to `BUILD` and follow its toolchain instructions.
+
+| Language | Rules | Example |
+|---|---|---|
+| Blood | [blood.weld](blood.weld) | [Catalog](examples/catalog/) |
+| C and C++ | [cc.weld](rules/cc.weld) | [Mixed libraries, generated headers](examples/languages/cc/) |
+| Go | [go.weld](rules/go.weld) | [Go modules](examples/languages/go/) |
+| Haskell | [haskell.weld](rules/haskell.weld) | [Library dependencies](examples/languages/haskell/) |
+| Java and Kotlin | [jvm.weld](rules/jvm.weld) | [Mixed JVM project](examples/languages/jvm/) |
+| Zig | [zig.weld](rules/zig.weld) | [Module graph](examples/languages/zig/) |
+
+For example, with GCC and binutils installed:
+
+```sh
+cp examples/languages/cc/BUILD.example examples/languages/cc/BUILD
+weld run //examples/languages/cc:hello
+weld test //examples/languages/cc:all
+```
+
+The [language integration workflow](.github/workflows/languages.yml) shows
+the exact compiler setup and build, run and test commands used in CI.
+
+### Rule building blocks
+
+- `export_file`, `filegroup` and `alias` expose existing inputs. `http_file`
+  and `http_archive` require a SHA-256 and accept a `url` or ordered `urls`.
+- `ctx.actions.run(outs: ["a", "b"], ...)` returns ordered artifact handles.
+  Reference them in commands with `$(out:a)` and `$(out:b)`. `$(out)` selects
+  the first output. `cmd_args` supports `format`, `delimiter` and `hidden`.
+- Use `ctx.actions.copied_dir`, `filtered_dir` and `merged_dir` to compose
+  trees, then `tree.project("path")` to consume a file or subtree. An
+  artifact's `path` is its staged path; `short_path` is its declared name.
+- `ctx.actions.write_json` serializes artifacts as staged paths. Pass
+  `with_inputs: true` to track their contents. `ctx.actions.dynamic` passes
+  text inputs and optional `captures` to a callback. Intermediate actions
+  have independent cache keys; the last action must emit the declared outputs.
+- Return `DefaultInfo { outputs: [bin], sub_targets: {"data": [data]} }`
+  to expose `//pkg:tool[data]`. `RunInfo`, `TestInfo` and `ValidationInfo`
+  can coexist. `TestInfo.command` runs on request; `ValidationInfo.command`
+  also runs during builds. `test_suite` groups test labels.
 
 ## 9. Measuring build performance
 
