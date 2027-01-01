@@ -73,7 +73,7 @@ priv fn target(graph: Graph, file: str, declaration: weld.lang.eval.Call) -> Tar
     let call = declaration.clone()
     let module = if call.module.is_empty() { file.clone() } else { call.module.clone() }
     let params: Vec<weld.lang.ast.Param> = []
-    let is_test = call.name == "test"
+    let is_test = call.name == "test" || call.name == "test_suite"
     let cone = "builtin"
     if !call.module.is_empty() {
         if (try std.text.split_once(call.name, ".")) is .Ok(pair) { call.name = pair.after }
@@ -98,8 +98,8 @@ pub fn dependencies(call: weld.lang.eval.Call, params: Vec<weld.lang.ast.Param>)
     let deps: Vec<str> = []
     for (key, value) in call.args {
         let ty: weld.lang.ast.TypeRef = match key {
-            "deps" => .Dep
-            "srcs" | "inputs" | "tools" | "data" => .File
+            "deps" | "tests" | "actual" => .Dep
+            "src" | "srcs" | "inputs" | "tools" | "data" => .File
             "cmd" | "env" | "args" | "argv" => .Cmd
             _ => .Any
         }

@@ -330,3 +330,26 @@ test "dispatch_reuses_displaced_action_and_removes_only_previous_owned_outputs" 
         assert !std.sys.Fs.exists(b.outputs[0])?
     }
 }
+
+test "dispatch_native_prelude_resolves_groups_aliases_and_test_suites" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-prelude")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/input", "ok")?
+        let hash = weld.model.digest.sha256_hex("ok")
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            export_file(name: "source", src: "input")
+            http_file(name: "fetch", urls: ["file://$root/missing", "file://$root/input"], sha256: "$hash")
+            filegroup(name: "all_files", srcs: [":source", ":fetch"])
+            alias(name: "files", actual: ":all_files")
+            test(name: "check", srcs: [":files"], cmd: "test -f input")
+            test_suite(name: "suite", tests: [":check", ":check"])
+            """)?
+        let files = successful_report(session_args(root, "build", ":files"))?
+        let suite = successful_report(session_args(root, "test", ":suite"))?
+        assert files.outputs.len() == 2
+        assert suite.ok && suite.tests.len() == 1
+    }
+}

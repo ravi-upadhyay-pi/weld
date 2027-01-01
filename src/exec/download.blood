@@ -7,13 +7,26 @@ pub fn execute(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.mo
     if spec.outputs.len() != 1 { fail weld.error.msg("expected one download or extract output") }
     let output = spec.outputs[0]
     let value: weld.model.action.ArtifactValue = match spec.kind {
-        .Download { url, sha256, size_bytes } => {
+        .Download { url, mirrors, sha256, size_bytes } => {
             if output.is_dir { fail weld.error.msg("download requires a file output") }
             let blob = if weld.cache.local.find_blob(cas, sha256, size_bytes)? is .Some(hit) {
                 weld.model.digest.Digest { sha256: sha256.clone(), size_bytes: hit.len() }
             } else {
                 if offline { fail weld.error.msg("download '$sha256' missed cache while --offline is set") }
-                weld.cache.local.put_bytes(cas, verified(url, sha256, size_bytes)?)?
+                let source = url.clone()
+                let data = loop (i: u64 = 0) {
+                    match try verified(source, sha256, size_bytes) {
+                        .Ok(bytes) => break bytes
+                        .Err(err) => {
+                            if i == mirrors.len() { fail err }
+                            if err is .Io { message, .. } && message != std.sys.IoKind.NotFound.message() { fail err }
+                            if err is .Msg { message } && (message.contains("HTTP 401") || message.contains("HTTP 403")) { fail err }
+                            source = mirrors[i].clone()
+                            continue(i + 1)
+                        }
+                    }
+                }
+                weld.cache.local.put_bytes(cas, data)?
             }
             .File { digest: blob, executable: output.executable }
         }
@@ -40,7 +53,8 @@ pub fn verified(url: str, sha256: str, size_bytes: Option<u64>) -> Vec<u8>
         fail weld.error.msg("invalid download sha256")
     }
     let data = if url.starts_with("file:///") {
-        std.sys.Fs.read(url[7..url.len()].clone()) catch { err => fail weld.error.from_io("read $url", err) }
+        let start: u64 = if std.os.target() is .Windows && url.len() > 9 && url.byte(9) == ':' { 8 } else { 7 }
+        std.sys.Fs.read(url[start..url.len()].clone()) catch { err => fail weld.error.from_io("read $url", err) }
     } else {
         provide { http.DnsLookup } {
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true }) } {

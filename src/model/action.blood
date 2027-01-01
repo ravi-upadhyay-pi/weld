@@ -63,7 +63,7 @@ pub enum ActionKind {
     Run { cmd: CmdSpec, env: Vec<EnvVar>, cwd: Option<str> = .None, timeout_ms: Option<u64> = .None }
     Write { content: str, executable: bool }
     Copy { src: ArtifactId, executable: bool }
-    Download { url: str, sha256: str, size_bytes: Option<u64> = .None }
+    Download { url: str, mirrors: Vec<str> = [], sha256: str, size_bytes: Option<u64> = .None }
     Extract { archive: ArtifactId, strip_prefix: str }
     Dynamic { inputs: Vec<ArtifactId>, func_module: str, func_name: str, captures: Vec<ArtifactId> = [] }
     Sequence { owner: weld.model.label.ConfiguredLabel, steps: Vec<Subaction> }

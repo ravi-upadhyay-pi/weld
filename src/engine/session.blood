@@ -54,7 +54,10 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
             break
         }
     }
-    if options.command == "test" { validate_tests(plan, labels, config.id, options)? }
+    if options.command == "test" {
+        labels = expand_suites(plan, labels, config.id)?
+        validate_tests(plan, labels, config.id, options)?
+    }
     let endpoint = if options.globals.remote_cache.is_empty() { d.manifest.storage.remote_endpoint.clone() ?? "" } else { options.globals.remote_cache.clone() }
     if !options.globals.offline && !endpoint.is_empty() {
         session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, d.manifest.tls)?)
@@ -91,6 +94,32 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     result.stats.duration_ms = (std.sys.Clock.now() - start) / 1000000
     session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
     result
+}
+
+priv fn expand_suites(plan: weld.engine.plan.Plan, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Vec<weld.model.label.CanonicalLabel> fails { weld.error.WeldError } {
+    let queue = labels.clone()
+    let seen: Set<weld.model.label.CanonicalLabel> = Set.new()
+    let selected: Vec<weld.model.label.CanonicalLabel> = []
+    let i: u64 = 0
+    while i < queue.len() {
+        let label = queue[i].clone()
+        i += 1
+        if !seen.insert(label.clone()) { continue }
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() }
+        let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown test ${label.format()}")
+        let suite = false
+        for (name, value) in target.providers {
+            if name != "TestSuite" { continue }
+            suite = true
+            let .List(items) = value else { fail weld.error.msg("expected a list of tests") }
+            for item in items {
+                let .Str(raw) = item else { fail weld.error.msg("expected a test label") }
+                queue.push(weld.model.label.parse_label(raw, label.repo, label.pkg)?)
+            }
+        }
+        if !suite { selected.push(label) }
+    }
+    selected
 }
 
 priv fn validate_tests(plan: weld.engine.plan.Plan, labels: Vec<weld.model.label.CanonicalLabel>, config: str, options: weld.cli.Options) fails { weld.error.WeldError } {

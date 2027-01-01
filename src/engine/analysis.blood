@@ -3,7 +3,7 @@ namespace weld.engine.analysis
 /// Evaluate the defining module with resolved attributes, keeping the evaluator's action indices.
 pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>, config: Map<str, str> = Map.new()) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
     let result = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: [] }
-    if call.name == "config_setting" { return result }
+    if call.name == "config_setting" || (call.module.is_empty() && builtin(mut result, call, deps)?) { return result }
     let evaluated = evaluate(owner, call, module, modules, deps, config)?
     let paths: Set<str> = Set.new()
     for i in 0..evaluated.calls.len() {
@@ -172,7 +172,7 @@ priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
         "ctx.actions.filtered_dir" => "src subdir include exclude"
         "ctx.actions.merged_dir" => "srcs"
         "ctx.actions.copy" => "src executable is_dir"
-        "ctx.actions.download" => "url sha256 size_bytes executable"
+        "ctx.actions.download" => "url urls sha256 size_bytes executable"
         "ctx.actions.extract" => "archive strip_prefix"
         "ctx.actions.dynamic" => "inputs srcs captures func_module func_name executable is_dir"
         "ctx.actions.map" => "inputs srcs discover_cmd batch_cmd env timeout_ms fingerprint_covered_inputs batch max_batch_size"
@@ -221,11 +221,7 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
         "write" => .Write { content: write_content(a.get("content"), refs)?, executable }
         "write_json" => .Write { content: weld.lang.eval.encode_json(a.get("content"))?, executable }
         "copy" => .Copy { src: artifact(owner, a.get("src"), deps)?, executable }
-        "download" => {
-            let sha256 = a.required("sha256")?
-            if !weld.model.digest.is_valid_sha256(sha256) { fail weld.error.msg("invalid download sha256") }
-            .Download { url: a.required("url")?, sha256, size_bytes: a.number("size_bytes")? }
-        }
+        "download" => download_kind(a)?
         "extract" => .Extract { archive: artifact(owner, a.get("archive"), deps)?, strip_prefix: a.text("strip_prefix", "")? }
         "dynamic" => {
             let func_module = a.text("func_module", module.file)?
@@ -253,7 +249,11 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
 priv fn files(owner: weld.model.label.ConfiguredLabel, a: Args, keys: [str], deps: Map<str, weld.model.provider.AnalysisResult>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
     let ids: Vec<weld.model.action.ArtifactId> = []
     for key in keys {
-        for v in items(a.get(key)) { ids.push(artifact(owner, v, deps)?) }
+        for v in items(a.get(key)) {
+            if v is .Str(name) && deps.get_view(name) is .Some(dep) {
+                for output in dep.default_outputs { ids.push(output.clone()) }
+            } else { ids.push(artifact(owner, v, deps)?) }
+        }
     }
     ids
 }
@@ -329,13 +329,13 @@ priv fn tree(owner: weld.model.label.ConfiguredLabel, args: Args, deps: Map<str,
         if sources.is_empty() { fail weld.error.msg("expected directory inputs or a map of entries") }
     }
     let subdir = weld.model.label.normalize_package(args.text("subdir", "")?)?
-    .Tree { sources, subdir, include: globs(args.get("include"))?, exclude: globs(args.get("exclude"))? }
+    .Tree { sources, subdir, include: strings(args.get("include"))?, exclude: strings(args.get("exclude"))? }
 }
 
-priv fn globs(raw: weld.model.provider.ProviderValue) -> Vec<str> fails { weld.error.WeldError } {
+priv fn strings(raw: weld.model.provider.ProviderValue) -> Vec<str> fails { weld.error.WeldError } {
     let patterns: Vec<str> = []
     for item in items(raw) {
-        let .Str(pattern) = item else { fail weld.error.msg("expected glob string") }
+        let .Str(pattern) = item else { fail weld.error.msg("expected a string") }
         patterns.push(pattern.clone())
     }
     patterns
@@ -380,4 +380,84 @@ priv fn write_content(value: weld.model.provider.ProviderValue, refs: Map<str, w
     let result = ""
     for part in cmd.parts { result.push(word(part)?) }
     result
+}
+
+/// Native rules return ordinary providers and actions so they participate in
+/// the same dependency graph and cache as user-defined Weldlang rules.
+priv fn builtin(mut result: weld.model.provider.AnalysisResult, call: weld.lang.eval.Call, deps: Map<str, weld.model.provider.AnalysisResult>) -> bool fails { weld.error.WeldError } {
+    let fields = match call.name {
+        "alias" => "actual"
+        "export_file" => "src"
+        "filegroup" => "srcs"
+        "test_suite" => "tests"
+        "http_file" => "url urls sha256 size_bytes out executable"
+        "http_archive" => "url urls sha256 size_bytes out strip_prefix sub_targets"
+        _ => return false
+    }
+    let allowed = "name 0 visibility target_compatible_with exec_compatible_with $fields".split(" ")
+    for (key, _) in call.args {
+        if !allowed.contains(key) { fail unknown("argument to ${call.name}", key, allowed) }
+    }
+    let args = Args { fields: call.args.clone() }
+    let owner = result.label.clone()
+    match call.name {
+        "alias" => {
+            let actual = args.required("actual")?
+            let dep = deps.get_view(actual) ?? fail weld.error.msg("unknown alias target '$actual'")
+            result.providers = dep.providers.clone()
+            result.default_outputs = dep.default_outputs.clone()
+            result.tsets = dep.tsets.clone()
+        }
+        "export_file" => result.default_outputs.push(artifact(owner, .Str(args.text("src", owner.target.name)?), deps)?)
+        "filegroup" => result.default_outputs = files(owner, args, ["srcs"], deps)?
+        "test_suite" => {
+            let .List(tests) = args.get("tests") else { fail weld.error.msg("test_suite requires a list of tests") }
+            result.providers.push(("TestSuite", .List(tests.clone())))
+        }
+        _ => download(mut result, args, call.name == "http_archive")?
+    }
+    true
+}
+
+priv fn download_kind(a: Args) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+    let sha256 = a.required("sha256")?
+    if !weld.model.digest.is_valid_sha256(sha256) { fail weld.error.msg("invalid download sha256") }
+    let urls = strings(a.get("urls"))?
+    let url = if a.get("url") is .Null {
+        if urls.is_empty() { fail weld.error.msg("expected a URL or list of mirrors") }
+        let first = urls[0].clone()
+        urls = urls.slice(1, urls.len())
+        first
+    } else { a.required("url")? }
+    .Download { url, mirrors: urls, sha256, size_bytes: a.number("size_bytes")? }
+}
+
+priv fn download(mut result: weld.model.provider.AnalysisResult, args: Args, archive: bool) fails { weld.error.WeldError } {
+    let owner = result.label.clone()
+    let name = args.text("out", owner.target.name)?
+    if weld.model.label.normalize_rel_path(name)? != name { fail weld.error.msg("invalid output '$name'") }
+    let file = if archive { "$name.archive" } else { name.clone() }
+    let executable = args.flag("executable")?
+    result.actions.push(weld.model.action.ActionSpec {
+        category: "download", identifier: file.clone(), kind: download_kind(args)?,
+        outputs: [weld.model.action.DeclaredOutput { short_path: file.clone(), executable, is_dir: false }]
+    })
+    if !archive {
+        result.default_outputs.push(.Declared { owner, action_idx: 0, short_path: file })
+        return
+    }
+    let src = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: 0, short_path: file }
+    result.actions.push(weld.model.action.ActionSpec {
+        category: "extract", identifier: name.clone(), kind: .Extract { archive: src, strip_prefix: args.text("strip_prefix", "")? },
+        outputs: [weld.model.action.DeclaredOutput { short_path: name.clone(), executable: false, is_dir: true }]
+    })
+    result.default_outputs.push(.Declared { owner: owner.clone(), action_idx: 1, short_path: name.clone() })
+    if args.get("sub_targets") is .Map(fields) {
+        let named: Vec<(str, weld.model.provider.ProviderValue)> = []
+        for (key, value) in fields {
+            let .Str(path) = value else { fail weld.error.msg("expected archive path for '$key'") }
+            named.push((key.clone(), .Artifact(.Projected { owner: owner.clone(), action_idx: 1, short_path: name.clone(), sub_path: weld.model.label.normalize_rel_path(path)? })))
+        }
+        result.providers.push(("DefaultInfo", .Map([("sub_targets", .Map(move named))])))
+    } else if !(args.get("sub_targets") is .Null) { fail weld.error.msg("expected sub_targets map") }
 }
