@@ -1,11 +1,10 @@
 pub mod select;
 pub mod toolchain;
 
+pub use crate::model::ConfigId;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -20,9 +19,10 @@ use crate::model::label::RepoId;
 /// Nested `[section][key] -> value` configuration map.
 pub type ConfigValues = BTreeMap<String, BTreeMap<String, String>>;
 
-const CONFIG_ID_HEX_LEN: usize = 16;
+/// Built-in virtual repository backing canonical `@weld//os:*` and `@weld//cpu:*` constraints.
+pub const WELD_VIRTUAL_REPO: &str = "weld";
 
-pub use crate::model::ConfigId;
+const CONFIG_ID_HEX_LEN: usize = 16;
 
 /// Supported operating systems for host and platform specifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -63,12 +63,6 @@ pub struct ConfigContext {
     pub exec_platform: PlatformSpec,
     pub target_platform: PlatformSpec,
     pub values: ConfigValues,
-}
-
-impl Display for ConfigId {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
 }
 
 impl Os {
@@ -130,7 +124,7 @@ impl HostInfo {
 
     /// Converts host identity into a platform spec populated with canonical `@weld//os:*` and `@weld//cpu:*` constraints.
     pub fn into_platform(self) -> PlatformSpec {
-        let weld_repo = RepoId("weld".to_string());
+        let weld_repo = RepoId(WELD_VIRTUAL_REPO.to_string());
         let mut constraints = BTreeSet::new();
         constraints.insert(CanonicalLabel {
             repo: weld_repo.clone(),

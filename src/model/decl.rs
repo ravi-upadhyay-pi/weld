@@ -14,9 +14,12 @@ use crate::model::action::MapSpec;
 use crate::model::artifact::ArtifactValue;
 use crate::model::key::KeyKind;
 use crate::model::label::CanonicalLabel;
+use crate::model::label::LabelRef;
 use crate::model::label::RepoId;
 use crate::model::label::TargetPattern;
 use crate::model::label::normalize_package;
+use crate::model::label::package_matches_prefix;
+use crate::model::label::parse_repo_pattern;
 use crate::model::label::split_repo_prefix;
 use crate::model::provider::ProviderMap;
 use crate::model::report::TestVerdict;
@@ -196,6 +199,32 @@ pub struct Baseline {
     pub vcs_state: Vec<u8>,
 }
 
+impl AnalysisResult {
+    /// Appends every `TSet` root ID referenced by providers, actions, maps, or dynamic captures.
+    pub fn collect_tset_ids(&self, out: &mut Vec<String>) {
+        for fields in self.providers.0.values() {
+            for field_val in fields.values() {
+                field_val.collect_tset_ids(out);
+            }
+        }
+        for action in &self.actions {
+            action.kind.collect_tset_ids(out);
+        }
+        for map in &self.maps {
+            map.discover_cmd.collect_tset_ids(out);
+            map.run_cmd.collect_tset_ids(out);
+            for env_spec in map.env.values() {
+                env_spec.collect_tset_ids(out);
+            }
+        }
+        for dynamic in &self.dynamics {
+            for captured in dynamic.captured_args.values() {
+                captured.collect_tset_ids(out);
+            }
+        }
+    }
+}
+
 impl Visibility {
     /// Validates all visibility patterns against `owner_repo`.
     pub fn validate(&self, owner_repo: &RepoId) -> Result<()> {
@@ -265,17 +294,20 @@ fn parse_visibility_rule(raw: &str, owner_repo: &RepoId) -> Result<VisibilityRul
         return Ok(VisibilityRule::Public);
     }
     let (repo, rest) = split_repo_prefix(trimmed, owner_repo)?;
-    if !rest.is_empty() && !rest.contains(':') && rest != "..." && !rest.ends_with("/...") {
+    if let Some(pattern) = parse_repo_pattern(trimmed, repo.clone(), rest)? {
+        return Ok(VisibilityRule::Pattern(pattern));
+    }
+    if !rest.is_empty() && !rest.contains(':') {
         return Ok(VisibilityRule::Pattern(TargetPattern::Package(
             repo,
             normalize_package(rest)?,
         )));
     }
-    let parsed = TargetPattern::parse(trimmed, owner_repo, "")?;
-    if matches!(&parsed, TargetPattern::Single(label) if label.subtarget.is_some()) {
+    let label = LabelRef::parse(trimmed, owner_repo, "")?;
+    if label.subtarget.is_some() {
         bail!("visibility pattern cannot contain a subtarget: '{trimmed}'");
     }
-    Ok(VisibilityRule::Pattern(parsed))
+    Ok(VisibilityRule::Pattern(TargetPattern::Single(label)))
 }
 
 fn pattern_matches(raw: &str, from: &CanonicalLabel, owner: &CanonicalLabel) -> bool {
@@ -285,13 +317,7 @@ fn pattern_matches(raw: &str, from: &CanonicalLabel, owner: &CanonicalLabel) -> 
     match rule {
         VisibilityRule::Public => true,
         VisibilityRule::Pattern(TargetPattern::Recursive(repo, prefix)) => {
-            from.repo == repo
-                && (prefix.is_empty()
-                    || from.package == prefix
-                    || from
-                        .package
-                        .strip_prefix(&prefix)
-                        .is_some_and(|tail| tail.starts_with('/')))
+            from.repo == repo && package_matches_prefix(&from.package, &prefix)
         }
         VisibilityRule::Pattern(TargetPattern::Package(repo, pkg)) => {
             from.repo == repo && from.package == pkg

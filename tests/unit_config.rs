@@ -11,6 +11,7 @@ use crate::config::select::resolve_attr_value;
 use crate::config::select::resolve_select;
 use crate::config::toolchain::ToolchainRegistry;
 use crate::config::toolchain::ToolchainSpec;
+use crate::config::toolchain::is_compatible;
 use crate::model::CanonicalLabel;
 use crate::model::RawAttrValue;
 use crate::model::RepoId;
@@ -260,12 +261,12 @@ fn resolve_attr_value_empty_concat_returns_error() {
 }
 
 #[test]
-fn toolchain_registry_resolve_respects_type_priority_and_constraints() {
+fn toolchain_registry_register_preserves_priority_and_compatibility() {
     // Arrange: compatible toolchains across two types plus an incompatible toolchain and duplicate.
     let rust_type = label("//tc:rust_type");
     let cc_type = label("//tc:cc_type");
     let mut registry = ToolchainRegistry::new();
-    registry.extend([
+    for spec in [
         ToolchainSpec {
             label: label("//tc:mac"),
             toolchain_type: rust_type.clone(),
@@ -296,19 +297,23 @@ fn toolchain_registry_resolve_respects_type_priority_and_constraints() {
             exec_compatible_with: vec![],
             target_compatible_with: vec![],
         },
-    ]);
+    ] {
+        registry.register(spec);
+    }
     let config = config_with(&["//os:linux", "//cpu:x86_64"], &[]);
 
-    // Act: resolve matching rust toolchains.
-    let matches = registry.resolve(&rust_type, &config);
+    // Act: filter registered entries by toolchain type and compatibility.
+    let matches: Vec<_> = registry
+        .entries()
+        .iter()
+        .filter(|spec| spec.toolchain_type == rust_type && is_compatible(spec, &config))
+        .map(|spec| &spec.label)
+        .collect();
 
-    // Assert: other types and incompatible toolchains are excluded, preserving priority.
+    // Assert: duplicates are ignored and incompatible/other-type entries are excluded in order.
+    assert_eq!(registry.entries().len(), 4);
     assert_eq!(
         matches,
         vec![&label("//tc:root_linux"), &label("//tc:dep_linux")]
-    );
-    assert_eq!(
-        registry.resolve_first(&rust_type, &config),
-        Some(&label("//tc:root_linux"))
     );
 }

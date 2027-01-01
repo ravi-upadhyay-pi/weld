@@ -106,10 +106,7 @@ impl ActionKind {
 
     /// Returns true when executing this action requires an isolated temporary sandbox directory.
     pub fn needs_sandbox(&self) -> bool {
-        matches!(
-            self,
-            Self::Run { .. } | Self::DownloadFile { .. } | Self::ExtractArchive { .. }
-        )
+        matches!(self, Self::Run { .. } | Self::DownloadFile { .. })
     }
 
     /// Returns true when executing this action reads input file bytes directly.
@@ -127,6 +124,23 @@ impl ActionKind {
                 | Self::FilteredDir { .. }
                 | Self::MergedDir { .. }
         )
+    }
+
+    /// Appends every `TSet` root ID referenced by this action's command lines or write payload.
+    pub fn collect_tset_ids(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Run { cmd, env, .. } => {
+                cmd.collect_tset_ids(out);
+                for env_spec in env.values() {
+                    env_spec.collect_tset_ids(out);
+                }
+            }
+            Self::Write {
+                content: WriteContent::CmdArgs(spec),
+                ..
+            } => spec.collect_tset_ids(out),
+            _ => {}
+        }
     }
 }
 
@@ -180,16 +194,7 @@ impl ActionResultValue {
     pub fn referenced_file_digests(&self) -> Vec<Digest> {
         let mut digests = Vec::new();
         for value in self.outputs.values() {
-            match value {
-                ArtifactValue::File { digest, .. } => digests.push(digest.clone()),
-                ArtifactValue::Directory { manifest } => {
-                    for entry in manifest.entries.iter() {
-                        if entry.symlink_target.is_none() {
-                            digests.push(entry.digest.clone());
-                        }
-                    }
-                }
-            }
+            value.collect_file_digests(&mut digests);
         }
         digests
     }

@@ -29,25 +29,19 @@ use crate::store::schema::SQLITE_BUSY_TIMEOUT_MS;
 use crate::store::schema::has_compatible_schema;
 use crate::store::schema::lock_state;
 use crate::store::schema::remove_sidecar_files;
+use crate::store::schema::require_parent_dir;
 
 /// Exports a validated gzip-compressed snapshot of `state_dir/graph.db` to `dest`.
 pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
     let source = state_dir.join("graph.db");
     ensure!(source.is_file(), "no checkpoint at {}", source.display());
     let _lock = lock_state(state_dir)?;
-    ensure!(
-        !dest.is_symlink() && !dest.try_exists()?,
-        "refusing to replace {}",
-        dest.display()
-    );
+    ensure_absent(dest)?;
     let conn = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .with_context(|| format!("open checkpoint {}", source.display()))?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     validate_checkpoint(&conn)?;
-    let dest_dir = dest
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let dest_dir = require_parent_dir(dest)?;
     fs::create_dir_all(dest_dir)?;
     let vacuum_dir = tempdir_in(dest_dir)?;
     let vacuum_file = vacuum_dir.path().join("vacuum.db");
@@ -73,11 +67,7 @@ pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
     fs::create_dir_all(state_dir)?;
     let _lock = lock_state(state_dir)?;
     let dest = state_dir.join("graph.db");
-    ensure!(
-        !dest.is_symlink() && !dest.try_exists()?,
-        "refusing to replace {}",
-        dest.display()
-    );
+    ensure_absent(&dest)?;
     let staged = stage_candidate_db(src, state_dir)?;
     staged.as_file().sync_all()?;
     let staged = staged.into_temp_path();
@@ -105,22 +95,29 @@ fn stage_candidate_db(src: &Path, dest_dir: &Path) -> Result<NamedTempFile> {
         .seek(SeekFrom::Start(0))
         .with_context(|| format!("rewind {}", src.display()))?;
     let mut staged = NamedTempFile::new_in(dest_dir)?;
-    if is_gzip {
-        let mut decoder = GzDecoder::new(BufReader::new(input));
-        let mut writer = BufWriter::new(staged.as_file_mut());
-        io::copy(&mut decoder, &mut writer)
-            .with_context(|| format!("decompress snapshot {}", src.display()))?;
-        writer.flush()?;
-        drop(writer);
-        return Ok(staged);
-    }
     let mut reader = BufReader::new(input);
-    let mut writer = BufWriter::new(staged.as_file_mut());
-    io::copy(&mut reader, &mut writer)
-        .with_context(|| format!("copy snapshot {}", src.display()))?;
-    writer.flush()?;
-    drop(writer);
+    {
+        let mut writer = BufWriter::new(staged.as_file_mut());
+        if is_gzip {
+            let mut decoder = GzDecoder::new(&mut reader);
+            io::copy(&mut decoder, &mut writer)
+                .with_context(|| format!("decompress snapshot {}", src.display()))?;
+        } else {
+            io::copy(&mut reader, &mut writer)
+                .with_context(|| format!("copy snapshot {}", src.display()))?;
+        }
+        writer.flush()?;
+    }
     Ok(staged)
+}
+
+fn ensure_absent(path: &Path) -> Result<()> {
+    ensure!(
+        !path.is_symlink() && !path.try_exists()?,
+        "refusing to replace {}",
+        path.display()
+    );
+    Ok(())
 }
 
 #[cfg(unix)]

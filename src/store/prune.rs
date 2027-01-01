@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Context;
@@ -10,17 +11,12 @@ use rusqlite::Result as RusqliteResult;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 
-use crate::model::ActionKind;
-use crate::model::CmdArgPart;
-use crate::model::CmdArgsSpec;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::KeyKind;
-use crate::model::ProviderValue;
 use crate::model::TSetNode;
 use crate::model::TreeManifest;
 use crate::model::Value;
-use crate::model::WriteContent;
 use crate::store::schema::SQL_CHUNK_SIZE;
 use crate::store::schema::has_compatible_schema;
 use crate::store::schema::open_read_conn;
@@ -176,10 +172,11 @@ pub(crate) fn prune_dead_nodes_in_tx(
          CREATE TEMP TABLE IF NOT EXISTS _dead_nodes (id INTEGER PRIMARY KEY, key_blob BLOB NOT NULL);
          DELETE FROM _dead_nodes;",
     )?;
+    let expanded_seeds = expand_dropped_artifact_projections(conn, seeds)?;
     {
         let mut insert =
             conn.prepare_cached("INSERT OR IGNORE INTO _prune_seeds (key_blob) VALUES (?1)")?;
-        for seed in seeds {
+        for seed in seeds.iter().chain(&expanded_seeds) {
             insert.execute(params![seed])?;
         }
     }
@@ -211,8 +208,17 @@ pub(crate) fn prune_dead_nodes_in_tx(
          DELETE FROM _prune_seeds;
          DELETE FROM _dead_nodes;",
     )?;
-    let mut cas_refs = collect_live_artifact_refs(conn)?;
-    let deleted_tree_shas = prune_orphaned_tree_manifests(conn, &cas_refs.trees)?;
+    let all_tree_shas = read_string_keys(conn, "SELECT tree_sha256 FROM tree_manifests")?;
+    let mut cas_refs = if collect_cas_refs || !all_tree_shas.is_empty() {
+        collect_live_artifact_refs(conn)?
+    } else {
+        LiveCasRefs::default()
+    };
+    let deleted_tree_shas = if all_tree_shas.is_empty() {
+        Vec::new()
+    } else {
+        prune_orphaned_tree_manifests(conn, all_tree_shas, &cas_refs.trees)?
+    };
     let deleted_tset_ids = prune_orphaned_tset_nodes(conn)?;
     let collected_cas = if collect_cas_refs {
         collect_tree_entry_blobs(conn, &cas_refs.trees, &mut cas_refs.blobs)?;
@@ -263,6 +269,71 @@ impl PruneOutcome {
     }
 }
 
+fn expand_dropped_artifact_projections(
+    conn: &Connection,
+    seeds: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>> {
+    let mut dropped_roots = HashSet::new();
+    for seed in seeds {
+        if let Ok(Key::ArtifactProjection {
+            owner,
+            action_idx,
+            output_short_path,
+            sub_path,
+        }) = Key::decode(seed)
+            && sub_path.is_empty()
+        {
+            dropped_roots.insert((owner, action_idx, output_short_path));
+        }
+    }
+    if dropped_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached("SELECT key_blob FROM nodes WHERE kind = ?1")?;
+    let rows = stmt.query_map(params![KeyKind::ArtifactProjection.as_i64()], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    let mut extra = Vec::new();
+    for row in rows {
+        let key_blob = row?;
+        if let Ok(Key::ArtifactProjection {
+            owner,
+            action_idx,
+            output_short_path,
+            sub_path,
+        }) = Key::decode(&key_blob)
+            && !sub_path.is_empty()
+            && dropped_roots.contains(&(owner, action_idx, output_short_path))
+        {
+            extra.push(key_blob);
+        }
+    }
+    Ok(extra)
+}
+
+fn for_each_node_blob_by_kinds(
+    conn: &Connection,
+    kinds: &[KeyKind],
+    mut on_row: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
+    let placeholders = sql_placeholders(kinds.len());
+    let sql = format!(
+        "SELECT key_blob, value_blob
+         FROM nodes
+         WHERE kind IN ({placeholders}) AND value_blob IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let kind_params = kinds.iter().map(|kind| kind.as_i64());
+    let rows = stmt.query_map(params_from_iter(kind_params), |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (key_blob, blob) = row?;
+        on_row(&key_blob, &blob)?;
+    }
+    Ok(())
+}
+
 fn read_dead_keys(conn: &Connection) -> Result<Vec<Vec<u8>>> {
     let mut stmt = conn.prepare_cached("SELECT key_blob FROM _dead_nodes")?;
     let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
@@ -271,28 +342,19 @@ fn read_dead_keys(conn: &Connection) -> Result<Vec<Vec<u8>>> {
 
 fn collect_live_artifact_refs(conn: &Connection) -> Result<LiveCasRefs> {
     let mut refs = LiveCasRefs::default();
-    let mut stmt = conn.prepare_cached(
-        "SELECT key_blob, value_blob
-         FROM nodes
-         WHERE kind IN (?1, ?2) AND value_blob IS NOT NULL",
+    for_each_node_blob_by_kinds(
+        conn,
+        &[KeyKind::ActionExec, KeyKind::ArtifactProjection],
+        |key_blob, blob| {
+            extract_artifact_refs_from_blob(
+                key_blob,
+                blob,
+                &mut refs.blobs,
+                &mut refs.trees,
+                &mut refs.actions,
+            )
+        },
     )?;
-    let rows = stmt.query_map(
-        params![
-            KeyKind::ActionExec.as_i64(),
-            KeyKind::ArtifactProjection.as_i64()
-        ],
-        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-    )?;
-    for row in rows {
-        let (key_blob, blob) = row?;
-        extract_artifact_refs_from_blob(
-            &key_blob,
-            &blob,
-            &mut refs.blobs,
-            &mut refs.trees,
-            &mut refs.actions,
-        )?;
-    }
     Ok(refs)
 }
 
@@ -325,29 +387,20 @@ fn collect_tree_entry_blobs(
 }
 
 fn collect_live_source_blobs(conn: &Connection, blobs_out: &mut BTreeSet<String>) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT key_blob, value_blob
-         FROM nodes
-         WHERE kind = ?1 AND value_blob IS NOT NULL",
-    )?;
-    let rows = stmt.query_map(params![KeyKind::SourceFile.as_i64()], |row| {
-        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
-    for row in rows {
-        let (key_blob, blob) = row?;
-        let decoded = decode_value_blob(&key_blob, &blob, &|_| Ok(None))?;
+    for_each_node_blob_by_kinds(conn, &[KeyKind::SourceFile], |key_blob, blob| {
+        let decoded = decode_value_blob(key_blob, blob, &|_| Ok(None))?;
         if let Value::SourceFile(FileObservation::File { sha256, .. }) = decoded.as_ref() {
             blobs_out.insert(sha256.clone());
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn prune_orphaned_tree_manifests(
     conn: &Connection,
+    all_shas: Vec<String>,
     live_trees: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let all_shas = read_string_keys(conn, "SELECT tree_sha256 FROM tree_manifests")?;
     let orphaned: Vec<String> = all_shas
         .into_iter()
         .filter(|sha| !live_trees.contains(sha))
@@ -357,31 +410,25 @@ fn prune_orphaned_tree_manifests(
 }
 
 fn prune_orphaned_tset_nodes(conn: &Connection) -> Result<Vec<String>> {
-    let roots = collect_live_tset_roots(conn)?;
     let all_nodes = read_all_tset_nodes(conn)?;
     if all_nodes.is_empty() {
         return Ok(Vec::new());
     }
+    let mut frontier = collect_live_tset_roots(conn)?;
     let mut live_ids = BTreeSet::new();
-    let mut frontier = roots;
     while let Some(node_id) = frontier.pop() {
-        if !live_ids.insert(node_id.clone()) {
+        if live_ids.contains(&node_id) {
             continue;
         }
-        let Some(node) = all_nodes.get(&node_id) else {
-            continue;
-        };
-        for dep in &node.deps {
-            if !live_ids.contains(dep) {
-                frontier.push(dep.clone());
+        if let Some(node) = all_nodes.get(&node_id) {
+            for dep in &node.deps {
+                if !live_ids.contains(dep) {
+                    frontier.push(dep.clone());
+                }
             }
+            node.collect_nested_tset_ids(&mut frontier);
         }
-        if let Some(value) = node.value.as_deref() {
-            collect_tset_ids_from_provider(value, &mut frontier);
-        }
-        for spec in node.args_projections.values() {
-            collect_tset_ids_from_cmd_args(spec, &mut frontier);
-        }
+        live_ids.insert(node_id);
     }
     let orphaned: Vec<String> = all_nodes
         .into_keys()
@@ -393,108 +440,24 @@ fn prune_orphaned_tset_nodes(conn: &Connection) -> Result<Vec<String>> {
 
 fn collect_live_tset_roots(conn: &Connection) -> Result<Vec<String>> {
     let mut roots = Vec::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT key_blob, value_blob
-         FROM nodes
-         WHERE kind IN (?1, ?2) AND value_blob IS NOT NULL",
+    for_each_node_blob_by_kinds(
+        conn,
+        &[KeyKind::TargetAnalysis, KeyKind::DynamicPlan],
+        |key_blob, blob| {
+            let decoded = decode_value_blob(key_blob, blob, &|_| Ok(None))?;
+            match decoded.as_ref() {
+                Value::TargetAnalysis(analysis) => analysis.collect_tset_ids(&mut roots),
+                Value::DynamicPlan { actions } => {
+                    for action in actions {
+                        action.kind.collect_tset_ids(&mut roots);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        },
     )?;
-    let rows = stmt.query_map(
-        params![
-            KeyKind::TargetAnalysis.as_i64(),
-            KeyKind::DynamicPlan.as_i64()
-        ],
-        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-    )?;
-    for row in rows {
-        let (key_blob, blob) = row?;
-        let decoded = decode_value_blob(&key_blob, &blob, &|_| Ok(None))?;
-        collect_tset_ids_from_value(decoded.as_ref(), &mut roots);
-    }
     Ok(roots)
-}
-
-fn collect_tset_ids_from_value(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::TargetAnalysis(analysis) => {
-            for fields in analysis.providers.0.values() {
-                for field_val in fields.values() {
-                    collect_tset_ids_from_provider(field_val, out);
-                }
-            }
-            for action in &analysis.actions {
-                collect_tset_ids_from_action_kind(&action.kind, out);
-            }
-            for map in &analysis.maps {
-                collect_tset_ids_from_cmd_args(&map.discover_cmd, out);
-                collect_tset_ids_from_cmd_args(&map.run_cmd, out);
-                for env_spec in map.env.values() {
-                    collect_tset_ids_from_cmd_args(env_spec, out);
-                }
-            }
-            for dynamic in &analysis.dynamics {
-                for captured in dynamic.captured_args.values() {
-                    collect_tset_ids_from_provider(captured, out);
-                }
-            }
-        }
-        Value::DynamicPlan { actions } => {
-            for action in actions {
-                collect_tset_ids_from_action_kind(&action.kind, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_tset_ids_from_action_kind(kind: &ActionKind, out: &mut Vec<String>) {
-    match kind {
-        ActionKind::Run { cmd, env, .. } => {
-            collect_tset_ids_from_cmd_args(cmd, out);
-            for env_spec in env.values() {
-                collect_tset_ids_from_cmd_args(env_spec, out);
-            }
-        }
-        ActionKind::Write {
-            content: WriteContent::CmdArgs(spec),
-            ..
-        } => {
-            collect_tset_ids_from_cmd_args(spec, out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_tset_ids_from_provider(value: &ProviderValue, out: &mut Vec<String>) {
-    match value {
-        ProviderValue::TSet(handle) => out.push(handle.root_id.clone()),
-        ProviderValue::CmdArgs(spec) => collect_tset_ids_from_cmd_args(spec, out),
-        ProviderValue::List(items) | ProviderValue::Tuple(items) => {
-            for item in items {
-                collect_tset_ids_from_provider(item, out);
-            }
-        }
-        ProviderValue::Dict(map)
-        | ProviderValue::Struct(map)
-        | ProviderValue::Provider { fields: map, .. } => {
-            for item in map.values() {
-                collect_tset_ids_from_provider(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_tset_ids_from_cmd_args(spec: &CmdArgsSpec, out: &mut Vec<String>) {
-    for part in &spec.parts {
-        match part {
-            CmdArgPart::Nested(nested) => collect_tset_ids_from_cmd_args(nested, out),
-            CmdArgPart::TSetProjection { root_id, .. } => out.push(root_id.clone()),
-            _ => {}
-        }
-    }
-    for hidden in &spec.hidden_projections {
-        out.push(hidden.root_id.clone());
-    }
 }
 
 fn read_all_tset_nodes(conn: &Connection) -> Result<BTreeMap<String, TSetNode>> {

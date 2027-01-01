@@ -35,38 +35,6 @@ impl ToolchainRegistry {
         }
     }
 
-    /// Registers multiple toolchains in priority order.
-    pub fn extend(&mut self, specs: impl IntoIterator<Item = ToolchainSpec>) {
-        for spec in specs {
-            self.register(spec);
-        }
-    }
-
-    /// Returns all compatible toolchain labels matching `toolchain_type` in priority order.
-    pub fn resolve(
-        &self,
-        toolchain_type: &CanonicalLabel,
-        config: &ConfigContext,
-    ) -> Vec<&CanonicalLabel> {
-        self.entries
-            .iter()
-            .filter(|spec| spec.toolchain_type == *toolchain_type && is_compatible(spec, config))
-            .map(|spec| &spec.label)
-            .collect()
-    }
-
-    /// Returns the highest-priority compatible toolchain label matching `toolchain_type`, if any.
-    pub fn resolve_first(
-        &self,
-        toolchain_type: &CanonicalLabel,
-        config: &ConfigContext,
-    ) -> Option<&CanonicalLabel> {
-        self.entries
-            .iter()
-            .find(|spec| spec.toolchain_type == *toolchain_type && is_compatible(spec, config))
-            .map(|spec| &spec.label)
-    }
-
     /// Returns all registered toolchains in registration order.
     pub fn entries(&self) -> &[ToolchainSpec] {
         &self.entries

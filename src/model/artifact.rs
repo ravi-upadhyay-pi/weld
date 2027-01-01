@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io;
+use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,13 +15,16 @@ use serde::Serialize;
 use serde::Serializer;
 use serde_json::Value as JsonValue;
 use serde_json::json;
+use sha2::Digest as Sha2Digest;
+use sha2::Sha256;
 
-use crate::fs_util::sha256_bytes;
+use crate::fs_util::hex_encode;
 use crate::fs_util::short_hash;
 use crate::fs_util::validate_symlink_map;
 use crate::fs_util::validate_tree_symlink;
 use crate::model::label::ConfiguredLabel;
 use crate::model::label::RepoId;
+use crate::model::label::is_normalized_rel_path;
 use crate::model::label::normalize_rel_path;
 
 /// Content hash and byte length of a file or directory manifest.
@@ -208,6 +213,46 @@ impl PartialEq for TreeManifest {
     }
 }
 
+impl TreeManifest {
+    /// Sorts entries stably by `rel_path`, validates canonical paths, rejects duplicates and prefix
+    /// collisions, and streams the entries into a SHA-256 digest.
+    pub fn from_entries(mut entries: Vec<TreeEntry>) -> Result<Self> {
+        entries.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+        let mut files = HashSet::with_capacity(entries.len());
+        for entry in &entries {
+            if !is_normalized_rel_path(&entry.rel_path) {
+                bail!("non-canonical tree manifest entry '{}'", entry.rel_path);
+            }
+            if !files.insert(entry.rel_path.as_str()) {
+                bail!("duplicate tree manifest entry '{}'", entry.rel_path);
+            }
+            let mut cursor = entry.rel_path.as_str();
+            while let Some((prefix, _)) = cursor.rsplit_once('/') {
+                if files.contains(prefix) {
+                    bail!(
+                        "tree manifest entry '{}' collides with file '{prefix}'",
+                        entry.rel_path
+                    );
+                }
+                cursor = prefix;
+            }
+        }
+        let mut hasher = Sha256Writer(Sha256::new());
+        serde_json::to_writer(&mut hasher, &entries).expect("tree entries serialize cleanly");
+        let size_bytes = entries.iter().fold(0u64, |acc, entry| {
+            acc.saturating_add(entry.digest.size_bytes)
+        });
+        let tree_digest = Digest {
+            sha256: hex_encode(&hasher.0.finalize()),
+            size_bytes,
+        };
+        Ok(Self {
+            entries: Arc::new(entries),
+            tree_digest,
+        })
+    }
+}
+
 /// Materialized content identity produced by an action output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ArtifactValue {
@@ -235,6 +280,55 @@ impl ArtifactValue {
     pub fn semantic_eq(&self, other: &Self) -> bool {
         self == other
     }
+
+    /// Appends every non-symlink file digest referenced by this artifact value.
+    pub fn collect_file_digests(&self, out: &mut Vec<Digest>) {
+        match self {
+            Self::File { digest, .. } => out.push(digest.clone()),
+            Self::Directory { manifest } => {
+                for entry in manifest.entries.iter() {
+                    if entry.symlink_target.is_none() {
+                        out.push(entry.digest.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns the canonical `weld-out/gen/<cfg>/<owner>` prefix for a target's declared outputs.
+pub fn canonical_output_prefix(owner: &ConfiguredLabel) -> String {
+    format!(
+        "weld-out/gen/{}/{}",
+        short_hash(owner.config.as_str()),
+        owner.target.out_rel_dir()
+    )
+}
+
+/// Validates every symlink and chained symlink traversal inside a directory manifest.
+pub fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
+    let mut symlinks = BTreeMap::new();
+    for entry in entries {
+        if let Some(target) = &entry.symlink_target {
+            let rel = normalize_rel_path(&entry.rel_path)?;
+            validate_tree_symlink(&rel, target)?;
+            symlinks.insert(rel, target.clone());
+        }
+    }
+    validate_symlink_map(&symlinks)
+}
+
+struct Sha256Writer(Sha256);
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 mod arc_entries {
@@ -259,15 +353,6 @@ mod arc_entries {
     }
 }
 
-/// Returns the canonical `weld-out/gen/<cfg>/<owner>` prefix for a target's declared outputs.
-pub fn canonical_output_prefix(owner: &ConfiguredLabel) -> String {
-    format!(
-        "weld-out/gen/{}/{}",
-        short_hash(owner.config.as_str()),
-        owner.target.out_rel_dir()
-    )
-}
-
 fn source_short_path<'a>(path: &'a str, package: &str) -> &'a str {
     if package.is_empty() {
         return path;
@@ -275,60 +360,4 @@ fn source_short_path<'a>(path: &'a str, package: &str) -> &'a str {
     path.strip_prefix(package)
         .and_then(|tail| tail.strip_prefix('/'))
         .unwrap_or(path)
-}
-
-impl TreeManifest {
-    /// Sorts entries stably by `rel_path`, rejects duplicates and prefix collisions, and computes the digest.
-    pub fn from_entries(mut entries: Vec<TreeEntry>) -> Result<Self> {
-        entries.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
-        let mut files = HashSet::new();
-        let mut dirs = HashSet::new();
-        for entry in &entries {
-            if !files.insert(entry.rel_path.as_str()) {
-                bail!("duplicate tree manifest entry '{}'", entry.rel_path);
-            }
-            if dirs.contains(entry.rel_path.as_str()) {
-                bail!(
-                    "tree manifest entry '{}' collides with directory prefix",
-                    entry.rel_path
-                );
-            }
-            let mut cursor = entry.rel_path.as_str();
-            while let Some((prefix, _)) = cursor.rsplit_once('/') {
-                if files.contains(prefix) {
-                    bail!(
-                        "tree manifest entry '{}' collides with file '{prefix}'",
-                        entry.rel_path
-                    );
-                }
-                dirs.insert(prefix);
-                cursor = prefix;
-            }
-        }
-        let canonical = serde_json::to_vec(&entries).expect("tree entries serialize cleanly");
-        let size_bytes = entries.iter().fold(0u64, |acc, entry| {
-            acc.saturating_add(entry.digest.size_bytes)
-        });
-        let tree_digest = Digest {
-            sha256: sha256_bytes(&canonical),
-            size_bytes,
-        };
-        Ok(Self {
-            entries: Arc::new(entries),
-            tree_digest,
-        })
-    }
-}
-
-/// Validates every symlink and chained symlink traversal inside a directory manifest.
-pub fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
-    let mut symlinks = BTreeMap::new();
-    for entry in entries {
-        if let Some(target) = &entry.symlink_target {
-            let rel = normalize_rel_path(&entry.rel_path)?;
-            validate_tree_symlink(&rel, target)?;
-            symlinks.insert(rel, target.clone());
-        }
-    }
-    validate_symlink_map(&symlinks)
 }

@@ -133,9 +133,7 @@ pub struct ProviderMap(pub BTreeMap<CanonicalProviderId, BTreeMap<String, Provid
 
 impl Serialize for ProviderMap {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries: Vec<(&CanonicalProviderId, &BTreeMap<String, ProviderValue>)> =
-            self.0.iter().collect();
-        entries.serialize(serializer)
+        serializer.collect_seq(self.0.iter())
     }
 }
 
@@ -216,6 +214,37 @@ impl ProviderValue {
             repo_display,
         }
     }
+
+    /// Appends every `TSet` root ID reachable within this provider value.
+    pub fn collect_tset_ids(&self, out: &mut Vec<String>) {
+        match self {
+            Self::TSet(handle) => out.push(handle.root_id.clone()),
+            Self::CmdArgs(spec) => spec.collect_tset_ids(out),
+            Self::List(items) | Self::Tuple(items) => {
+                for item in items {
+                    item.collect_tset_ids(out);
+                }
+            }
+            Self::Dict(map) | Self::Struct(map) | Self::Provider { fields: map, .. } => {
+                for item in map.values() {
+                    item.collect_tset_ids(out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TSetNode {
+    /// Appends `TSet` root IDs referenced by this node's value and `args_projections` (excluding `deps`).
+    pub fn collect_nested_tset_ids(&self, out: &mut Vec<String>) {
+        if let Some(value) = self.value.as_deref() {
+            value.collect_tset_ids(out);
+        }
+        for spec in self.args_projections.values() {
+            spec.collect_tset_ids(out);
+        }
+    }
 }
 
 impl CmdArgsSpec {
@@ -225,6 +254,20 @@ impl CmdArgsSpec {
             parts: vec![CmdArgPart::Nested(self.clone())],
             absolute: true,
             ..Self::default()
+        }
+    }
+
+    /// Appends every `TSet` root ID referenced by visible or hidden projections in this spec.
+    pub fn collect_tset_ids(&self, out: &mut Vec<String>) {
+        for part in &self.parts {
+            match part {
+                CmdArgPart::Nested(nested) => nested.collect_tset_ids(out),
+                CmdArgPart::TSetProjection { root_id, .. } => out.push(root_id.clone()),
+                _ => {}
+            }
+        }
+        for hidden in &self.hidden_projections {
+            out.push(hidden.root_id.clone());
         }
     }
 }
@@ -348,7 +391,9 @@ impl TSet {
             };
             visited.insert(id.clone());
             for dep in node.deps.iter().rev() {
-                stack.push(dep.clone());
+                if !visited.contains(dep) {
+                    stack.push(dep.clone());
+                }
             }
             out.push((id, node));
         }
@@ -360,12 +405,10 @@ impl TSet {
         visited: &mut HashSet<String>,
         out: &mut Vec<(String, Arc<TSetNode>)>,
     ) {
-        let mut stack = vec![(self.root_id.clone(), false, None)];
-        while let Some((id, expanded, cached)) = stack.pop() {
-            if expanded {
-                if let Some(node) = cached {
-                    out.push((id, node));
-                }
+        let mut stack: Vec<(String, Option<Arc<TSetNode>>)> = vec![(self.root_id.clone(), None)];
+        while let Some((id, cached)) = stack.pop() {
+            if let Some(node) = cached {
+                out.push((id, node));
                 continue;
             }
             if visited.contains(&id) {
@@ -375,10 +418,11 @@ impl TSet {
                 continue;
             };
             visited.insert(id.clone());
-            let deps = node.deps.clone();
-            stack.push((id, true, Some(node)));
-            for dep in deps.into_iter().rev() {
-                stack.push((dep, false, None));
+            stack.push((id, Some(Arc::clone(&node))));
+            for dep in node.deps.iter().rev() {
+                if !visited.contains(dep) {
+                    stack.push((dep.clone(), None));
+                }
             }
         }
     }

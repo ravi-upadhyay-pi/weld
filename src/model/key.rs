@@ -1,3 +1,5 @@
+use std::str;
+
 use anyhow::Context;
 use anyhow::Result;
 use serde::Deserialize;
@@ -32,29 +34,6 @@ pub enum KeyKind {
 }
 
 impl KeyKind {
-    /// Returns the human-readable kind name for diagnostics and formatting.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SourceFile => "source_file",
-            Self::PackageDir => "package_dir",
-            Self::RepoPackages => "repo_packages",
-            Self::ConfigValue => "config_value",
-            Self::HostFile => "host_file",
-            Self::BzlModule => "bzl_module",
-            Self::BuildPackage => "build_package",
-            Self::TargetDecl => "target_decl",
-            Self::TargetAnalysis => "target_analysis",
-            Self::ActionExec => "action_exec",
-            Self::ArtifactProjection => "artifact_projection",
-            Self::MapDiscover => "map_discover",
-            Self::MapItem => "map_item",
-            Self::DynamicPlan => "dynamic_plan",
-            Self::RepoToolchains => "repo_toolchains",
-            Self::RepoAlias => "repo_alias",
-            Self::BzlExport => "bzl_export",
-        }
-    }
-
     /// Converts this kind tag to its persisted SQLite integer representation.
     pub fn as_i64(self) -> i64 {
         self as i64
@@ -180,11 +159,6 @@ impl Key {
         }
     }
 
-    /// Returns the human-readable type tag for this key.
-    pub fn kind(&self) -> &'static str {
-        self.kind_id().as_str()
-    }
-
     /// Encodes this key into deterministic canonical `postcard` bytes for SQLite storage.
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_allocvec(self).expect("key serialization is infallible")
@@ -249,6 +223,8 @@ impl Key {
         if let Ok(key) = postcard::from_bytes::<Self>(raw) {
             return key.display_short();
         }
-        String::from_utf8(raw.to_vec()).unwrap_or_else(|_| hex_encode(raw))
+        str::from_utf8(raw)
+            .map(str::to_owned)
+            .unwrap_or_else(|_| hex_encode(raw))
     }
 }

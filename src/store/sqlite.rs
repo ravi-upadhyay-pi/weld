@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -43,6 +44,24 @@ enum StoredArtifactValue {
 struct StoredActionResult {
     action_digest: String,
     outputs: BTreeMap<String, StoredArtifactValue>,
+    duration_ms: u64,
+}
+
+#[derive(Serialize)]
+enum StoredArtifactValueRef<'a> {
+    File {
+        digest: &'a Digest,
+        executable: bool,
+    },
+    Directory {
+        tree_digest: &'a Digest,
+    },
+}
+
+#[derive(Serialize)]
+struct StoredActionResultRef<'a> {
+    action_digest: &'a str,
+    outputs: BTreeMap<&'a str, StoredArtifactValueRef<'a>>,
     duration_ms: u64,
 }
 
@@ -120,7 +139,12 @@ pub(crate) fn read_node_raw(conn: &Connection, key_blob: &[u8]) -> Result<Option
     };
     Ok(Some(RawNodeRow {
         node_id,
-        kind: KeyKind::from_i64(kind_raw).unwrap_or(KeyKind::SourceFile),
+        kind: KeyKind::from_i64(kind_raw).ok_or_else(|| {
+            anyhow!(
+                "unknown KeyKind {kind_raw} for '{}'",
+                Key::display_encoded(key_blob)
+            )
+        })?,
         state: NodeState::from_i64(state_raw).unwrap_or(NodeState::Suspect),
         value_rev: value_rev as u64,
         value_blob,
@@ -139,16 +163,9 @@ pub(crate) fn decode_value_blob(
         bail!("empty value blob for '{}'", Key::display_encoded(key_blob));
     };
     let decoded = match tag {
-        TAG_INLINE_VALUE => postcard::from_bytes::<Value>(payload).with_context(|| {
-            format!("decode node value for '{}'", Key::display_encoded(key_blob))
-        })?,
+        TAG_INLINE_VALUE => decode_payload::<Value>(payload, "node value", key_blob)?,
         TAG_ACTION_EXEC => {
-            let stored: StoredActionResult = postcard::from_bytes(payload).with_context(|| {
-                format!(
-                    "decode action result for '{}'",
-                    Key::display_encoded(key_blob)
-                )
-            })?;
+            let stored: StoredActionResult = decode_payload(payload, "action result", key_blob)?;
             let mut outputs = BTreeMap::new();
             for (name, val) in stored.outputs {
                 outputs.insert(name, hydrate_artifact_value(val, lookup_tree)?);
@@ -160,12 +177,8 @@ pub(crate) fn decode_value_blob(
             })
         }
         TAG_ARTIFACT_PROJECTION => {
-            let stored: StoredArtifactValue = postcard::from_bytes(payload).with_context(|| {
-                format!(
-                    "decode artifact projection for '{}'",
-                    Key::display_encoded(key_blob)
-                )
-            })?;
+            let stored: StoredArtifactValue =
+                decode_payload(payload, "artifact projection", key_blob)?;
             Value::ArtifactProjection(hydrate_artifact_value(stored, lookup_tree)?)
         }
         other => bail!(
@@ -218,6 +231,7 @@ pub(crate) fn read_reverse_dependents(
     dep_ids: &[i64],
 ) -> Result<Vec<(i64, Vec<u8>)>> {
     let mut out = Vec::new();
+    let mut seen = (dep_ids.len() > SQL_CHUNK_SIZE).then(HashSet::new);
     for chunk in dep_ids.chunks(SQL_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len());
         let sql = format!(
@@ -230,14 +244,19 @@ pub(crate) fn read_reverse_dependents(
         let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
-        out.extend(rows.collect::<RusqliteResult<Vec<_>>>()?);
+        for row in rows {
+            let (node_id, key_blob) = row?;
+            if seen.as_mut().is_none_or(|ids| ids.insert(node_id)) {
+                out.push((node_id, key_blob));
+            }
+        }
     }
     Ok(out)
 }
 
-/// Finds all transitive downstream nodes of `seed_ids` via an indexed integer recursive CTE.
+/// Queries all transitive downstream nodes of `seed_ids` via an indexed integer recursive CTE.
 /// When `skip_persisted_suspect` is true, persisted-`Suspect` rows are omitted to avoid N+1 state reads.
-pub(crate) fn mark_downstream_suspect_cte(
+pub(crate) fn read_downstream_suspect_candidates(
     conn: &Connection,
     seed_ids: &[i64],
     skip_persisted_suspect: bool,
@@ -245,38 +264,65 @@ pub(crate) fn mark_downstream_suspect_cte(
     if seed_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let state_filter = i64::from(skip_persisted_suspect);
+    let suspect_state = NodeState::Suspect.as_i64();
+    if seed_ids.len() <= SQL_CHUNK_SIZE {
+        let placeholders = sql_placeholders(seed_ids.len());
+        let sql = format!(
+            "WITH RECURSIVE downstream(id) AS (
+                 SELECT e.node_id FROM edges e
+                 WHERE e.dep_id IN ({placeholders})
+                 UNION
+                 SELECT e.node_id FROM edges e
+                 JOIN downstream d ON e.dep_id = d.id
+             )
+             SELECT n.node_id, n.key_blob
+             FROM downstream d
+             JOIN nodes n ON n.node_id = d.id
+             WHERE (? = 0 OR n.state != ?)"
+        );
+        let mut query = conn.prepare(&sql)?;
+        let params = seed_ids
+            .iter()
+            .copied()
+            .chain([state_filter, suspect_state]);
+        let rows = query.query_map(params_from_iter(params), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        return Ok(rows.collect::<RusqliteResult<Vec<_>>>()?);
+    }
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _suspect_seeds (seed_id INTEGER PRIMARY KEY);
          DELETE FROM _suspect_seeds;",
     )?;
-    {
-        let mut insert =
-            conn.prepare_cached("INSERT OR IGNORE INTO _suspect_seeds (seed_id) VALUES (?1)")?;
-        for id in seed_ids {
-            insert.execute(params![id])?;
+    let result = (|| -> Result<Vec<(i64, Vec<u8>)>> {
+        for chunk in seed_ids.chunks(SQL_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql =
+                format!("INSERT OR IGNORE INTO _suspect_seeds (seed_id) VALUES {placeholders}")
+                    .replace('?', "(?)");
+            conn.execute(&sql, params_from_iter(chunk.iter()))?;
         }
-    }
-    let mut query = conn.prepare_cached(
-        "WITH RECURSIVE downstream(id) AS (
-             SELECT e.node_id FROM edges e
-             JOIN _suspect_seeds s ON e.dep_id = s.seed_id
-             UNION
-             SELECT e.node_id FROM edges e
-             JOIN downstream d ON e.dep_id = d.id
-         )
-         SELECT n.node_id, n.key_blob
-         FROM downstream d
-         JOIN nodes n ON n.node_id = d.id
-         WHERE (?1 = 0 OR n.state != ?2)",
-    )?;
-    let rows = query.query_map(
-        params![
-            i64::from(skip_persisted_suspect),
-            NodeState::Suspect.as_i64()
-        ],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-    )?;
-    Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
+        let mut query = conn.prepare_cached(
+            "WITH RECURSIVE downstream(id) AS (
+                 SELECT e.node_id FROM edges e
+                 JOIN _suspect_seeds s ON e.dep_id = s.seed_id
+                 UNION
+                 SELECT e.node_id FROM edges e
+                 JOIN downstream d ON e.dep_id = d.id
+             )
+             SELECT n.node_id, n.key_blob
+             FROM downstream d
+             JOIN nodes n ON n.node_id = d.id
+             WHERE (?1 = 0 OR n.state != ?2)",
+        )?;
+        let rows = query.query_map(params![state_filter, suspect_state], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        Ok(rows.collect::<RusqliteResult<Vec<_>>>()?)
+    })();
+    let _ = conn.execute_batch("DELETE FROM _suspect_seeds;");
+    result
 }
 
 /// Lists all persisted node keys matching `kind`.
@@ -332,9 +378,13 @@ pub(crate) fn promote_node_state(
     updated_run_id: u64,
 ) -> Result<()> {
     let mut stmt = conn.prepare_cached(
-        "UPDATE nodes SET state = 0, error_text = NULL, updated_run_id = ?1 WHERE node_id = ?2",
+        "UPDATE nodes SET state = ?1, error_text = NULL, updated_run_id = ?2 WHERE node_id = ?3",
     )?;
-    stmt.execute(params![updated_run_id as i64, node_id])?;
+    stmt.execute(params![
+        NodeState::Valid.as_i64(),
+        updated_run_id as i64,
+        node_id
+    ])?;
     Ok(())
 }
 
@@ -343,7 +393,7 @@ pub(crate) fn replace_edges(
     conn: &Connection,
     node_id: i64,
     edges: &[Edge],
-    resolve_id: &impl Fn(&[u8]) -> Result<i64>,
+    resolve_id: &mut impl FnMut(&[u8]) -> Result<i64>,
 ) -> Result<()> {
     let mut delete_stmt = conn.prepare_cached("DELETE FROM edges WHERE node_id = ?1")?;
     delete_stmt.execute(params![node_id])?;
@@ -364,12 +414,16 @@ pub(crate) fn replace_edges(
 
 /// Bulk-marks the provided `node_ids` as `Suspect` when not already `Suspect`.
 pub(crate) fn mark_node_ids_suspect(conn: &Connection, node_ids: &[i64]) -> Result<u64> {
+    let suspect_state = NodeState::Suspect.as_i64();
     let mut marked = 0u64;
     for chunk in node_ids.chunks(SQL_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len());
         let sql =
-            format!("UPDATE nodes SET state = 1 WHERE state != 1 AND node_id IN ({placeholders})");
-        let changed = conn.execute(&sql, params_from_iter(chunk.iter()))?;
+            format!("UPDATE nodes SET state = ? WHERE state != ? AND node_id IN ({placeholders})");
+        let params = [suspect_state, suspect_state]
+            .into_iter()
+            .chain(chunk.iter().copied());
+        let changed = conn.execute(&sql, params_from_iter(params))?;
         marked += changed as u64;
     }
     Ok(marked)
@@ -422,9 +476,9 @@ pub(crate) fn load_all_baselines(conn: &Connection) -> Result<BTreeMap<RepoId, B
     let mut baselines = BTreeMap::new();
     for row in rows {
         let (repo_raw, bytes) = row?;
-        if let Ok(baseline) = postcard::from_bytes::<Baseline>(&bytes) {
-            baselines.insert(RepoId(repo_raw), baseline);
-        }
+        let baseline: Baseline = postcard::from_bytes(&bytes)
+            .with_context(|| format!("decode baseline for '{repo_raw}'"))?;
+        baselines.insert(RepoId(repo_raw), baseline);
     }
     Ok(baselines)
 }
@@ -440,6 +494,59 @@ pub(crate) fn upsert_baseline(conn: &Connection, repo: &RepoId, baseline: &Basel
     Ok(())
 }
 
+/// Extracts referenced file blob, tree manifest, and action digests directly from a persisted row
+/// without hydrating `tree_manifests`.
+pub(crate) fn extract_artifact_refs_from_blob(
+    key_blob: &[u8],
+    blob: &[u8],
+    blobs_out: &mut BTreeSet<String>,
+    trees_out: &mut BTreeSet<String>,
+    actions_out: &mut BTreeSet<String>,
+) -> Result<()> {
+    let Some((&tag, payload)) = blob.split_first() else {
+        return Ok(());
+    };
+    match tag {
+        TAG_ACTION_EXEC => {
+            let stored: StoredActionResult =
+                decode_payload(payload, "action result refs", key_blob)?;
+            if !stored.action_digest.is_empty() {
+                actions_out.insert(stored.action_digest);
+            }
+            for val in stored.outputs.into_values() {
+                record_stored_artifact_ref(val, blobs_out, trees_out);
+            }
+        }
+        TAG_ARTIFACT_PROJECTION => {
+            let stored: StoredArtifactValue =
+                decode_payload(payload, "artifact projection refs", key_blob)?;
+            record_stored_artifact_ref(stored, blobs_out, trees_out);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn sql_placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count * 2);
+    for idx in 0..count {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
+fn decode_payload<'a, T: Deserialize<'a>>(
+    payload: &'a [u8],
+    label: &str,
+    key_blob: &[u8],
+) -> Result<T> {
+    postcard::from_bytes(payload)
+        .with_context(|| format!("decode {label} for '{}'", Key::display_encoded(key_blob)))
+}
+
 fn encode_value_blob(value: &Value, manifests_out: &mut Vec<TreeManifest>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match value {
@@ -447,41 +554,40 @@ fn encode_value_blob(value: &Value, manifests_out: &mut Vec<TreeManifest>) -> Re
             out.push(TAG_ACTION_EXEC);
             let mut outputs = BTreeMap::new();
             for (name, val) in &res.outputs {
-                outputs.insert(name.clone(), dehydrate_artifact_value(val, manifests_out));
+                outputs.insert(name.as_str(), dehydrate_artifact_value(val, manifests_out));
             }
-            let stored = StoredActionResult {
-                action_digest: res.action_digest.clone(),
+            let stored = StoredActionResultRef {
+                action_digest: &res.action_digest,
                 outputs,
                 duration_ms: res.duration_ms,
             };
-            out.extend_from_slice(&postcard::to_allocvec(&stored)?);
+            postcard::to_extend(&stored, out).map_err(Into::into)
         }
         Value::ArtifactProjection(val) => {
             out.push(TAG_ARTIFACT_PROJECTION);
             let stored = dehydrate_artifact_value(val, manifests_out);
-            out.extend_from_slice(&postcard::to_allocvec(&stored)?);
+            postcard::to_extend(&stored, out).map_err(Into::into)
         }
         other => {
             out.push(TAG_INLINE_VALUE);
-            out.extend_from_slice(&postcard::to_allocvec(other)?);
+            postcard::to_extend(other, out).map_err(Into::into)
         }
     }
-    Ok(out)
 }
 
-fn dehydrate_artifact_value(
-    value: &ArtifactValue,
+fn dehydrate_artifact_value<'a>(
+    value: &'a ArtifactValue,
     manifests_out: &mut Vec<TreeManifest>,
-) -> StoredArtifactValue {
+) -> StoredArtifactValueRef<'a> {
     match value {
-        ArtifactValue::File { digest, executable } => StoredArtifactValue::File {
-            digest: digest.clone(),
+        ArtifactValue::File { digest, executable } => StoredArtifactValueRef::File {
+            digest,
             executable: *executable,
         },
         ArtifactValue::Directory { manifest } => {
             manifests_out.push(manifest.clone());
-            StoredArtifactValue::Directory {
-                tree_digest: manifest.tree_digest.clone(),
+            StoredArtifactValueRef::Directory {
+                tree_digest: &manifest.tree_digest,
             }
         }
     }
@@ -506,47 +612,6 @@ fn hydrate_artifact_value(
     }
 }
 
-/// Extracts referenced file blob, tree manifest, and action digests directly from a persisted row
-/// without hydrating `tree_manifests`.
-pub(crate) fn extract_artifact_refs_from_blob(
-    key_blob: &[u8],
-    blob: &[u8],
-    blobs_out: &mut BTreeSet<String>,
-    trees_out: &mut BTreeSet<String>,
-    actions_out: &mut BTreeSet<String>,
-) -> Result<()> {
-    let Some((&tag, payload)) = blob.split_first() else {
-        return Ok(());
-    };
-    match tag {
-        TAG_ACTION_EXEC => {
-            let stored: StoredActionResult = postcard::from_bytes(payload).with_context(|| {
-                format!(
-                    "decode action result refs for '{}'",
-                    Key::display_encoded(key_blob)
-                )
-            })?;
-            if !stored.action_digest.is_empty() {
-                actions_out.insert(stored.action_digest);
-            }
-            for val in stored.outputs.into_values() {
-                record_stored_artifact_ref(val, blobs_out, trees_out);
-            }
-        }
-        TAG_ARTIFACT_PROJECTION => {
-            let stored: StoredArtifactValue = postcard::from_bytes(payload).with_context(|| {
-                format!(
-                    "decode artifact projection refs for '{}'",
-                    Key::display_encoded(key_blob)
-                )
-            })?;
-            record_stored_artifact_ref(stored, blobs_out, trees_out);
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn record_stored_artifact_ref(
     stored: StoredArtifactValue,
     blobs_out: &mut BTreeSet<String>,
@@ -560,15 +625,4 @@ fn record_stored_artifact_ref(
             trees_out.insert(tree_digest.sha256);
         }
     }
-}
-
-pub(crate) fn sql_placeholders(count: usize) -> String {
-    let mut out = String::with_capacity(count * 2);
-    for idx in 0..count {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push('?');
-    }
-    out
 }

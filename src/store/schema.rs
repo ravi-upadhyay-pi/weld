@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Error as AnyhowError;
 use anyhow::Result;
+use anyhow::anyhow;
 use rusqlite::Connection;
 use rusqlite::Error as RusqliteError;
 use rusqlite::ErrorCode;
@@ -37,6 +39,15 @@ pub(crate) struct OpenedState {
     pub(crate) cold_start: bool,
     pub(crate) rehomed: bool,
     pub(crate) read_conn: Option<Connection>,
+}
+
+/// Returns the parent directory of `path`, normalizing empty relative parents to `.`.
+pub(crate) fn require_parent_dir(path: &Path) -> Result<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(parent) => Ok(parent),
+        None => Err(anyhow!("path has no parent directory: {}", path.display())),
+    }
 }
 
 /// Acquires an exclusive advisory lock guarding DB open, commit, and snapshot transfer.
@@ -73,32 +84,80 @@ pub(crate) fn open_or_init_db(db_path: &Path, repo_root: &str) -> Result<OpenedS
 pub(crate) fn open_read_conn(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open readonly {}", db_path.display()))?;
-    conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
-    conn.execute_batch(&format!(
-        "PRAGMA cache_size = {SQLITE_CACHE_KB};
-         PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = {SQLITE_MMAP_BYTES};
-         PRAGMA foreign_keys = OFF;"
-    ))?;
+    apply_common_pragmas(&conn)?;
     Ok(conn)
 }
 
 /// Checkpoints WAL and incrementally reclaims freelist pages when the WAL exceeds 8 MiB.
 pub(crate) fn maybe_checkpoint_and_vacuum(conn: &Connection, db_path: &Path) -> Result<()> {
-    let wal_path = PathBuf::from(format!("{}-wal", db_path.as_os_str().to_string_lossy()));
-    let wal_len = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    let wal_len = fs::metadata(sidecar_path(db_path, "-wal")).map_or(0, |meta| meta.len());
     if wal_len <= WAL_CHECKPOINT_THRESHOLD_BYTES {
         return Ok(());
     }
-    let _ = conn.execute_batch(&format!(
+    match conn.execute_batch(&format!(
         "PRAGMA wal_checkpoint(TRUNCATE);
          PRAGMA incremental_vacuum({INCREMENTAL_VACUUM_PAGES});"
-    ));
-    Ok(())
+    )) {
+        Ok(()) => Ok(()),
+        Err(err) if is_sqlite_busy(&err) => Ok(()),
+        Err(err) => Err(err).context("checkpoint and incrementally vacuum graph db"),
+    }
 }
 
 /// Validates table set, exact column layout, schema/semantics versions, and completion metadata.
 pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
+    if !has_compatible_tables(conn)? {
+        return Ok(false);
+    }
+    let meta = read_all_meta(conn)?;
+    Ok(parse_compatible_meta(&meta).is_some())
+}
+
+/// Parses an unsigned integer entry from `meta`.
+pub(crate) fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
+    Ok(read_meta(conn, key)?.and_then(|v| v.parse::<u64>().ok()))
+}
+
+/// Writes a key-value entry into `meta`.
+pub(crate) fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )?;
+    stmt.execute(params![key, value])?;
+    Ok(())
+}
+
+/// Removes stale SQLite `-journal`, `-wal`, and `-shm` sidecar files for `db_path`.
+pub(crate) fn remove_sidecar_files(db_path: &Path) -> Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        remove_if_present(&sidecar_path(db_path, suffix), "remove sidecar")?;
+    }
+    Ok(())
+}
+
+/// Opens a read-write SQLite connection configured with Weld's WAL pragmas.
+pub(crate) fn open_write_conn(db_path: &Path) -> Result<Connection> {
+    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
+    configure_connection(&conn)?;
+    Ok(conn)
+}
+
+/// Reads all key-value pairs from `meta` in a single query.
+pub(crate) fn read_all_meta(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut stmt = conn.prepare_cached("SELECT key, value FROM meta")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+fn has_compatible_tables(conn: &Connection) -> Result<bool> {
     let tables: u32 = conn.query_row(
         "SELECT count(*) FROM sqlite_master
          WHERE type = 'table'
@@ -130,73 +189,43 @@ pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
             return Ok(false);
         }
     }
-    let schema_ok = read_meta_u64(conn, "schema_version")? == Some(SCHEMA_VERSION as u64);
-    let semantics_ok = read_meta_u64(conn, "semantics_version")? == Some(SEMANTICS_VERSION as u64);
-    let complete_ok = read_meta(conn, "checkpoint_complete")?.as_deref() == Some("1");
-    Ok(schema_ok
-        && semantics_ok
-        && complete_ok
-        && read_meta_u64(conn, "next_rev")?.is_some_and(|n| n > 0)
-        && read_meta_u64(conn, "next_run_id")?.is_some_and(|n| n > 0))
+    Ok(true)
 }
 
-/// Reads a key-value entry from `meta`.
-pub(crate) fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+fn parse_compatible_meta(meta: &BTreeMap<String, String>) -> Option<(u64, u64, &str)> {
+    let schema_ok = meta
+        .get("schema_version")
+        .and_then(|v| v.parse::<u32>().ok())
+        == Some(SCHEMA_VERSION);
+    let semantics_ok = meta
+        .get("semantics_version")
+        .and_then(|v| v.parse::<u32>().ok())
+        == Some(SEMANTICS_VERSION);
+    let complete_ok = meta.get("checkpoint_complete").map(String::as_str) == Some("1");
+    if !schema_ok || !semantics_ok || !complete_ok {
+        return None;
+    }
+    let next_rev = meta
+        .get("next_rev")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)?;
+    let run_id = meta
+        .get("next_run_id")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)?;
+    let saved_root = meta
+        .get("repo_root")
+        .map(String::as_str)
+        .unwrap_or_default();
+    Some((next_rev, run_id, saved_root))
+}
+
+fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
         r.get(0)
     })
     .optional()
     .map_err(Into::into)
-}
-
-/// Parses an unsigned integer entry from `meta`.
-pub(crate) fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
-    Ok(read_meta(conn, key)?.and_then(|v| v.parse::<u64>().ok()))
-}
-
-/// Writes a key-value entry into `meta`.
-pub(crate) fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )?;
-    stmt.execute(params![key, value])?;
-    Ok(())
-}
-
-/// Removes stale SQLite `-journal`, `-wal`, and `-shm` sidecar files for `db_path`.
-pub(crate) fn remove_sidecar_files(db_path: &Path) -> Result<()> {
-    let base = db_path.as_os_str().to_string_lossy();
-    let sidecars = [
-        PathBuf::from(format!("{base}-journal")),
-        PathBuf::from(format!("{base}-wal")),
-        PathBuf::from(format!("{base}-shm")),
-    ];
-    for candidate in sidecars {
-        remove_if_present(&candidate, "remove sidecar")?;
-    }
-    Ok(())
-}
-
-/// Opens a read-write SQLite connection configured with Weld's WAL pragmas.
-pub(crate) fn open_write_conn(db_path: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
-    configure_connection(&conn)?;
-    Ok(conn)
-}
-
-/// Reads all key-value pairs from `meta` in a single query.
-pub(crate) fn read_all_meta(conn: &Connection) -> Result<BTreeMap<String, String>> {
-    let mut stmt = conn.prepare_cached("SELECT key, value FROM meta")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (k, v) = row?;
-        out.insert(k, v);
-    }
-    Ok(out)
 }
 
 fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<OpenedState>> {
@@ -211,28 +240,9 @@ fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<Open
     let Ok(meta) = read_all_meta(&conn) else {
         return Ok(None);
     };
-    let schema_ok = meta
-        .get("schema_version")
-        .and_then(|v| v.parse::<u32>().ok())
-        == Some(SCHEMA_VERSION);
-    let semantics_ok = meta
-        .get("semantics_version")
-        .and_then(|v| v.parse::<u32>().ok())
-        == Some(SEMANTICS_VERSION);
-    let complete_ok = meta.get("checkpoint_complete").map(String::as_str) == Some("1");
-    let next_rev = meta.get("next_rev").and_then(|v| v.parse::<u64>().ok());
-    let run_id = meta.get("next_run_id").and_then(|v| v.parse::<u64>().ok());
-    if !schema_ok || !semantics_ok || !complete_ok {
-        return Ok(None);
-    }
-    let (Some(next_rev), Some(run_id)) = (next_rev.filter(|n| *n > 0), run_id.filter(|n| *n > 0))
-    else {
+    let Some((next_rev, run_id, saved_root)) = parse_compatible_meta(&meta) else {
         return Ok(None);
     };
-    let saved_root = meta
-        .get("repo_root")
-        .map(String::as_str)
-        .unwrap_or_default();
     let Ok(baselines) = load_all_baselines(&conn) else {
         return Ok(None);
     };
@@ -249,24 +259,17 @@ fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<Open
 fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     let conn = open_write_conn(db_path)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
-    if !has_compatible_schema(&conn)? {
+    if !has_compatible_tables(&conn)? {
         conn.execute_batch("ROLLBACK;")?;
         drop(conn);
         return recreate_fresh_db(db_path, repo_root);
     }
     let meta = read_all_meta(&conn)?;
-    let next_rev = meta
-        .get("next_rev")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1);
-    let run_id = meta
-        .get("next_run_id")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1);
-    let saved_root = meta
-        .get("repo_root")
-        .map(String::as_str)
-        .unwrap_or_default();
+    let Some((next_rev, run_id, saved_root)) = parse_compatible_meta(&meta) else {
+        conn.execute_batch("ROLLBACK;")?;
+        drop(conn);
+        return recreate_fresh_db(db_path, repo_root);
+    };
     let baselines = load_all_baselines(&conn)?;
     conn.execute_batch("ROLLBACK;")?;
     Ok(OpenedState {
@@ -281,9 +284,10 @@ fn try_open_or_init(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
 
 fn recreate_fresh_db(db_path: &Path, repo_root: &str) -> Result<OpenedState> {
     remove_corrupt_db_files(db_path)?;
-    let conn = open_write_conn(db_path)?;
-    // `auto_vacuum = INCREMENTAL` must be set before the database creates its first table.
+    let conn = Connection::open(db_path).with_context(|| format!("open {}", db_path.display()))?;
+    // `auto_vacuum = INCREMENTAL` must run before `journal_mode = WAL` initializes page 1.
     conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    configure_connection(&conn)?;
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     init_fresh_db(&conn, repo_root)?;
     conn.execute_batch("COMMIT;")?;
@@ -346,16 +350,37 @@ fn init_fresh_db(conn: &Connection, repo_root: &str) -> Result<()> {
 }
 
 fn configure_connection(conn: &Connection) -> Result<()> {
+    apply_common_pragmas(conn)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;",
+    )?;
+    Ok(())
+}
+
+fn apply_common_pragmas(conn: &Connection) -> Result<()> {
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA cache_size = {SQLITE_CACHE_KB};
+        "PRAGMA cache_size = {SQLITE_CACHE_KB};
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = {SQLITE_MMAP_BYTES};
          PRAGMA foreign_keys = OFF;"
     ))?;
     Ok(())
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_sqlite_busy(err: &RusqliteError) -> bool {
+    matches!(
+        err,
+        RusqliteError::SqliteFailure(ffi, _)
+            if matches!(ffi.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 fn is_sqlite_corruption(err: &AnyhowError) -> bool {

@@ -17,7 +17,7 @@ const MAX_READER_POOL: usize = 8;
 /// Pool of reusable read-only SQLite connections for lock-free concurrent WAL reads.
 pub(crate) struct ReaderPool {
     db_path: PathBuf,
-    pub(super) idle: Mutex<Vec<Connection>>,
+    idle: Mutex<Vec<Connection>>,
     max_idle: usize,
 }
 
@@ -35,8 +35,7 @@ pub(crate) struct DbFingerprint {
     ino: u64,
     next_run_id: u64,
     next_rev: u64,
-    data_version: i64,
-    from_monitor: bool,
+    data_version: Option<i64>,
 }
 
 impl ReaderPool {
@@ -66,6 +65,14 @@ impl ReaderPool {
             conn: Some(conn),
         })
     }
+
+    pub(crate) fn reset(&self, initial: Option<Connection>) {
+        let mut idle = self.idle.lock();
+        idle.clear();
+        if let Some(conn) = initial {
+            idle.push(conn);
+        }
+    }
 }
 
 impl PooledReader<'_> {
@@ -87,27 +94,11 @@ impl Drop for PooledReader<'_> {
 }
 
 pub(crate) fn read_initial_fingerprint(
-    #[cfg_attr(not(unix), allow(unused_variables))] db_path: &Path,
-    conn: &Connection,
+    db_path: &Path,
     next_run_id: u64,
     next_rev: u64,
 ) -> Result<DbFingerprint> {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        let meta = fs::metadata(db_path)?;
-        (meta.dev(), meta.ino())
-    };
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
-    Ok(DbFingerprint {
-        #[cfg(unix)]
-        dev,
-        #[cfg(unix)]
-        ino,
-        next_run_id,
-        next_rev,
-        data_version,
-        from_monitor: false,
-    })
+    build_fingerprint(db_path, next_run_id, next_rev, None)
 }
 
 pub(crate) fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) -> bool {
@@ -118,21 +109,28 @@ pub(crate) fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) 
     if prev.next_run_id != current.next_run_id || prev.next_rev != current.next_rev {
         return false;
     }
-    !prev.from_monitor || prev.data_version == current.data_version
+    prev.data_version
+        .is_none_or(|prev_version| Some(prev_version) == current.data_version)
 }
 
-pub(crate) fn read_db_fingerprint(
+pub(crate) fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {
+    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
+    let next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
+    let next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
+    build_fingerprint(db_path, next_run_id, next_rev, Some(data_version))
+}
+
+fn build_fingerprint(
     #[cfg_attr(not(unix), allow(unused_variables))] db_path: &Path,
-    conn: &Connection,
+    next_run_id: u64,
+    next_rev: u64,
+    data_version: Option<i64>,
 ) -> Result<DbFingerprint> {
     #[cfg(unix)]
     let (dev, ino) = {
         let meta = fs::metadata(db_path)?;
         (meta.dev(), meta.ino())
     };
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |row| row.get(0))?;
-    let next_run_id = read_meta_u64(conn, "next_run_id")?.unwrap_or(1);
-    let next_rev = read_meta_u64(conn, "next_rev")?.unwrap_or(1);
     Ok(DbFingerprint {
         #[cfg(unix)]
         dev,
@@ -141,6 +139,5 @@ pub(crate) fn read_db_fingerprint(
         next_run_id,
         next_rev,
         data_version,
-        from_monitor: true,
     })
 }

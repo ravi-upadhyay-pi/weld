@@ -29,6 +29,12 @@ impl ConfigId {
     }
 }
 
+impl Display for ConfigId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 /// Canonical repository identifier (`""` for root, non-empty name for external repos).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -143,8 +149,16 @@ impl CanonicalLabel {
             bail!("invalid target label '{trimmed}': root target requires ':name'");
         }
         let pkg = normalize_package(rest)?;
-        let default_name = pkg.rsplit('/').next().unwrap_or(&pkg);
-        Self::new(repo, &pkg, default_name)
+        if pkg.is_empty() {
+            bail!("invalid target label '{trimmed}': root target requires ':name'");
+        }
+        let name = pkg.rsplit('/').next().unwrap_or(&pkg).to_string();
+        validate_target_name(&name)?;
+        Ok(Self {
+            repo,
+            package: pkg,
+            name,
+        })
     }
 
     /// Returns the canonical `//pkg:name` or `@repo//pkg:name` string form.
@@ -254,19 +268,10 @@ impl TargetPattern {
                 normalize_package(current_package)?,
             ));
         }
-        if let Ok((repo, rest)) = split_repo_prefix(trimmed, current_repo) {
-            if rest == "..." {
-                return Ok(Self::Recursive(repo, String::new()));
-            }
-            if let Some(pkg) = rest.strip_suffix("/...") {
-                if pkg.is_empty() {
-                    bail!("invalid recursive target pattern '{trimmed}'");
-                }
-                return Ok(Self::Recursive(repo, normalize_package(pkg)?));
-            }
-            if let Some(pkg) = rest.strip_suffix(":all") {
-                return Ok(Self::Package(repo, normalize_package(pkg)?));
-            }
+        if let Ok((repo, rest)) = split_repo_prefix(trimmed, current_repo)
+            && let Some(pattern) = parse_repo_pattern(trimmed, repo, rest)?
+        {
+            return Ok(pattern);
         }
         Ok(Self::Single(LabelRef::parse(
             trimmed,
@@ -326,6 +331,55 @@ pub fn join_repo_rel(package: &str, raw_path: &str) -> Result<String> {
     Ok(format!("{package}/{rel}"))
 }
 
+/// Returns true if `raw` is already a canonical relative path with `/` separators and no escapes.
+pub(crate) fn is_normalized_rel_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return false;
+    }
+    if raw
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return false;
+    }
+    Path::new(raw)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Returns true if normalized package `pkg` equals `prefix` or is nested beneath `prefix/`.
+pub fn package_matches_prefix(pkg: &str, prefix: &str) -> bool {
+    prefix.is_empty()
+        || pkg == prefix
+        || pkg
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+/// Parses recursive (`...`, `pkg/...`) and package-wildcard (`pkg:all`) patterns after repo prefix splitting.
+pub(crate) fn parse_repo_pattern(
+    trimmed: &str,
+    repo: RepoId,
+    rest: &str,
+) -> Result<Option<TargetPattern>> {
+    if rest == "..." {
+        return Ok(Some(TargetPattern::Recursive(repo, String::new())));
+    }
+    if let Some(pkg) = rest.strip_suffix("/...") {
+        if pkg.is_empty() {
+            bail!("invalid recursive target pattern '{trimmed}'");
+        }
+        return Ok(Some(TargetPattern::Recursive(
+            repo,
+            normalize_package(pkg)?,
+        )));
+    }
+    if let Some(pkg) = rest.strip_suffix(":all") {
+        return Ok(Some(TargetPattern::Package(repo, normalize_package(pkg)?)));
+    }
+    Ok(None)
+}
+
 /// Resolves a `.bzl` load label into `(repo, repo_relative_path)`.
 pub fn resolve_bzl_load(
     raw: &str,
@@ -333,25 +387,21 @@ pub fn resolve_bzl_load(
     current_package: &str,
 ) -> Result<(RepoId, String)> {
     let trimmed = raw.trim();
-    if let Some(file) = trimmed.strip_prefix(':') {
-        if file.contains(':') {
-            bail!("invalid .bzl load label '{trimmed}': multiple ':' separators");
-        }
-        let norm_current = normalize_package(current_package)?;
-        let path = join_repo_rel(&norm_current, file)?;
-        return Ok((current_repo.clone(), path));
-    }
-    let (repo, rest) = split_repo_prefix(trimmed, current_repo).map_err(|_| {
-        anyhow!("unsupported load path '{trimmed}': expected '//pkg:file.bzl' or ':file.bzl'")
-    })?;
-    let (pkg, file) = rest
-        .split_once(':')
-        .ok_or_else(|| anyhow!("invalid .bzl load label '{trimmed}': expected ':'"))?;
+    let (repo, raw_pkg, file) = if let Some(file) = trimmed.strip_prefix(':') {
+        (current_repo.clone(), current_package, file)
+    } else {
+        let (repo, rest) = split_repo_prefix(trimmed, current_repo).map_err(|_| {
+            anyhow!("unsupported load path '{trimmed}': expected '//pkg:file.bzl' or ':file.bzl'")
+        })?;
+        let (pkg, file) = rest
+            .split_once(':')
+            .ok_or_else(|| anyhow!("invalid .bzl load label '{trimmed}': expected ':'"))?;
+        (repo, pkg, file)
+    };
     if file.contains(':') {
         bail!("invalid .bzl load label '{trimmed}': multiple ':' separators");
     }
-    let norm_pkg = normalize_package(pkg)?;
-    let path = join_repo_rel(&norm_pkg, file)?;
+    let path = join_repo_rel(&normalize_package(raw_pkg)?, file)?;
     Ok((repo, path))
 }
 
@@ -382,6 +432,10 @@ pub fn scan_embedded_locations(text: &str) -> Vec<(&str, bool)> {
             break;
         };
         let body = &after[..end];
+        if let Some(nested) = body.find("$(") {
+            rest = &after[nested..];
+            continue;
+        }
         if let Some((inner, is_exec)) = body
             .strip_prefix("exe ")
             .map(|raw| (raw.trim(), true))

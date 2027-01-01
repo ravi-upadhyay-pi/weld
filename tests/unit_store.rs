@@ -1,11 +1,18 @@
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 use std::thread;
 
 use rusqlite::Connection;
+use rusqlite::params;
 use tempfile::tempdir;
 
 use super::GraphSession;
@@ -43,7 +50,11 @@ use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::model::Visibility;
 use crate::model::compute_tset_node_id;
+use crate::store::schema::remove_sidecar_files;
+use crate::store::sqlite::load_all_baselines;
+use crate::store::sqlite::read_node_id;
 use crate::store::sqlite::read_node_raw;
+use crate::store::sqlite::read_reverse_dependents;
 
 fn valid_node(key: Vec<u8>, kind: KeyKind, rev: u64, run_id: u64) -> NodeRecord {
     NodeRecord {
@@ -1500,4 +1511,399 @@ fn graph_session_clock_eviction_caps_clean_nodes_preserves_dirty_and_reloads_fro
         run_1 + 1
     );
     assert!(reopened.get_tset_node(&dirty_tset_id).unwrap().is_some());
+}
+
+#[test]
+fn get_node_and_list_nodes_concurrent_commit_with_manifest_do_not_deadlock() {
+    // Arrange: persist a directory projection node whose decoding loads a normalized TreeManifest.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = Arc::new(GraphSession::open(&db_path, "/repo").unwrap());
+    let (run_id, _) = session.begin_run().unwrap();
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "sub/out.txt".to_string(),
+        digest: Digest {
+            sha256: "a".repeat(64),
+            size_bytes: 3,
+        },
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let key = Key::ArtifactProjection {
+        owner: ConfiguredLabel {
+            target: CanonicalLabel::new(RepoId::root(), "pkg", "gen").unwrap(),
+            config: ConfigId("cfg".to_string()),
+        },
+        action_idx: 0,
+        output_short_path: "out".to_string(),
+        sub_path: String::new(),
+    }
+    .encode();
+    session
+        .put_node(
+            NodeRecord {
+                key: key.clone(),
+                kind: KeyKind::ArtifactProjection,
+                state: NodeState::Valid,
+                value_rev: session.alloc_rev(),
+                value: Some(Arc::new(Value::ArtifactProjection(
+                    ArtifactValue::Directory { manifest },
+                ))),
+                error: None,
+                updated_run_id: run_id,
+            },
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    session.commit().unwrap();
+    let reader_session = Arc::clone(&session);
+    let writer_session = Arc::clone(&session);
+
+    // Act: hammer uncached manifest-hydrating reads concurrently with write-locked begin_run/commit.
+    let reader = thread::spawn(move || {
+        for _ in 0..50 {
+            reader_session.nodes.clear();
+            reader_session.tree_manifests.clear();
+            assert!(reader_session.get_node(&key).unwrap().is_some());
+            reader_session.nodes.clear();
+            reader_session.tree_manifests.clear();
+            assert_eq!(
+                reader_session
+                    .list_nodes_by_kind(KeyKind::ArtifactProjection)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    });
+    let writer = thread::spawn(move || {
+        for _ in 0..50 {
+            let _ = writer_session.begin_run().unwrap();
+            let _ = writer_session.commit().unwrap();
+        }
+    });
+
+    // Assert: both threads complete cleanly without re-entrant RwLock deadlock.
+    reader.join().unwrap();
+    writer.join().unwrap();
+}
+
+#[test]
+fn commit_rollback_leaves_node_ids_unpoisoned_and_matches_sqlite_after_retry() {
+    // Arrange: a fresh session with one dirty node carrying an unresolvable dependency edge.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_id, _) = session.begin_run().unwrap();
+    let key = b"node:owner".to_vec();
+    let missing_dep = b"node:missing".to_vec();
+    let record = valid_node(
+        key.clone(),
+        KeyKind::ConfigValue,
+        session.alloc_rev(),
+        run_id,
+    );
+    session
+        .put_node(
+            record.clone(),
+            Some(
+                vec![Edge {
+                    dep_key: missing_dep,
+                    ordinal: 0,
+                    observed_rev: 1,
+                }]
+                .into(),
+            ),
+        )
+        .unwrap();
+
+    // Act: fail the first commit so SQLite rolls back, then fix the edge and commit again.
+    let failed_commit = session.commit();
+    let cached_after_rollback = session.node_ids.get(&key).map(|entry| *entry);
+    session.put_node(record, Some(Arc::from([]))).unwrap();
+    let retried_commit = session.commit().unwrap();
+
+    // Assert: rolled-back node_id never leaked into the overlay and retry matches SQLite.
+    assert!(failed_commit.is_err());
+    assert!(cached_after_rollback.is_none());
+    assert!(retried_commit);
+    let conn = Connection::open(&db_path).unwrap();
+    assert_eq!(
+        session.node_ids.get(&key).map(|entry| *entry),
+        read_node_id(&conn, &key).unwrap()
+    );
+}
+
+#[test]
+fn open_fresh_db_enables_incremental_auto_vacuum() {
+    // Arrange: a temporary path for a brand-new SQLite graph database.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+
+    // Act: initialize the database through GraphSession::open and read PRAGMA auto_vacuum.
+    let _session = GraphSession::open(&db_path, "/repo").unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let mode: i64 = conn
+        .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
+        .unwrap();
+
+    // Assert: auto_vacuum is INCREMENTAL (2), not NONE (0).
+    assert_eq!(mode, 2);
+}
+
+#[test]
+fn load_all_baselines_corrupt_bytes_returns_error() {
+    // Arrange: a valid graph database with one corrupt blob inserted into `baselines`.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let _session = GraphSession::open(&db_path, "/repo").unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO baselines (repo_id, data) VALUES (?1, ?2)",
+        params!["bad", vec![0xffu8, 0xff, 0xff]],
+    )
+    .unwrap();
+
+    // Act: attempt to load all baselines from SQLite.
+    let result = load_all_baselines(&conn);
+
+    // Assert: deserialization failure propagates instead of being silently dropped.
+    assert!(result.is_err());
+}
+
+#[test]
+fn prune_dropped_directory_output_deletes_subpath_projections() {
+    // Arrange: ActionExec owning `out_dir` with a subpath projection wired directly to ActionExec.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_id, _) = session.begin_run().unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(RepoId::root(), "pkg", "gen").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let exec_key = Key::ActionExec {
+        owner: owner.clone(),
+        action_idx: 0,
+    };
+    let root_proj_key = Key::ArtifactProjection {
+        owner: owner.clone(),
+        action_idx: 0,
+        output_short_path: "out_dir".to_string(),
+        sub_path: String::new(),
+    };
+    let sub_proj_key = Key::ArtifactProjection {
+        owner,
+        action_idx: 0,
+        output_short_path: "out_dir".to_string(),
+        sub_path: "sub/file.txt".to_string(),
+    };
+    let manifest = TreeManifest::from_entries(vec![TreeEntry {
+        rel_path: "sub/file.txt".to_string(),
+        digest: Digest {
+            sha256: "b".repeat(64),
+            size_bytes: 5,
+        },
+        executable: false,
+        symlink_target: None,
+    }])
+    .unwrap();
+    let old_exec_val = Value::ActionExec(ActionResultValue {
+        action_digest: "d1".to_string(),
+        outputs: BTreeMap::from([(
+            "out_dir".to_string(),
+            ArtifactValue::Directory {
+                manifest: manifest.clone(),
+            },
+        )]),
+        duration_ms: 1,
+    });
+    let new_exec_val = Value::ActionExec(ActionResultValue {
+        action_digest: "d2".to_string(),
+        outputs: BTreeMap::new(),
+        duration_ms: 1,
+    });
+    session
+        .put_node(
+            NodeRecord {
+                key: exec_key.encode(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Valid,
+                value_rev: session.alloc_rev(),
+                value: Some(Arc::new(old_exec_val.clone())),
+                error: None,
+                updated_run_id: run_id,
+            },
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    let exec_edge: Arc<[Edge]> = vec![Edge {
+        dep_key: exec_key.encode(),
+        ordinal: 0,
+        observed_rev: 1,
+    }]
+    .into();
+    session
+        .put_node(
+            NodeRecord {
+                key: root_proj_key.encode(),
+                kind: KeyKind::ArtifactProjection,
+                state: NodeState::Valid,
+                value_rev: session.alloc_rev(),
+                value: Some(Arc::new(Value::ArtifactProjection(
+                    ArtifactValue::Directory { manifest },
+                ))),
+                error: None,
+                updated_run_id: run_id,
+            },
+            Some(Arc::clone(&exec_edge)),
+        )
+        .unwrap();
+    session
+        .put_node(
+            NodeRecord {
+                key: sub_proj_key.encode(),
+                kind: KeyKind::ArtifactProjection,
+                state: NodeState::Valid,
+                value_rev: session.alloc_rev(),
+                value: Some(Arc::new(Value::ArtifactProjection(ArtifactValue::File {
+                    digest: Digest {
+                        sha256: "b".repeat(64),
+                        size_bytes: 5,
+                    },
+                    executable: false,
+                }))),
+                error: None,
+                updated_run_id: run_id,
+            },
+            Some(exec_edge),
+        )
+        .unwrap();
+    session.commit().unwrap();
+
+    // Act: overwrite ActionExec without `out_dir`, seed dropped outputs, and commit with prune.
+    let dropped = collect_dropped_prune_seeds(&exec_key, &old_exec_val, &new_exec_val);
+    session
+        .put_node(
+            NodeRecord {
+                key: exec_key.encode(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Valid,
+                value_rev: session.alloc_rev(),
+                value: Some(Arc::new(new_exec_val)),
+                error: None,
+                updated_run_id: run_id,
+            },
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    session.mark_prune_seeds(&dropped);
+    session.commit().unwrap();
+
+    // Assert: both root and subpath projections for the dropped output are deleted.
+    assert!(session.get_node(&root_proj_key.encode()).unwrap().is_none());
+    assert!(session.get_node(&sub_proj_key.encode()).unwrap().is_none());
+}
+
+#[test]
+fn read_reverse_dependents_across_chunks_deduplicates_dependents() {
+    // Arrange: one downstream node depending on 502 distinct upstream nodes spanning two SQL chunks.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let session = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_id, _) = session.begin_run().unwrap();
+    let mut dep_keys = Vec::new();
+    let mut edges = Vec::new();
+    for idx in 0..502usize {
+        let key = format!("dep:{idx:04}").into_bytes();
+        session
+            .put_node(
+                valid_node(
+                    key.clone(),
+                    KeyKind::ConfigValue,
+                    session.alloc_rev(),
+                    run_id,
+                ),
+                Some(Arc::from([])),
+            )
+            .unwrap();
+        edges.push(Edge {
+            dep_key: key.clone(),
+            ordinal: idx,
+            observed_rev: 1,
+        });
+        dep_keys.push(key);
+    }
+    let consumer_key = b"consumer".to_vec();
+    session
+        .put_node(
+            valid_node(
+                consumer_key.clone(),
+                KeyKind::ConfigValue,
+                session.alloc_rev(),
+                run_id,
+            ),
+            Some(edges.into()),
+        )
+        .unwrap();
+    session.commit().unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let dep_ids: Vec<i64> = dep_keys
+        .iter()
+        .map(|key| read_node_id(&conn, key).unwrap().unwrap())
+        .collect();
+
+    // Act: query reverse dependents across all 502 dep IDs.
+    let dependents = read_reverse_dependents(&conn, &dep_ids).unwrap();
+
+    // Assert: the shared consumer appears exactly once across chunk boundaries.
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].1, consumer_key);
+}
+
+#[test]
+fn read_node_raw_unknown_kind_returns_error() {
+    // Arrange: a persisted node row carrying an invalid KeyKind integer tag.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let _session = GraphSession::open(&db_path, "/repo").unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO nodes (key_blob, kind, state, value_rev, value_blob, error_text, updated_run_id)
+         VALUES (?1, 999, 0, 1, NULL, NULL, 1)",
+        params![b"bad:kind".as_slice()],
+    )
+    .unwrap();
+
+    // Act: attempt to read the raw node row.
+    let result = read_node_raw(&conn, b"bad:kind");
+
+    // Assert: unknown kind errors instead of misclassifying as SourceFile.
+    assert!(result.is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn remove_sidecar_files_non_utf8_unix_path_removes_sidecars() {
+    // Arrange: create -wal, -shm, and -journal sidecars for a DB path containing invalid UTF-8.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join(OsStr::from_bytes(b"graph-\xff.db"));
+    let suffixes = [b"-journal".as_slice(), b"-wal", b"-shm"];
+    let sidecars: Vec<_> = suffixes
+        .iter()
+        .map(|suffix| {
+            let mut bytes = db_path.as_os_str().as_bytes().to_vec();
+            bytes.extend_from_slice(suffix);
+            let path = PathBuf::from(OsStr::from_bytes(&bytes));
+            fs::write(&path, b"stale").unwrap();
+            path
+        })
+        .collect();
+
+    // Act: remove sidecar files using lossless OsString concatenation.
+    remove_sidecar_files(&db_path).unwrap();
+
+    // Assert: every non-UTF-8 sidecar file is removed.
+    assert!(sidecars.iter().all(|path| !path.exists()));
 }

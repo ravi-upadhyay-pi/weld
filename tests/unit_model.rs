@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::config::ConfigId;
 use crate::fs_util::short_hash;
+use crate::model::ActionKind;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
@@ -22,6 +23,7 @@ use crate::model::TreeManifest;
 use crate::model::Value;
 use crate::model::Visibility;
 use crate::model::format_cycle;
+use crate::model::label::scan_embedded_locations;
 
 fn sample_configured(repo: &str, pkg: &str, name: &str, cfg: &str) -> ConfiguredLabel {
     ConfiguredLabel {
@@ -108,10 +110,8 @@ fn key_encode_decode_round_trip_preserves_all_variants() {
         .map(|k| Key::decode(&k.encode()).unwrap())
         .collect();
 
-    // Assert: every decoded key matches the original and exposes its expected kind tag.
+    // Assert: every decoded key round-trips identically.
     assert_eq!(decoded, keys);
-    assert_eq!(keys[0].kind(), "source_file");
-    assert_eq!(keys[13].kind(), "dynamic_plan");
 }
 
 #[test]
@@ -501,4 +501,86 @@ fn format_cycle_repeated_middle_node_renders_loop_only() {
 
     // Assert: prefix before the cycle is trimmed and repeated node closes the loop.
     assert_eq!(text, "b -> c -> b");
+}
+
+#[test]
+fn tree_manifest_from_entries_non_canonical_paths_returns_error() {
+    // Arrange: invalid relative paths covering empty, trailing slash, dot, escape, and backslash.
+    let make = |rel: &str| TreeEntry {
+        rel_path: rel.to_string(),
+        digest: Digest {
+            sha256: "aaa".to_string(),
+            size_bytes: 1,
+        },
+        executable: false,
+        symlink_target: None,
+    };
+    let bad_paths = ["", "a/", "a//b", "a/./b", "../x", "a\\b"];
+
+    // Act: build a manifest for each invalid path and a colliding normalized/unnormalized pair.
+    let singles: Vec<_> = bad_paths
+        .into_iter()
+        .map(|path| TreeManifest::from_entries(vec![make(path)]))
+        .collect();
+    let colliding = TreeManifest::from_entries(vec![make("a/./b"), make("a/b")]);
+
+    // Assert: every non-canonical entry is rejected before hashing.
+    assert!(singles.iter().all(Result::is_err));
+    assert!(colliding.is_err());
+}
+
+#[test]
+fn scan_embedded_locations_nested_macros_avoids_truncation_and_finds_inner() {
+    // Arrange: inputs containing nested `$(...)` macros and outer non-location wrappers.
+    let bad_var = "$(location //pkg:$(var))";
+    let bad_nested = "$(location $(foo))";
+    let wrapped = "$(echo $(location :bar))";
+    let double_location = "$(location $(location :baz))";
+
+    // Act: scan each string for embedded location and exe references.
+    let found_var = scan_embedded_locations(bad_var);
+    let found_nested = scan_embedded_locations(bad_nested);
+    let found_wrapped = scan_embedded_locations(wrapped);
+    let found_double = scan_embedded_locations(double_location);
+
+    // Assert: malformed outer macros emit nothing while valid inner macros are discovered.
+    assert!(found_var.is_empty());
+    assert!(found_nested.is_empty());
+    assert_eq!(found_wrapped, vec![(":bar", false)]);
+    assert_eq!(found_double, vec![(":baz", false)]);
+}
+
+#[test]
+fn canonical_label_parse_dot_package_reports_root_target_error() {
+    // Arrange: shorthand label pointing at `.` without an explicit `:name`.
+    let raw = "//.";
+
+    // Act: parse against the root repository.
+    let err = CanonicalLabel::parse(raw, &RepoId::root(), "")
+        .unwrap_err()
+        .to_string();
+
+    // Assert: root-target diagnostic is emitted instead of an empty target name error.
+    assert!(err.contains("root target requires ':name'"));
+}
+
+#[test]
+fn action_kind_extract_archive_skips_sandbox() {
+    // Arrange: an `ExtractArchive` action referencing a declared file artifact.
+    let action = ActionKind::ExtractArchive {
+        archive: ArtifactId::Source {
+            repo: RepoId::root(),
+            path: "bundle.tar.gz".to_string(),
+            package: String::new(),
+        },
+        strip_prefix: String::new(),
+        format: None,
+        output_idx: 0,
+    };
+
+    // Act: query whether executing the archive extraction needs a temporary sandbox directory.
+    let needs_sandbox = action.needs_sandbox();
+
+    // Assert: streaming archive extraction does not allocate an execution sandbox.
+    assert!(!needs_sandbox);
 }
