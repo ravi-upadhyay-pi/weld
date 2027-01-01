@@ -307,3 +307,26 @@ test "dispatch_selects_subtarget_by_label_and_prints_owner" {
         assert (try dispatch(session_args(root, "build", ":pkg[absent]"))).is_err()
     }
 }
+
+test "dispatch_reuses_displaced_action_and_removes_only_previous_owned_outputs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-revert")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let first = "repo(\"app\")\ngenrule(name: \"make\", out: \"first\", cmd: \"echo A > $$(out)\")"
+        let second = "repo(\"app\")\ngenrule(name: \"make\", out: \"second\", cmd: \"echo B > $$(out)\")"
+        let args = session_args(root, "build", ":make")
+        std.sys.write_text("$root/BUILD", first)?
+        let a = successful_report(args)?
+        std.sys.write_text("$root/BUILD", second)?
+        let b = successful_report(args)?
+        assert !std.sys.Fs.exists(a.outputs[0])?
+        assert std.sys.Fs.read_text(b.outputs[0])? == "B\n"
+
+        std.sys.write_text("$root/BUILD", first)?
+        let reverted = successful_report(args)?
+        assert reverted.stats.actions_executed == 0 && reverted.stats.cache_local_hits == 1
+        assert std.sys.Fs.read_text(a.outputs[0])? == "A\n"
+        assert !std.sys.Fs.exists(b.outputs[0])?
+    }
+}

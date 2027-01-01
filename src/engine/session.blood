@@ -84,6 +84,9 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
             for id in target.default_outputs { session.publish(d.repo_root, roots, label, id)? }
         }
     }
+    if options.materialize && options.command == "build" {
+        prune_outputs(mut db, mut session.ledger, d.repo_root, plan, labels, config.id)?
+    }
     let result = session.build
     result.stats.duration_ms = (std.sys.Clock.now() - start) / 1000000
     session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
@@ -220,7 +223,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         upload: s.upload && !spec.local_only && s.frontier.contains(key),
         case_name: if is_test { .Some(spec.identifier.clone()) } else { .None }
     }
-    if !(is_test && options.rerun) && s.lookup(pending.old, digest, spec)? is .Some(hit) {
+    if !(is_test && options.rerun) && s.lookup(mut db, pending.old, digest, spec)? is .Some(hit) {
         if !spec.outputs.is_empty() {
             s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: hit.remote })
         }
@@ -268,12 +271,26 @@ priv struct Hit {
     remote: bool
 }
 
-priv fn Session.lookup(mut s: Session, old: Option<weld.model.key.NodeRecord>, digest: weld.model.digest.Digest, spec: weld.model.action.ActionSpec) -> Option<Hit>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
-    if old is .Some(record) && (try std.json.decode<weld.model.action.ActionResult>(record.value_json)) is .Ok(hit) && hit.digest == digest.sha256 {
-        if hit.exit_code != 0 { return .None }
-        s.build.stats.cache_local_hits += 1
-        return .Some(Hit { result: hit, remote: false })
+priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<weld.model.key.NodeRecord>, digest: weld.model.digest.Digest, spec: weld.model.action.ActionSpec) -> Option<Hit>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    if old is .Some(record) && (try std.json.decode<weld.model.action.ActionResult>(record.value_json)) is .Ok(hit) {
+        if hit.digest == digest.sha256 {
+            if hit.exit_code != 0 { return .None }
+            s.build.stats.cache_local_hits += 1
+            return .Some(Hit { result: hit, remote: false })
+        }
+        // Keep displaced build results by content, not test verdicts (reruns can revoke passes).
+        if hit.exit_code == 0 && !hit.outputs.is_empty() {
+            let _ = s.ledger.record(.ActionCache { digest: hit.digest.clone() }, .None, record.value_json, [])
+        }
+        if !spec.outputs.is_empty() {
+            let history = s.ledger.read(mut db, .ActionCache { digest: digest.sha256.clone() }) catch { e => fail weld.error.msg("read action cache: $e") }
+            if history is .Some(entry) && (try std.json.decode<weld.model.action.ActionResult>(entry.value_json)) is .Ok(saved)
+                && saved.exit_code == 0 && saved.digest == digest.sha256 {
+                s.build.stats.cache_local_hits += 1
+                return .Some(Hit { result: saved, remote: false })
+            }
+        }
     }
     if spec.local_only { return .None }
     let .Some(client) = s.client else { return .None }
