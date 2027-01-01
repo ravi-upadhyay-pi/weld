@@ -387,9 +387,19 @@ keep the entire build graph in memory.
 ## 11. When not to use Weld
 
 Choose another tool if you need a stable Starlark ecosystem, remote execution,
-TLS to the cache, or isolation for untrusted code. Actions run in a staging
-directory, not a security boundary. `sandbox(mode: "strict")` refuses process
-actions when strict isolation is unavailable.
+TLS to the cache, or isolation for untrusted code. By default actions run
+in a staging directory without OS isolation.
+
+For stricter declared-input checking, use `sandbox(mode: "strict")` in
+`BUILD` or pass `--sandbox strict`. Either setting requires Linux,
+`/usr/bin/bwrap`, and permission to create namespaces. Launch failures never
+fall back to direct execution. Run actions (including dynamic actions), map
+discovery and batch runners see the writable staged worktree and scratch,
+private `/tmp`, `/dev`, `/proc`, isolated networking and read-only system
+`/bin`, `/lib`, `/lib64`, `/usr/bin`, `/usr/lib`, `/usr/lib64`, and
+`/etc/ld.so.cache` where present. This is not a boundary for hostile builds.
+It does not sandbox Weld itself, repository operations, downloads or the
+program started by `weld run`.
 
 ## Configuration and self-hosting
 
