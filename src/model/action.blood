@@ -52,7 +52,14 @@ pub struct EnvVar {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct TreeInput {
+    pub path: str
+    pub artifact: ArtifactId
+}
+
+@derive(Eq, Show, std.Json)
 pub enum ActionKind {
+    Tree { sources: Vec<TreeInput>, subdir: str, include: Vec<str>, exclude: Vec<str> }
     Run { cmd: CmdSpec, env: Vec<EnvVar>, cwd: Option<str> = .None, timeout_ms: Option<u64> = .None }
     Write { content: str, executable: bool }
     Copy { src: ArtifactId, executable: bool }

@@ -150,6 +150,9 @@ priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
         "genrule" | "test" => "0 name deps visibility target_compatible_with exec_compatible_with toolchain_type $run"
         "ctx.actions.run" => run.clone()
         "ctx.actions.write" => "content executable"
+        "ctx.actions.copied_dir" | "ctx.actions.symlinked_dir" => "entries"
+        "ctx.actions.filtered_dir" => "src subdir include exclude"
+        "ctx.actions.merged_dir" => "srcs"
         "ctx.actions.copy" => "src executable is_dir"
         "ctx.actions.download" => "url sha256 size_bytes executable"
         "ctx.actions.extract" => "archive strip_prefix"
@@ -170,7 +173,7 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
     let parts = call.name.split(".")
     let name = parts[parts.len() - 1]
     let executable = a.flag("executable")?
-    let is_dir = name == "extract" || a.flag("is_dir")?
+    let is_dir = name == "extract" || name.ends_with("_dir") || a.flag("is_dir")?
     let outputs: Vec<weld.model.action.DeclaredOutput> = []
     let refs: Map<str, weld.model.action.ArtifactId> = Map.new()
     for key in ["out", "outs", "outputs"] {
@@ -189,6 +192,7 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
         }
     }
     let kind: weld.model.action.ActionKind = match name {
+        "copied_dir" | "symlinked_dir" | "filtered_dir" | "merged_dir" => tree(owner, a, deps)?
         "write" => .Write { content: a.required("content")?, executable }
         "copy" => .Copy { src: artifact(owner, a.get("src"), deps)?, executable }
         "download" => {
@@ -268,4 +272,27 @@ priv fn command(value: weld.model.provider.ProviderValue, refs: Map<str, weld.mo
 
 priv fn validate_refs(text: str) fails { weld.error.WeldError } {
     if text.contains(r"$(out)") || text.contains(r"$(location ") || text.contains(r"$(exe ") { fail weld.error.msg("unresolved artifact reference in '$text'") }
+}
+
+priv fn tree(owner: weld.model.label.ConfiguredLabel, args: Args, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+    let sources: Vec<weld.model.action.TreeInput> = []
+    if args.get("entries") is .Map(entries) {
+        for (path, value) in entries {
+            sources.push(weld.model.action.TreeInput { path: weld.model.label.normalize_rel_path(path)?, artifact: artifact(owner, value, deps)? })
+        }
+    } else {
+        for id in files(owner, args, ["src", "srcs"], deps)? { sources.push(weld.model.action.TreeInput { path: "", artifact: id.clone() }) }
+        if sources.is_empty() { fail weld.error.msg("expected directory inputs or a map of entries") }
+    }
+    let subdir = weld.model.label.normalize_package(args.text("subdir", "")?)?
+    .Tree { sources, subdir, include: globs(args.get("include"))?, exclude: globs(args.get("exclude"))? }
+}
+
+priv fn globs(raw: weld.model.provider.ProviderValue) -> Vec<str> fails { weld.error.WeldError } {
+    let patterns: Vec<str> = []
+    for item in items(raw) {
+        let .Str(pattern) = item else { fail weld.error.msg("expected glob string") }
+        patterns.push(pattern.clone())
+    }
+    patterns
 }

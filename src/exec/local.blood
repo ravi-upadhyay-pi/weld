@@ -33,6 +33,7 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
     let output = spec.outputs[0]
     let short = weld.model.label.normalize_rel_path(output.short_path)?
     let value = match spec.kind {
+        .Tree { sources, subdir, include, exclude } => tree(inputs, sources, subdir, include, exclude)?
         .Copy { src, executable } => {
             let .Some(input) = inputs.lookup(src) else { fail weld.error.msg("missing copy source '${src.canonical_rel_path()}'") }
             if executable && input is .File { digest: hash, .. } {

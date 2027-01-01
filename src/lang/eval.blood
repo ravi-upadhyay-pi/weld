@@ -169,6 +169,11 @@ priv fn State.expr(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.a
             fail weld.lang.diag.diag(m.file, index.get().span, "invalid index")
         }
         .Call { callee, args } => {
+            if callee.get().kind is .Field { target, name: "project" } && args.len() == 1 {
+                let base = s.expr(modules, m, vars, target.get())?
+                let sub = s.expr(modules, m, vars, args[0].value)?
+                return project(base, sub, m.file, span)?
+            }
             let name = path(m.file, callee.get())?
             let values: Vec<(str, weld.model.provider.ProviderValue)> = []
             let site = Site { file: m.file.clone(), span }
@@ -378,8 +383,20 @@ priv fn State.dispatch(mut s: State, modules: [weld.lang.ast.Module], m: weld.la
     if imported { fail unknown(site.file, span, id, names) }
     let action_idx = s.calls.len().to_u32()
     s.calls.push(Call { name: name.clone(), args: args.clone(), span })
-    if s.owner is .Some(owner) && field(args, "out") is .Some(.Str(short_path)) {
-        return .Artifact(.Declared { owner: owner.clone(), action_idx, short_path })
+    if s.owner is .Some(owner) {
+        if field(args, "out") is .Some(.Str(short_path)) {
+            return .Artifact(.Declared { owner: owner.clone(), action_idx, short_path })
+        }
+        for key in ["outs", "outputs"] {
+            if field(args, key) is .Some(.List(paths)) {
+                let result: Vec<weld.model.provider.ProviderValue> = []
+                for item in paths {
+                    let .Str(short_path) = item else { fail weld.lang.diag.diag(site.file, span, "expected output path") }
+                    result.push(.Artifact(.Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() }))
+                }
+                return .List(move result)
+            }
+        }
     }
     .Null
 }

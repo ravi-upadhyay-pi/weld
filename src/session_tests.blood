@@ -202,3 +202,30 @@ test "dispatch_registered_toolchain_skips_incompatible_candidate_and_reads_overl
         assert dispatch(["--repo", root.clone(), "--no-daemon", "cquery", "deps(:use)"])? == "//:native\n//:use\n"
     }
 }
+
+test "dispatch_tree_actions_project_files_and_directories_without_rebuilding" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            rule bundle() {
+                let a = ctx.actions.write(out: "a", content: "first")
+                let b = ctx.actions.write(out: "b", content: "second")
+                let dir = ctx.actions.copied_dir(out: "tree", entries: {"lib/a.txt": a, "lib/b.txt": b})
+                let filtered = ctx.actions.filtered_dir(out: "filtered", src: dir, subdir: "lib", exclude: ["a.*"])
+                let merged = ctx.actions.merged_dir(out: "merged", srcs: [dir, filtered])
+                return [DefaultInfo { outputs: [merged.project("b.txt"), merged.project("lib")] }]
+            }
+            bundle(name: "bundle")
+            """)?
+        let args = session_args(root, "build", ":bundle")
+        let cold = successful_report(args)?
+        let warm = successful_report(args)?
+
+        assert std.sys.Fs.read_text(cold.outputs[0])? == "second"
+        assert std.sys.Fs.read_text("${cold.outputs[1]}/a.txt")? == "first"
+        assert warm.stats.actions_executed == 0
+    }
+}

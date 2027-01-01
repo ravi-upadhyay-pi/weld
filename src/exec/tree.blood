@@ -1,0 +1,32 @@
+namespace weld.exec.local
+
+// Directory actions compose manifests, never links into mutable source trees.
+priv fn tree(inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, sources: Vec<weld.model.action.TreeInput>, subdir: str, include: Vec<str>, exclude: Vec<str>) -> weld.model.action.ArtifactValue fails { weld.error.WeldError } {
+    let entries: Vec<weld.model.digest.TreeEntry> = []
+    let keep = include.map { pattern => walk.Glob.parse(pattern) }
+    let omit = exclude.map { pattern => walk.Glob.parse(pattern) }
+    for source in sources {
+        let value = inputs.get_view(source.artifact) ?? fail weld.error.msg("missing directory input")
+        if value is .File { digest, executable } {
+            if source.path.is_empty() { fail weld.error.msg("expected a directory input") }
+            entries.push(weld.model.digest.TreeEntry { rel_path: source.path.clone(), digest: digest.clone(), executable })
+            continue
+        }
+        let .Directory { manifest } = value else { fail weld.error.msg("expected directory") }
+        for entry in manifest.entries {
+            let path = entry.rel_path.clone()
+            if !subdir.is_empty() {
+                if !path.starts_with("$subdir/") { continue }
+                path = path[subdir.len() + 1..path.len()].clone()
+            }
+            if !keep.is_empty() && !(keep.any { g => g.matches(path, .File) }) { continue }
+            if (omit.any { g => g.matches(path, .File) }) { continue }
+            if !source.path.is_empty() { path = "${source.path}/$path" }
+            entries.push(weld.model.digest.TreeEntry { rel_path: path, ..entry.clone() })
+        }
+    }
+    entries.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+    let manifest = weld.model.digest.TreeManifest { entries }
+    weld.cache.tree.validate(manifest)?
+    .Directory { manifest }
+}

@@ -122,6 +122,7 @@ priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options, conf
 
 priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, id: weld.model.action.ArtifactId)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
+    project(mut s, id)?
     let path = "$root/${weld.exec.staging.relative(id)?}"
     if s.build.outputs.contains(path) { return }
     if id is .Source { repo, rel_path } {
@@ -189,6 +190,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
                 s.values.insert(id.clone(), move value)
             }
         }
+        project(mut s, id)?
         let edge = s.revisions.get(id) ?? fail weld.error.msg("missing producer: ${id.canonical_rel_path()}")
         edge.ordinal = edges.len()
         edges.push(move edge)

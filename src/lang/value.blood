@@ -139,3 +139,14 @@ priv fn accepts(mut vars: Map<str, weld.model.provider.ProviderValue>, pat: weld
         }
     }
 }
+
+priv fn project(base: weld.model.provider.ProviderValue, sub: weld.model.provider.ProviderValue, file: str, span: weld.lang.diag.Span) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let .Artifact(id) = base else { fail weld.lang.diag.diag(file, span, "project requires an artifact") }
+    let .Str(raw) = sub else { fail weld.lang.diag.diag(file, span, "expected a relative path") }
+    let path = weld.model.label.normalize_rel_path(raw) catch { _ => fail weld.lang.diag.diag(file, span, "invalid projected path '$raw'") }
+    .Artifact(match id {
+        .Source { repo, rel_path } => .Source { repo: repo.clone(), rel_path: "$rel_path/$path" }
+        .Declared { owner, action_idx, short_path } => .Projected { owner: owner.clone(), action_idx, short_path: short_path.clone(), sub_path: path }
+        .Projected { owner, action_idx, short_path, sub_path } => .Projected { owner: owner.clone(), action_idx, short_path: short_path.clone(), sub_path: "$sub_path/$path" }
+    })
+}

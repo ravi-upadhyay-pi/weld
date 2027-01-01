@@ -143,6 +143,7 @@ pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: we
             collect(mut ids, cmd, sets)?
             for entry in env { collect(mut ids, entry.value, sets)? }
         }
+        .Tree { sources, .. } => { for entry in sources { let _ = ids.insert(entry.artifact.clone()) } }
         .Copy { src, .. } => { let _ = ids.insert(src.clone()) }
         .Extract { archive, .. } => { let _ = ids.insert(archive.clone()) }
         .Map { discover_cmd, batch_cmd, inputs } => {
