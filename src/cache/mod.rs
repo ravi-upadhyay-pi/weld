@@ -11,7 +11,6 @@ mod stamps;
 mod tree;
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::slice;
@@ -63,7 +62,6 @@ pub trait RemoteCache: Send + Sync {
     fn get_blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>>;
     fn get_blob_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool>;
     fn batch_download_to_local(&self, digests: &[Digest], local: &LocalCache) -> Result<bool>;
-    fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>>;
     fn get_action_result_with_local(
         &self,
         action_digest: &Digest,
@@ -149,9 +147,7 @@ impl LayeredCache {
 
     /// Ensures `digest` is materialized in local CAS, fetching from remote REAPI CAS if missing.
     pub fn ensure_local_blob(&self, digest: &Digest) -> Result<Option<PathBuf>> {
-        if let Some(path) = self.local.verified_blob_path(&digest.sha256)?
-            && fs::metadata(&path)?.len() == digest.size_bytes
-        {
+        if let Some(path) = self.verified_blob_matching_size(digest)? {
             return Ok(Some(path));
         }
         let Some(remote) = &self.remote else {
@@ -160,7 +156,7 @@ impl LayeredCache {
         if !remote.get_blob_to_local(digest, &self.local)? {
             return Ok(None);
         }
-        self.local.verified_blob_path(&digest.sha256)
+        self.verified_blob_matching_size(digest)
     }
 
     /// Materializes an immutable directory manifest into `state_dir/trees/<digest>`,
@@ -169,14 +165,17 @@ impl LayeredCache {
         if let Some(existing) = self.local.existing_tree_dir(&manifest.tree_digest.sha256)? {
             return Ok(existing);
         }
-        let mut needed = Vec::new();
-        for entry in manifest.entries.iter() {
-            if entry.symlink_target.is_none() && !self.local.contains_blob(&entry.digest)? {
-                needed.push(entry.digest.clone());
+        if self.remote.is_some() {
+            let needed = self.collect_missing_local(
+                manifest
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.symlink_target.is_none())
+                    .map(|entry| &entry.digest),
+            )?;
+            if !needed.is_empty() {
+                self.fetch_missing_from_remote(&needed)?;
             }
-        }
-        if !needed.is_empty() {
-            self.fetch_missing_from_remote(&needed)?;
         }
         self.local.materialize_tree(manifest)
     }
@@ -188,8 +187,8 @@ impl LayeredCache {
         sha256: &str,
         size_bytes: Option<u64>,
     ) -> Result<Option<Digest>> {
-        if let Some(path) = self.local.verified_blob_path(sha256)? {
-            let actual_size = fs::metadata(path)?.len();
+        if let Some((_, meta)) = self.local.verified_blob_with_meta(sha256)? {
+            let actual_size = meta.len();
             if size_bytes.is_none_or(|want| want == actual_size) {
                 return Ok(Some(Digest {
                     sha256: sha256.to_string(),
@@ -226,13 +225,7 @@ impl LayeredCache {
         if self.remote.is_none() || digests.is_empty() {
             return Ok(());
         }
-        let mut seen = BTreeSet::new();
-        let mut missing = Vec::new();
-        for digest in digests {
-            if seen.insert(digest.sha256.as_str()) && !self.local.contains_blob(digest)? {
-                missing.push(digest.clone());
-            }
-        }
+        let missing = self.collect_missing_local(digests)?;
         if !missing.is_empty() {
             self.fetch_missing_from_remote(&missing)?;
         }
@@ -291,16 +284,41 @@ impl LayeredCache {
     }
 
     fn ensure_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
-        let mut missing = Vec::new();
-        for digest in result.referenced_file_digests() {
-            if !self.local.contains_blob(&digest)? {
-                missing.push(digest);
+        let digests = result.referenced_file_digests();
+        if self.remote.is_none() {
+            for digest in &digests {
+                if !self.local.contains_blob(digest)? {
+                    return Ok(false);
+                }
             }
+            return Ok(true);
         }
+        let missing = self.collect_missing_local(&digests)?;
         if missing.is_empty() {
             return Ok(true);
         }
         self.fetch_missing_from_remote(&missing)
+    }
+
+    fn collect_missing_local<'a>(
+        &self,
+        digests: impl IntoIterator<Item = &'a Digest>,
+    ) -> Result<Vec<Digest>> {
+        let mut seen = BTreeSet::new();
+        let mut missing = Vec::new();
+        for digest in digests {
+            if seen.insert(digest.sha256.as_str()) && !self.local.contains_blob(digest)? {
+                missing.push(digest.clone());
+            }
+        }
+        Ok(missing)
+    }
+
+    fn verified_blob_matching_size(&self, digest: &Digest) -> Result<Option<PathBuf>> {
+        let Some((path, meta)) = self.local.verified_blob_with_meta(&digest.sha256)? else {
+            return Ok(None);
+        };
+        Ok((meta.len() == digest.size_bytes).then_some(path))
     }
 }
 
@@ -318,12 +336,7 @@ impl CasStore for LayeredCache {
     }
 
     fn find_missing(&self, digests: &[Digest]) -> Result<Vec<Digest>> {
-        let mut missing = Vec::new();
-        for digest in digests {
-            if !self.local.contains_blob(digest)? {
-                missing.push(digest.clone());
-            }
-        }
+        let missing = self.collect_missing_local(digests)?;
         if missing.is_empty() {
             return Ok(missing);
         }
@@ -369,8 +382,7 @@ impl CasStore for LayeredCache {
     }
 
     fn local_blob_path(&self, digest: &Digest) -> Option<PathBuf> {
-        let path = self.local.verified_blob_path(&digest.sha256).ok()??;
-        (fs::metadata(&path).ok()?.len() == digest.size_bytes).then_some(path)
+        self.verified_blob_matching_size(digest).ok().flatten()
     }
 }
 
@@ -384,7 +396,9 @@ impl ActionCache for LayeredCache {
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
-        let Some(remote_result) = remote.get_action_result(action_digest)? else {
+        let Some(remote_result) =
+            remote.get_action_result_with_local(action_digest, Some(&self.local))?
+        else {
             return Ok(None);
         };
         if !self.ensure_outputs_local(&remote_result)? {

@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::str;
 
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::cache::local::validate_sha256;
 use crate::cache::proto::ProtoReader;
 use crate::cache::proto::WireValue;
 use crate::cache::proto::encode_bool_field;
@@ -52,8 +54,7 @@ pub(crate) fn encode_reapi_tree(manifest: &TreeManifest) -> Result<(Vec<u8>, Dig
     let mut root = FolderNode::default();
     for entry in manifest.entries.iter() {
         let rel = normalize_rel_path(&entry.rel_path)?;
-        let parts: Vec<&str> = rel.split('/').collect();
-        root.insert(&parts, entry);
+        root.insert(&rel, entry);
     }
     let mut subdirs = Vec::new();
     let root_bytes = root.encode_directory(&mut subdirs);
@@ -248,17 +249,19 @@ pub(crate) fn decode_batch_read_response(bytes: &[u8]) -> Result<Vec<BatchReadIt
     Ok(items)
 }
 
-pub(crate) fn decode_bytestream_read_response(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn visit_bytestream_read_response(
+    bytes: &[u8],
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut reader = ProtoReader::new(bytes);
-    let mut data = Vec::new();
     while let Some((field, value)) = reader.next_field()? {
         if field == 10
             && let WireValue::Bytes(chunk) = value
         {
-            data.extend_from_slice(chunk);
+            on_chunk(chunk)?;
         }
     }
-    Ok(data)
+    Ok(())
 }
 
 pub(crate) fn encode_digest_field(out: &mut Vec<u8>, field: u32, digest: &Digest) {
@@ -274,11 +277,12 @@ pub(crate) fn decode_digest(bytes: &[u8]) -> Result<Digest> {
     let mut size_bytes = 0u64;
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
-            (1, WireValue::Bytes(raw)) => sha256 = String::from_utf8(raw.to_vec())?,
+            (1, WireValue::Bytes(raw)) => sha256 = decode_utf8(raw)?,
             (2, WireValue::Varint(size)) => size_bytes = size,
             _ => {}
         }
     }
+    validate_sha256(&sha256)?;
     Ok(Digest { sha256, size_bytes })
 }
 
@@ -297,25 +301,21 @@ struct FolderNode {
 }
 
 impl FolderNode {
-    fn insert(&mut self, parts: &[&str], entry: &TreeEntry) {
-        let Some((head, tail)) = parts.split_first() else {
-            return;
-        };
-        if !tail.is_empty() {
-            self.dirs
-                .entry((*head).to_string())
-                .or_default()
-                .insert(tail, entry);
-            return;
+    fn insert(&mut self, rel: &str, entry: &TreeEntry) {
+        let mut node = self;
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_some() {
+                node = node.dirs.entry(part.to_string()).or_default();
+                continue;
+            }
+            if let Some(target) = &entry.symlink_target {
+                node.symlinks.insert(part.to_string(), target.clone());
+                return;
+            }
+            node.files
+                .insert(part.to_string(), (entry.digest.clone(), entry.executable));
         }
-        if let Some(target) = &entry.symlink_target {
-            self.symlinks.insert((*head).to_string(), target.clone());
-            return;
-        }
-        self.files.insert(
-            (*head).to_string(),
-            (entry.digest.clone(), entry.executable),
-        );
     }
 
     fn encode_directory(&self, subdirs: &mut Vec<Vec<u8>>) -> Vec<u8> {
@@ -381,6 +381,14 @@ fn collect_directory_entries(
                 let subdir = subdirs.get(&digest.sha256).ok_or_else(|| {
                     anyhow!("REAPI Tree missing subdirectory '{}'", digest.sha256)
                 })?;
+                if subdir.len() as u64 != digest.size_bytes {
+                    bail!(
+                        "REAPI Tree subdirectory '{}' size mismatch (expected {} bytes, got {} bytes)",
+                        digest.sha256,
+                        digest.size_bytes,
+                        subdir.len()
+                    );
+                }
                 let next_prefix = join_repo_rel(prefix, &name)?;
                 collect_directory_entries(subdir, &next_prefix, depth + 1, subdirs, out)?;
             }
@@ -416,20 +424,34 @@ fn validate_node_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn decode_output_directory(bytes: &[u8]) -> Result<(String, Digest)> {
+fn decode_utf8(raw: &[u8]) -> Result<String> {
+    Ok(str::from_utf8(raw)?.to_owned())
+}
+
+fn decode_named_digest(
+    bytes: &[u8],
+    digest_field: u32,
+    kind: &str,
+    digest_label: &str,
+) -> Result<(String, Digest)> {
     let mut reader = ProtoReader::new(bytes);
-    let mut path = String::new();
-    let mut tree_digest = None;
+    let mut name = String::new();
+    let mut digest = None;
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
-            (1, WireValue::Bytes(raw)) => path = String::from_utf8(raw.to_vec())?,
-            (3, WireValue::Bytes(raw)) => tree_digest = Some(decode_digest(raw)?),
+            (1, WireValue::Bytes(raw)) => name = decode_utf8(raw)?,
+            (field_num, WireValue::Bytes(raw)) if field_num == digest_field => {
+                digest = Some(decode_digest(raw)?);
+            }
             _ => {}
         }
     }
-    let digest =
-        tree_digest.ok_or_else(|| anyhow!("OutputDirectory '{path}' missing tree_digest"))?;
-    Ok((path, digest))
+    let decoded = digest.ok_or_else(|| anyhow!("{kind} '{name}' missing {digest_label}"))?;
+    Ok((name, decoded))
+}
+
+fn decode_output_directory(bytes: &[u8]) -> Result<(String, Digest)> {
+    decode_named_digest(bytes, 3, "OutputDirectory", "tree_digest")
 }
 
 fn decode_file_node(bytes: &[u8]) -> Result<(String, Digest, bool)> {
@@ -439,7 +461,7 @@ fn decode_file_node(bytes: &[u8]) -> Result<(String, Digest, bool)> {
     let mut executable = false;
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
-            (1, WireValue::Bytes(raw)) => name = String::from_utf8(raw.to_vec())?,
+            (1, WireValue::Bytes(raw)) => name = decode_utf8(raw)?,
             (2, WireValue::Bytes(raw)) => digest = Some(decode_digest(raw)?),
             (4, WireValue::Varint(flag)) => executable = flag != 0,
             _ => {}
@@ -450,18 +472,7 @@ fn decode_file_node(bytes: &[u8]) -> Result<(String, Digest, bool)> {
 }
 
 fn decode_dir_node(bytes: &[u8]) -> Result<(String, Digest)> {
-    let mut reader = ProtoReader::new(bytes);
-    let mut name = String::new();
-    let mut digest = None;
-    while let Some((field, value)) = reader.next_field()? {
-        match (field, value) {
-            (1, WireValue::Bytes(raw)) => name = String::from_utf8(raw.to_vec())?,
-            (2, WireValue::Bytes(raw)) => digest = Some(decode_digest(raw)?),
-            _ => {}
-        }
-    }
-    let d = digest.ok_or_else(|| anyhow!("DirectoryNode '{name}' missing digest"))?;
-    Ok((name, d))
+    decode_named_digest(bytes, 2, "DirectoryNode", "digest")
 }
 
 fn decode_symlink_node(bytes: &[u8]) -> Result<(String, String)> {
@@ -470,8 +481,8 @@ fn decode_symlink_node(bytes: &[u8]) -> Result<(String, String)> {
     let mut target = String::new();
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
-            (1, WireValue::Bytes(raw)) => name = String::from_utf8(raw.to_vec())?,
-            (2, WireValue::Bytes(raw)) => target = String::from_utf8(raw.to_vec())?,
+            (1, WireValue::Bytes(raw)) => name = decode_utf8(raw)?,
+            (2, WireValue::Bytes(raw)) => target = decode_utf8(raw)?,
             _ => {}
         }
     }
@@ -485,7 +496,7 @@ fn decode_rpc_status(bytes: &[u8]) -> Result<(i32, String)> {
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
             (1, WireValue::Varint(val)) => code = val as i32,
-            (2, WireValue::Bytes(raw)) => message = String::from_utf8(raw.to_vec())?,
+            (2, WireValue::Bytes(raw)) => message = decode_utf8(raw)?,
             _ => {}
         }
     }

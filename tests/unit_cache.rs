@@ -7,11 +7,13 @@ use std::fs::Permissions;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
-#[cfg(unix)]
 use std::path::Path;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
@@ -21,11 +23,13 @@ use std::time::SystemTime;
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
 
+use parking_lot::Mutex;
 use tempfile::tempdir;
 
 use super::ActionCache;
 use super::CasStore;
 use super::LayeredCache;
+use super::RemoteCache;
 use super::local::LocalCache;
 use super::local::validate_sha256;
 use super::prefix_action_outputs;
@@ -597,4 +601,281 @@ fn cas_verify_touches_old_mtime_and_updates_stamp_without_rehash() {
     let reopened = LocalCache::open(dir.path()).unwrap();
     let _ = reopened.verified_blob_path(&digest.sha256).unwrap();
     assert!(!reopened.stamps_dirty.load(Ordering::Acquire));
+}
+
+#[test]
+#[cfg(unix)]
+fn local_cache_get_bytes_touches_old_mtime_and_updates_stamp() {
+    // Arrange: store a read-only CAS blob backdated by 48h with matching stamp in memory.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"aged-get-bytes-blob";
+    let digest = local.put_bytes(payload).unwrap();
+    let blob_path = local.blob_path(&digest.sha256).unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+    set_file_mtime(&blob_path, old_time);
+    let old_meta = fs::symlink_metadata(&blob_path).unwrap();
+    local
+        .stamp_tables()
+        .verified_blobs
+        .insert(blob_path.clone(), BlobStamp::from_meta(&old_meta));
+    local.stamps_dirty.store(false, Ordering::Release);
+
+    // Act: read the blob via get_bytes.
+    let read_back = local.get_bytes(&digest).unwrap();
+
+    // Assert: bytes match, mtime is refreshed, and verified stamp tracks fresh metadata.
+    assert_eq!(read_back.as_deref(), Some(payload.as_slice()));
+    let fresh_meta = fs::symlink_metadata(&blob_path).unwrap();
+    let age = SystemTime::now()
+        .duration_since(fresh_meta.modified().unwrap())
+        .unwrap();
+    assert!(age < Duration::from_secs(60));
+    assert_eq!(
+        *local.stamp_tables().verified_blobs.get(&blob_path).unwrap(),
+        BlobStamp::from_meta(&fresh_meta)
+    );
+}
+
+#[test]
+fn local_cache_reads_size_mismatch_preserves_valid_blob() {
+    // Arrange: store a valid blob and construct a digest with the right hash but wrong size.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"valid-shared-blob";
+    let good = local.put_bytes(payload).unwrap();
+    let bad = Digest {
+        sha256: good.sha256.clone(),
+        size_bytes: good.size_bytes + 5,
+    };
+    let dest = dir.path().join("out.bin");
+
+    // Act: read via get_bytes and get_to_file using the mismatched size, then read with the good digest.
+    let miss_bytes = local.get_bytes(&bad).unwrap();
+    let miss_file = local.get_to_file(&bad, &dest, false).unwrap();
+    let still_present = local.get_bytes(&good).unwrap();
+
+    // Assert: mismatched reads return None/false without deleting the valid CAS blob.
+    assert!(miss_bytes.is_none());
+    assert!(!miss_file);
+    assert_eq!(still_present.as_deref(), Some(payload.as_slice()));
+}
+
+#[test]
+fn local_cache_get_action_result_mismatched_digest_evicts_entry() {
+    // Arrange: store an action result under key_a whose embedded action_digest is key_b.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let key_a = Digest {
+        sha256: sha256_bytes(b"action-a"),
+        size_bytes: 8,
+    };
+    let key_b_sha = sha256_bytes(b"action-b");
+    let mismatched = ActionResultValue {
+        action_digest: key_b_sha,
+        outputs: BTreeMap::new(),
+        duration_ms: 1,
+    };
+    local.put_action_result(&key_a, &mismatched).unwrap();
+    let entry_path = dir
+        .path()
+        .join("ac/sha256")
+        .join(&key_a.sha256[..2])
+        .join(format!("{}.bin", key_a.sha256));
+
+    // Act: look up key_a through the local action cache.
+    let fetched = local.get_action_result(&key_a).unwrap();
+
+    // Assert: mismatched entry is rejected and evicted from disk.
+    assert!(fetched.is_none());
+    assert!(!entry_path.exists());
+}
+
+#[test]
+fn local_cache_remove_source_stamp_uninitialized_evicts_persisted_entry() {
+    // Arrange: persist a source stamp for an existing file, then reopen with uninitialized stamp tables.
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src.rs");
+    fs::write(&src, b"fn main() {}").unwrap();
+    let meta = fs::symlink_metadata(&src).unwrap();
+    let sha = sha256_bytes(b"fn main() {}");
+    let initial = LocalCache::open(dir.path()).unwrap();
+    initial.record_source_stamp(&src, &meta, &sha, false);
+    initial.flush_stamps().unwrap();
+    let reopened = LocalCache::open(dir.path()).unwrap();
+
+    // Act: remove the source stamp before initializing stamp_tables, flush, and reopen again.
+    reopened.remove_source_stamp(&src);
+    reopened.flush_stamps().unwrap();
+    let verified = LocalCache::open(dir.path()).unwrap();
+    let hit = verified.lookup_source_stamp(&src, &meta);
+
+    // Assert: stale persisted source stamp is removed and does not survive reload.
+    assert!(hit.is_none());
+}
+
+#[test]
+fn local_cache_ingest_download_cache_size_mismatch_skips_cas_write() {
+    // Arrange: seed the download cache with bytes whose hash matches but expected_size disagrees.
+    let state = tempdir().unwrap();
+    let downloads = tempdir().unwrap();
+    let payload = b"wrong-size-download";
+    let sha = sha256_bytes(payload);
+    fs::write(downloads.path().join(&sha), payload).unwrap();
+    let local = LocalCache::open(state.path())
+        .unwrap()
+        .with_download_cache_dir(Some(downloads.path().to_path_buf()));
+
+    // Act: ingest with an incorrect expected size.
+    let ingested = local
+        .ingest_from_download_cache(&sha, Some(payload.len() as u64 + 1))
+        .unwrap();
+
+    // Assert: ingest returns None and never writes the blob into CAS.
+    assert!(ingested.is_none());
+    assert!(local.verified_blob_path(&sha).unwrap().is_none());
+}
+
+#[test]
+#[cfg(unix)]
+fn local_cache_materialize_empty_tree_preserves_inode() {
+    // Arrange: build an empty TreeManifest and materialize it once.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let manifest = TreeManifest::from_entries(Vec::new()).unwrap();
+    let first = local.materialize_tree(&manifest).unwrap();
+    let first_ino = fs::symlink_metadata(&first).unwrap().ino();
+
+    // Act: materialize the same empty TreeManifest a second time.
+    let second = local.materialize_tree(&manifest).unwrap();
+    let second_meta = fs::symlink_metadata(&second).unwrap();
+
+    // Assert: empty read-only directory is reused without replacing its inode.
+    assert_eq!(second, first);
+    assert_eq!(second_meta.ino(), first_ino);
+    assert_eq!(second_meta.permissions().mode() & 0o777, 0o555);
+}
+
+#[derive(Default)]
+struct RecordingRemote {
+    fetched_batches: Mutex<Vec<Vec<Digest>>>,
+    saw_local_in_action_lookup: Mutex<Vec<bool>>,
+    payloads: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl RemoteCache for RecordingRemote {
+    fn clear_known_remote_blobs(&self) {}
+
+    fn find_missing_blobs(&self, _digests: &[Digest]) -> anyhow::Result<Vec<Digest>> {
+        Ok(Vec::new())
+    }
+
+    fn get_blob(&self, _digest: &Digest) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    fn get_blob_to_local(&self, _digest: &Digest, _local: &LocalCache) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn batch_download_to_local(
+        &self,
+        digests: &[Digest],
+        local: &LocalCache,
+    ) -> anyhow::Result<bool> {
+        self.fetched_batches.lock().push(digests.to_vec());
+        let payloads = self.payloads.lock();
+        for digest in digests {
+            let Some(bytes) = payloads.get(&digest.sha256) else {
+                return Ok(false);
+            };
+            local.put_bytes(bytes)?;
+        }
+        Ok(true)
+    }
+
+    fn get_action_result_with_local(
+        &self,
+        action_digest: &Digest,
+        local: Option<&LocalCache>,
+    ) -> anyhow::Result<Option<ActionResultValue>> {
+        self.saw_local_in_action_lookup.lock().push(local.is_some());
+        Ok(Some(ActionResultValue {
+            action_digest: action_digest.sha256.clone(),
+            outputs: BTreeMap::new(),
+            duration_ms: 0,
+        }))
+    }
+
+    fn upload_action_result(
+        &self,
+        _action_digest: &Digest,
+        _result: &ActionResultValue,
+        _local: &LocalCache,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn layered_cache_materialize_tree_deduplicates_remote_fetches() {
+    // Arrange: build a TreeManifest where two files share one remote-only digest.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let payload = b"shared-tree-content";
+    let digest = Digest {
+        sha256: sha256_bytes(payload),
+        size_bytes: payload.len() as u64,
+    };
+    let remote = Arc::new(RecordingRemote::default());
+    remote
+        .payloads
+        .lock()
+        .insert(digest.sha256.clone(), payload.to_vec());
+    let layered = LayeredCache::from_shared_local(Arc::new(local), Some(remote.clone()), false);
+    let manifest = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "a.txt".to_string(),
+            digest: digest.clone(),
+            executable: false,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "b.txt".to_string(),
+            digest: digest.clone(),
+            executable: false,
+            symlink_target: None,
+        },
+    ])
+    .unwrap();
+
+    // Act: materialize the tree through LayeredCache.
+    let tree_dir = layered.materialize_tree(&manifest).unwrap();
+
+    // Assert: remote batch fetch receives the shared digest exactly once.
+    let batches = remote.fetched_batches.lock();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0], vec![digest]);
+    assert_eq!(fs::read(tree_dir.join("a.txt")).unwrap(), payload);
+    assert_eq!(fs::read(tree_dir.join("b.txt")).unwrap(), payload);
+}
+
+#[test]
+fn layered_cache_action_cache_get_passes_local_cache_to_remote() {
+    // Arrange: create a LayeredCache backed by a recording remote backend.
+    let dir = tempdir().unwrap();
+    let local = Arc::new(LocalCache::open(dir.path()).unwrap());
+    let remote = Arc::new(RecordingRemote::default());
+    let layered = LayeredCache::from_shared_local(local, Some(remote.clone()), false);
+    let action_digest = Digest {
+        sha256: sha256_bytes(b"action-with-local"),
+        size_bytes: 17,
+    };
+
+    // Act: fetch action result through ActionCache::get_action_result.
+    let result = layered.get_action_result(&action_digest).unwrap();
+
+    // Assert: remote lookup receives Some(&local) so directory Tree blobs can be cached locally.
+    assert!(result.is_some());
+    assert_eq!(*remote.saw_local_in_action_lookup.lock(), vec![true]);
 }

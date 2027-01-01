@@ -32,20 +32,48 @@ impl LocalCache {
     /// `live_refs` without touching `cas/tmp`, updating and flushing verification stamps.
     pub fn prune_unreferenced(&self, live_refs: &LiveCasRefs) -> Result<SweepStats> {
         let mut stats = SweepStats::default();
-        self.sweep_sharded_dir(&self.cas_root, &mut stats, &|| false, |name, _meta| {
-            !live_refs.blobs.contains(name)
-        });
+        self.sweep_sharded_dir(
+            &self.cas_root,
+            &mut stats,
+            &|| false,
+            true,
+            |path, _meta| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                !live_refs.blobs.contains(name.as_ref())
+            },
+        );
         #[cfg(unix)]
-        self.sweep_sharded_dir(&self.exec_cas_root, &mut stats, &|| false, |name, _meta| {
-            !live_refs.blobs.contains(name)
-        });
-        self.sweep_trees_dir(&mut stats, &|| false, |name, _meta| {
-            !live_refs.trees.contains(name)
-        });
-        self.sweep_sharded_dir(&self.ac_root, &mut stats, &|| false, |name, _meta| {
-            name.strip_suffix(".bin")
-                .is_none_or(|sha| !live_refs.actions.contains(sha))
-        });
+        self.sweep_sharded_dir(
+            &self.exec_cas_root,
+            &mut stats,
+            &|| false,
+            true,
+            |path, _meta| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                !live_refs.blobs.contains(name.as_ref())
+            },
+        );
+        self.sweep_flat_dir(
+            &self.trees_root,
+            &mut stats,
+            &|| false,
+            false,
+            |path, _meta| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                !live_refs.trees.contains(name.as_ref())
+            },
+        );
+        self.sweep_sharded_dir(
+            &self.ac_root,
+            &mut stats,
+            &|| false,
+            false,
+            |path, _meta| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                name.strip_suffix(".bin")
+                    .is_none_or(|sha| !live_refs.actions.contains(sha))
+            },
+        );
         self.flush_stamps()?;
         Ok(stats)
     }
@@ -55,28 +83,45 @@ impl LocalCache {
     pub fn sweep_stale(&self, max_age: Duration, cancel: &dyn Fn() -> bool) -> Result<SweepStats> {
         let now = SystemTime::now();
         let mut stats = SweepStats::default();
-        self.sweep_sharded_dir(&self.cas_root, &mut stats, cancel, |_name, meta| {
+        self.sweep_sharded_dir(&self.cas_root, &mut stats, cancel, true, |_path, meta| {
             is_older_than(meta, now, max_age)
         });
         #[cfg(unix)]
-        self.sweep_sharded_dir(&self.exec_cas_root, &mut stats, cancel, |_name, meta| {
+        self.sweep_sharded_dir(
+            &self.exec_cas_root,
+            &mut stats,
+            cancel,
+            true,
+            |_path, meta| is_older_than(meta, now, max_age),
+        );
+        self.sweep_flat_dir(
+            &self.trees_root,
+            &mut stats,
+            cancel,
+            false,
+            |_path, meta| is_older_than(meta, now, max_age),
+        );
+        self.sweep_sharded_dir(&self.ac_root, &mut stats, cancel, false, |_path, meta| {
             is_older_than(meta, now, max_age)
         });
-        self.sweep_trees_dir(&mut stats, cancel, |_name, meta| {
-            is_older_than(meta, now, max_age)
+        self.sweep_flat_dir(&self.tmp_dir, &mut stats, cancel, false, |_path, meta| {
+            is_older_than(meta, now, TMP_STALE_DEFAULT_AGE)
         });
-        self.sweep_sharded_dir(&self.ac_root, &mut stats, cancel, |_name, meta| {
-            is_older_than(meta, now, max_age)
-        });
-        self.sweep_tmp_with_cancel(now, TMP_STALE_DEFAULT_AGE, &mut stats, cancel);
         self.flush_stamps()?;
         Ok(stats)
     }
 
     /// Removes stray entries under `cas/tmp` whose mtime age is at least `max_age`.
     pub fn sweep_tmp_older_than(&self, max_age: Duration) -> Result<SweepStats> {
+        let now = SystemTime::now();
         let mut stats = SweepStats::default();
-        self.sweep_tmp_with_cancel(SystemTime::now(), max_age, &mut stats, &|| false);
+        self.sweep_flat_dir(
+            &self.tmp_dir,
+            &mut stats,
+            &|| false,
+            false,
+            |_path, meta| is_older_than(meta, now, max_age),
+        );
         Ok(stats)
     }
 
@@ -85,7 +130,8 @@ impl LocalCache {
         root: &Path,
         stats: &mut SweepStats,
         cancel: &dyn Fn() -> bool,
-        mut should_remove: impl FnMut(&str, &Metadata) -> bool,
+        clear_stamps: bool,
+        mut should_remove: impl FnMut(&Path, &Metadata) -> bool,
     ) {
         if cancel() {
             return;
@@ -104,89 +150,40 @@ impl LocalCache {
             if is_symlink_or_reparse(&shard_meta) || !shard_meta.is_dir() {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(&shard_path) else {
+            self.sweep_flat_dir(&shard_path, stats, cancel, clear_stamps, &mut should_remove);
+        }
+    }
+
+    fn sweep_flat_dir(
+        &self,
+        dir: &Path,
+        stats: &mut SweepStats,
+        cancel: &dyn Fn() -> bool,
+        clear_stamps: bool,
+        mut should_remove: impl FnMut(&Path, &Metadata) -> bool,
+    ) {
+        if cancel() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if cancel() {
+                return;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                if cancel() {
-                    return;
-                }
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !should_remove(&name, &meta) {
-                    continue;
-                }
-                let bytes = entry_size_bytes(&path, &meta);
-                if remove_if_exists(&path).is_ok() {
+            if !should_remove(&path, &meta) {
+                continue;
+            }
+            let bytes = entry_size_bytes(&path, &meta);
+            if remove_if_exists(&path).is_ok() {
+                if clear_stamps {
                     self.remove_verified_stamp_for_gc(&path);
-                    stats.entries_removed += 1;
-                    stats.bytes_removed += bytes;
                 }
-            }
-        }
-    }
-
-    fn sweep_trees_dir(
-        &self,
-        stats: &mut SweepStats,
-        cancel: &dyn Fn() -> bool,
-        mut should_remove: impl FnMut(&str, &Metadata) -> bool,
-    ) {
-        if cancel() {
-            return;
-        }
-        let Ok(entries) = fs::read_dir(&self.trees_root) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if cancel() {
-                return;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !should_remove(&name, &meta) {
-                continue;
-            }
-            let bytes = entry_size_bytes(&path, &meta);
-            if remove_if_exists(&path).is_ok() {
-                stats.entries_removed += 1;
-                stats.bytes_removed += bytes;
-            }
-        }
-    }
-
-    fn sweep_tmp_with_cancel(
-        &self,
-        now: SystemTime,
-        max_age: Duration,
-        stats: &mut SweepStats,
-        cancel: &dyn Fn() -> bool,
-    ) {
-        if cancel() {
-            return;
-        }
-        let Ok(entries) = fs::read_dir(&self.tmp_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if cancel() {
-                return;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !is_older_than(&meta, now, max_age) {
-                continue;
-            }
-            let bytes = entry_size_bytes(&path, &meta);
-            if remove_if_exists(&path).is_ok() {
                 stats.entries_removed += 1;
                 stats.bytes_removed += bytes;
             }
@@ -209,8 +206,8 @@ pub(super) fn touch_mtime_if_stale(path: &Path, meta: Metadata) -> (Metadata, bo
     }
 }
 
-/// Refreshes `path`'s mtime to now without mutating file mode bits on Unix.
-pub(super) fn touch_mtime_now(path: &Path, meta: &Metadata) -> bool {
+/// Refreshes `path`'s mtime to now without mutating file mode bits on Unix or Windows.
+fn touch_mtime_now(path: &Path, meta: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -229,31 +226,27 @@ pub(super) fn touch_mtime_now(path: &Path, meta: &Metadata) -> bool {
             ) == 0
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         use std::fs::OpenOptions;
-        if !meta.is_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        if is_symlink_or_reparse(meta) || (!meta.is_file() && !meta.is_dir()) {
             return false;
         }
-        let was_readonly = meta.permissions().readonly();
-        if was_readonly {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            if fs::set_permissions(path, perms).is_err() {
-                return false;
-            }
-        }
-        let updated = OpenOptions::new()
-            .write(true)
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .and_then(|file| file.set_modified(SystemTime::now()))
-            .is_ok();
-        if was_readonly {
-            let mut perms = meta.permissions();
-            perms.set_readonly(true);
-            let _ = fs::set_permissions(path, perms);
-        }
-        updated
+            .is_ok()
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = (path, meta);
+        false
     }
 }
 

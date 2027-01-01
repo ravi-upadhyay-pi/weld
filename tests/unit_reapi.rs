@@ -24,6 +24,7 @@ use tempfile::tempdir;
 
 use super::PATH_GET_CAPABILITIES;
 use super::ReapiClient;
+use super::normalize_endpoint;
 use crate::cache::ActionCache;
 use crate::cache::CacheHitSource;
 use crate::cache::LayeredCache;
@@ -31,6 +32,7 @@ use crate::cache::h2c::H2cPool;
 use crate::cache::hpack::HpackDecoder;
 use crate::cache::hpack::decode_hpack_int;
 use crate::cache::hpack::decode_huffman;
+use crate::cache::hpack::percent_decode;
 use crate::cache::local::LocalCache;
 use crate::cache::proto::ProtoReader;
 use crate::cache::proto::WireValue;
@@ -1154,6 +1156,111 @@ fn reapi_decode_tree_rejects_depth_limit_and_invalid_node_names() {
     // Assert: invalid node name and excessive recursion depth are both rejected.
     assert!(slash_err.is_err());
     assert!(depth_err.is_err());
+}
+
+#[test]
+fn percent_decode_plus_prefixed_sequence_remains_literal() {
+    // Arrange: build a grpc-message containing literal %+a and %+1 sequences.
+    let raw = "err %+a and %+1";
+
+    // Act: percent-decode the trailer string.
+    let decoded = percent_decode(raw);
+
+    // Assert: plus-prefixed sequences are not parsed as hex escapes.
+    assert_eq!(decoded, raw);
+}
+
+#[test]
+fn percent_decode_valid_hex_and_plain_text_decodes_cleanly() {
+    // Arrange: prepare one plain ASCII string and one percent-encoded UTF-8 message.
+    let plain = "plain status";
+    let encoded = "bad%20path%2F%C3%A9";
+
+    // Act: percent-decode both inputs.
+    let plain_out = percent_decode(plain);
+    let encoded_out = percent_decode(encoded);
+
+    // Assert: plain text passes through and valid hex sequences decode as UTF-8.
+    assert_eq!(plain_out, plain);
+    assert_eq!(encoded_out, "bad path/é");
+}
+
+#[test]
+fn normalize_endpoint_unsupported_scheme_without_port_returns_error() {
+    // Arrange: prepare unsupported schemes, missing ports, and valid endpoints.
+    let bad_inputs = [
+        "https://cache.example.com",
+        "grpcs://cache.example.com",
+        "http://cache.example.com/path:8080",
+        "localhost:99999",
+    ];
+    let good_inputs = [
+        "localhost:8080",
+        "http://cache.example.com:8080/",
+        "grpc://[::1]:9090",
+    ];
+
+    // Act: validate every candidate endpoint.
+    let bad_results: Vec<_> = bad_inputs
+        .iter()
+        .map(|raw| normalize_endpoint(raw))
+        .collect();
+    let good_results: Vec<_> = good_inputs
+        .iter()
+        .map(|raw| normalize_endpoint(raw))
+        .collect();
+
+    // Assert: unsupported schemes and malformed ports fail while valid h2c endpoints succeed.
+    assert!(bad_results.iter().all(Result::is_err));
+    assert_eq!(
+        good_results
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>(),
+        vec!["localhost:8080", "cache.example.com:8080", "[::1]:9090"]
+    );
+}
+
+#[test]
+fn decode_digest_invalid_sha256_returns_error() {
+    // Arrange: encode digests with an empty hash and an uppercase hash.
+    let mut empty_digest = Vec::new();
+    encode_varint_field(&mut empty_digest, 2, 10);
+    let mut upper_digest = Vec::new();
+    encode_string_field(&mut upper_digest, 1, &"A".repeat(64));
+    encode_varint_field(&mut upper_digest, 2, 10);
+
+    // Act: decode both invalid digest messages.
+    let empty_err = decode_digest(&empty_digest);
+    let upper_err = decode_digest(&upper_digest);
+
+    // Assert: malformed digests are rejected at the codec boundary.
+    assert!(empty_err.is_err());
+    assert!(upper_err.is_err());
+}
+
+#[test]
+fn decode_reapi_tree_subdir_size_mismatch_returns_error() {
+    // Arrange: encode a Tree whose DirectoryNode declares a wrong size_bytes for its child Directory.
+    let subdir_bytes = Vec::new();
+    let wrong_digest = Digest {
+        sha256: sha256_bytes(&subdir_bytes),
+        size_bytes: 99,
+    };
+    let mut dir_node = Vec::new();
+    encode_string_field(&mut dir_node, 1, "sub");
+    encode_digest_field(&mut dir_node, 2, &wrong_digest);
+    let mut root_bytes = Vec::new();
+    encode_message_field(&mut root_bytes, 2, &dir_node);
+    let mut tree_bytes = Vec::new();
+    encode_message_field(&mut tree_bytes, 1, &root_bytes);
+    encode_message_field(&mut tree_bytes, 2, &subdir_bytes);
+
+    // Act: decode the Tree with mismatched subdirectory size metadata.
+    let result = decode_reapi_tree(&tree_bytes);
+
+    // Assert: subdirectory size mismatch fails decoding.
+    assert!(result.is_err());
 }
 
 #[test]

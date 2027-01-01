@@ -38,17 +38,33 @@ struct ActionCacheEntry {
     tree_manifests: BTreeMap<String, TreeManifest>,
 }
 
-/// Loads a local action cache entry keyed strictly by `action_digest.sha256`.
-pub(crate) fn read_action_result(
-    ac_root: &Path,
-    action_digest: &Digest,
-) -> Result<Option<ActionResultValue>> {
+impl LocalCache {
+    /// Loads a local action cache entry keyed strictly by `action_digest.sha256`.
+    pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
+        read_action_result(&self.ac_root, action_digest)
+    }
+
+    /// Stores a self-contained binary action cache entry keyed strictly by `action_digest.sha256`.
+    pub fn put_action_result(
+        &self,
+        action_digest: &Digest,
+        result: &ActionResultValue,
+    ) -> Result<()> {
+        write_action_result(&self.ac_root, action_digest, result)
+    }
+}
+
+fn read_action_result(ac_root: &Path, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
     let path = ac_entry_path(ac_root, &action_digest.sha256)?;
     let Ok(mut file) = File::open(&path) else {
         return Ok(None);
     };
     let meta = file.metadata().ok();
-    let mut bytes = Vec::new();
+    let capacity = meta
+        .as_ref()
+        .and_then(|entry_meta| usize::try_from(entry_meta.len()).ok())
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     if file.read_to_end(&mut bytes).is_err() {
         return Ok(None);
     }
@@ -57,7 +73,7 @@ pub(crate) fn read_action_result(
         let _ = remove_if_exists(&path);
         return Ok(None);
     };
-    if entry.version != AC_CACHE_VERSION {
+    if entry.version != AC_CACHE_VERSION || entry.action_digest != action_digest.sha256 {
         let _ = remove_if_exists(&path);
         return Ok(None);
     }
@@ -89,8 +105,7 @@ pub(crate) fn read_action_result(
     }))
 }
 
-/// Stores a self-contained binary action cache entry keyed strictly by `action_digest.sha256`.
-pub(crate) fn write_action_result(
+fn write_action_result(
     ac_root: &Path,
     action_digest: &Digest,
     result: &ActionResultValue,
@@ -136,20 +151,4 @@ pub(crate) fn write_action_result(
 fn ac_entry_path(ac_root: &Path, sha256: &str) -> Result<PathBuf> {
     validate_sha256(sha256)?;
     Ok(ac_root.join(&sha256[..2]).join(format!("{sha256}.bin")))
-}
-
-impl LocalCache {
-    /// Loads a local action cache entry keyed strictly by `action_digest.sha256`.
-    pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
-        read_action_result(&self.ac_root, action_digest)
-    }
-
-    /// Stores a self-contained binary action cache entry keyed strictly by `action_digest.sha256`.
-    pub fn put_action_result(
-        &self,
-        action_digest: &Digest,
-        result: &ActionResultValue,
-    ) -> Result<()> {
-        write_action_result(&self.ac_root, action_digest, result)
-    }
 }

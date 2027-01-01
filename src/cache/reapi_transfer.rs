@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::mem;
 use std::path::PathBuf;
@@ -21,19 +22,14 @@ use crate::model::Digest;
 const BATCH_ENTRY_OVERHEAD_BYTES: u64 = 128;
 const MAX_CONCURRENT_TRANSFERS: usize = 6;
 
-enum UploadTask {
-    Batch(Vec<(Digest, UploadSource)>),
-    Stream(Digest, UploadSource),
+enum TransferTask<T> {
+    Batch(Vec<T>),
+    Stream(T),
 }
 
 enum UploadSource {
     Memory(Vec<u8>),
     File(PathBuf),
-}
-
-enum DownloadTask {
-    Batch(Vec<Digest>),
-    Stream(Digest),
 }
 
 struct UploadCandidates {
@@ -50,21 +46,18 @@ pub(crate) fn upload_action_result(
     local: &LocalCache,
 ) -> Result<()> {
     client.ensure_capabilities()?;
-    let candidates = collect_upload_candidates(result)?;
-    let unverified: Vec<Digest> = candidates
+    let mut candidates = collect_upload_candidates(result)?;
+    candidates
         .all_digests
-        .iter()
-        .filter(|digest| !client.is_known_remote(&digest.sha256))
-        .cloned()
-        .collect();
-    let missing = if unverified.is_empty() {
+        .retain(|digest| !client.is_known_remote(&digest.sha256));
+    let missing = if candidates.all_digests.is_empty() {
         Vec::new()
     } else {
-        client.find_missing_blobs(&unverified)?
+        client.find_missing_blobs(&candidates.all_digests)?
     };
     let Some(tasks) = plan_upload_tasks(
         missing,
-        &candidates.tree_by_hash,
+        &mut candidates.tree_by_hash,
         local,
         client.stream_threshold(),
         client.max_batch_limit(),
@@ -72,21 +65,21 @@ pub(crate) fn upload_action_result(
     else {
         return Ok(());
     };
-    run_bounded_parallel(&tasks, |task| match task {
-        UploadTask::Stream(digest, UploadSource::Memory(bytes)) => {
-            client.put_blob_stream(digest, bytes)
+    run_bounded_parallel(tasks, |task| match task {
+        TransferTask::Stream((digest, UploadSource::Memory(bytes))) => {
+            client.put_blob_stream(&digest, &bytes)
         }
-        UploadTask::Stream(digest, UploadSource::File(path)) => {
-            client.put_blob_from_file(digest, path)
+        TransferTask::Stream((digest, UploadSource::File(path))) => {
+            client.put_blob_from_file(&digest, &path)
         }
-        UploadTask::Batch(items) => {
+        TransferTask::Batch(items) => {
             let mut payload = Vec::with_capacity(items.len());
             for (digest, source) in items {
                 let bytes = match source {
-                    UploadSource::Memory(raw) => raw.clone(),
+                    UploadSource::Memory(raw) => raw,
                     UploadSource::File(path) => fs::read(path)?,
                 };
-                payload.push((digest.clone(), bytes));
+                payload.push((digest, bytes));
             }
             client.batch_update_blobs(&payload)
         }
@@ -105,16 +98,16 @@ pub(crate) fn batch_get_blobs(
     client.ensure_capabilities()?;
     let tasks = plan_download_tasks(digests, client.stream_threshold(), client.max_batch_limit());
     let results = Mutex::new(BTreeMap::new());
-    run_bounded_parallel(&tasks, |task| match task {
-        DownloadTask::Stream(digest) => {
-            if let Some(bytes) = client.get_blob_stream(digest)? {
-                results.lock().insert(digest.sha256.clone(), bytes);
+    run_bounded_parallel(tasks, |task| match task {
+        TransferTask::Stream(digest) => {
+            if let Some(bytes) = client.get_blob_stream(&digest)? {
+                results.lock().insert(digest.sha256, bytes);
             }
             Ok(())
         }
-        DownloadTask::Batch(batch) => {
+        TransferTask::Batch(batch) => {
             let mut local_map = BTreeMap::new();
-            client.read_small_batch(batch, &mut local_map)?;
+            client.read_small_batch(&batch, &mut local_map)?;
             results.lock().extend(local_map);
             Ok(())
         }
@@ -134,17 +127,17 @@ pub(crate) fn batch_download_to_local(
     client.ensure_capabilities()?;
     let tasks = plan_download_tasks(digests, client.stream_threshold(), client.max_batch_limit());
     let all_found = AtomicBool::new(true);
-    run_bounded_parallel(&tasks, |task| match task {
-        DownloadTask::Stream(digest) => {
-            if !client.get_blob_stream_to_local(digest, local)? {
+    run_bounded_parallel(tasks, |task| match task {
+        TransferTask::Stream(digest) => {
+            if !client.get_blob_stream_to_local(&digest, local)? {
                 all_found.store(false, Ordering::Release);
             }
             Ok(())
         }
-        DownloadTask::Batch(batch) => {
+        TransferTask::Batch(batch) => {
             let mut local_map = BTreeMap::new();
-            client.read_small_batch(batch, &mut local_map)?;
-            for digest in batch {
+            client.read_small_batch(&batch, &mut local_map)?;
+            for digest in &batch {
                 let Some(bytes) = local_map.get(&digest.sha256) else {
                     all_found.store(false, Ordering::Release);
                     continue;
@@ -157,20 +150,25 @@ pub(crate) fn batch_download_to_local(
     Ok(all_found.load(Ordering::Acquire))
 }
 
+pub(super) fn should_stream_blob(digest: &Digest, threshold: u64, max_batch: u64) -> bool {
+    digest.size_bytes >= threshold || batch_entry_cost(digest) > max_batch
+}
+
 fn plan_upload_tasks(
     missing: Vec<Digest>,
-    tree_by_hash: &BTreeMap<String, Vec<u8>>,
+    tree_by_hash: &mut BTreeMap<String, Vec<u8>>,
     local: &LocalCache,
     threshold: u64,
     max_batch: u64,
-) -> Result<Option<Vec<UploadTask>>> {
-    let mut tasks = Vec::new();
-    let mut small_batch: Vec<(Digest, UploadSource)> = Vec::new();
-    let mut batch_bytes = 0u64;
+) -> Result<Option<Vec<TransferTask<(Digest, UploadSource)>>>> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(missing.len());
     for digest in missing {
-        let entry_cost = batch_entry_cost(&digest);
-        let source = match tree_by_hash.get(&digest.sha256) {
-            Some(bytes) => UploadSource::Memory(bytes.clone()),
+        if !seen.insert(digest.sha256.clone()) {
+            continue;
+        }
+        let source = match tree_by_hash.remove(&digest.sha256) {
+            Some(bytes) => UploadSource::Memory(bytes),
             None => {
                 let Some(blob_path) = local.verified_blob_path(&digest.sha256)? else {
                     // Skip remote AC upload for metadata-only outputs evicted remotely and absent locally.
@@ -179,42 +177,54 @@ fn plan_upload_tasks(
                 UploadSource::File(blob_path)
             }
         };
-        if digest.size_bytes >= threshold || entry_cost > max_batch {
-            tasks.push(UploadTask::Stream(digest, source));
-            continue;
-        }
-        if !small_batch.is_empty() && batch_bytes.saturating_add(entry_cost) > max_batch {
-            tasks.push(UploadTask::Batch(mem::take(&mut small_batch)));
-            batch_bytes = 0;
-        }
-        batch_bytes = batch_bytes.saturating_add(entry_cost);
-        small_batch.push((digest, source));
+        resolved.push((digest, source));
     }
-    if !small_batch.is_empty() {
-        tasks.push(UploadTask::Batch(small_batch));
-    }
-    Ok(Some(tasks))
+    Ok(Some(plan_transfer_tasks(
+        resolved,
+        |(digest, _)| digest,
+        threshold,
+        max_batch,
+    )))
 }
 
-fn plan_download_tasks(digests: &[Digest], threshold: u64, max_batch: u64) -> Vec<DownloadTask> {
+fn plan_download_tasks(
+    digests: &[Digest],
+    threshold: u64,
+    max_batch: u64,
+) -> Vec<TransferTask<Digest>> {
+    let mut seen = BTreeSet::new();
+    let unique = digests
+        .iter()
+        .filter(|digest| seen.insert(digest.sha256.as_str()))
+        .cloned();
+    plan_transfer_tasks(unique, |digest| digest, threshold, max_batch)
+}
+
+fn plan_transfer_tasks<T>(
+    items: impl IntoIterator<Item = T>,
+    digest_of: impl Fn(&T) -> &Digest,
+    threshold: u64,
+    max_batch: u64,
+) -> Vec<TransferTask<T>> {
     let mut tasks = Vec::new();
     let mut small = Vec::new();
     let mut small_bytes = 0u64;
-    for digest in digests {
+    for item in items {
+        let digest = digest_of(&item);
         let entry_cost = batch_entry_cost(digest);
-        if digest.size_bytes >= threshold || entry_cost > max_batch {
-            tasks.push(DownloadTask::Stream(digest.clone()));
+        if should_stream_blob(digest, threshold, max_batch) {
+            tasks.push(TransferTask::Stream(item));
             continue;
         }
         if !small.is_empty() && small_bytes.saturating_add(entry_cost) > max_batch {
-            tasks.push(DownloadTask::Batch(mem::take(&mut small)));
+            tasks.push(TransferTask::Batch(mem::take(&mut small)));
             small_bytes = 0;
         }
         small_bytes = small_bytes.saturating_add(entry_cost);
-        small.push(digest.clone());
+        small.push(item);
     }
     if !small.is_empty() {
-        tasks.push(DownloadTask::Batch(small));
+        tasks.push(TransferTask::Batch(small));
     }
     tasks
 }
@@ -248,13 +258,13 @@ fn collect_upload_candidates(result: &ActionResultValue) -> Result<UploadCandida
     })
 }
 
-pub(super) fn batch_entry_cost(digest: &Digest) -> u64 {
+fn batch_entry_cost(digest: &Digest) -> u64 {
     digest.size_bytes.saturating_add(BATCH_ENTRY_OVERHEAD_BYTES)
 }
 
-fn run_bounded_parallel<T: Sync>(
-    tasks: &[T],
-    worker: impl Fn(&T) -> Result<()> + Sync,
+fn run_bounded_parallel<T: Send>(
+    tasks: Vec<T>,
+    worker: impl Fn(T) -> Result<()> + Sync,
 ) -> Result<()> {
     if tasks.len() <= 1 {
         for task in tasks {
@@ -262,17 +272,24 @@ fn run_bounded_parallel<T: Sync>(
         }
         return Ok(());
     }
+    let worker_count = MAX_CONCURRENT_TRANSFERS.min(tasks.len());
+    let slots: Vec<Mutex<Option<T>>> = tasks
+        .into_iter()
+        .map(|task| Mutex::new(Some(task)))
+        .collect();
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<Error>> = Mutex::new(None);
-    let worker_count = MAX_CONCURRENT_TRANSFERS.min(tasks.len());
     thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
                 while !failed.load(Ordering::Acquire) {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(task) = tasks.get(idx) else {
+                    let Some(slot) = slots.get(idx) else {
                         break;
+                    };
+                    let Some(task) = slot.lock().take() else {
+                        continue;
                     };
                     if let Err(err) = worker(task) {
                         failed.store(true, Ordering::Release);

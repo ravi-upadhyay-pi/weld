@@ -34,23 +34,16 @@ impl<'a> ProtoReader<'a> {
         let value = match wire_type {
             0 => WireValue::Varint(self.read_varint()?),
             1 => {
-                self.advance(8)?;
+                self.take_bytes(8, "fixed")?;
                 WireValue::Skipped
             }
             2 => {
                 let len = usize::try_from(self.read_varint()?)
                     .context("protobuf field length overflow")?;
-                let end = self
-                    .pos
-                    .checked_add(len)
-                    .filter(|end| *end <= self.bytes.len())
-                    .ok_or_else(|| anyhow!("truncated protobuf length-delimited field"))?;
-                let slice = &self.bytes[self.pos..end];
-                self.pos = end;
-                WireValue::Bytes(slice)
+                WireValue::Bytes(self.take_bytes(len, "length-delimited")?)
             }
             5 => {
-                self.advance(4)?;
+                self.take_bytes(4, "fixed")?;
                 WireValue::Skipped
             }
             other => bail!("unsupported protobuf wire type {other}"),
@@ -84,14 +77,15 @@ impl<'a> ProtoReader<'a> {
         }
     }
 
-    fn advance(&mut self, len: usize) -> Result<()> {
+    fn take_bytes(&mut self, len: usize, kind: &str) -> Result<&'a [u8]> {
         let end = self
             .pos
             .checked_add(len)
             .filter(|end| *end <= self.bytes.len())
-            .ok_or_else(|| anyhow!("truncated protobuf fixed field"))?;
+            .ok_or_else(|| anyhow!("truncated protobuf {kind} field"))?;
+        let slice = &self.bytes[self.pos..end];
         self.pos = end;
-        Ok(())
+        Ok(slice)
     }
 }
 
@@ -125,9 +119,7 @@ pub(crate) fn encode_bytes_field(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    encode_varint(out, ((field as u64) << 3) | 2);
-    encode_varint(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
+    encode_message_field(out, field, bytes);
 }
 
 pub(crate) fn encode_string_field(out: &mut Vec<u8>, field: u32, text: &str) {

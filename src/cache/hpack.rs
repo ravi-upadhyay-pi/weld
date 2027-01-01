@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::str;
 use std::sync::OnceLock;
 
 use anyhow::Context;
@@ -343,7 +342,6 @@ pub(crate) struct HpackDecoder {
     dynamic_table: VecDeque<(String, String)>,
     dynamic_table_bytes: usize,
     dynamic_table_limit: usize,
-    max_dynamic_table_limit: usize,
 }
 
 impl Default for HpackDecoder {
@@ -352,7 +350,6 @@ impl Default for HpackDecoder {
             dynamic_table: VecDeque::new(),
             dynamic_table_bytes: 0,
             dynamic_table_limit: DEFAULT_DYNAMIC_TABLE_LIMIT,
-            max_dynamic_table_limit: DEFAULT_DYNAMIC_TABLE_LIMIT,
         }
     }
 }
@@ -378,7 +375,7 @@ impl HpackDecoder {
             }
             if (first & 0x20) != 0 {
                 let new_limit = decode_hpack_int(block, &mut pos, 5)?;
-                if new_limit > self.max_dynamic_table_limit {
+                if new_limit > DEFAULT_DYNAMIC_TABLE_LIMIT {
                     bail!("HPACK dynamic table size {new_limit} exceeds negotiated maximum");
                 }
                 self.dynamic_table_limit = new_limit;
@@ -397,20 +394,25 @@ impl HpackDecoder {
         if name_idx == 0 {
             return decode_hpack_string(block, pos);
         }
-        self.require_index(name_idx).map(|(name, _)| name)
+        self.lookup_entry(name_idx).map(|(name, _)| name.to_owned())
     }
 
     fn require_index(&self, index: usize) -> Result<(String, String)> {
+        self.lookup_entry(index)
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    }
+
+    fn lookup_entry(&self, index: usize) -> Result<(&str, &str)> {
         if index == 0 {
             bail!("invalid HPACK header table index 0");
         }
         if let Some((name, val)) = STATIC_TABLE.get(index - 1) {
-            return Ok(((*name).to_string(), (*val).to_string()));
+            return Ok((name, val));
         }
         let dyn_idx = index - STATIC_TABLE.len() - 1;
         self.dynamic_table
             .get(dyn_idx)
-            .cloned()
+            .map(|(name, val)| (name.as_str(), val.as_str()))
             .ok_or_else(|| anyhow!("HPACK header table index {index} out of bounds"))
     }
 
@@ -516,23 +518,36 @@ pub(crate) fn decode_huffman(input: &[u8]) -> Result<Vec<u8>> {
 
 /// Percent-decodes a gRPC `grpc-message` trailer value.
 pub(crate) fn percent_decode(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0usize;
     while idx < bytes.len() {
         if bytes[idx] == b'%'
             && idx + 2 < bytes.len()
-            && let Ok(hex) = str::from_utf8(&bytes[idx + 1..idx + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
+            && let Some(high) = hex_nibble(bytes[idx + 1])
+            && let Some(low) = hex_nibble(bytes[idx + 2])
         {
-            out.push(val);
+            out.push((high << 4) | low);
             idx += 3;
             continue;
         }
         out.push(bytes[idx]);
         idx += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn huffman_trie() -> &'static [[u16; 2]] {

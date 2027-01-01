@@ -22,7 +22,7 @@ use crate::model::FileObservation;
 use crate::model::Stats;
 use crate::model::label::normalize_rel_path;
 
-pub(super) const STAMP_CACHE_VERSION: u32 = 2;
+const STAMP_CACHE_VERSION: u32 = 3;
 pub(super) const STAMP_CACHE_FILE: &str = "verified_stamps.bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,11 +39,10 @@ pub(super) struct BlobStamp {
 pub(super) struct CachedFileStamp {
     stamp: BlobStamp,
     sha256: String,
-    executable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct PersistedStamps {
+struct PersistedStamps {
     version: u32,
     entries: Vec<(String, BlobStamp)>,
     host_entries: Vec<(String, CachedFileStamp)>,
@@ -70,23 +69,9 @@ impl BlobStamp {
 }
 
 impl LocalCache {
-    pub(super) fn stamp_tables(&self) -> &StampTables {
-        self.stamps.get_or_init(|| {
-            let (verified_blobs, host_stamps, source_stamps) = if self.force_verify {
-                (DashMap::new(), DashMap::new(), DashMap::new())
-            } else {
-                load_verified_stamps(&self.cas_dir, &self.stamps_path)
-            };
-            StampTables {
-                verified_blobs,
-                host_stamps,
-                source_stamps,
-            }
-        })
-    }
-
     /// Atomically persists newly verified CAS and host file stamps when modified.
     pub fn flush_stamps(&self) -> Result<()> {
+        let _guard = self.stamps_flush_lock.lock();
         if !self.stamps_dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
@@ -102,13 +87,20 @@ impl LocalCache {
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let host_entries = sorted_file_stamps(&tables.host_stamps);
         let source_entries = sorted_file_stamps(&tables.source_stamps);
-        let payload = postcard::to_allocvec(&PersistedStamps {
+        let payload = match postcard::to_allocvec(&PersistedStamps {
             version: STAMP_CACHE_VERSION,
             entries,
             host_entries,
             source_entries,
         })
-        .context("serialize CAS stamp cache")?;
+        .context("serialize CAS stamp cache")
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.stamps_dirty.store(true, Ordering::Release);
+                return Err(err);
+            }
+        };
         if let Err(err) = atomic_write_bytes(&self.stamps_path, &payload, false) {
             self.stamps_dirty.store(true, Ordering::Release);
             return Err(err);
@@ -130,19 +122,15 @@ impl LocalCache {
             self.remove_host_stamp(path);
             return Ok(FileObservation::Missing);
         }
-        if let Some(obs) = self.lookup_cached_file(&self.stamp_tables().host_stamps, path, &meta) {
+        let stamp = BlobStamp::from_meta(&meta);
+        let tables = self.stamp_tables();
+        if let Some(obs) = self.lookup_cached_stamp(&tables.host_stamps, path, stamp) {
             return Ok(obs);
         }
         let (sha256, _size) = sha256_file(Path::new(path))?;
         stats.files_hashed += 1;
-        let executable = is_executable(&meta);
-        self.record_cached_file(
-            &self.stamp_tables().host_stamps,
-            path,
-            &meta,
-            &sha256,
-            executable,
-        );
+        let executable = stamp.executable;
+        self.record_cached_file(&tables.host_stamps, path, stamp, &sha256);
         Ok(FileObservation::File { sha256, executable })
     }
 
@@ -152,7 +140,11 @@ impl LocalCache {
         meta: &Metadata,
     ) -> Option<FileObservation> {
         let key = canonical_path.to_string_lossy();
-        self.lookup_cached_file(&self.stamp_tables().source_stamps, &key, meta)
+        self.lookup_cached_stamp(
+            &self.stamp_tables().source_stamps,
+            &key,
+            BlobStamp::from_meta(meta),
+        )
     }
 
     pub(crate) fn record_source_stamp(
@@ -162,30 +154,50 @@ impl LocalCache {
         sha256: &str,
         executable: bool,
     ) {
+        let _ = executable;
         let key = canonical_path.to_string_lossy();
         self.record_cached_file(
             &self.stamp_tables().source_stamps,
             &key,
-            meta,
+            BlobStamp::from_meta(meta),
             sha256,
-            executable,
         );
     }
 
     pub(crate) fn remove_source_stamp(&self, canonical_path: &Path) {
-        if let Some(tables) = self.stamps.get() {
-            let key = canonical_path.to_string_lossy();
-            self.remove_cached_file(&tables.source_stamps, key.as_ref());
+        if self.force_verify || (self.stamps.get().is_none() && !self.stamps_path.is_file()) {
+            return;
         }
+        let key = canonical_path.to_string_lossy();
+        self.remove_cached_file(&self.stamp_tables().source_stamps, key.as_ref());
     }
 
-    fn lookup_cached_file(
+    pub(super) fn stamp_tables(&self) -> &StampTables {
+        self.stamps.get_or_init(|| {
+            let (verified_blobs, host_stamps, source_stamps) = if self.force_verify {
+                (DashMap::new(), DashMap::new(), DashMap::new())
+            } else {
+                load_verified_stamps(&self.cas_dir, &self.stamps_path)
+            };
+            StampTables {
+                verified_blobs,
+                host_stamps,
+                source_stamps,
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verified_stamp_count(&self) -> usize {
+        self.stamp_tables().verified_blobs.len()
+    }
+
+    fn lookup_cached_stamp(
         &self,
         table: &DashMap<String, CachedFileStamp>,
         key: &str,
-        meta: &Metadata,
+        stamp: BlobStamp,
     ) -> Option<FileObservation> {
-        let stamp = BlobStamp::from_meta(meta);
         if self.force_verify || stamp.mtime.is_none() {
             return None;
         }
@@ -195,7 +207,7 @@ impl LocalCache {
         }
         Some(FileObservation::File {
             sha256: cached.sha256.clone(),
-            executable: cached.executable,
+            executable: cached.stamp.executable,
         })
     }
 
@@ -203,16 +215,14 @@ impl LocalCache {
         &self,
         table: &DashMap<String, CachedFileStamp>,
         key: &str,
-        meta: &Metadata,
+        stamp: BlobStamp,
         sha256: &str,
-        executable: bool,
     ) {
         table.insert(
             key.to_string(),
             CachedFileStamp {
-                stamp: BlobStamp::from_meta(meta),
+                stamp,
                 sha256: sha256.to_string(),
-                executable,
             },
         );
         self.stamps_dirty.store(true, Ordering::Release);
@@ -225,14 +235,10 @@ impl LocalCache {
     }
 
     fn remove_host_stamp(&self, path: &str) {
-        if let Some(tables) = self.stamps.get() {
-            self.remove_cached_file(&tables.host_stamps, path);
+        if self.force_verify || (self.stamps.get().is_none() && !self.stamps_path.is_file()) {
+            return;
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn verified_stamp_count(&self) -> usize {
-        self.stamp_tables().verified_blobs.len()
+        self.remove_cached_file(&self.stamp_tables().host_stamps, path);
     }
 }
 
@@ -245,7 +251,7 @@ fn sorted_file_stamps(table: &DashMap<String, CachedFileStamp>) -> Vec<(String, 
     entries
 }
 
-pub(super) fn load_verified_stamps(
+fn load_verified_stamps(
     cas_dir: &Path,
     stamps_path: &Path,
 ) -> (
@@ -266,9 +272,13 @@ pub(super) fn load_verified_stamps(
         return (blobs, hosts, sources);
     }
     for (rel, stamp) in persisted.entries {
-        if normalize_rel_path(&rel).is_ok() {
-            blobs.insert(cas_dir.join(rel), stamp);
-        }
+        let Ok(norm) = normalize_rel_path(&rel) else {
+            continue;
+        };
+        let full_path = norm
+            .split('/')
+            .fold(cas_dir.to_path_buf(), |path, part| path.join(part));
+        blobs.insert(full_path, stamp);
     }
     for (path, entry) in persisted.host_entries {
         hosts.insert(path, entry);

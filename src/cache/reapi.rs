@@ -37,7 +37,6 @@ use crate::cache::reapi_codec::GRPC_NOT_FOUND;
 use crate::cache::reapi_codec::GRPC_UNAVAILABLE;
 use crate::cache::reapi_codec::decode_action_result;
 use crate::cache::reapi_codec::decode_batch_read_response;
-use crate::cache::reapi_codec::decode_bytestream_read_response;
 use crate::cache::reapi_codec::decode_find_missing_response;
 use crate::cache::reapi_codec::decode_reapi_tree;
 use crate::cache::reapi_codec::decode_server_capabilities;
@@ -45,8 +44,9 @@ use crate::cache::reapi_codec::encode_action_result;
 use crate::cache::reapi_codec::encode_digest_field;
 use crate::cache::reapi_codec::ensure_grpc_ok;
 use crate::cache::reapi_codec::verify_batch_update_response;
+use crate::cache::reapi_codec::visit_bytestream_read_response;
 use crate::cache::reapi_transfer;
-use crate::cache::reapi_transfer::batch_entry_cost;
+use crate::cache::reapi_transfer::should_stream_blob;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
@@ -106,10 +106,6 @@ impl RemoteCache for ReapiClient {
         self.batch_download_to_local(digests, local)
     }
 
-    fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
-        self.get_action_result(action_digest)
-    }
-
     fn get_action_result_with_local(
         &self,
         action_digest: &Digest,
@@ -151,47 +147,14 @@ impl ReapiClient {
         Ok(caps)
     }
 
-    pub(super) fn ensure_capabilities(&self) -> Result<()> {
-        let mut slot = self.capabilities_lock.lock();
-        if slot.is_some() {
-            return Ok(());
-        }
-        *slot = Some(self.fetch_capabilities()?);
-        Ok(())
-    }
-
-    fn fetch_capabilities(&self) -> Result<ServerCapabilities> {
-        let mut req = Vec::new();
-        encode_string_field(&mut req, 1, &self.instance_name);
-        let resp = self.unary_with_retry(PATH_GET_CAPABILITIES, &req)?;
-        ensure_grpc_ok(resp.status, &resp.message, "GetCapabilities")?;
-        let caps = decode_server_capabilities(&resp.body)?;
-        if caps.max_batch_total_size_bytes > 0 {
-            self.max_batch_bytes
-                .store(caps.max_batch_total_size_bytes, Ordering::Relaxed);
-        }
-        Ok(caps)
-    }
-
-    /// Fetches an `ActionResult` from the remote cache, returning `Ok(None)` on `NOT_FOUND`.
-    pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
-        self.get_action_result_with_local(action_digest, None)
-    }
-
     /// Clears cached remote blob presence markers at command boundaries to avoid stale eviction assumptions.
     pub fn clear_known_remote_blobs(&self) {
         self.known_remote_blobs.clear();
     }
 
-    pub(super) fn is_known_remote(&self, sha256: &str) -> bool {
-        self.known_remote_blobs.contains(sha256)
-    }
-
-    fn remember_remote_blob(&self, sha256: &str) {
-        if self.known_remote_blobs.len() >= MAX_KNOWN_REMOTE_BLOBS {
-            self.known_remote_blobs.clear();
-        }
-        self.known_remote_blobs.insert(sha256.to_string());
+    /// Fetches an `ActionResult` from the remote cache, returning `Ok(None)` on `NOT_FOUND`.
+    pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
+        self.get_action_result_with_local(action_digest, None)
     }
 
     /// Fetches an `ActionResult`, batching missing directory `Tree` fetches and caching them in `local`.
@@ -316,10 +279,14 @@ impl ReapiClient {
         if blobs.is_empty() {
             return Ok(());
         }
-        let mut req = Vec::new();
+        let estimated = self.instance_name.len()
+            + 16
+            + blobs.iter().map(|(_, data)| data.len() + 96).sum::<usize>();
+        let mut req = Vec::with_capacity(estimated);
         encode_string_field(&mut req, 1, &self.instance_name);
+        let mut item = Vec::new();
         for (digest, data) in blobs {
-            let mut item = Vec::new();
+            item.clear();
             encode_digest_field(&mut item, 1, digest);
             encode_bytes_field(&mut item, 2, data);
             encode_message_field(&mut req, 2, &item);
@@ -346,9 +313,7 @@ impl ReapiClient {
     /// Fetches a single blob directly into `local`, streaming large blobs without full-RAM buffering.
     pub fn get_blob_to_local(&self, digest: &Digest, local: &LocalCache) -> Result<bool> {
         self.ensure_capabilities()?;
-        if digest.size_bytes >= self.stream_threshold()
-            || batch_entry_cost(digest) > self.max_batch_limit()
-        {
+        if self.should_stream(digest) {
             return self.get_blob_stream_to_local(digest, local);
         }
         let mut map = BTreeMap::new();
@@ -363,9 +328,7 @@ impl ReapiClient {
     /// Reads a single blob, automatically choosing `ByteStream/Read` when exceeding batch limits.
     pub fn get_blob(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
         self.ensure_capabilities()?;
-        if digest.size_bytes >= self.stream_threshold()
-            || batch_entry_cost(digest) > self.max_batch_limit()
-        {
+        if self.should_stream(digest) {
             return self.get_blob_stream(digest);
         }
         let mut map = BTreeMap::new();
@@ -376,9 +339,7 @@ impl ReapiClient {
     /// Uploads a single in-memory blob via `BatchUpdateBlobs` or chunked `ByteStream/Write`.
     pub fn put_blob(&self, digest: &Digest, data: &[u8]) -> Result<()> {
         self.ensure_capabilities()?;
-        if digest.size_bytes >= self.stream_threshold()
-            || batch_entry_cost(digest) > self.max_batch_limit()
-        {
+        if self.should_stream(digest) {
             return self.put_blob_stream(digest, data);
         }
         self.batch_update_blobs(&[(digest.clone(), data.to_vec())])
@@ -387,71 +348,63 @@ impl ReapiClient {
     /// Streams a file via `ByteStream/Write` in 256 KiB chunks when exceeding batch limits.
     pub fn put_blob_from_file(&self, digest: &Digest, path: &Path) -> Result<()> {
         self.ensure_capabilities()?;
-        if digest.size_bytes < self.stream_threshold()
-            && batch_entry_cost(digest) <= self.max_batch_limit()
-        {
+        if !self.should_stream(digest) {
             let bytes = fs::read(path)?;
             return self.batch_update_blobs(&[(digest.clone(), bytes)]);
         }
-        let resource = RefCell::new(self.upload_resource_name(digest));
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let state = RefCell::new((file, 0u64, false));
         let mut buffer = vec![0u8; BYTESTREAM_CHUNK_BYTES];
-        let resp = retry_unavailable(
+        self.write_bytestream(
+            digest,
             || {
                 let mut guard = state.borrow_mut();
                 guard.0.seek(SeekFrom::Start(0))?;
                 guard.1 = 0;
                 guard.2 = false;
-                *resource.borrow_mut() = self.upload_resource_name(digest);
                 Ok(())
             },
-            || {
-                self.pool.client_stream_fn(
-                    PATH_BYTESTREAM_WRITE,
-                    || {
-                        let mut guard = state.borrow_mut();
-                        guard.0.seek(SeekFrom::Start(0))?;
-                        guard.1 = 0;
-                        guard.2 = false;
-                        *resource.borrow_mut() = self.upload_resource_name(digest);
-                        Ok(())
-                    },
-                    || {
-                        let mut guard = state.borrow_mut();
-                        if guard.2 {
-                            return Ok(None);
-                        }
-                        let count = guard.0.read(&mut buffer)?;
-                        if count == 0 && guard.1 < digest.size_bytes {
-                            bail!(
-                                "file '{}' truncated during ByteStream/Write ({} < {})",
-                                path.display(),
-                                guard.1,
-                                digest.size_bytes
-                            );
-                        }
-                        let next_offset = guard.1 + count as u64;
-                        let finish = next_offset >= digest.size_bytes || count == 0;
-                        let req = encode_write_request(
-                            &resource.borrow(),
-                            guard.1,
-                            finish,
-                            &buffer[..count],
-                        );
-                        guard.1 = next_offset;
-                        if finish {
-                            guard.2 = true;
-                        }
-                        Ok(Some(req))
-                    },
-                )
+            |resource| {
+                let mut guard = state.borrow_mut();
+                if guard.2 {
+                    return Ok(None);
+                }
+                let count = guard.0.read(&mut buffer)?;
+                if count == 0 && guard.1 < digest.size_bytes {
+                    bail!(
+                        "file '{}' truncated during ByteStream/Write ({} < {})",
+                        path.display(),
+                        guard.1,
+                        digest.size_bytes
+                    );
+                }
+                let next_offset = guard.1 + count as u64;
+                let finish = next_offset >= digest.size_bytes || count == 0;
+                let req = encode_write_request(resource, guard.1, finish, &buffer[..count]);
+                guard.1 = next_offset;
+                if finish {
+                    guard.2 = true;
+                }
+                Ok(Some(req))
             },
-            |resp| resp.status,
-        )?;
-        ensure_grpc_ok(resp.status, &resp.message, "ByteStream/Write")?;
-        self.remember_remote_blob(&digest.sha256);
+        )
+    }
+
+    pub(super) fn ensure_capabilities(&self) -> Result<()> {
+        let mut slot = self.capabilities_lock.lock();
+        if slot.is_some() {
+            return Ok(());
+        }
+        *slot = Some(self.fetch_capabilities()?);
         Ok(())
+    }
+
+    pub(super) fn is_known_remote(&self, sha256: &str) -> bool {
+        self.known_remote_blobs.contains(sha256)
+    }
+
+    pub(super) fn should_stream(&self, digest: &Digest) -> bool {
+        should_stream_blob(digest, self.stream_threshold(), self.max_batch_limit())
     }
 
     pub(super) fn max_batch_limit(&self) -> u64 {
@@ -479,8 +432,9 @@ impl ReapiClient {
                     &req,
                     || writer.borrow_mut().reset(),
                     |chunk| {
-                        let slice = decode_bytestream_read_response(chunk)?;
-                        writer.borrow_mut().write_chunk(&slice)
+                        visit_bytestream_read_response(chunk, |data| {
+                            writer.borrow_mut().write_chunk(data)
+                        })
                     },
                 )
             },
@@ -548,9 +502,10 @@ impl ReapiClient {
                         Ok(())
                     },
                     |chunk| {
-                        let slice = decode_bytestream_read_response(chunk)?;
-                        data.borrow_mut().extend_from_slice(&slice);
-                        Ok(())
+                        visit_bytestream_read_response(chunk, |slice| {
+                            data.borrow_mut().extend_from_slice(slice);
+                            Ok(())
+                        })
                     },
                 )
             },
@@ -568,43 +523,73 @@ impl ReapiClient {
     }
 
     pub(super) fn put_blob_stream(&self, digest: &Digest, data: &[u8]) -> Result<()> {
-        let resource = RefCell::new(self.upload_resource_name(digest));
         let state = RefCell::new((0usize, false));
-        let resp = retry_unavailable(
+        self.write_bytestream(
+            digest,
             || {
                 *state.borrow_mut() = (0, false);
-                *resource.borrow_mut() = self.upload_resource_name(digest);
                 Ok(())
             },
+            |resource| {
+                let mut guard = state.borrow_mut();
+                if guard.1 {
+                    return Ok(None);
+                }
+                let offset = guard.0;
+                let end = (offset + BYTESTREAM_CHUNK_BYTES).min(data.len());
+                let finish = end == data.len();
+                let req = encode_write_request(resource, offset as u64, finish, &data[offset..end]);
+                guard.0 = end;
+                if finish {
+                    guard.1 = true;
+                }
+                Ok(Some(req))
+            },
+        )
+    }
+
+    fn fetch_capabilities(&self) -> Result<ServerCapabilities> {
+        let mut req = Vec::new();
+        encode_string_field(&mut req, 1, &self.instance_name);
+        let resp = self.unary_with_retry(PATH_GET_CAPABILITIES, &req)?;
+        ensure_grpc_ok(resp.status, &resp.message, "GetCapabilities")?;
+        let caps = decode_server_capabilities(&resp.body)?;
+        if caps.max_batch_total_size_bytes > 0 {
+            self.max_batch_bytes
+                .store(caps.max_batch_total_size_bytes, Ordering::Relaxed);
+        }
+        Ok(caps)
+    }
+
+    fn remember_remote_blob(&self, sha256: &str) {
+        if self.known_remote_blobs.len() >= MAX_KNOWN_REMOTE_BLOBS {
+            self.known_remote_blobs.clear();
+        }
+        self.known_remote_blobs.insert(sha256.to_string());
+    }
+
+    fn write_bytestream(
+        &self,
+        digest: &Digest,
+        reset_source: impl FnMut() -> Result<()>,
+        next_chunk: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let resource = RefCell::new(self.upload_resource_name(digest));
+        let reset_source = RefCell::new(reset_source);
+        let next_chunk = RefCell::new(next_chunk);
+        let reset = || {
+            reset_source.borrow_mut()()?;
+            *resource.borrow_mut() = self.upload_resource_name(digest);
+            Ok(())
+        };
+        let resp = retry_unavailable(
+            reset,
             || {
-                self.pool.client_stream_fn(
-                    PATH_BYTESTREAM_WRITE,
-                    || {
-                        *state.borrow_mut() = (0, false);
-                        *resource.borrow_mut() = self.upload_resource_name(digest);
-                        Ok(())
-                    },
-                    || {
-                        let mut guard = state.borrow_mut();
-                        if guard.1 {
-                            return Ok(None);
-                        }
-                        let offset = guard.0;
-                        let end = (offset + BYTESTREAM_CHUNK_BYTES).min(data.len());
-                        let finish = end == data.len();
-                        let req = encode_write_request(
-                            &resource.borrow(),
-                            offset as u64,
-                            finish,
-                            &data[offset..end],
-                        );
-                        guard.0 = end;
-                        if finish {
-                            guard.1 = true;
-                        }
-                        Ok(Some(req))
-                    },
-                )
+                self.pool
+                    .client_stream_fn(PATH_BYTESTREAM_WRITE, reset, || {
+                        let name = resource.borrow();
+                        next_chunk.borrow_mut()(&name)
+                    })
             },
             |resp| resp.status,
         )?;
@@ -707,7 +692,15 @@ fn normalize_endpoint(address: &str) -> Result<String> {
         .or_else(|| address.strip_prefix("grpc://"))
         .unwrap_or(address)
         .trim_end_matches('/');
-    if stripped.is_empty() || !stripped.contains(':') {
+    if stripped.contains("://") || stripped.contains('/') {
+        bail!(
+            "invalid REAPI address '{address}': expected host:port, http://host:port, or grpc://host:port"
+        );
+    }
+    let Some((host, port)) = stripped.rsplit_once(':') else {
+        bail!("invalid REAPI address '{address}': expected host:port");
+    };
+    if host.is_empty() || port.parse::<u16>().is_err() {
         bail!("invalid REAPI address '{address}': expected host:port");
     }
     Ok(stripped.to_string())

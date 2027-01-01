@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
@@ -99,32 +100,11 @@ impl H2cPool {
         }
     }
 
-    fn acquire_permit(&self) -> ConnectionPermit<'_> {
-        let mut active = self.in_use.lock();
-        while *active >= self.max_connections {
-            self.permit_available.wait(&mut active);
-        }
-        *active += 1;
-        ConnectionPermit { pool: self }
-    }
-
     pub(crate) fn unary(&self, path: &str, request: &[u8]) -> Result<GrpcResponse> {
-        let (status, body) = self.with_connection(
+        self.collect_response(
             || Ok(()),
-            |conn| {
-                let mut resp_body = Vec::new();
-                let status = conn.run_rpc(path, &[request.to_vec()], |msg| {
-                    resp_body.extend_from_slice(msg);
-                    Ok(())
-                })?;
-                Ok((status, resp_body))
-            },
-        )?;
-        Ok(GrpcResponse {
-            status: status.code,
-            message: status.message,
-            body,
-        })
+            |conn, on_msg| conn.run_single(path, request, on_msg),
+        )
     }
 
     pub(crate) fn server_stream_fn(
@@ -134,9 +114,7 @@ impl H2cPool {
         reset: impl FnMut() -> Result<()>,
         mut on_msg: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<GrpcStatus> {
-        self.with_connection(reset, |conn| {
-            conn.run_rpc(path, &[request.to_vec()], &mut on_msg)
-        })
+        self.with_connection(reset, |conn| conn.run_single(path, request, &mut on_msg))
     }
 
     pub(crate) fn client_stream_fn(
@@ -145,9 +123,22 @@ impl H2cPool {
         reset: impl FnMut() -> Result<()>,
         mut next_msg: impl FnMut() -> Result<Option<Vec<u8>>>,
     ) -> Result<GrpcResponse> {
+        self.collect_response(reset, |conn, on_msg| {
+            conn.run_client_stream(path, || Ok(next_msg()?.map(Cow::Owned)), on_msg)
+        })
+    }
+
+    fn collect_response(
+        &self,
+        reset: impl FnMut() -> Result<()>,
+        mut run: impl FnMut(
+            &mut H2cConnection,
+            &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> Result<GrpcStatus>,
+    ) -> Result<GrpcResponse> {
         let (status, body) = self.with_connection(reset, |conn| {
             let mut resp_body = Vec::new();
-            let status = conn.run_client_stream(path, &mut next_msg, |msg| {
+            let status = run(conn, &mut |msg| {
                 resp_body.extend_from_slice(msg);
                 Ok(())
             })?;
@@ -158,6 +149,15 @@ impl H2cPool {
             message: status.message,
             body,
         })
+    }
+
+    fn acquire_permit(&self) -> ConnectionPermit<'_> {
+        let mut active = self.in_use.lock();
+        while *active >= self.max_connections {
+            self.permit_available.wait(&mut active);
+        }
+        *active += 1;
+        ConnectionPermit { pool: self }
     }
 
     fn with_connection<T>(
@@ -287,28 +287,30 @@ impl H2cConnection {
         }
     }
 
-    fn run_rpc(
+    fn run_single(
         &mut self,
         path: &str,
-        messages: &[Vec<u8>],
-        mut on_msg: impl FnMut(&[u8]) -> Result<()>,
+        request: &[u8],
+        on_msg: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<GrpcStatus> {
-        let mut idx = 0usize;
+        let mut sent = false;
         self.run_client_stream(
             path,
             || {
-                let item = messages.get(idx).cloned();
-                idx += 1;
-                Ok(item)
+                if sent {
+                    return Ok(None);
+                }
+                sent = true;
+                Ok(Some(Cow::Borrowed(request)))
             },
-            &mut on_msg,
+            on_msg,
         )
     }
 
-    fn run_client_stream(
+    fn run_client_stream<'a>(
         &mut self,
         path: &str,
-        mut next_msg: impl FnMut() -> Result<Option<Vec<u8>>>,
+        mut next_msg: impl FnMut() -> Result<Option<Cow<'a, [u8]>>>,
         mut on_msg: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<GrpcStatus> {
         let result = self.run_client_stream_inner(path, &mut next_msg, &mut on_msg);
@@ -318,10 +320,10 @@ impl H2cConnection {
         result
     }
 
-    fn run_client_stream_inner(
+    fn run_client_stream_inner<'a>(
         &mut self,
         path: &str,
-        next_msg: &mut impl FnMut() -> Result<Option<Vec<u8>>>,
+        next_msg: &mut impl FnMut() -> Result<Option<Cow<'a, [u8]>>>,
         on_msg: &mut impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<GrpcStatus> {
         let stream_id = self.next_stream_id;
