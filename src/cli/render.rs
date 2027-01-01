@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::io::stderr;
@@ -71,8 +72,8 @@ pub fn write_command_output(
     err: &mut impl Write,
 ) {
     if ctx.mode == ResolvedUi::Json {
-        if let Ok(json_text) = serde_json::to_string_pretty(output) {
-            let _ = writeln!(out, "{json_text}");
+        if serde_json::to_writer_pretty(&mut *out, output).is_ok() {
+            let _ = writeln!(out);
         }
         return;
     }
@@ -107,7 +108,14 @@ pub fn format_action_failure(
 
 /// Prints a concise human-readable summary of a repository `WELD` manifest.
 pub fn print_repo_inspect(report: &RepoInspectReport) {
-    println!(
+    let mut out = stdout().lock();
+    write_repo_inspect(report, &mut out);
+}
+
+/// Writes a concise human-readable summary of a repository `WELD` manifest to `out`.
+pub fn write_repo_inspect(report: &RepoInspectReport, out: &mut impl Write) {
+    let _ = writeln!(
+        out,
         "Repo: {}",
         if report.name.is_empty() {
             "(unnamed)"
@@ -123,13 +131,14 @@ pub fn print_repo_inspect(report: &RepoInspectReport) {
             .or(dep.branch.as_deref())
             .map(|value| format!(" @{value}"))
             .unwrap_or_default();
-        println!("  dep {} ({}): {target}{pin}", dep.name, dep.kind);
+        let _ = writeln!(out, "  dep {} ({}): {target}{pin}", dep.name, dep.kind);
     }
     if !report.toolchains.is_empty() {
-        println!("  toolchains: {}", report.toolchains.join(", "));
+        let _ = writeln!(out, "  toolchains: {}", report.toolchains.join(", "));
     }
     if let Some(cache) = &report.remote_cache {
-        println!(
+        let _ = writeln!(
+            out,
             "  remote_cache: {} (upload={}, tls={})",
             cache.address, cache.upload, cache.tls
         );
@@ -138,18 +147,24 @@ pub fn print_repo_inspect(report: &RepoInspectReport) {
 
 /// Prints a concise human-readable summary of workspace `WELD` status and conflicts.
 pub fn print_workspace_status(report: &WorkspaceStatusReport) {
-    println!("Workspace: {}", report.root);
+    let mut out = stdout().lock();
+    write_workspace_status(report, &mut out);
+}
+
+/// Writes a concise human-readable summary of workspace `WELD` status and conflicts to `out`.
+pub fn write_workspace_status(report: &WorkspaceStatusReport, out: &mut impl Write) {
+    let _ = writeln!(out, "Workspace: {}", report.root);
     if !report.members.is_empty() {
-        println!("  members: {}", report.members.join(", "));
+        let _ = writeln!(out, "  members: {}", report.members.join(", "));
     }
     for repo in &report.repos {
         let state = if repo.exists { "ok" } else { "missing" };
-        println!("  repo {} [{}]: {}", repo.name, state, repo.path);
+        let _ = writeln!(out, "  repo {} [{}]: {}", repo.name, state, repo.path);
     }
     for conflict in &report.conflicts {
-        println!("  conflict {}", conflict.canonical_origin);
+        let _ = writeln!(out, "  conflict {}", conflict.canonical_origin);
         for pin in &conflict.pins {
-            println!("    {} ({}): {}", pin.owner, pin.dep_name, pin.rev);
+            let _ = writeln!(out, "    {} ({}): {}", pin.owner, pin.dep_name, pin.rev);
         }
     }
 }
@@ -226,13 +241,9 @@ fn write_interactive(
                 output.targets.len()
             );
         }
-        "clean" => {
-            let _ = writeln!(err, "{}", format_clean_message(output.clean_report, false));
+        other => {
+            write_clean_or_lock(other, output.clean_report, err);
         }
-        "lock" => {
-            let _ = writeln!(err, "Wrote WELD.lock");
-        }
-        _ => {}
     }
 }
 
@@ -285,11 +296,7 @@ fn write_interactive_tests(
             if !case.diagnostics.is_empty() {
                 let _ = writeln!(err, "    {}", case.diagnostics);
             }
-            for log in [&case.stdout, &case.stderr] {
-                if !log.is_empty() {
-                    let _ = writeln!(err, "{}", log.trim_end());
-                }
-            }
+            write_test_case_logs(&case.stdout, &case.stderr, err);
         }
     }
     let summary_prefix = if output.ok {
@@ -313,40 +320,7 @@ fn write_agent(
 ) {
     let duration = format_duration(output.stats.duration_ms);
     if output.command == "test" {
-        let (passed_cases, failed_cases, cached_cases) = tally_tests(output);
-        if output.ok {
-            let _ = writeln!(
-                err,
-                "ok: test {passed_cases} passed ({cached_cases} cached) in {duration}"
-            );
-            return;
-        }
-        if !suppress_error && output.test_reports.is_empty() {
-            write_failure_or_error(output, ctx, repo_root, err);
-        }
-        for report in output.test_reports.iter().filter(|r| !r.passed) {
-            for case in report
-                .cases
-                .iter()
-                .filter(|case| case.outcome == TestOutcome::Fail)
-            {
-                let suffix = if case.diagnostics.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", case.diagnostics)
-                };
-                let _ = writeln!(err, "FAIL {} {}{suffix}", report.label, case.id);
-                let combined = combine_logs(&case.stderr, &case.stdout);
-                if !combined.is_empty() {
-                    let bounded = bound_agent_text(&combined, repo_root);
-                    let _ = writeln!(err, "{bounded}");
-                }
-            }
-        }
-        let _ = writeln!(
-            err,
-            "fail: test {passed_cases} passed, {failed_cases} failed in {duration}"
-        );
+        write_agent_tests(output, ctx, suppress_error, repo_root, err);
         return;
     }
     if !output.ok {
@@ -374,6 +348,70 @@ fn write_agent(
         }
         _ => {}
     }
+}
+
+fn write_agent_tests(
+    output: &CommandOutput,
+    ctx: UiContext,
+    suppress_error: bool,
+    repo_root: Option<&Path>,
+    err: &mut impl Write,
+) {
+    let duration = format_duration(output.stats.duration_ms);
+    let (passed_cases, failed_cases, cached_cases) = tally_tests(output);
+    if output.ok {
+        let _ = writeln!(
+            err,
+            "ok: test {passed_cases} passed ({cached_cases} cached) in {duration}"
+        );
+        return;
+    }
+    if !suppress_error && output.test_reports.is_empty() {
+        write_failure_or_error(output, ctx, repo_root, err);
+    }
+    let mut rendered_cases = Vec::new();
+    let mut full_logs = Vec::new();
+    for report in output.test_reports.iter().filter(|r| !r.passed) {
+        for case in report
+            .cases
+            .iter()
+            .filter(|case| case.outcome == TestOutcome::Fail)
+        {
+            let suffix = if case.diagnostics.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", case.diagnostics)
+            };
+            let combined = combine_logs(&case.stderr, &case.stdout);
+            let bounded = if combined.is_empty() {
+                None
+            } else {
+                let (body, truncated) = bound_agent_text(&combined);
+                if truncated {
+                    full_logs.push(format!("=== {} {} ===\n{combined}", report.label, case.id));
+                }
+                Some((body, truncated))
+            };
+            rendered_cases.push((&report.label, &case.id, suffix, bounded));
+        }
+    }
+    let log_written =
+        !full_logs.is_empty() && write_last_failure_log(&full_logs.join("\n\n"), repo_root);
+    for (label, case_id, suffix, bounded) in rendered_cases {
+        let _ = writeln!(err, "FAIL {label} {case_id}{suffix}");
+        if let Some((body, truncated)) = bounded {
+            let text = if truncated {
+                append_truncation_note(body, log_written)
+            } else {
+                body
+            };
+            let _ = writeln!(err, "{text}");
+        }
+    }
+    let _ = writeln!(
+        err,
+        "fail: test {passed_cases} passed, {failed_cases} failed in {duration}"
+    );
 }
 
 fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &mut impl Write) {
@@ -418,13 +456,29 @@ fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &
                 output.stats.action_cache_remote_hits
             );
         }
+        other => {
+            write_clean_or_lock(other, output.clean_report, err);
+        }
+    }
+}
+
+fn write_clean_or_lock(command: &str, report: Option<CleanReport>, err: &mut impl Write) {
+    match command {
         "clean" => {
-            let _ = writeln!(err, "{}", format_clean_message(output.clean_report, false));
+            let _ = writeln!(err, "{}", format_clean_message(report, false));
         }
         "lock" => {
             let _ = writeln!(err, "Wrote WELD.lock");
         }
         _ => {}
+    }
+}
+
+fn write_test_case_logs(stdout: &str, stderr: &str, err: &mut impl Write) {
+    for log in [stdout, stderr] {
+        if !log.is_empty() {
+            let _ = writeln!(err, "{}", log.trim_end());
+        }
     }
 }
 
@@ -451,24 +505,21 @@ fn write_ci_tests(
             if !case.diagnostics.is_empty() {
                 let _ = writeln!(err, "    {}", case.diagnostics);
             }
-            if case.outcome == TestOutcome::Fail {
-                for log in [&case.stdout, &case.stderr] {
-                    if !log.is_empty() {
-                        let _ = writeln!(err, "{}", log.trim_end());
-                    }
-                }
-                if ctx.github_actions {
-                    let msg = first_non_empty_line(&case.stderr)
-                        .or_else(|| first_non_empty_line(&case.stdout))
-                        .unwrap_or(case.diagnostics.as_str());
-                    let _ = writeln!(
-                        err,
-                        "::error title={} {}::{}",
-                        escape_gha_property(&report.label),
-                        escape_gha_property(&case.id),
-                        escape_gha_message(msg)
-                    );
-                }
+            if case.outcome != TestOutcome::Fail {
+                continue;
+            }
+            write_test_case_logs(&case.stdout, &case.stderr, err);
+            if ctx.github_actions {
+                let msg = first_non_empty_line(&case.stderr)
+                    .or_else(|| first_non_empty_line(&case.stdout))
+                    .unwrap_or(case.diagnostics.as_str());
+                let _ = writeln!(
+                    err,
+                    "::error title={} {}::{}",
+                    escape_gha_property(&report.label),
+                    escape_gha_property(&case.id),
+                    escape_gha_message(msg)
+                );
             }
         }
     }
@@ -490,36 +541,28 @@ fn write_failure_or_error(
         return;
     }
     if let Some(message) = &output.error {
-        let text = if ctx.mode == ResolvedUi::Agent {
-            bound_agent_text(message, repo_root)
+        let text: Cow<'_, str> = if ctx.mode == ResolvedUi::Agent {
+            let (body, truncated) = bound_agent_text(message);
+            if truncated {
+                let log_written = write_last_failure_log(message, repo_root);
+                Cow::Owned(append_truncation_note(body, log_written))
+            } else {
+                Cow::Owned(body)
+            }
         } else {
-            message.clone()
+            Cow::Borrowed(message.as_str())
         };
         let _ = writeln!(err, "error: {text}");
     }
 }
 
 fn format_full_action_failure(failure: &ActionFailure, ctx: UiContext) -> String {
-    let header = red_bold(
-        ctx,
-        &format!(
-            "error: target '{}' action '{}' ({}) failed (exit {})",
-            failure.target, failure.category, failure.identifier, failure.exit_code
-        ),
-    );
-    let mut lines = vec![header];
+    let mut sections = vec![red_bold(ctx, &action_failure_header(failure))];
     if !failure.command.is_empty() {
-        lines.push(format!("command: {}", failure.command.join(" ")));
+        sections.push(format!("command: {}", failure.command.join(" ")));
     }
-    let stderr_text = failure.stderr.trim_end();
-    if !stderr_text.is_empty() {
-        lines.push(format!("stderr:\n{stderr_text}"));
-    }
-    let stdout_text = failure.stdout.trim_end();
-    if !stdout_text.is_empty() {
-        lines.push(format!("stdout:\n{stdout_text}"));
-    }
-    lines.join("\n")
+    push_failure_streams(&mut sections, failure);
+    sections.join("\n")
 }
 
 fn format_agent_action_failure(failure: &ActionFailure, repo_root: Option<&Path>) -> String {
@@ -531,15 +574,18 @@ fn format_agent_action_failure(failure: &ActionFailure, repo_root: Option<&Path>
     if raw_body.is_empty() {
         return header;
     }
-    let bounded = bound_agent_text(&raw_body, repo_root);
+    let (body, truncated) = bound_agent_text(&raw_body);
+    let bounded = if truncated {
+        let log_written = write_last_failure_log(&raw_body, repo_root);
+        append_truncation_note(body, log_written)
+    } else {
+        body
+    };
     format!("{header}\n{bounded}")
 }
 
 fn format_ci_action_failure(failure: &ActionFailure, ctx: UiContext) -> String {
-    let mut sections = vec![format!(
-        "error: target '{}' action '{}' ({}) failed (exit {})",
-        failure.target, failure.category, failure.identifier, failure.exit_code
-    )];
+    let mut sections = vec![action_failure_header(failure)];
     let cmd_line = failure.command.join(" ");
     if !cmd_line.is_empty() {
         if ctx.github_actions && cmd_line.len() > GHA_COMMAND_GROUP_THRESHOLD {
@@ -548,14 +594,7 @@ fn format_ci_action_failure(failure: &ActionFailure, ctx: UiContext) -> String {
             sections.push(format!("command: {cmd_line}"));
         }
     }
-    let stderr_text = failure.stderr.trim_end();
-    if !stderr_text.is_empty() {
-        sections.push(format!("stderr:\n{stderr_text}"));
-    }
-    let stdout_text = failure.stdout.trim_end();
-    if !stdout_text.is_empty() {
-        sections.push(format!("stdout:\n{stdout_text}"));
-    }
+    push_failure_streams(&mut sections, failure);
     if ctx.github_actions {
         let detail = first_non_empty_line(&failure.stderr)
             .or_else(|| first_non_empty_line(&failure.stdout))
@@ -571,6 +610,24 @@ fn format_ci_action_failure(failure: &ActionFailure, ctx: UiContext) -> String {
     sections.join("\n")
 }
 
+fn action_failure_header(failure: &ActionFailure) -> String {
+    format!(
+        "error: target '{}' action '{}' ({}) failed (exit {})",
+        failure.target, failure.category, failure.identifier, failure.exit_code
+    )
+}
+
+fn push_failure_streams(sections: &mut Vec<String>, failure: &ActionFailure) {
+    let stderr_text = failure.stderr.trim_end();
+    if !stderr_text.is_empty() {
+        sections.push(format!("stderr:\n{stderr_text}"));
+    }
+    let stdout_text = failure.stdout.trim_end();
+    if !stdout_text.is_empty() {
+        sections.push(format!("stdout:\n{stdout_text}"));
+    }
+}
+
 fn combine_logs(stderr_text: &str, stdout_text: &str) -> String {
     let err = stderr_text.trim_end();
     let out = stdout_text.trim_end();
@@ -583,14 +640,14 @@ fn combine_logs(stderr_text: &str, stdout_text: &str) -> String {
     format!("{err}\n{out}")
 }
 
-fn bound_agent_text(raw: &str, repo_root: Option<&Path>) -> String {
+fn bound_agent_text(raw: &str) -> (String, bool) {
     let stripped = strip_ansi(raw);
     let collapsed = collapse_blank_lines(&stripped);
     let lines: Vec<&str> = collapsed.lines().collect();
     let exceeds_lines = lines.len() > AGENT_MAX_LINES;
     let exceeds_bytes = collapsed.len() > AGENT_MAX_BYTES;
     if !exceeds_lines && !exceeds_bytes {
-        return collapsed;
+        return (collapsed, false);
     }
     let mut kept = if exceeds_lines {
         let head = lines[..AGENT_HEAD_LINES].join("\n");
@@ -605,10 +662,15 @@ fn bound_agent_text(raw: &str, repo_root: Option<&Path>) -> String {
         let tail = ceil_char_suffix(&kept, half);
         kept = format!("{head}\n...\n{tail}");
     }
-    let log_note = write_last_failure_log(raw, repo_root)
-        .map(|_| format!("\n[truncated; full log: {LAST_FAILURE_LOG_REL}]"))
-        .unwrap_or_else(|| "\n[truncated]".to_string());
-    format!("{kept}{log_note}")
+    (kept, true)
+}
+
+fn append_truncation_note(body: String, log_written: bool) -> String {
+    if log_written {
+        format!("{body}\n[truncated; full log: {LAST_FAILURE_LOG_REL}]")
+    } else {
+        format!("{body}\n[truncated]")
+    }
 }
 
 fn collapse_blank_lines(input: &str) -> String {
@@ -625,13 +687,17 @@ fn collapse_blank_lines(input: &str) -> String {
     out.join("\n")
 }
 
-fn write_last_failure_log(raw: &str, repo_root: Option<&Path>) -> Option<()> {
-    let root = repo_root?;
+fn write_last_failure_log(raw: &str, repo_root: Option<&Path>) -> bool {
+    let Some(root) = repo_root else {
+        return false;
+    };
     let log_path = root.join(LAST_FAILURE_LOG_REL);
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent).ok()?;
+    if let Some(parent) = log_path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
     }
-    fs::write(log_path, raw).ok()
+    fs::write(log_path, raw).is_ok()
 }
 
 fn floor_char_slice(text: &str, max_bytes: usize) -> &str {
@@ -736,16 +802,32 @@ fn first_non_empty_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-fn escape_gha_property(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-        .replace(':', "%3A")
-        .replace(',', "%2C")
+fn escape_gha_property(text: &str) -> Cow<'_, str> {
+    escape_gha(text, true)
 }
 
-fn escape_gha_message(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
+fn escape_gha_message(text: &str) -> Cow<'_, str> {
+    escape_gha(text, false)
+}
+
+fn escape_gha(text: &str, escape_delimiters: bool) -> Cow<'_, str> {
+    let replacement = |ch: char| match ch {
+        '%' => Some("%25"),
+        '\r' => Some("%0D"),
+        '\n' => Some("%0A"),
+        ':' if escape_delimiters => Some("%3A"),
+        ',' if escape_delimiters => Some("%2C"),
+        _ => None,
+    };
+    if !text.chars().any(|ch| replacement(ch).is_some()) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match replacement(ch) {
+            Some(escaped) => out.push_str(escaped),
+            None => out.push(ch),
+        }
+    }
+    Cow::Owned(out)
 }

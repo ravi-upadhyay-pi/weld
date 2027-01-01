@@ -40,8 +40,8 @@ pub(super) fn try_lock_daemon(repo_root: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Computes and prepares the private per-repo Unix domain socket path.
-pub(super) fn compute_socket_path(repo_root: &Path) -> Result<PathBuf> {
+/// Computes the private per-repo Unix domain socket path without touching the filesystem.
+pub(super) fn socket_path(repo_root: &Path) -> Result<PathBuf> {
     let digest = sha256_bytes(repo_root.as_os_str().as_bytes());
     let file_name = format!("{}.sock", &digest[..16]);
     let fallback_dir = PathBuf::from(format!("/tmp/weld-{}", unsafe { libc::geteuid() }));
@@ -52,7 +52,6 @@ pub(super) fn compute_socket_path(repo_root: &Path) -> Result<PathBuf> {
         .map(|dir| dir.join("weld"))
         .filter(|dir| dir.join(&file_name).as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES)
         .unwrap_or(fallback_dir);
-    ensure_private_cache_dir(&runtime_dir)?;
     let sock_path = runtime_dir.join(file_name);
     if sock_path.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
         bail!(
@@ -60,6 +59,14 @@ pub(super) fn compute_socket_path(repo_root: &Path) -> Result<PathBuf> {
             sock_path.display()
         );
     }
+    Ok(sock_path)
+}
+
+/// Computes the per-repo socket path and ensures its private parent directory exists.
+pub(super) fn prepare_socket_path(repo_root: &Path) -> Result<PathBuf> {
+    let sock_path = socket_path(repo_root)?;
+    let parent = sock_path.parent().expect("socket path has parent dir");
+    ensure_private_cache_dir(parent)?;
     Ok(sock_path)
 }
 
@@ -103,7 +110,7 @@ pub(super) fn cleanup_stale_files(repo_root: &Path) {
     if let Some(meta) = read_meta(&meta_path(repo_root)) {
         let _ = fs::remove_file(&meta.socket_path);
     }
-    if let Ok(path) = compute_socket_path(repo_root) {
+    if let Ok(path) = socket_path(repo_root) {
         let _ = fs::remove_file(path);
     }
     let _ = fs::remove_file(meta_path(repo_root));

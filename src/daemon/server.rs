@@ -42,9 +42,9 @@ use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::BuildPhase;
 use crate::cli::progress::ProgressReporter;
-use crate::daemon::paths::compute_socket_path;
 use crate::daemon::paths::current_exe_meta;
 use crate::daemon::paths::meta_path;
+use crate::daemon::paths::prepare_socket_path;
 use crate::daemon::paths::try_lock_daemon;
 use crate::daemon::protocol::ClientRequest;
 use crate::daemon::protocol::CommandResponse;
@@ -53,6 +53,7 @@ use crate::daemon::protocol::PreparedRun;
 use crate::daemon::protocol::ServerFrame;
 use crate::daemon::protocol::read_frame;
 use crate::daemon::protocol::write_frame;
+use crate::daemon::supports_daemon_command;
 use crate::engine::WorkspaceRuntime;
 use crate::engine::commands::command_name;
 use crate::engine::commands::failed_output_from_error;
@@ -85,12 +86,26 @@ struct ServerState {
     shutdown: AtomicBool,
 }
 
-struct ActiveRunGuard<'a>(&'a ServerState);
+struct ActiveActivityGuard<'a> {
+    counter: &'a AtomicUsize,
+    last_activity: &'a Mutex<Instant>,
+}
 
-impl Drop for ActiveRunGuard<'_> {
+impl<'a> ActiveActivityGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, last_activity: &'a Mutex<Instant>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        *last_activity.lock() = Instant::now();
+        Self {
+            counter,
+            last_activity,
+        }
+    }
+}
+
+impl Drop for ActiveActivityGuard<'_> {
     fn drop(&mut self) {
-        *self.0.last_activity.lock() = Instant::now();
-        self.0.active_runs.fetch_sub(1, Ordering::AcqRel);
+        *self.last_activity.lock() = Instant::now();
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -99,15 +114,6 @@ struct SweepRunningGuard<'a>(&'a AtomicBool);
 impl Drop for SweepRunningGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
-    }
-}
-
-struct ActiveWatcherGuard<'a>(&'a ServerState);
-
-impl Drop for ActiveWatcherGuard<'_> {
-    fn drop(&mut self) {
-        *self.0.last_activity.lock() = Instant::now();
-        self.0.active_watchers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -122,16 +128,15 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     SHUTDOWN_SIGNALED.store(false, Ordering::Release);
     install_shutdown_handlers();
     let runtime = WorkspaceRuntime::open(repo_root, true, None)?;
-    let sock_path = compute_socket_path(repo_root)?;
-    let meta = current_exe_meta(&sock_path)?;
-    let encoded_meta = serde_json::to_vec_pretty(&meta)?;
-    atomic_write_bytes(&meta_file, &encoded_meta, false)?;
-    let _ = fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path)
-        .with_context(|| format!("bind daemon socket {}", sock_path.display()))?;
-    fs::set_permissions(&sock_path, Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod daemon socket {}", sock_path.display()))?;
-    listener.set_nonblocking(true)?;
+    let sock_path = prepare_socket_path(repo_root)?;
+    let listener = bind_daemon_socket(&sock_path)?;
+    let meta = match write_daemon_meta(&meta_file, &sock_path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = fs::remove_file(&sock_path);
+            return Err(err);
+        }
+    };
     let idle_timeout = read_idle_timeout();
     let state = Arc::new(ServerState {
         runtime,
@@ -185,6 +190,7 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
             Err(_) => break,
         }
     }
+    state.shutdown.store(true, Ordering::Release);
     drop(listener);
     for handle in workers {
         let _ = handle.join();
@@ -198,6 +204,27 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     let _ = fs::remove_file(&socket_to_remove);
     let _ = fs::remove_file(&meta_to_remove);
     Ok(())
+}
+
+fn bind_daemon_socket(sock_path: &Path) -> Result<UnixListener> {
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path)
+        .with_context(|| format!("bind daemon socket {}", sock_path.display()))?;
+    let init = fs::set_permissions(sock_path, Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod daemon socket {}", sock_path.display()))
+        .and_then(|()| listener.set_nonblocking(true).map_err(Into::into));
+    if let Err(err) = init {
+        let _ = fs::remove_file(sock_path);
+        return Err(err);
+    }
+    Ok(listener)
+}
+
+fn write_daemon_meta(meta_file: &Path, sock_path: &Path) -> Result<DaemonMeta> {
+    let meta = current_exe_meta(sock_path)?;
+    let encoded_meta = serde_json::to_vec_pretty(&meta)?;
+    atomic_write_bytes(meta_file, &encoded_meta, false)?;
+    Ok(meta)
 }
 
 fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle<()>>) {
@@ -220,6 +247,7 @@ fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle
             .unwrap_or(0)
     });
     if stale_days == 0 {
+        *state.last_sweep.lock() = Some(Instant::now());
         return;
     }
     if state.sweep_running.swap(true, Ordering::AcqRel) {
@@ -232,6 +260,7 @@ fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle
         let max_age = Duration::from_secs(u64::from(stale_days) * 86_400);
         let cancel = || {
             sweep_state.shutdown.load(Ordering::Acquire)
+                || SHUTDOWN_SIGNALED.load(Ordering::Acquire)
                 || sweep_state.active_runs.load(Ordering::Acquire) > 0
         };
         let _ = sweep_state
@@ -252,10 +281,6 @@ fn reap_finished_workers(workers: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-extern "C" fn handle_shutdown_signal(_sig: c_int) {
-    SHUTDOWN_SIGNALED.store(true, Ordering::Release);
-}
-
 fn install_shutdown_handlers() {
     let mut action: sigaction = unsafe { mem::zeroed() };
     action.sa_sigaction = handle_shutdown_signal as *const () as usize;
@@ -264,6 +289,10 @@ fn install_shutdown_handlers() {
         libc::sigaction(SIGTERM, &action, ptr::null_mut());
         libc::sigaction(SIGINT, &action, ptr::null_mut());
     }
+}
+
+extern "C" fn handle_shutdown_signal(_sig: c_int) {
+    SHUTDOWN_SIGNALED.store(true, Ordering::Release);
 }
 
 fn verify_peer_uid(stream: &UnixStream) -> bool {
@@ -326,14 +355,15 @@ fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
         }
         ClientRequest::Flush => {
             let _cmd_guard = state.command_lock.lock();
-            let resp = match state.runtime.flush_state() {
-                Ok(flushed) => CommandResponse::ok(
+            let frame = match state.runtime.flush_state() {
+                Ok(flushed) => ServerFrame::Flushed(flushed),
+                Err(err) => ServerFrame::Finished(CommandResponse::err(
                     state.meta.pid,
-                    Some(if flushed { "true" } else { "false" }.to_string()),
-                ),
-                Err(err) => CommandResponse::err(state.meta.pid, 1, format!("{err:#}")),
+                    1,
+                    format!("{err:#}"),
+                )),
             };
-            let _ = write_frame(&mut stream, &ServerFrame::Finished(resp));
+            let _ = write_frame(&mut stream, &frame);
         }
         ClientRequest::WaitChanges { debounce_ms } => {
             handle_wait_changes(&state, &mut stream, debounce_ms);
@@ -346,8 +376,8 @@ fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
             if state.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            state.active_runs.fetch_add(1, Ordering::AcqRel);
-            let _active_guard = ActiveRunGuard(&state);
+            let _active_guard =
+                ActiveActivityGuard::enter(&state.active_runs, &state.last_activity);
             let _cmd_guard = state.command_lock.lock();
             *state.last_activity.lock() = Instant::now();
             let writer = Arc::new(Mutex::new(stream));
@@ -370,6 +400,16 @@ fn execute_daemon_request(
         Ok(args) => args,
         Err(err) => return CommandResponse::err(state.meta.pid, 2, err.to_string()),
     };
+    if !supports_daemon_command(&parsed.command) {
+        return CommandResponse::err(
+            state.meta.pid,
+            2,
+            format!(
+                "command '{}' is not supported by the daemon",
+                command_name(&parsed.command)
+            ),
+        );
+    }
     let progress = if stream_events {
         let event_writer = Arc::clone(writer);
         ProgressReporter::with_sink(Arc::new(move |event| {
@@ -378,28 +418,15 @@ fn execute_daemon_request(
     } else {
         ProgressReporter::disabled()
     };
-    if let Command::Run { target, args, .. } = &parsed.command {
-        return match prepare_daemon_run(
-            &state.runtime,
-            &parsed,
-            target,
-            args,
-            cwd,
-            &progress,
-            start,
-        ) {
-            Ok((output, run_exec)) => {
-                CommandResponse::from_output(state.meta.pid, output, run_exec)
-            }
-            Err(err) => CommandResponse::from_output(
-                state.meta.pid,
-                failed_output_from_error("run", &err),
-                None,
-            ),
-        };
-    }
-    match execute_on_runtime(&state.runtime, &parsed, cwd, &progress, start) {
-        Ok(output) => CommandResponse::from_output(state.meta.pid, output, None),
+    let result = match &parsed.command {
+        Command::Run { target, args, .. } => {
+            prepare_daemon_run(&state.runtime, &parsed, target, args, cwd, &progress, start)
+        }
+        _ => execute_on_runtime(&state.runtime, &parsed, cwd, &progress, start)
+            .map(|output| (output, None)),
+    };
+    match result {
+        Ok((output, run_exec)) => CommandResponse::from_output(state.meta.pid, output, run_exec),
         Err(err) => CommandResponse::from_output(
             state.meta.pid,
             failed_output_from_error(command_name(&parsed.command), &err),
@@ -409,20 +436,13 @@ fn execute_daemon_request(
 }
 
 fn handle_wait_changes(state: &ServerState, stream: &mut UnixStream, debounce_ms: u64) {
-    state.active_watchers.fetch_add(1, Ordering::AcqRel);
-    let _guard = ActiveWatcherGuard(state);
+    let _guard = ActiveActivityGuard::enter(&state.active_watchers, &state.last_activity);
     let debounce = Duration::from_millis(debounce_ms);
     let slice = Duration::from_millis(POLL_INTERVAL_MS as u64);
     let cancel = AtomicBool::new(false);
     loop {
         if state.shutdown.load(Ordering::Acquire) || SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
-            let _ = write_frame(
-                stream,
-                &ServerFrame::Finished(CommandResponse::ok(
-                    state.meta.pid,
-                    Some("shutdown".to_string()),
-                )),
-            );
+            let _ = write_frame(stream, &ServerFrame::Shutdown);
             return;
         }
         if client_disconnected(stream) {
@@ -434,13 +454,7 @@ fn handle_wait_changes(state: &ServerState, stream: &mut UnixStream, debounce_ms
             .wait_for_changes(debounce, slice, &cancel)
         {
             WatchWaitStatus::Changed => {
-                let _ = write_frame(
-                    stream,
-                    &ServerFrame::Finished(CommandResponse::ok(
-                        state.meta.pid,
-                        Some("changed".to_string()),
-                    )),
-                );
+                let _ = write_frame(stream, &ServerFrame::WatchChanged);
                 return;
             }
             WatchWaitStatus::Unsupported => {

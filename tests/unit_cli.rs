@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,10 +12,13 @@ use tempfile::tempdir;
 
 use super::*;
 use crate::cli::progress::BuildPhase;
+use crate::cli::progress::ProgressReporter;
 use crate::cli::progress::UiEvent;
 use crate::cli::progress::UiRenderer;
 use crate::cli::render::format_action_failure;
 use crate::cli::render::write_command_output;
+use crate::cli::render::write_repo_inspect;
+use crate::cli::render::write_workspace_status;
 use crate::cli::ui::ResolvedUi;
 use crate::cli::ui::UiContext;
 use crate::cli::ui::resolve_ui_context;
@@ -24,6 +28,12 @@ use crate::model::ActionFailure;
 use crate::model::AqueryAction;
 use crate::model::CommandOutput;
 use crate::model::Stats;
+use crate::model::TargetTestReport;
+use crate::model::TestCaseReport;
+use crate::model::TestOutcome;
+use crate::repo::RepoInspectReport;
+use crate::repo::WorkspaceStatusReport;
+use crate::supports_stats_json;
 
 #[test]
 fn test_exact_case_preserves_rerun_filter_and_json() {
@@ -762,4 +772,279 @@ fn daemon_subcommands_and_no_daemon_flag_parse() {
     assert!(start_ok);
     assert!(stop_ok);
     assert!(status_ok);
+}
+
+#[test]
+fn ui_renderer_after_error_suppresses_progress_and_ci_milestones() {
+    // Arrange: interactive and CI renderers capturing emitted chunks.
+    let interactive_chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let interactive_sink = Arc::clone(&interactive_chunks);
+    let interactive = UiRenderer::with_sink(
+        UiContext {
+            mode: ResolvedUi::Interactive,
+            color: false,
+            github_actions: false,
+            term_width: 80,
+        },
+        Arc::new(move |chunk| interactive_sink.lock().push(chunk.to_string())),
+    );
+    let ci_chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ci_sink = Arc::clone(&ci_chunks);
+    let ci = UiRenderer::with_sink(
+        UiContext {
+            mode: ResolvedUi::Ci,
+            color: false,
+            github_actions: false,
+            term_width: 80,
+        },
+        Arc::new(move |chunk| ci_sink.lock().push(chunk.to_string())),
+    );
+    let base = Instant::now();
+
+    // Act: emit an error in each mode, then send follow-up completion and ticks.
+    interactive.apply_at(
+        UiEvent::ErrorMessage {
+            message: "boom".to_string(),
+        },
+        base,
+    );
+    interactive.apply_at(
+        UiEvent::WorkItemFinished {
+            owner: "//:a".to_string(),
+            idx: 0,
+            failed: false,
+        },
+        base + Duration::from_secs(1),
+    );
+    interactive.tick_at(base + Duration::from_secs(2));
+    ci.apply_at(
+        UiEvent::ErrorMessage {
+            message: "boom".to_string(),
+        },
+        base,
+    );
+    ci.tick_at(base + Duration::from_secs(10));
+
+    // Assert: only the single immediate error line is emitted in each mode.
+    assert_eq!(interactive_chunks.lock().as_slice(), ["error: boom\n"]);
+    assert_eq!(ci_chunks.lock().as_slice(), ["error: boom\n"]);
+}
+
+#[test]
+fn truncate_visible_osc_and_two_char_escapes_preserve_sequences() {
+    // Arrange: strings carrying OSC-8 hyperlink (BEL and ST) and 2-char escapes.
+    let osc_bel = "\x1b]8;;https://example.com\x07hello world\x1b]8;;\x07";
+    let osc_st = "\x1b]8;;https://example.com\x1b\\hello world\x1b]8;;\x1b\\";
+    let two_char = "\x1b7hello world\x1b8";
+
+    // Act: truncate to 8 visible chars, narrow width 2, and non-truncating width 20.
+    let trunc_bel = truncate_visible(osc_bel, 8);
+    let trunc_st = truncate_visible(osc_st, 8);
+    let trunc_two = truncate_visible(two_char, 8);
+    let narrow = truncate_visible(osc_bel, 2);
+    let full = truncate_visible(osc_bel, 20);
+
+    // Assert: visible budgets match without slicing any escape sequence.
+    assert_eq!(strip_ansi(&trunc_bel), "hello...");
+    assert!(trunc_bel.starts_with("\x1b]8;;https://example.com\x07hello..."));
+    assert_eq!(strip_ansi(&trunc_st), "hello...");
+    assert!(trunc_st.starts_with("\x1b]8;;https://example.com\x1b\\hello..."));
+    assert_eq!(strip_ansi(&trunc_two), "hello...");
+    assert!(trunc_two.starts_with("\x1b7hello..."));
+    assert_eq!(narrow, "he");
+    assert_eq!(full, osc_bel);
+}
+
+#[test]
+fn write_command_output_agent_multiple_truncated_failures_preserves_all_logs() {
+    // Arrange: two failing test cases each exceeding AGENT_MAX_LINES.
+    let dir = tempdir().unwrap();
+    let case_one_log: String = (1..=60)
+        .map(|idx| format!("case-one-line-{idx}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let case_two_log: String = (1..=60)
+        .map(|idx| format!("case-two-line-{idx}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = CommandOutput {
+        command: "test".to_string(),
+        ok: false,
+        error: None,
+        failure: None,
+        targets: vec!["//:suite".to_string()],
+        aquery_actions: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: vec![TargetTestReport {
+            label: "//:suite".to_string(),
+            passed: false,
+            cases: vec![
+                TestCaseReport {
+                    id: "case_one".to_string(),
+                    outcome: TestOutcome::Fail,
+                    cached: false,
+                    diagnostics: String::new(),
+                    stdout: String::new(),
+                    stderr: case_one_log,
+                    duration_ms: 5,
+                    origin_run_id: 1,
+                },
+                TestCaseReport {
+                    id: "case_two".to_string(),
+                    outcome: TestOutcome::Fail,
+                    cached: false,
+                    diagnostics: String::new(),
+                    stdout: String::new(),
+                    stderr: case_two_log,
+                    duration_ms: 5,
+                    origin_run_id: 1,
+                },
+            ],
+        }],
+        clean_report: None,
+        run_exit_code: None,
+        stats: Stats::default(),
+    };
+    let agent = UiContext {
+        mode: ResolvedUi::Agent,
+        color: false,
+        github_actions: false,
+        term_width: 80,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    // Act: render the failing test output in Agent mode.
+    write_command_output(
+        &output,
+        agent,
+        false,
+        false,
+        Some(dir.path()),
+        &mut out,
+        &mut err,
+    );
+
+    // Assert: both cases reference last-failure.log and both middle lines are preserved.
+    let err_text = String::from_utf8(err).unwrap();
+    assert_eq!(
+        err_text.matches("weld-out/logs/last-failure.log").count(),
+        2
+    );
+    let saved = fs::read_to_string(dir.path().join("weld-out/logs/last-failure.log")).unwrap();
+    assert!(saved.contains("=== //:suite case_one ==="));
+    assert!(saved.contains("case-one-line-30"));
+    assert!(saved.contains("=== //:suite case_two ==="));
+    assert!(saved.contains("case-two-line-30"));
+}
+
+#[test]
+fn progress_reporter_non_live_modes_report_disabled() {
+    // Arrange: reporters backed by Agent, Quiet, Json, Interactive, Ci, Sink, and Disabled.
+    let make_reporter = |mode| {
+        ProgressReporter::with_renderer(Arc::new(UiRenderer::new(UiContext {
+            mode,
+            color: false,
+            github_actions: false,
+            term_width: 80,
+        })))
+    };
+    let agent = make_reporter(ResolvedUi::Agent);
+    let quiet = make_reporter(ResolvedUi::Quiet);
+    let json = make_reporter(ResolvedUi::Json);
+    let interactive = make_reporter(ResolvedUi::Interactive);
+    let ci = make_reporter(ResolvedUi::Ci);
+    let disabled = ProgressReporter::disabled();
+    let seen = Arc::new(Mutex::new(Vec::<UiEvent>::new()));
+    let seen_ref = Arc::clone(&seen);
+    let sink = ProgressReporter::with_sink(Arc::new(move |ev| seen_ref.lock().push(ev)));
+
+    // Act: emit work events through disabled/agent reporters and through sink.
+    agent.work_item_started("//:a", 0, "Compile", "a.o");
+    quiet.work_item_finished("//:a", 0, "Compile", "a.o", false);
+    json.set_phase(BuildPhase::Building);
+    disabled.add_work(1);
+    sink.work_item_finished("//:a", 0, "Compile", "a.o", false);
+
+    // Assert: only sink/interactive/ci are enabled, and sink receives the event without category/id.
+    assert!(!agent.error_reported());
+    assert!(!quiet.error_reported());
+    assert!(!json.error_reported());
+    assert!(!disabled.error_reported());
+    assert!(interactive.start_ticker().is_some());
+    assert!(ci.start_ticker().is_some());
+    assert!(agent.start_ticker().is_none());
+    assert_eq!(
+        seen.lock().as_slice(),
+        &[UiEvent::WorkItemFinished {
+            owner: "//:a".to_string(),
+            idx: 0,
+            failed: false,
+        }]
+    );
+}
+
+#[test]
+fn supports_stats_json_rejects_clean_lock_and_early_commands() {
+    // Arrange: parse supported and unsupported commands.
+    let build = CliArgs::try_parse_from(["weld", "build", "//:a"]).unwrap();
+    let test = CliArgs::try_parse_from(["weld", "test", "//:a"]).unwrap();
+    let run = CliArgs::try_parse_from(["weld", "run", "//:a"]).unwrap();
+    let uquery = CliArgs::try_parse_from(["weld", "uquery", "//:a"]).unwrap();
+    let cquery = CliArgs::try_parse_from(["weld", "cquery", "//:a"]).unwrap();
+    let aquery = CliArgs::try_parse_from(["weld", "aquery", "//:a"]).unwrap();
+    let clean = CliArgs::try_parse_from(["weld", "clean"]).unwrap();
+    let lock = CliArgs::try_parse_from(["weld", "lock"]).unwrap();
+    let daemon = CliArgs::try_parse_from(["weld", "daemon", "status"]).unwrap();
+
+    // Act: evaluate stats-json eligibility.
+    let allowed = [
+        &build.command,
+        &test.command,
+        &run.command,
+        &uquery.command,
+        &cquery.command,
+        &aquery.command,
+    ]
+    .into_iter()
+    .all(supports_stats_json);
+    let rejected = [&clean.command, &lock.command, &daemon.command]
+        .into_iter()
+        .all(|cmd| !supports_stats_json(cmd));
+
+    // Assert: only execution/query commands accept --stats-json.
+    assert!(allowed);
+    assert!(rejected);
+}
+
+#[test]
+fn write_repo_inspect_and_workspace_status_target_explicit_writer() {
+    // Arrange: minimal repo inspect and workspace status reports.
+    let repo_report = RepoInspectReport {
+        name: "demo".to_string(),
+        deps: Vec::new(),
+        toolchains: vec!["rust".to_string()],
+        config: BTreeMap::new(),
+        remote_cache: None,
+    };
+    let ws_report = WorkspaceStatusReport {
+        root: "/tmp/ws".to_string(),
+        members: vec!["app".to_string()],
+        repos: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    let (mut repo_buf, mut ws_buf) = (Vec::new(), Vec::new());
+
+    // Act: write both summaries to byte buffers.
+    write_repo_inspect(&repo_report, &mut repo_buf);
+    write_workspace_status(&ws_report, &mut ws_buf);
+
+    // Assert: expected lines are emitted to the supplied writers.
+    assert_eq!(
+        String::from_utf8(repo_buf).unwrap(),
+        "Repo: demo\n  toolchains: rust\n"
+    );
+    assert_eq!(
+        String::from_utf8(ws_buf).unwrap(),
+        "Workspace: /tmp/ws\n  members: app\n"
+    );
 }

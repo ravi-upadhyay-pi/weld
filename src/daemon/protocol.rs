@@ -65,6 +65,9 @@ pub enum ClientRequest {
 pub enum ServerFrame {
     Event(UiEvent),
     Finished(CommandResponse),
+    Flushed(bool),
+    WatchChanged,
+    Shutdown,
 }
 
 /// Final response payload returned once a daemon command completes.
@@ -117,14 +120,14 @@ impl CommandResponse {
                 .map_or(1, |code| code.clamp(1, 255) as u8)
         };
         let ok = output.ok;
-        let error = output.error.clone();
+        let output_json = serde_json::to_string(&output).ok();
         Self {
             ok,
             exit_code,
-            output_json: serde_json::to_string(&output).ok(),
+            output_json,
             run_exec,
             daemon_pid,
-            error,
+            error: output.error,
         }
     }
 
@@ -139,17 +142,13 @@ impl CommandResponse {
 
 #[cfg(unix)]
 pub(super) fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
-    let payload = postcard::to_allocvec(value).map_err(|err| anyhow!("{err}"))?;
-    if payload.len() > MAX_FRAME_BYTES {
-        bail!(
-            "daemon frame exceeds maximum size ({} bytes)",
-            payload.len()
-        );
+    let mut frame = postcard::to_extend(value, vec![0u8; 4]).map_err(|err| anyhow!("{err}"))?;
+    let payload_len = frame.len() - 4;
+    if payload_len > MAX_FRAME_BYTES {
+        bail!("daemon frame exceeds maximum size ({payload_len} bytes)");
     }
-    let len = (payload.len() as u32).to_le_bytes();
-    stream.write_all(&len)?;
-    stream.write_all(&payload)?;
-    stream.flush()?;
+    frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    stream.write_all(&frame)?;
     Ok(())
 }
 

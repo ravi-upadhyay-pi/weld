@@ -43,6 +43,7 @@ use crate::cli::render::print_repo_inspect;
 use crate::cli::render::print_workspace_status;
 use crate::cli::render::write_stats_json;
 use crate::cli::ui::ResolvedUi;
+use crate::cli::ui::UiContext;
 use crate::cli::ui::detect_terminal_width;
 use crate::cli::ui::resolve_ui_context;
 use crate::daemon::PreparedRun;
@@ -76,115 +77,21 @@ fn main() -> ExitCode {
 }
 
 fn run(parsed: &CliArgs) -> Result<ExitCode> {
+    ensure!(
+        parsed.stats_json.is_none() || supports_stats_json(&parsed.command),
+        "--stats-json requires build, test, run, uquery, cquery, or aquery"
+    );
     let cwd = env::current_dir()?;
-    if let Command::Repo(RepoCommand::Inspect { dir }) = &parsed.command {
-        ensure!(
-            parsed.stats_json.is_none(),
-            "--stats-json requires build, test, run, uquery, cquery, or aquery"
-        );
-        let target_dir =
-            resolve_inspect_dir(dir.as_deref(), parsed.repo_override.as_deref(), &cwd)?;
-        let report = inspect_repo(&target_dir)?;
-        if parsed.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print_repo_inspect(&report);
-        }
-        return Ok(ExitCode::SUCCESS);
+    if let Some(code) = try_run_early_command(parsed, &cwd)? {
+        return Ok(code);
     }
-    if let Command::Workspace(WorkspaceCommand::Status { dir }) = &parsed.command {
-        ensure!(
-            parsed.stats_json.is_none(),
-            "--stats-json requires build, test, run, uquery, cquery, or aquery"
-        );
-        let target_dir =
-            resolve_workspace_dir(dir.as_deref(), parsed.repo_override.as_deref(), &cwd)?;
-        let report = inspect_workspace(&target_dir)?;
-        if parsed.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            print_workspace_status(&report);
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Command::State(command) = &parsed.command {
-        ensure!(
-            parsed.stats_json.is_none(),
-            "--stats-json requires build, test, run, uquery, cquery, or aquery"
-        );
-        let repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
-        let state_dir = repo.join("weld-out");
-        match command {
-            StateCommand::Save { file } => {
-                daemon::flush_if_running(&repo)?;
-                let path = save_snapshot(&state_dir, file)?;
-                if parsed.json {
-                    println!("{}", json!({"command": "state", "ok": true, "path": path}));
-                } else {
-                    println!("{}", path.display());
-                }
-            }
-            StateCommand::Restore { file } => {
-                daemon::stop_if_running(&repo)?;
-                let path = restore_snapshot(&state_dir, file)?;
-                if parsed.json {
-                    println!("{}", json!({"command": "state", "ok": true, "path": path}));
-                } else {
-                    println!("{}", path.display());
-                }
-            }
-            StateCommand::Flush => {
-                let flushed = daemon::flush_if_running(&repo)?;
-                if parsed.json {
-                    println!(
-                        "{}",
-                        json!({"command": "state", "action": "flush", "ok": true, "flushed": flushed})
-                    );
-                } else if flushed {
-                    println!("flushed");
-                } else {
-                    println!("clean");
-                }
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Command::Daemon(command) = &parsed.command {
-        ensure!(
-            parsed.stats_json.is_none(),
-            "--stats-json requires build, test, run, uquery, cquery, or aquery"
-        );
-        let repo = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
-        let code = daemon::handle_daemon_command(command, &repo, parsed.json)?;
-        return Ok(ExitCode::from(code));
-    }
-    let repo_root = match &parsed.command {
-        Command::Lock => None,
-        _ => Some(find_repo_root(parsed.repo_override.as_deref(), &cwd)?),
-    };
-    let config_ui = if parsed.json || parsed.ui.is_some() {
-        None
-    } else {
-        load_effective_ui_mode(repo_root.as_deref(), user_config_path().as_deref())?
-    };
-    let ui_ctx = resolve_ui_context(
-        parsed.ui.map(UiMode::from),
-        config_ui,
-        parsed.json,
-        |name| env::var(name).ok(),
-        stderr().is_terminal(),
-        detect_terminal_width(),
-    )?;
-    let renderer = Arc::new(UiRenderer::new(ui_ctx));
-    let progress = ProgressReporter::with_renderer(renderer);
-    let stream_events = matches!(ui_ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci);
+    let repo_root = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
+    let (ui_ctx, progress, stream_events) = init_ui_and_progress(parsed, &repo_root)?;
     if watch::is_watch_command(&parsed.command) {
-        let watch_repo = repo_root.as_deref().expect("watch command has repo root");
-        return watch::run_watch_mode(parsed, watch_repo, &cwd, ui_ctx, stream_events, &progress);
+        return watch::run_watch_mode(parsed, &repo_root, &cwd, ui_ctx, stream_events, &progress);
     }
     if matches!(parsed.command, Command::Clean { stale: None }) {
-        let clean_repo = repo_root.as_deref().expect("clean command has repo root");
-        daemon::stop_if_running(clean_repo)?;
+        daemon::stop_if_running(&repo_root)?;
     }
     let show_outputs = matches!(
         parsed.command,
@@ -194,92 +101,181 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
         }
     );
     if daemon::is_daemon_eligible(parsed) {
-        let repo = repo_root
-            .as_deref()
-            .expect("eligible command has repo root");
-        let raw_args: Vec<String> = env::args().collect();
-        let guard = ProgressFinishGuard::start(&progress);
-        let resp = daemon::run_command_via_daemon(repo, &raw_args, &cwd, stream_events, &progress)?;
-        drop(guard);
-        let decoded_output = resp.decode_output()?;
-        if let Some(run_exec) = resp.run_exec {
-            return exec_prepared_run(parsed, &cwd, decoded_output, run_exec);
-        }
-        if let Some(output) = decoded_output {
-            if let Some(stats_path) = &parsed.stats_json {
-                write_stats_json(stats_path, &output)?;
-            }
-            if output.ok
-                && let Command::Build {
-                    out: Some(dest), ..
-                } = &parsed.command
-            {
-                copy_single_output(&output, dest)?;
-            }
-            print_command_output(
-                &output,
-                ui_ctx,
-                show_outputs,
-                progress.error_reported(),
-                Some(repo),
-            );
-        } else if let Some(err) = resp.error {
-            if ui_ctx.mode == ResolvedUi::Json {
-                println!("{}", json!({"ok": false, "error": err}));
-            } else if !progress.error_reported() {
-                eprintln!("error: {err}");
-            }
-        }
-        return Ok(if resp.ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(resp.exit_code.max(1))
-        });
+        return run_via_daemon(
+            parsed,
+            &repo_root,
+            &cwd,
+            ui_ctx,
+            stream_events,
+            show_outputs,
+            &progress,
+        );
     }
+    run_direct(parsed, &repo_root, &cwd, ui_ctx, show_outputs, &progress)
+}
+
+fn supports_stats_json(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Build { .. }
+            | Command::Test { .. }
+            | Command::Run { .. }
+            | Command::Uquery { .. }
+            | Command::Cquery { .. }
+            | Command::Aquery { .. }
+    )
+}
+
+fn try_run_early_command(parsed: &CliArgs, cwd: &Path) -> Result<Option<ExitCode>> {
+    match &parsed.command {
+        Command::Repo(RepoCommand::Inspect { dir }) => {
+            let target_dir =
+                resolve_inspect_dir(dir.as_deref(), parsed.repo_override.as_deref(), cwd)?;
+            let report = inspect_repo(&target_dir)?;
+            if parsed.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_repo_inspect(&report);
+            }
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        Command::Workspace(WorkspaceCommand::Status { dir }) => {
+            let target_dir =
+                resolve_workspace_dir(dir.as_deref(), parsed.repo_override.as_deref(), cwd)?;
+            let report = inspect_workspace(&target_dir)?;
+            if parsed.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_workspace_status(&report);
+            }
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        Command::State(command) => {
+            let repo = find_repo_root(parsed.repo_override.as_deref(), cwd)?;
+            run_state_command(command, &repo, parsed.json)?;
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        Command::Daemon(command) => {
+            let repo = find_repo_root(parsed.repo_override.as_deref(), cwd)?;
+            let code = daemon::handle_daemon_command(command, &repo, parsed.json)?;
+            Ok(Some(ExitCode::from(code)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn run_state_command(command: &StateCommand, repo: &Path, json_out: bool) -> Result<()> {
+    let state_dir = repo.join("weld-out");
+    match command {
+        StateCommand::Save { file } => {
+            daemon::flush_if_running(repo)?;
+            let path = save_snapshot(&state_dir, file)?;
+            print_state_path(&path, json_out);
+        }
+        StateCommand::Restore { file } => {
+            daemon::stop_if_running(repo)?;
+            let path = restore_snapshot(&state_dir, file)?;
+            print_state_path(&path, json_out);
+        }
+        StateCommand::Flush => {
+            let flushed = daemon::flush_if_running(repo)?;
+            if json_out {
+                println!(
+                    "{}",
+                    json!({"command": "state", "action": "flush", "ok": true, "flushed": flushed})
+                );
+            } else if flushed {
+                println!("flushed");
+            } else {
+                println!("clean");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_state_path(path: &Path, json_out: bool) {
+    if json_out {
+        println!("{}", json!({"command": "state", "ok": true, "path": path}));
+    } else {
+        println!("{}", path.display());
+    }
+}
+
+fn init_ui_and_progress(
+    parsed: &CliArgs,
+    repo_root: &Path,
+) -> Result<(UiContext, ProgressReporter, bool)> {
+    let config_ui = if parsed.json || parsed.ui.is_some() {
+        None
+    } else {
+        load_effective_ui_mode(Some(repo_root), user_config_path().as_deref())?
+    };
+    let ui_ctx = resolve_ui_context(
+        parsed.ui.map(UiMode::from),
+        config_ui,
+        parsed.json,
+        |name| env::var(name).ok(),
+        stderr().is_terminal(),
+        detect_terminal_width(),
+    )?;
+    let progress = ProgressReporter::with_renderer(Arc::new(UiRenderer::new(ui_ctx)));
+    let stream_events = matches!(ui_ctx.mode, ResolvedUi::Interactive | ResolvedUi::Ci);
+    Ok((ui_ctx, progress, stream_events))
+}
+
+fn run_via_daemon(
+    parsed: &CliArgs,
+    repo_root: &Path,
+    cwd: &Path,
+    ui_ctx: UiContext,
+    stream_events: bool,
+    show_outputs: bool,
+    progress: &ProgressReporter,
+) -> Result<ExitCode> {
+    let raw_args: Vec<String> = env::args().collect();
+    let guard = ProgressFinishGuard::start(progress);
+    let resp = daemon::run_command_via_daemon(repo_root, &raw_args, cwd, stream_events, progress)?;
+    drop(guard);
+    let decoded_output = resp.decode_output()?;
+    if let Some(run_exec) = resp.run_exec {
+        return exec_prepared_run(parsed, cwd, decoded_output, run_exec);
+    }
+    if let Some(output) = decoded_output {
+        finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
+    } else if let Some(err) = resp.error {
+        emit_command_error(ui_ctx, progress, &err);
+    }
+    Ok(if resp.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(resp.exit_code.max(1))
+    })
+}
+
+fn run_direct(
+    parsed: &CliArgs,
+    repo_root: &Path,
+    cwd: &Path,
+    ui_ctx: UiContext,
+    show_outputs: bool,
+    progress: &ProgressReporter,
+) -> Result<ExitCode> {
     if matches!(parsed.command, Command::Run { .. }) {
-        let repo = repo_root.as_deref().expect("run command has repo root");
-        let guard = ProgressFinishGuard::start(&progress);
+        let guard = ProgressFinishGuard::start(progress);
         let (output, run_exec) =
-            engine::prepare_run_with_progress_in_root(repo, parsed, &cwd, &progress)?;
+            engine::prepare_run_with_progress_in_root(repo_root, parsed, cwd, progress)?;
         drop(guard);
         if let Some(run_exec) = run_exec {
-            return exec_prepared_run(parsed, &cwd, Some(output), run_exec);
+            return exec_prepared_run(parsed, cwd, Some(output), run_exec);
         }
-        if let Some(stats_path) = &parsed.stats_json {
-            write_stats_json(stats_path, &output)?;
-        }
-        print_command_output(
-            &output,
-            ui_ctx,
-            show_outputs,
-            progress.error_reported(),
-            Some(repo),
-        );
+        finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
         return Ok(ExitCode::FAILURE);
     }
-    let guard = ProgressFinishGuard::start(&progress);
-    let output = match repo_root.as_deref() {
-        Some(repo) => engine::execute_with_progress_in_root(repo, parsed, &cwd, &progress)?,
-        None => engine::execute_with_progress(parsed, &cwd, &progress)?,
-    };
+    let guard = ProgressFinishGuard::start(progress);
+    let output = engine::execute_with_progress_in_root(repo_root, parsed, cwd, progress)?;
     drop(guard);
-    if let Some(stats_path) = &parsed.stats_json {
-        write_stats_json(stats_path, &output)?;
-    }
-    if output.ok
-        && let Command::Build {
-            out: Some(dest), ..
-        } = &parsed.command
-    {
-        copy_single_output(&output, dest)?;
-    }
-    print_command_output(
-        &output,
-        ui_ctx,
-        show_outputs,
-        progress.error_reported(),
-        repo_root.as_deref(),
-    );
+    finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
     Ok(if output.ok {
         ExitCode::SUCCESS
     } else if let Some(code) = output.run_exit_code {
@@ -287,6 +283,42 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+pub(crate) fn finalize_command_output(
+    parsed: &CliArgs,
+    output: &CommandOutput,
+    ui_ctx: UiContext,
+    show_outputs: bool,
+    progress: &ProgressReporter,
+    repo_root: &Path,
+) -> Result<()> {
+    if let Some(stats_path) = &parsed.stats_json {
+        write_stats_json(stats_path, output)?;
+    }
+    if output.ok
+        && let Command::Build {
+            out: Some(dest), ..
+        } = &parsed.command
+    {
+        copy_single_output(output, dest)?;
+    }
+    print_command_output(
+        output,
+        ui_ctx,
+        show_outputs,
+        progress.error_reported(),
+        Some(repo_root),
+    );
+    Ok(())
+}
+
+pub(crate) fn emit_command_error(ui_ctx: UiContext, progress: &ProgressReporter, err: &str) {
+    if ui_ctx.mode == ResolvedUi::Json {
+        println!("{}", json!({"ok": false, "error": err}));
+    } else if !progress.error_reported() {
+        eprintln!("error: {err}");
+    }
 }
 
 pub(crate) struct ProgressFinishGuard<'a> {

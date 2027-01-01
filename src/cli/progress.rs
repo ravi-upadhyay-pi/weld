@@ -65,8 +65,6 @@ pub enum UiEvent {
     WorkItemFinished {
         owner: String,
         idx: u32,
-        category: String,
-        identifier: String,
         failed: bool,
     },
     ActionFailed {
@@ -175,7 +173,7 @@ impl UiRenderer {
                     state.active.clear();
                 }
                 if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now, false);
+                    self.draw_interactive(&mut state, now);
                 }
             }
             UiEvent::WorkAdded { count } => {
@@ -185,7 +183,7 @@ impl UiRenderer {
                 let mut state = self.state.lock();
                 state.total = state.total.saturating_add(count);
                 if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now, false);
+                    self.draw_interactive(&mut state, now);
                 }
             }
             UiEvent::WorkItemStarted {
@@ -199,12 +197,10 @@ impl UiRenderer {
                     .active
                     .insert((owner, idx), (category, identifier, now));
                 if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now, false);
+                    self.draw_interactive(&mut state, now);
                 }
             }
-            UiEvent::WorkItemFinished {
-                owner, idx, failed, ..
-            } => {
+            UiEvent::WorkItemFinished { owner, idx, failed } => {
                 let mut state = self.state.lock();
                 state.active.remove(&(owner, idx));
                 if !failed {
@@ -212,25 +208,14 @@ impl UiRenderer {
                     state.total = state.total.max(state.done);
                 }
                 if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now, false);
+                    self.draw_interactive(&mut state, now);
                 }
             }
             UiEvent::ActionFailed { failure } => {
-                if self.error_reported.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                let mut state = self.state.lock();
-                self.clear_interactive_locked(&mut state);
-                let text = format_action_failure(&failure, self.ctx, None);
-                self.write_raw(&format!("{text}\n"));
+                self.report_immediate_error(|| format_action_failure(&failure, self.ctx, None));
             }
             UiEvent::ErrorMessage { message } => {
-                if self.error_reported.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                let mut state = self.state.lock();
-                self.clear_interactive_locked(&mut state);
-                self.write_raw(&format!("error: {message}\n"));
+                self.report_immediate_error(|| format!("error: {message}"));
             }
         }
     }
@@ -239,11 +224,14 @@ impl UiRenderer {
     pub fn tick_at(&self, now: Instant) {
         if self.ctx.mode == ResolvedUi::Interactive {
             let mut state = self.state.lock();
-            self.draw_interactive(&mut state, now, false);
+            self.draw_interactive(&mut state, now);
             return;
         }
         if self.ctx.mode == ResolvedUi::Ci {
             let mut state = self.state.lock();
+            if self.error_reported() {
+                return;
+            }
             let elapsed = now.duration_since(state.started_at);
             if elapsed < state.next_ci_milestone {
                 return;
@@ -273,16 +261,21 @@ impl UiRenderer {
         self.clear_interactive_locked(&mut state);
     }
 
-    fn draw_interactive(&self, state: &mut RendererState, now: Instant, force: bool) {
-        let elapsed = now.duration_since(state.started_at);
-        if state.last_draw.is_none() && elapsed < INTERACTIVE_INTERVAL {
+    fn report_immediate_error(&self, build_text: impl FnOnce() -> String) {
+        if self.error_reported.swap(true, Ordering::AcqRel) {
             return;
         }
-        if !force
-            && state
-                .last_draw
-                .is_some_and(|prev| now.duration_since(prev) < INTERACTIVE_INTERVAL)
-        {
+        let mut state = self.state.lock();
+        self.clear_interactive_locked(&mut state);
+        self.write_raw(&format!("{}\n", build_text()));
+    }
+
+    fn draw_interactive(&self, state: &mut RendererState, now: Instant) {
+        if self.error_reported() {
+            return;
+        }
+        let last_event = state.last_draw.unwrap_or(state.started_at);
+        if now.duration_since(last_event) < INTERACTIVE_INTERVAL {
             return;
         }
         state.last_draw = Some(now);
@@ -413,16 +406,25 @@ impl ProgressReporter {
 
     /// Transitions the active execution phase.
     pub fn set_phase(&self, phase: BuildPhase) {
+        if !self.is_enabled() {
+            return;
+        }
         self.emit(UiEvent::PhaseChanged { phase });
     }
 
     /// Adds newly discovered work items to the current phase total.
     pub fn add_work(&self, count: usize) {
+        if !self.is_enabled() {
+            return;
+        }
         self.emit(UiEvent::WorkAdded { count });
     }
 
     /// Records start of an action or test work item.
     pub fn work_item_started(&self, owner: &str, idx: u32, category: &str, identifier: &str) {
+        if !self.is_enabled() {
+            return;
+        }
         self.emit(UiEvent::WorkItemStarted {
             owner: owner.to_string(),
             idx,
@@ -436,21 +438,25 @@ impl ProgressReporter {
         &self,
         owner: &str,
         idx: u32,
-        category: &str,
-        identifier: &str,
+        _category: &str,
+        _identifier: &str,
         failed: bool,
     ) {
+        if !self.is_enabled() {
+            return;
+        }
         self.emit(UiEvent::WorkItemFinished {
             owner: owner.to_string(),
             idx,
-            category: category.to_string(),
-            identifier: identifier.to_string(),
             failed,
         });
     }
 
     /// Emits the first action failure or error message while sibling workers finish cleanly.
     pub fn report_error(&self, err: &Error) {
+        if !self.is_enabled() {
+            return;
+        }
         let event = match err.downcast_ref::<ActionFailure>() {
             Some(failure) => UiEvent::ActionFailed {
                 failure: failure.clone(),
@@ -481,6 +487,14 @@ impl ProgressReporter {
         match &self.inner {
             ReporterInner::Renderer(renderer) => renderer.error_reported(),
             ReporterInner::Sink(_) | ReporterInner::Disabled => false,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        match &self.inner {
+            ReporterInner::Renderer(renderer) => renderer.needs_ticker(),
+            ReporterInner::Sink(_) => true,
+            ReporterInner::Disabled => false,
         }
     }
 }

@@ -2,7 +2,7 @@
 mod client;
 #[cfg(unix)]
 mod paths;
-pub mod protocol;
+mod protocol;
 #[cfg(unix)]
 mod server;
 
@@ -20,11 +20,8 @@ use crate::cli::DaemonCommand;
 use crate::cli::progress::ProgressReporter;
 use crate::fs_util::env_truthy;
 
-pub use crate::daemon::protocol::ClientRequest;
 pub use crate::daemon::protocol::CommandResponse;
-pub use crate::daemon::protocol::DaemonMeta;
 pub use crate::daemon::protocol::PreparedRun;
-pub use crate::daemon::protocol::ServerFrame;
 
 /// Outcome of waiting for workspace edits through the resident daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +42,12 @@ pub fn is_daemon_eligible(args: &CliArgs) -> bool {
     {
         return false;
     }
+    supports_daemon_command(&args.command)
+}
+
+pub(super) fn supports_daemon_command(command: &Command) -> bool {
     matches!(
-        args.command,
+        command,
         Command::Build { .. }
             | Command::Test { .. }
             | Command::Run { .. }
