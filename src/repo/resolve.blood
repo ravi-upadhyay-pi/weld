@@ -1,0 +1,89 @@
+namespace weld.repo
+
+priv struct Graph {
+    root: str
+    locked: bool
+    offline: bool
+    overrides: Map<str, str>
+    paths: Map<str, str> = Map.new()
+    revisions: Map<str, str> = Map.new()
+    visited: Set<str> = Set.new()
+}
+
+/// A graph may expose one checkout through several aliases. Conversely an
+/// ambiguous alias cannot be represented by the engine's flat root map.
+priv fn visit(mut g: Graph, dir: str, m: Manifest, scope: str) needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if !g.visited.insert(dir.clone()) { return }
+    let old = if m.deps.is_empty() { Map.new<str, Pin>() } else { pins(dir)? }
+    let children: Vec<(str, str)> = []
+    for name in m.locals.keys_view() {
+        let path = m.locals.get(name) ?? continue
+        if !scope.is_empty() { within(scope, path)? }
+        bind(mut g, name, path)?
+        children.push((path.clone(), scope.clone()))
+    }
+    for dep in m.deps {
+        if g.overrides.contains(dep.name) || m.locals.contains(dep.name) { continue }
+        let id = origin(dep.url)
+        let rev = revision(dep, old, g.locked)?
+        if g.revisions.lookup(id) is .Some(prev) && prev != rev { fail weld.error.msg("conflicting revisions for $id: $prev and $rev") }
+        g.revisions.insert(id, rev.clone())
+        let path = checkout(g.root, dep.url, rev, g.offline) catch {
+            std.sys.IoError { kind, path } => fail weld.error.msg("$path: ${kind.message()}")
+            e => fail e
+        }
+        bind(mut g, dep.name, path)?
+        children.push((path.clone(), path.clone()))
+    }
+    for (path, boundary) in children {
+        if g.visited.contains(path) { continue }
+        let child = manifest_at(path)?
+        visit(mut g, path, child, boundary)?
+    }
+}
+
+priv fn bind(mut g: Graph, name: str, path: str) fails { weld.error.WeldError } {
+    if g.paths.lookup(name) is .Some(prev) && prev != path {
+        fail weld.error.msg("conflicting paths for @$name: $prev and $path")
+    }
+    g.paths.insert(name.clone(), path.clone())
+}
+
+priv fn within(root: str, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let _ = weld.exec.staging.within(root, path) catch { _ => fail weld.error.msg("local_repo escapes checkout: $path") }
+}
+
+priv fn manifest_at(dir: str) -> Manifest needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let d = Discovery {}
+    apply(mut d, dir, header(dir, "BUILD")?, false)?
+    d.manifest
+}
+
+priv fn revision(dep: GitDep, old: Map<str, Pin>, locked: bool) -> str fails { weld.error.WeldError } {
+    let rev = dep.rev.clone()
+    for key in old.keys_view() {
+        let pin = old.get(key) ?? continue
+        if origin(dep.url) != origin(pin.url) { continue }
+        if !rev.is_empty() && pin.rev != rev {
+            if !locked && !dep.rev.is_empty() { return dep.rev.clone() }
+            fail weld.error.msg("locked revision drift for ${dep.name}: $rev vs ${pin.rev}")
+        }
+        rev = pin.rev.clone()
+    }
+    if rev.is_empty() { fail weld.error.msg("${dep.name} not pinned; run weld lock") }
+    rev
+}
+
+priv fn origin(url: str) -> str {
+    let value = url.trim().replace("\\", "/")
+    if (try std.text.strip_prefix(value, "file://")) is .Ok(file) { value = file.clone() }
+    else if (try std.text.split_once(value, "://")) is .Ok(parts) {
+        value = parts.after.clone()
+        if (try std.text.split_once(value, "@")) is .Ok(auth) && !auth.before.contains("/") { value = auth.after.clone() }
+        if parts.before == "ssh" { value = value.replace(":22/", "/") }
+    } else if (try std.text.split_once(value, "@")) is .Ok(scp) && !scp.before.contains("/") {
+        value = scp.after.replace(":", "/")
+    }
+    let trimmed = std.text.strip_suffix(value, "/") ?? value.clone()
+    std.text.strip_suffix(trimmed, ".git") ?? trimmed.clone()
+}

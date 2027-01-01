@@ -1,0 +1,797 @@
+namespace weld.lang.parser
+
+/// Recursive-descent + Pratt parser state over a token stream.
+priv struct Parser {
+    file: str
+    tokens: Vec<weld.lang.lexer.Token>
+    pos: u64
+}
+
+/// Parses a complete Weldlang source file (`BUILD`, `.weld.local`, or `*.weld`).
+pub fn parse_module(file: str, source: str) -> weld.lang.ast.Module fails { weld.lang.diag.Diagnostic } {
+    let tokens = weld.lang.lexer.tokenize(file, source)?
+    let p = Parser { file: file.clone(), tokens, pos: 0 }
+    let items: Vec<weld.lang.ast.Item> = []
+    skip_newlines(mut p)
+    while !at_eof(p) {
+        items.push(parse_item(mut p)?)
+        skip_newlines(mut p)
+    }
+    weld.lang.ast.Module { file: p.file, items }
+}
+
+/// Parses a standalone Weldlang expression shifted by `base_offset` (used for `"${expr}"` interpolation).
+pub fn parse_sub_expr(
+    file: str,
+    source: str,
+    base_offset: u32,
+) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    if source.len() > (std.u32.MAX - base_offset).to_u64() {
+        fail weld.lang.diag.diag(file, weld.lang.diag.Span.point(base_offset), "expression exceeds source span range")
+    }
+    let tokens = weld.lang.lexer.tokenize(file, source) catch {
+        d => {
+            d.span = shift_span(d.span, base_offset)
+            fail d
+        }
+    }
+    for tok in mut tokens {
+        tok.span = shift_span(tok.span, base_offset)
+    }
+    let p = Parser { file: file.clone(), tokens, pos: 0 }
+    skip_newlines(mut p)
+    let expr = parse_expr(mut p, true)?
+    skip_newlines(mut p)
+    if !at_eof(p) {
+        fail weld.lang.diag.diag(p.file, peek_span(p), "unexpected trailing tokens in interpolated expression")
+    }
+    expr
+}
+
+priv fn parse_item(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {
+    match peek_kind(p) {
+        .KwLoad => parse_load(mut p)?
+        .KwConst => parse_const(mut p)?
+        .KwStruct => parse_struct_def(mut p)?
+        .KwEnum => parse_enum_def(mut p)?
+        .KwFn | .KwRule | .KwTestRule => parse_callable(mut p)?
+        _ => weld.lang.ast.Item.Stmt { stmt: parse_stmt(mut p)? }
+    }
+}
+
+priv fn parse_load(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    expect_kind(mut p, .LParen, "expected '(' after 'load'")?
+    skip_newlines(mut p)
+    let path = match p.tokens[p.pos].kind.clone() {
+        .Str { value } => value
+        _ => fail weld.lang.diag.diag(p.file, peek_span(p), "expected string literal module path in load(...)")
+    }
+    advance(mut p)
+    skip_newlines(mut p)
+    let _ = match_kind(mut p, .Comma)
+    skip_newlines(mut p)
+    let alias = expect_ident(mut p, "expected module alias identifier in load(path, alias)")?
+    skip_newlines(mut p)
+    let _ = match_kind(mut p, .Comma)
+    skip_newlines(mut p)
+    let end = expect_kind(mut p, .RParen, "expected ')' after load arguments")?
+    weld.lang.ast.Item.Load { path, alias, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_const(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let name = expect_ident(mut p, "expected constant name after 'const'")?
+    let ty = parse_annotation(mut p)?
+    expect_kind(mut p, .Eq, "expected '=' in const declaration")?
+    skip_newlines(mut p)
+    let value = parse_expr(mut p, true)?
+    let span = weld.lang.diag.Span.merge(start, value.span)
+    weld.lang.ast.Item.Const { name, ty, value, span }
+}
+
+priv fn parse_struct_def(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let name = expect_ident(mut p, "expected struct name after 'struct'")?
+    expect_kind(mut p, .LBrace, "expected '{' after struct name")?
+    let fields = parse_param_list(mut p, .RBrace)?
+    let end = expect_kind(mut p, .RBrace, "expected '}' to close struct")?
+    weld.lang.ast.Item.StructDef { name, fields, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_enum_def(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let name = expect_ident(mut p, "expected enum name after 'enum'")?
+    expect_kind(mut p, .LBrace, "expected '{' after enum name")?
+    let variants: Vec<weld.lang.ast.EnumVariant> = []
+    skip_newlines(mut p)
+    while has_item(p, .RBrace) {
+        let v_start = peek_span(p)
+        let v_name = expect_ident(mut p, "expected enum variant name")?
+        let fields: Vec<weld.lang.ast.Param> = if match_kind(mut p, .LBrace) {
+            let fs = parse_param_list(mut p, .RBrace)?
+            expect_kind(mut p, .RBrace, "expected '}' after enum variant fields")?
+            fs
+        } else {
+            []
+        }
+        let v_end = prev_span(p)
+        variants.push(weld.lang.ast.EnumVariant {
+            name: move v_name
+            fields
+            span: weld.lang.diag.Span.merge(v_start, v_end)
+        })
+        eat_item_sep(mut p, .RBrace)?
+    }
+    let end = expect_kind(mut p, .RBrace, "expected '}' to close enum")?
+    weld.lang.ast.Item.EnumDef { name, variants, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_callable(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {
+    let is_fn = peek_kind(p) is .KwFn
+    let is_test = peek_kind(p) is .KwTestRule
+    let start = advance(mut p)
+    let kind = if is_fn { "function" } else { "rule" }
+    let name = expect_ident(mut p, "expected $kind name")?
+    expect_kind(mut p, .LParen, "expected '(' after $kind name")?
+    let params = parse_param_list(mut p, .RParen)?
+    expect_kind(mut p, .RParen, "expected ')' after $kind parameters")?
+    let ret_ty = if match_kind(mut p, .Arrow) { parse_type(mut p)? } else { weld.lang.ast.TypeRef.Any }
+    let body = parse_block(mut p)?
+    let span = weld.lang.diag.Span.merge(start, prev_span(p))
+    if is_fn {
+        .FnDef { name, params, ret_ty, body, span }
+    } else {
+        .RuleDef { name, params, body, is_test, span }
+    }
+}
+
+priv fn parse_param_list(
+    mut p: Parser,
+    close: weld.lang.lexer.TokenKind,
+) -> Vec<weld.lang.ast.Param> fails { weld.lang.diag.Diagnostic } {
+    let params: Vec<weld.lang.ast.Param> = []
+    skip_newlines(mut p)
+    while has_item(p, close) {
+        let start = peek_span(p)
+        let name = expect_ident(mut p, "expected parameter or field name")?
+        let ty = parse_annotation(mut p)?
+        let default: Option<weld.lang.ast.Expr> = if match_kind(mut p, .Eq) {
+            skip_newlines(mut p)
+            .Some(parse_expr(mut p, true)?)
+        } else {
+            .None
+        }
+        let end = prev_span(p)
+        params.push(weld.lang.ast.Param {
+            name: move name
+            ty
+            default
+            span: weld.lang.diag.Span.merge(start, end)
+        })
+        eat_item_sep(mut p, close)?
+    }
+    params
+}
+
+priv fn parse_annotation(mut p: Parser) -> weld.lang.ast.TypeRef fails { weld.lang.diag.Diagnostic } {
+    if match_kind(mut p, .Colon) { parse_type(mut p)? } else { .Any }
+}
+
+priv fn parse_type(mut p: Parser) -> weld.lang.ast.TypeRef fails { weld.lang.diag.Diagnostic } {
+    let name = expect_ident(mut p, "expected type name")?
+    match name {
+        "any" => .Any
+        "bool" => .Bool
+        "int" => .Int
+        "str" => .Str
+        "File" => .File
+        "Dep" | "ExecDep" => .Dep
+        "Artifact" => .Artifact
+        "Cmd" => .Cmd
+        "Providers" => .Providers
+        "Vec" => {
+            expect_kind(mut p, .Lt, "expected '<T>' after 'Vec'")?
+            let elem = parse_type(mut p)?
+            expect_kind(mut p, .Gt, "expected '>' after Vec element type")?
+            .List { elem: Box.new(move elem) }
+        }
+        "Option" => {
+            expect_kind(mut p, .Lt, "expected '<T>' after 'Option'")?
+            let inner = parse_type(mut p)?
+            expect_kind(mut p, .Gt, "expected '>' after Option inner type")?
+            .Option { inner: Box.new(move inner) }
+        }
+        "Map" => {
+            expect_kind(mut p, .Lt, "expected '<K, V>' after 'Map'")?
+            let key = parse_type(mut p)?
+            expect_kind(mut p, .Comma, "expected ',' between Map key and value types")?
+            let val = parse_type(mut p)?
+            expect_kind(mut p, .Gt, "expected '>' after Map value type")?
+            .Map { key: Box.new(move key), val: Box.new(move val) }
+        }
+        _ => .Named { name: move name }
+    }
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<weld.lang.ast.Stmt> fails { weld.lang.diag.Diagnostic } {
+    expect_kind(mut p, .LBrace, "expected '{' to start block")?
+    let stmts: Vec<weld.lang.ast.Stmt> = []
+    skip_newlines(mut p)
+    while has_item(p, .RBrace) {
+        stmts.push(parse_stmt(mut p)?)
+        skip_newlines(mut p)
+    }
+    expect_kind(mut p, .RBrace, "expected '}' to close block")?
+    stmts
+}
+
+priv fn parse_stmt(mut p: Parser) -> weld.lang.ast.Stmt fails { weld.lang.diag.Diagnostic } {
+    match peek_kind(p) {
+        .KwLet => parse_let_stmt(mut p)?
+        .KwFor => parse_for_stmt(mut p)?
+        .KwIf => parse_if_stmt(mut p)?
+        .KwReturn => parse_return_stmt(mut p)?
+        _ => {
+            let expr = parse_expr(mut p, true)?
+            let span = expr.span
+            weld.lang.ast.Stmt.Expr { expr, span }
+        }
+    }
+}
+
+priv fn parse_let_stmt(mut p: Parser) -> weld.lang.ast.Stmt fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let name = expect_ident(mut p, "expected variable name after 'let'")?
+    let ty = parse_annotation(mut p)?
+    expect_kind(mut p, .Eq, "expected '=' in let binding")?
+    skip_newlines(mut p)
+    let value = parse_expr(mut p, true)?
+    let span = weld.lang.diag.Span.merge(start, value.span)
+    weld.lang.ast.Stmt.Let { name, ty, value, span }
+}
+
+priv fn parse_for_stmt(mut p: Parser) -> weld.lang.ast.Stmt fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let var_name = expect_ident(mut p, "expected loop variable name after 'for'")?
+    expect_kind(mut p, .KwIn, "expected 'in' after loop variable")?
+    let iter = parse_expr(mut p, false)?
+    let body = parse_block(mut p)?
+    let end = prev_span(p)
+    weld.lang.ast.Stmt.For { var_name, iter, body, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_if_stmt(mut p: Parser) -> weld.lang.ast.Stmt fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let cond = parse_expr(mut p, false)?
+    let then_body = parse_block(mut p)?
+    let else_body: Vec<weld.lang.ast.Stmt> = if !match_kind(mut p, .KwElse) {
+        []
+    } else if peek_kind(p) is .KwIf {
+        [parse_if_stmt(mut p)?]
+    } else {
+        parse_block(mut p)?
+    }
+    weld.lang.ast.Stmt.If { cond, then_body, else_body, span: weld.lang.diag.Span.merge(start, prev_span(p)) }
+}
+
+priv fn parse_return_stmt(mut p: Parser) -> weld.lang.ast.Stmt fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    match peek_kind(p) {
+        .Newline | .RBrace | .Eof => return weld.lang.ast.Stmt.Return { value: .None, span: start }
+        _ => ()
+    }
+    let val = parse_expr(mut p, true)?
+    let span = weld.lang.diag.Span.merge(start, val.span)
+    weld.lang.ast.Stmt.Return { value: .Some(move val), span }
+}
+
+priv fn parse_expr(mut p: Parser, allow_struct: bool) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    parse_binary(mut p, 1, allow_struct)?
+}
+
+priv fn parse_binary(mut p: Parser, min_prec: u8, allow_struct: bool) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let left = parse_unary(mut p, allow_struct)?
+    while true {
+        let .Some((op, prec)) = peek_binop(p) else {
+            break
+        }
+        if prec < min_prec {
+            break
+        }
+        advance(mut p)
+        skip_newlines(mut p)
+        let right = parse_binary(mut p, prec + 1, allow_struct)?
+        let span = weld.lang.diag.Span.merge(left.span, right.span)
+        left = weld.lang.ast.Expr {
+            kind: .Binary { op, left: Box.new(move left), right: Box.new(move right) }
+            span
+        }
+    }
+    left
+}
+
+priv fn peek_binop(p: Parser) -> Option<(weld.lang.ast.BinaryOp, u8)> {
+    match peek_kind(p) {
+        .OrOr => .Some((.Or, 1))
+        .AndAnd => .Some((.And, 2))
+        .EqEq => .Some((.Eq, 3))
+        .BangEq => .Some((.NotEq, 3))
+        .Lt => .Some((.Lt, 4))
+        .LtEq => .Some((.LtEq, 4))
+        .Gt => .Some((.Gt, 4))
+        .GtEq => .Some((.GtEq, 4))
+        .Plus => .Some((.Add, 5))
+        .Minus => .Some((.Sub, 5))
+        .Star => .Some((.Mul, 6))
+        .Slash => .Some((.Div, 6))
+        .Percent => .Some((.Mod, 6))
+        _ => .None
+    }
+}
+
+priv fn parse_unary(mut p: Parser, allow_struct: bool) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let op: weld.lang.ast.UnaryOp = match peek_kind(p) {
+        .Bang => .Not
+        .Minus => .Neg
+        _ => return parse_postfix(mut p, allow_struct)?
+    }
+    let start = advance(mut p)
+    let inner = parse_unary(mut p, allow_struct)?
+    let span = weld.lang.diag.Span.merge(start, inner.span)
+    weld.lang.ast.Expr { kind: .Unary { op, expr: Box.new(move inner) }, span }
+}
+
+priv fn parse_postfix(mut p: Parser, allow_struct: bool) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let expr = parse_primary(mut p, allow_struct)?
+    while true {
+        match peek_kind(p) {
+            .Dot => {
+                advance(mut p)
+                let field = expect_ident(mut p, "expected field or method name after '.'")?
+                let end = prev_span(p)
+                let span = weld.lang.diag.Span.merge(expr.span, end)
+                expr = weld.lang.ast.Expr { kind: .Field { target: Box.new(move expr), name: move field }, span }
+            }
+            .LParen => {
+                advance(mut p)
+                let args = parse_call_args(mut p)?
+                let end = expect_kind(mut p, .RParen, "expected ')' after call arguments")?
+                let span = weld.lang.diag.Span.merge(expr.span, end)
+                expr = weld.lang.ast.Expr { kind: .Call { callee: Box.new(move expr), args }, span }
+            }
+            .LBracket => {
+                advance(mut p)
+                skip_newlines(mut p)
+                let idx = parse_expr(mut p, true)?
+                skip_newlines(mut p)
+                let end = expect_kind(mut p, .RBracket, "expected ']' after index expression")?
+                let span = weld.lang.diag.Span.merge(expr.span, end)
+                expr = weld.lang.ast.Expr { kind: .Index { target: Box.new(move expr), index: Box.new(move idx) }, span }
+            }
+            _ => break
+        }
+    }
+    expr
+}
+
+priv fn parse_call_args(mut p: Parser) -> Vec<weld.lang.ast.CallArg> fails { weld.lang.diag.Diagnostic } {
+    let args: Vec<weld.lang.ast.CallArg> = []
+    skip_newlines(mut p)
+    while has_item(p, .RParen) {
+        let start = peek_span(p)
+        let name: Option<str> = if peek_kind(p) is .Ident { .. } && p.tokens[p.pos + 1].kind is .Colon {
+            let name = expect_ident(mut p, "expected argument name")?
+            advance(mut p)
+            skip_newlines(mut p)
+            .Some(move name)
+        } else {
+            .None
+        }
+        let value = parse_expr(mut p, true)?
+        let span = weld.lang.diag.Span.merge(start, value.span)
+        args.push(weld.lang.ast.CallArg { name, value, span })
+        eat_item_sep(mut p, .RParen)?
+    }
+    args
+}
+
+priv fn parse_primary(mut p: Parser, allow_struct: bool) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let start = peek_span(p)
+    let kind: weld.lang.ast.ExprKind = match p.tokens[p.pos].kind.clone() {
+        .KwNone => .None
+        .KwTrue => .Bool { value: true }
+        .KwFalse => .Bool { value: false }
+        .Int { value } => .Int { value }
+        .Str { value } => .Str { value }
+        .InterpStr { raw } => .Interp { parts: parse_interp_parts(p.file, raw, start.start + 1)? }
+        .Ident { name } => {
+            if allow_struct && std.text.is_ascii_upper(name.byte(0)) && p.tokens[p.pos + 1].kind is .LBrace {
+                advance(mut p)
+                let (fields, end) = parse_field_inits(mut p)?
+                return weld.lang.ast.Expr {
+                    kind: .StructLit { name, fields }
+                    span: weld.lang.diag.Span.merge(start, end)
+                }
+            }
+            .Ident { name }
+        }
+        .LParen => {
+            advance(mut p)
+            skip_newlines(mut p)
+            let inner = parse_expr(mut p, true)?
+            skip_newlines(mut p)
+            let end = expect_kind(mut p, .RParen, "expected ')' to close grouped expression")?
+            return weld.lang.ast.Expr { kind: inner.kind, span: weld.lang.diag.Span.merge(start, end) }
+        }
+        .Dot => return parse_tag_lit(mut p, allow_struct)?
+        .LBracket => return parse_list_or_comp(mut p)?
+        .LBrace => return parse_map_lit(mut p)?
+        .KwIf => return parse_if_expr(mut p)?
+        .KwMatch => return parse_match_expr(mut p)?
+        _ => fail weld.lang.diag.diag(p.file, start, "expected expression, found ${describe_kind(peek_kind(p))}")
+    }
+    advance(mut p)
+    weld.lang.ast.Expr { kind, span: start }
+}
+
+priv fn parse_tag_lit(mut p: Parser, allow_struct: bool) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let name = expect_ident(mut p, "expected enum tag name after '.'")?
+    let end = prev_span(p)
+    let fields: Vec<weld.lang.ast.FieldInit> = if allow_struct && peek_kind(p) is .LBrace {
+        let (fs, f_end) = parse_field_inits(mut p)?
+        end = f_end
+        fs
+    } else {
+        []
+    }
+    weld.lang.ast.Expr { kind: .Tag { name, fields }, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_field_inits(mut p: Parser) -> (Vec<weld.lang.ast.FieldInit>, weld.lang.diag.Span) fails { weld.lang.diag.Diagnostic } {
+    expect_kind(mut p, .LBrace, "expected '{'")?
+    let fields: Vec<weld.lang.ast.FieldInit> = []
+    skip_newlines(mut p)
+    while has_item(p, .RBrace) {
+        let start = peek_span(p)
+        let name = expect_ident(mut p, "expected field name")?
+        let value = if match_kind(mut p, .Colon) {
+            skip_newlines(mut p)
+            parse_expr(mut p, true)?
+        } else {
+            weld.lang.ast.Expr { kind: .Ident { name: name.clone() }, span: start }
+        }
+        let span = weld.lang.diag.Span.merge(start, value.span)
+        fields.push(weld.lang.ast.FieldInit { name: move name, value, span })
+        eat_item_sep(mut p, .RBrace)?
+    }
+    let end = expect_kind(mut p, .RBrace, "expected '}' to close struct literal")?
+    (fields, end)
+}
+
+priv fn parse_list_or_comp(mut p: Parser) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    skip_newlines(mut p)
+    if peek_kind(p) is .RBracket {
+        let end = advance(mut p)
+        return weld.lang.ast.Expr { kind: .List { items: [] }, span: weld.lang.diag.Span.merge(start, end) }
+    }
+    let first = parse_expr(mut p, true)?
+    if match_kind(mut p, .KwFor) {
+        let var_name = expect_ident(mut p, "expected variable name in list comprehension")?
+        expect_kind(mut p, .KwIn, "expected 'in' in list comprehension")?
+        let iter = parse_expr(mut p, true)?
+        let filter: Option<Box<weld.lang.ast.Expr>> = if match_kind(mut p, .KwIf) {
+            .Some(Box.new(parse_expr(mut p, true)?))
+        } else {
+            .None
+        }
+        skip_newlines(mut p)
+        let end = expect_kind(mut p, .RBracket, "expected ']' to close list comprehension")?
+        return weld.lang.ast.Expr {
+            kind: .ListComp { body: Box.new(move first), var_name, iter: Box.new(move iter), filter }
+            span: weld.lang.diag.Span.merge(start, end)
+        }
+    }
+    let items: Vec<weld.lang.ast.Expr> = [move first]
+    eat_item_sep(mut p, .RBracket)?
+    while has_item(p, .RBracket) {
+        items.push(parse_expr(mut p, true)?)
+        eat_item_sep(mut p, .RBracket)?
+    }
+    let end = expect_kind(mut p, .RBracket, "expected ']' to close list")?
+    weld.lang.ast.Expr { kind: .List { items }, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_map_lit(mut p: Parser) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let entries: Vec<(weld.lang.ast.Expr, weld.lang.ast.Expr)> = []
+    skip_newlines(mut p)
+    while has_item(p, .RBrace) {
+        let key = parse_expr(mut p, true)?
+        expect_kind(mut p, .Colon, "expected ':' between map key and value")?
+        skip_newlines(mut p)
+        let val = parse_expr(mut p, true)?
+        entries.push((move key, move val))
+        eat_item_sep(mut p, .RBrace)?
+    }
+    let end = expect_kind(mut p, .RBrace, "expected '}' to close map literal")?
+    weld.lang.ast.Expr { kind: .Map { entries }, span: weld.lang.diag.Span.merge(start, end) }
+}
+
+priv fn parse_if_expr(mut p: Parser) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let cond = parse_expr(mut p, false)?
+    let then_expr = parse_brace_expr(mut p)?
+    expect_kind(mut p, .KwElse, "if expression requires an 'else' branch")?
+    let else_expr = if peek_kind(p) is .KwIf {
+        parse_if_expr(mut p)?
+    } else {
+        parse_brace_expr(mut p)?
+    }
+    let span = weld.lang.diag.Span.merge(start, else_expr.span)
+    weld.lang.ast.Expr {
+        kind: .If { cond: Box.new(move cond), then_expr: Box.new(move then_expr), else_expr: Box.new(move else_expr) }
+        span
+    }
+}
+
+priv fn parse_brace_expr(mut p: Parser) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    expect_kind(mut p, .LBrace, "expected '{'")?
+    skip_newlines(mut p)
+    let expr = parse_expr(mut p, true)?
+    skip_newlines(mut p)
+    expect_kind(mut p, .RBrace, "expected '}'")?
+    expr
+}
+
+priv fn parse_match_expr(mut p: Parser) -> weld.lang.ast.Expr fails { weld.lang.diag.Diagnostic } {
+    let start = advance(mut p)
+    let subject = parse_expr(mut p, false)?
+    expect_kind(mut p, .LBrace, "expected '{' after match subject")?
+    let arms: Vec<weld.lang.ast.MatchArm> = []
+    skip_newlines(mut p)
+    while has_item(p, .RBrace) {
+        let a_start = peek_span(p)
+        let pat = parse_pat(mut p)?
+        expect_kind(mut p, .FatArrow, "expected '=>' after match pattern")?
+        skip_newlines(mut p)
+        let body = parse_expr(mut p, true)?
+        let a_span = weld.lang.diag.Span.merge(a_start, body.span)
+        arms.push(weld.lang.ast.MatchArm { pat, body, span: a_span })
+        eat_item_sep(mut p, .RBrace)?
+    }
+    let end = expect_kind(mut p, .RBrace, "expected '}' to close match")?
+    weld.lang.ast.Expr {
+        kind: .Match { subject: Box.new(move subject), arms }
+        span: weld.lang.diag.Span.merge(start, end)
+    }
+}
+
+priv fn parse_pat(mut p: Parser) -> weld.lang.ast.Pat fails { weld.lang.diag.Diagnostic } {
+    let pat: weld.lang.ast.Pat = match p.tokens[p.pos].kind.clone() {
+        .KwNone => .None
+        .KwTrue => .Bool { value: true }
+        .KwFalse => .Bool { value: false }
+        .Int { value } => .Int { value }
+        .Str { value } => .Str { value }
+        .Dot => {
+            advance(mut p)
+            let name = expect_ident(mut p, "expected tag name in match pattern")?
+            let bindings: Vec<str> = []
+            if match_kind(mut p, .LBrace) {
+                skip_newlines(mut p)
+                while has_item(p, .RBrace) {
+                    bindings.push(expect_ident(mut p, "expected field binding name in tag pattern")?)
+                    eat_item_sep(mut p, .RBrace)?
+                }
+                expect_kind(mut p, .RBrace, "expected '}' in tag pattern")?
+            }
+            return weld.lang.ast.Pat.Tag { name, bindings }
+        }
+        .Ident { name } => {
+            if name == "_" { .Wildcard } else { .Ident { name } }
+        }
+        _ => fail weld.lang.diag.diag(p.file, peek_span(p), "expected match pattern")
+    }
+    advance(mut p)
+    pat
+}
+
+/// Splits raw `"..."` text containing `$ident` / `${expr}` into literal and parsed expression segments.
+priv fn parse_interp_parts(
+    file: str,
+    raw: str,
+    content_start: u32,
+) -> Vec<weld.lang.ast.InterpPart> fails { weld.lang.diag.Diagnostic } {
+    let parts: Vec<weld.lang.ast.InterpPart> = []
+    let lit = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let len = raw.len()
+    while i < len {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < len {
+            let sp = weld.lang.diag.Span.new(content_start + i.to_u32(), content_start + (i + 2).to_u32())
+            weld.lang.lexer.push_escape(file, sp, raw.byte(i + 1), mut lit)?
+            i += 2
+            continue
+        }
+        if b == '$' && i + 1 < len && raw.byte(i + 1) == '{' {
+            flush_lit(mut lit, mut parts)
+            let expr_start = i + 2
+            let (expr_end, next_i) = scan_interp_brace(file, raw, expr_start, content_start)?
+            let expr = parse_sub_expr(file, raw[expr_start..expr_end], content_start + expr_start.to_u32())?
+            parts.push(.Expr { expr })
+            i = next_i
+            continue
+        }
+        if b == '$' && i + 1 < len && weld.lang.lexer.is_ident_start(raw.byte(i + 1)) {
+            flush_lit(mut lit, mut parts)
+            let id_start = i + 1
+            let j = id_start + 1
+            while j < len && weld.lang.lexer.is_ident_cont(raw.byte(j)) {
+                j += 1
+            }
+            let sp = weld.lang.diag.Span.new(content_start + id_start.to_u32(), content_start + j.to_u32())
+            parts.push(.Expr { expr: weld.lang.ast.Expr { kind: .Ident { name: raw[id_start..j].clone() }, span: sp } })
+            i = j
+            continue
+        }
+        lit.push_byte(b)
+        i += 1
+    }
+    flush_lit(mut lit, mut parts)
+    parts
+}
+
+priv fn scan_interp_brace(
+    file: str,
+    raw: str,
+    start: u64,
+    content_start: u32,
+) -> (u64, u64) fails { weld.lang.diag.Diagnostic } {
+    let depth: u64 = 1
+    let in_str = false
+    let i = start
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if in_str {
+            if b == '\\' {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 {
+                return (i, i + 1)
+            }
+        }
+        i += 1
+    }
+    let sp = weld.lang.diag.Span.new(content_start + start.to_u32() - 2, content_start + raw.len().to_u32())
+    fail weld.lang.diag.diag(file, sp, r"unterminated '${...}' interpolation")
+}
+
+priv fn flush_lit(mut lit: std.bytes.Bytes, mut parts: Vec<weld.lang.ast.InterpPart>) {
+    if !lit.is_empty() {
+        parts.push(.Lit { text: std.text.from_utf8_lossy(lit) })
+        lit.clear()
+    }
+}
+
+priv fn has_item(p: Parser, close: weld.lang.lexer.TokenKind) -> bool {
+    !at_eof(p) && peek_kind(p) != close
+}
+
+priv fn eat_item_sep(mut p: Parser, close: weld.lang.lexer.TokenKind) fails { weld.lang.diag.Diagnostic } {
+    let start = p.pos
+    while peek_kind(p) is .Comma || peek_kind(p) is .Newline {
+        advance(mut p)
+    }
+    if p.pos == start && has_item(p, close) {
+        fail weld.lang.diag.diag_hint(
+            p.file
+            peek_span(p)
+            "expected ',' or newline between items"
+            "separate entries with ',' or put each entry on its own line"
+        )
+    }
+}
+
+priv fn skip_newlines(mut p: Parser) {
+    while peek_kind(p) is .Newline {
+        p.pos += 1
+    }
+}
+
+priv fn at_eof(p: Parser) -> bool {
+    peek_kind(p) is .Eof
+}
+
+// The lexer always appends an EOF sentinel. The cursor never passes it.
+priv fn peek_kind(p: Parser) -> view weld.lang.lexer.TokenKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn peek_span(p: Parser) -> weld.lang.diag.Span {
+    p.tokens[p.pos].span
+}
+
+priv fn prev_span(p: Parser) -> weld.lang.diag.Span {
+    p.tokens[p.pos - 1].span
+}
+
+priv fn advance(mut p: Parser) -> weld.lang.diag.Span {
+    let span = peek_span(p)
+    if !at_eof(p) {
+        p.pos += 1
+    }
+    span
+}
+
+priv fn match_kind(mut p: Parser, kind: weld.lang.lexer.TokenKind) -> bool {
+    if peek_kind(p) == kind {
+        advance(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn expect_kind(
+    mut p: Parser,
+    expected: weld.lang.lexer.TokenKind,
+    message: str,
+) -> weld.lang.diag.Span fails { weld.lang.diag.Diagnostic } {
+    if peek_kind(p) == expected {
+        return advance(mut p)
+    }
+    fail weld.lang.diag.diag(p.file, peek_span(p), "$message, found ${describe_kind(peek_kind(p))}")
+}
+
+priv fn expect_ident(mut p: Parser, message: str) -> str fails { weld.lang.diag.Diagnostic } {
+    let name = match peek_kind(p) {
+        .Ident { name } => name.clone()
+        _ => fail weld.lang.diag.diag(p.file, peek_span(p), "$message, found ${describe_kind(peek_kind(p))}")
+    }
+    advance(mut p)
+    name
+}
+
+priv fn shift_span(sp: weld.lang.diag.Span, delta: u32) -> weld.lang.diag.Span {
+    weld.lang.diag.Span.new(sp.start + delta, sp.end + delta)
+}
+
+priv fn describe_kind(kind: weld.lang.lexer.TokenKind) -> str {
+    match kind {
+        .Ident { name } => "'$name'"
+        .Int { value } => "integer '${std.text.show(value)}'"
+        .Str { .. } | .InterpStr { .. } => "string literal"
+        .Newline => "newline"
+        .Eof => "end of file"
+        .LParen => "'('"
+        .RParen => "')'"
+        .LBracket => "'['"
+        .RBracket => "']'"
+        .LBrace => "'{'"
+        .RBrace => "'}'"
+        .Comma => "','"
+        .Colon => "':'"
+        .Dot => "'.'"
+        .FatArrow => "'=>'"
+        .Arrow => "'->'"
+        .Eq => "'='"
+        _ => "token"
+    }
+}

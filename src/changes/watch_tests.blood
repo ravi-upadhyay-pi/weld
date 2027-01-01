@@ -1,0 +1,29 @@
+namespace weld.changes
+
+test "wait_idle_directory_times_out" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("weld-watch")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let roots: Map<str, str> = Map.new()
+        roots.insert("app", temp.path().clone())
+
+        let watcher = open(roots)?
+        defer watch.Watch.close(move watcher)
+
+        assert !wait_batch(mut watcher, 0)?
+    }
+}
+
+test "observation_detects_same_size_edits_and_ignores_generated_outputs" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app/weld-out")?
+        std.sys.write_text("/app/file", "one")?
+        let initial = observation(roots)?
+        std.sys.write_text("/app/weld-out/out", "ignored")?
+        assert observation(roots)? == initial
+        std.sys.write_text("/app/file", "two")?
+        assert observation(roots)? != initial
+    }
+}

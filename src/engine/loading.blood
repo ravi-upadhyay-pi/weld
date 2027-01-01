@@ -1,0 +1,153 @@
+namespace weld.engine.loading
+
+pub struct Package {
+    pub targets: Map<str, Target> = Map.new()
+    pub modules: Vec<weld.lang.ast.Module>
+}
+
+pub struct Target {
+    pub call: weld.lang.eval.Call
+    pub module: str
+    pub params: Vec<weld.lang.ast.Param>
+    pub deps: Vec<str>
+    pub is_test: bool
+    pub hash: str
+}
+
+/// Evaluate the package body after resolving its transitive rule definitions.
+pub fn load(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str, config: Map<str, str> = Map.new()) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let inputs = Inputs {}
+    load_observed(roots, repo, pkg, mut inputs, config)?
+}
+
+@derive(std.Json)
+pub struct Inputs {
+    definitions: Map<str, str> = Map.new()
+    globs: Map<str, str> = Map.new()
+}
+
+/// Recheck the inputs actually evaluated, even if another build advanced the baseline.
+pub fn Inputs.current(inputs: Inputs) -> bool needs { std.sys.Fs } {
+    for file in inputs.definitions.keys_view() {
+        let bytes = std.sys.Fs.read(file) ?? return false
+        if inputs.definitions.lookup(file) != .Some(weld.lang.cone.blake3_hex(bytes)) { return false }
+    }
+    for dir in inputs.globs.keys_view() {
+        let files = walk_paths(dir, "", .Files) ?? return false
+        if inputs.globs.lookup(dir) != .Some(weld.lang.cone.blake3_hex(std.json.encode(files))) { return false }
+    }
+    true
+}
+
+pub fn load_observed(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str, mut inputs: Inputs, config: Map<str, str>) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let dir = weld.model.label.normalize_package(pkg)?
+    let graph = Graph {}
+    let file = visit(mut graph, roots, repo, std.path.join(dir, "BUILD"), true)?
+    graph.sources.for_each { path, source => inputs.definitions.insert(path.clone(), weld.lang.cone.blake3_hex(source)) }
+    let files: Vec<str> = []
+    if graph.uses_glob {
+        let path = std.path.join(root(roots, repo)?, dir)
+        files = walk_paths(path, "", .Files)?
+        inputs.globs.insert(path, weld.lang.cone.blake3_hex(std.json.encode(files)))
+    }
+    let build = graph.modules[graph.modules.len() - 1]
+    let calls = weld.lang.eval.package_calls(build, graph.modules, files, config) catch { e => fail diagnostic(graph, e) }
+    let targets: Map<str, Target> = Map.new()
+    for call in calls {
+        let name = target_name(call, file)?
+        let _ = weld.model.label.CanonicalLabel.new(repo, dir, name)?
+        if targets.contains(name) { fail weld.error.msg("$file: duplicate target '$name'") }
+        targets.insert(name, target(graph, file, call)?)
+    }
+    Package { targets, modules: graph.modules }
+}
+
+priv fn target_name(call: weld.lang.eval.Call, file: str) -> str fails { weld.error.WeldError } {
+    for (key, value) in call.args {
+        if (key == "name" || key == "0") && value is .Str(name) { return name.clone() }
+    }
+    fail weld.error.msg("$file: ${call.name} requires a string name")
+}
+
+priv fn target(graph: Graph, file: str, declaration: weld.lang.eval.Call) -> Target fails { weld.error.WeldError } {
+    let call = declaration.clone()
+    let module = if call.module.is_empty() { file.clone() } else { call.module.clone() }
+    let params: Vec<weld.lang.ast.Param> = []
+    let is_test = call.name == "test" || call.name == "test_suite"
+    let cone = "builtin"
+    if !call.module.is_empty() {
+        if (try std.text.split_once(call.name, ".")) is .Ok(pair) { call.name = pair.after }
+        for m in graph.modules {
+            if m.file != module { continue }
+            for item in m.items {
+                if item is .RuleDef { name, params: fields, is_test: flag, .. } && name == call.name {
+                    params = fields.clone()
+                    is_test = flag || graph.test_rules.contains((module.clone(), name.clone()))
+                }
+            }
+        }
+        let hashes = graph.hashes.get_view(module) ?? fail weld.error.msg("unknown module $module")
+        cone = hashes.get(call.name) ?? fail weld.error.msg("unknown rule '${call.name}' in $module")
+    }
+    let hash = weld.lang.cone.blake3_hex("$cone:${call.name}:${std.text.show(call.args)}")
+    let deps = dependencies(call, params)
+    Target { call, module, params, deps, is_test, hash }
+}
+
+pub fn dependencies(call: weld.lang.eval.Call, params: Vec<weld.lang.ast.Param>) -> Vec<str> {
+    let deps: Vec<str> = []
+    for (key, value) in call.args {
+        let ty: weld.lang.ast.TypeRef = match key {
+            "deps" | "tests" | "actual" => .Dep
+            "src" | "srcs" | "inputs" | "tools" | "data" => .File
+            "cmd" | "env" | "args" | "argv" => .Cmd
+            _ => .Any
+        }
+        for p in params { if p.name == key && !(p.ty is .Any) { ty = p.ty.clone() } }
+        collect(mut deps, ty, value)
+    }
+    deps
+}
+
+priv fn collect(mut deps: Vec<str>, ty: weld.lang.ast.TypeRef, value: weld.model.provider.ProviderValue) {
+    if value is .Select(branches) {
+        for (condition, branch) in branches {
+            if condition != "DEFAULT" && !deps.contains(condition) { deps.push(condition.clone()) }
+            collect(mut deps, ty, branch)
+        }
+        return
+    }
+    if value is .Concat(parts) {
+        for part in parts { collect(mut deps, ty, part) }
+        return
+    }
+    if ty is .Option { inner } { return collect(mut deps, inner.get(), value) }
+    if value is .List(items) {
+        for item in items {
+            if ty is .List { elem } { collect(mut deps, elem.get(), item) }
+            else { collect(mut deps, ty, item) }
+        }
+        return
+    }
+    if value is .Map(fields) {
+        for field in fields {
+            if ty is .Map { val, .. } { collect(mut deps, val.get(), field.1) }
+            else if ty is .Cmd { collect(mut deps, ty, field.1) }
+        }
+        return
+    }
+    let .Str(text) = value else { return }
+    if ty is .Dep || (ty is .File && (text.starts_with(":") || text.starts_with("//") || text.starts_with("@"))) {
+        if !deps.contains(text) { deps.push(text.clone()) }
+    }
+    if ty is .Cmd {
+        let parts = text.split(r"$(")
+        for i in 1..parts.len() {
+            let part = parts[i]
+            if !part.starts_with("location ") && !part.starts_with("exe ") { continue }
+            let ref = std.text.split_once(part, ")") ?? continue
+            let label = std.text.split_once(ref.before, " ") ?? continue
+            if !deps.contains(label.after) { deps.push(label.after.clone()) }
+        }
+    }
+}

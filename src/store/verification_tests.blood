@@ -1,0 +1,79 @@
+namespace weld.store.graph
+
+// target -> choice -> one of two inputs. Track only the observable state,
+// without walking reverse edges or comparing serialized payloads.
+@derive(Copy)
+priv struct GraphOracle {
+    input: u64 = 0
+    revision: u64 = 0
+    observed: u64 = 0
+    choice: weld.model.key.NodeState = .Valid
+    target: weld.model.key.NodeState = .Valid
+}
+
+priv fn analysis_key(name: str) -> weld.model.key.Key {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: name.clone() }
+    .TargetAnalysis { label: weld.model.label.ConfiguredLabel { target, config_id: "test" } }
+}
+
+priv fn rebuild(mut db: bsqlite.Database, mut model: GraphOracle, switch_input: bool, change_value: bool, refresh_target: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let choice = analysis_key("choice")
+    let target = analysis_key("target")
+    let ledger = weld.engine.ledger.Ledger {}
+    let previous = ledger.read(mut db, choice)?
+    if switch_input { model.input = 1 - model.input }
+    if change_value { model.revision += 1 }
+    model.choice = .Valid
+    let input = weld.model.key.Edge { dep_key: "input${model.input}", observed_rev: 1, ordinal: 0 }
+    let edge = ledger.record(choice, previous, "${model.revision}", [input])
+    if refresh_target {
+        let old = ledger.read(mut db, target)?
+        let _ = ledger.record(target, old, "0", [edge])
+        model.target = .Valid
+        model.observed = model.revision
+    }
+    ledger.flush(mut db, weld.changes.Delta {})?
+}
+
+priv fn graph_trace(mut tape: std.Tape) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let model = GraphOracle {}
+    let choice = analysis_key("choice").encode()
+    let target = analysis_key("target").encode()
+    let _ = {
+        let db = open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        rebuild(mut db, mut model, false, true, true)?
+    }
+    for step in 0..=12 {
+        let db = open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        let .Some(current) = node(mut db, choice)? else { return false }
+        let .Some(consumer) = node(mut db, target)? else { return false }
+        if current.state != model.choice || consumer.state != model.target || current.value_rev != model.revision { return false }
+        if edges(mut db, choice)? != [weld.model.key.Edge { dep_key: "input${model.input}", observed_rev: 1, ordinal: 0 }] { return false }
+        if edges(mut db, target)? != [weld.model.key.Edge { dep_key: choice.clone(), observed_rev: model.observed, ordinal: 0 }] { return false }
+        if step == 12 { break }
+        let action = tape.pick(6)
+        if action < 2 {
+            checkpoint(mut db, ["input$action"], [], "")?
+            if action == model.input {
+                if model.choice is .Valid { model.choice = .Suspect }
+                model.target = .Suspect
+            }
+        } else if action == 2 {
+            checkpoint(mut db, [choice.clone()], [], "")?
+            model.choice = .Dirty
+            model.target = .Suspect
+        } else {
+            rebuild(mut db, mut model, action == 3, action == 4, tape.pick(2) == 1)?
+        }
+    }
+    true
+}
+
+test "graph reopens preserve dirty marks, rewired dependencies and cutoff revisions" {
+    verify.property(seed: 341, trials: 16) { mut tape =>
+        provide { std.sys.MemFs } { graph_trace(mut tape) ?? false }
+    }
+}

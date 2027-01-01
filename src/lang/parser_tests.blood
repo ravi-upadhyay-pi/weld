@@ -1,0 +1,53 @@
+namespace weld.lang.parser
+
+test "module parses nested branches and typed declarations" {
+    let source = "const n: int = 1_000\nfn f(x: int) { if x { return n } else if !x { return } }"
+
+    let module = parse_module("BUILD", source)?
+
+    assert module.items.len() == 2
+    assert module.items[0] is .Const { value, .. } && value.kind is .Int { value: 1000 }
+    assert module.items[1] is .FnDef { body, .. } && body[0] is .If { span, .. } && span.end == source.len().to_u32() - 2
+}
+
+test "call preserves positional and named argument spans" {
+    let expr = parse_sub_expr("BUILD", "f(1, key: -2)", 10)?
+
+    assert expr.kind is .Call { args, .. } && args[0].name.is_none() && args[1].name == .Some("key") && args[1].span == weld.lang.diag.Span.new(15, 22)
+}
+
+test "interpolation reports the original source location" {
+    let source = "let x = \"a $${1 + }\""
+
+    let result = try parse_module("BUILD", source)
+
+    assert result is .Err(d) && d.span == weld.lang.diag.Span.point(17) && d.message.contains("expected expression")
+}
+
+test "invalid Unicode token reports the entire character" {
+    let result = try parse_sub_expr("BUILD", "1 + λ", 10)
+
+    assert result is .Err(d) && d.span == weld.lang.diag.Span.new(14, 16) && d.message.contains("λ")
+}
+
+test "invalid expressions fail without reading past EOF" {
+    for source in ["", "f(", "-", "[1 2]", "9223372036854775808", "\"bad\\"] {
+        assert (try parse_sub_expr("BUILD", source, 0)).is_err()
+    }
+    assert (try parse_sub_expr("BUILD", "1", std.u32.MAX)).is_err()
+}
+
+test "suggestions prefer closest then alphabetically first" {
+    assert weld.lang.diag.did_you_mean("cot", ["coat", "cat", "count"]) == .Some("cat")
+    assert weld.lang.diag.did_you_mean("cot", ["test"]).is_none()
+}
+
+test "diagnostic underlines characters instead of UTF-8 bytes" {
+    let source = "a\r\né λ"
+    let d = weld.lang.diag.diag("BUILD", weld.lang.diag.Span.new(6, 8), "unexpected character")
+
+    let rendered = weld.lang.diag.render(d, source)
+
+    assert rendered.contains("BUILD:2:3")
+    assert rendered.contains(" |   ^\n")
+}

@@ -1,0 +1,70 @@
+namespace weld.model.policy
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Os {
+    Linux
+    MacOs
+    Windows
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Arch {
+    X86_64
+    Aarch64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExecPlatform {
+    pub os: Os
+    pub arch: Arch
+}
+
+pub fn ExecPlatform.host() -> ExecPlatform {
+    let os: Os = match std.os.target() {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        _ => .Linux
+    }
+    let arch: Arch = match std.os.host_cpu() {
+        .Aarch64 => .Aarch64
+        .X86_64 => .X86_64
+    }
+    ExecPlatform { os, arch }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SandboxMode {
+    Auto
+    Strict
+    Off
+}
+
+/// Windows uses the file extension rather than the POSIX execute bits.
+pub fn executable(path: str, info: std.sys.Stat) -> bool {
+    if !(info.kind is .File) { return false }
+    if std.os.target() is .Windows { return path.ends_with(".exe") || path.ends_with(".EXE") }
+    (info.mode & 0o111) != 0
+}
+
+/// Controls which action outputs are uploaded to remote caches.
+@derive(Copy, Eq, Hash, Show)
+pub enum CacheUploadScope {
+    Frontier
+    All
+}
+
+/// Controls which content-addressed blobs are retained locally.
+@derive(Copy, Eq, Hash, Show)
+pub enum CasRetention {
+    All
+    Frontier
+}
+
+@derive(Eq, Show)
+pub struct StorageConfig {
+    pub cas_retention: CasRetention = .All
+    pub upload_scope: CacheUploadScope = .Frontier
+    pub stale_days: u64 = 14
+    pub remote_endpoint: Option<str> = .None
+    pub remote_instance: str = ""
+}

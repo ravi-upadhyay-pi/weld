@@ -1,0 +1,33 @@
+namespace weld.engine.session
+
+/// Record only outputs owned by requested targets. Forwarded dependencies,
+/// source files and other configurations are never candidates for removal.
+priv fn prune_outputs(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, root: str, plan: weld.engine.plan.Plan, labels: Vec<weld.model.label.CanonicalLabel>, config: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let old = ledger.read(mut db, .Published) catch { e => fail weld.error.msg("read publications: $e") }
+    let published: Map<str, Vec<str>> = Map.new()
+    if old is .Some(node) { published = std.json.decode<Map<str, Vec<str>>>(node.value_json) ?? Map.new() }
+    let changed = false
+    for label in labels {
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() }
+        let target = plan.targets.get_view(owner) ?? continue
+        let outputs: Vec<str> = []
+        for id in target.default_outputs {
+            if id is .Declared { owner: producer, short_path, .. } && producer == owner { outputs.push(short_path.clone()) }
+        }
+        let key = owner.format()
+        let previous = published.get(key) ?? []
+        if previous == outputs { continue }
+        for name in previous {
+            if (outputs.any { current => current == name || current.starts_with("$name/") || name.starts_with("$current/") }) { continue }
+            let path = weld.exec.staging.output_path(root, owner, name)?
+            let resolved = weld.exec.staging.within("$root/weld-out", path)?
+            if std.path.normalize(path) != std.path.normalize(resolved) { fail weld.error.msg("refusing to prune through a symlink: $path") }
+            if std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) } {
+                std.sys.Fs.remove_tree(path) catch { e => fail weld.error.from_io(path, e) }
+            }
+        }
+        changed = true
+        published.insert(key, outputs)
+    }
+    if changed { let _ = ledger.record(.Published, old, std.json.encode(published), []) }
+}

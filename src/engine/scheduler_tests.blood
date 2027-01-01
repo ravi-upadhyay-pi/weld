@@ -1,0 +1,44 @@
+namespace weld.engine.scheduler
+
+priv fn owner() -> weld.model.label.ConfiguredLabel {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "target" }
+    weld.model.label.ConfiguredLabel { target, config_id: "cfg" }
+}
+
+test "waves_independent_steps_share_depth_before_consumer" {
+    let first = weld.engine.plan.Step { owner: owner(), index: 0, inputs: [] }
+    let next = weld.engine.plan.Step { owner: owner(), index: 1, inputs: [.Declared { owner: owner(), action_idx: 0, short_path: "mid" }] }
+    let other = weld.engine.plan.Step { owner: owner(), index: 2, inputs: [] }
+
+    let groups = waves([first, next, other])?
+
+    assert groups.len() == 2 && groups[0].len() == 2 && groups[1].len() == 1
+    assert groups[0][0].index == 0 && groups[0][1].index == 2 && groups[1][0].index == 1
+}
+
+test "waves_missing_projection_producer_fails" {
+    let input = weld.model.action.ArtifactId.Projected { owner: owner(), action_idx: 0, short_path: "tree", sub_path: "file" }
+    let consumer = weld.engine.plan.Step { owner: owner(), index: 1, inputs: [input] }
+
+    let result = try waves([consumer])
+
+    assert result is .Err(e) && weld.error.format_error(e).contains("missing producer")
+}
+
+test "run_parallel_commands_returns_submission_order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let jobs: Vec<Job> = []
+        for name in ["one", "two", "three"] {
+            let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/echo"), .Literal(name.clone())] }
+            let spec = weld.model.action.ActionSpec { category: "test", identifier: name.clone(), kind: .Run { cmd, env: [] }, outputs: [] }
+            jobs.push(Job { cas: "", owner: owner(), spec, inputs: Map.new(), tsets: Map.new(), digest: name.clone() })
+        }
+
+        for limit in 0..3 {
+            let results = run(jobs, limit)?
+
+            assert results.len() == 3
+            assert results[0].stdout == "one\n" && results[1].stdout == "two\n" && results[2].stdout == "three\n"
+        }
+    }
+}

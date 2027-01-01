@@ -1,0 +1,154 @@
+namespace weld.engine.query
+
+@derive(Eq, Ord, Hash)
+priv struct Key {
+    pub label: weld.model.label.CanonicalLabel
+    pub index: u64 = 0
+}
+
+priv struct Node {
+    pub kind: str
+    pub identifier: str = ""
+    pub deps: Vec<Key> = []
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+}
+
+priv fn select(mut q: Query, name: str, pattern: str, keys: Set<Key>) -> Value needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let matched: Set<Key> = Set.new()
+    let paths: Set<str> = Set.new()
+    let glob = walk.Glob.parse(pattern)
+    for key in keys.items_view() {
+        load(mut q, key)?
+        let node = q.graph.get_view(key) ?? fail weld.error.msg("missing node ${key.label.format()}")
+        if name == "kind" {
+            if node.kind.contains(pattern) || glob.matches(node.kind, .File) { let _ = matched.insert(key.clone()) }
+        } else if name == "inputs" {
+            for path in node.inputs { let _ = paths.insert(path.clone()) }
+        } else {
+            for path in node.outputs { let _ = paths.insert(path.clone()) }
+        }
+    }
+    if name == "kind" { .Nodes(move matched) } else { .Paths(move paths) }
+}
+
+// Reverse paths may pass through intermediate nodes outside the requested universe.
+priv fn reverse_deps(mut q: Query, universe: Set<Key>, targets: Set<Key>, depth: u64) -> Set<Key> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if depth == 0 || targets.len() == 0 { return Set.intersection(universe.clone(), targets.clone()) }
+    let closure = traverse(mut q, universe, std.u64.MAX, .None)?
+    let reverse: Map<Key, Vec<Key>> = Map.new()
+    for key in closure.items_view() {
+        let node = q.graph.get_view(key) ?? continue
+        for dep in node.deps {
+            let parents = reverse.remove(dep) ?? []
+            parents.push(key.clone())
+            reverse.insert(dep.clone(), move parents)
+        }
+    }
+    let reached = traverse(mut q, targets, depth, .Some(move reverse))?
+    Set.intersection(universe.clone(), move reached)
+}
+
+priv fn traverse(mut q: Query, roots: Set<Key>, limit: u64, reverse: Option<Map<Key, Vec<Key>>>) -> Set<Key> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let visited = roots.clone()
+    let queue = roots.items()
+    let start: u64 = 0
+    let depth: u64 = 0
+    while start < queue.len() && depth < limit {
+        let end = queue.len()
+        for i in start..end {
+            let key = queue[i].clone()
+            let deps = if reverse is .Some(edges) { edges.get(key) ?? [] } else {
+                load(mut q, key)?
+                let node = q.graph.get_view(key) ?? fail weld.error.msg("missing node ${key.label.format()}")
+                node.deps.clone()
+            }
+            for dep in deps { if visited.insert(dep.clone()) { queue.push(dep.clone()) } }
+        }
+        start = end
+        depth += 1
+    }
+    visited
+}
+
+// Load only packages reached by the query; an unrelated broken BUILD must not affect it.
+priv fn load(mut q: Query, key: Key) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if q.graph.contains(key) { return }
+    let label = key.label
+    if q.command == "aquery" { fail weld.error.msg("missing action for ${label.format()}") }
+    if label.subtarget() is .Some(pair) {
+        q.graph.insert(key.clone(), Node { kind: "subtarget", deps: [Key { label: pair.0 }] })
+        return
+    }
+    if label.repo.name == "weld" && (label.pkg == "os" || label.pkg == "cpu" || label.pkg == "platforms") {
+        q.graph.insert(key.clone(), Node { kind: "constraint_value" })
+        return
+    }
+    let path = "${label.repo.format()}//${label.pkg}"
+    if !q.packages.contains(path) {
+        q.packages.insert(path.clone(), weld.engine.loading.load(q.roots, label.repo, label.pkg, q.config.values)?)
+    }
+    let .Some(package) = q.packages.get_view(path) else { fail weld.error.msg("missing package $path") }
+    let target = package.targets.get(label.name) ?? fail weld.error.msg("unknown target ${label.format()}")
+    insert_target(mut q, key, target.call.name, target.deps)?
+}
+
+priv fn insert_target(mut q: Query, key: Key, kind: str, deps: [str]) fails { weld.error.WeldError } {
+    let label = key.label
+    let node = Node { kind: kind.clone() }
+    for raw in deps { node.deps.push(Key { label: weld.model.label.parse_label(raw, label.repo, label.pkg)? }) }
+    q.graph.insert(key.clone(), move node)
+}
+
+priv fn expand(mut q: Query, patterns: Vec<str>) -> Set<Key> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let labels: Vec<weld.model.label.CanonicalLabel> = []
+    for raw in patterns {
+        let pattern = weld.model.label.parse_pattern(raw, weld.model.label.RepoId.root(), q.pkg)?
+        for label in weld.engine.loading.expand(q.roots, pattern, q.config.values)? { labels.push(label.clone()) }
+    }
+    let keys: Set<Key> = Set.new()
+    if q.command == "uquery" {
+        for label in labels { let _ = keys.insert(Key { label: label.clone() }) }
+        return keys
+    }
+    if q.command == "cquery" {
+        let targets = weld.engine.plan.declarations(q.roots, labels, q.config)?
+        for label in targets.keys_view() {
+            let target = targets.get_view(label) ?? continue
+            let key = Key { label: label.clone() }
+            insert_target(mut q, key, target.kind, target.deps)?
+            if labels.contains(label) { let _ = keys.insert(move key) }
+        }
+        return keys
+    }
+    let plan = weld.engine.plan.analyze(q.roots, labels, q.config)?
+    for owner in plan.targets.keys_view() {
+        let result = plan.targets.get_view(owner) ?? continue
+        if !result.compatible { continue }
+        let requested = labels.contains(owner.target)
+        if requested && owner.target.subtarget().is_some() {
+            for id in result.default_outputs {
+                if id is .Declared { owner: producer, action_idx, .. } { let _ = keys.insert(Key { label: producer.target.clone(), index: action_idx.to_u64() }) }
+                if id is .Projected { owner: producer, action_idx, .. } { let _ = keys.insert(Key { label: producer.target.clone(), index: action_idx.to_u64() }) }
+            }
+        }
+        for index in 0..result.actions.len() {
+            let key = Key { label: owner.target.clone(), index }
+            if requested { let _ = keys.insert(key.clone()) }
+            let action = result.actions[index]
+            let node = Node { kind: action.category.clone(), identifier: action.identifier.clone() }
+            for output in action.outputs { node.outputs.push(output.short_path.clone()) }
+            for input in weld.engine.plan.action_inputs(result, index)? {
+                node.inputs.push(input.canonical_rel_path())
+                match input {
+                    .Source { .. } => {}
+                    .Declared { owner, action_idx, .. } | .Projected { owner, action_idx, .. } => {
+                        node.deps.push(Key { label: owner.target.clone(), index: action_idx.to_u64() })
+                    }
+                }
+            }
+            q.graph.insert(move key, move node)
+        }
+    }
+    keys
+}

@@ -1,0 +1,56 @@
+namespace weld.cache.local
+
+@derive(Copy)
+pub struct SweepStats {
+    pub entries_removed: u64 = 0
+    pub bytes_removed: u64 = 0
+}
+
+/// Extend the live frontier with blob hashes, not the inline symlink targets.
+pub fn mark(mut live: Set<str>, value: weld.model.action.ArtifactValue) {
+    match value {
+        .File { digest, .. } => { let _ = live.insert(digest.sha256.clone()) }
+        .Directory { manifest } => {
+            for entry in manifest.entries {
+                if entry.symlink_target.is_none() { let _ = live.insert(entry.digest.sha256.clone()) }
+            }
+        }
+    }
+}
+
+/// Run with writers quiescent; leave temporary files and unrelated entries alone.
+pub fn prune_unreferenced(root: str, live: Set<str>) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
+    sweep(root, live, .None)?
+}
+
+pub fn sweep_stale(root: str, days: u64) -> SweepStats needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
+    sweep(root, Set.new(), .Some((std.sys.Clock.wall(), days)))?
+}
+
+priv fn sweep(root: str, live: Set<str>, age: Option<(std.time.Timestamp, u64)>) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let stats = SweepStats {}
+    let blobs = "$root/sha256"
+    let exists = std.sys.Fs.exists(blobs) catch { e => fail weld.error.from_io(blobs, e) }
+    if !exists { return stats }
+    let shards = std.sys.Fs.list(blobs) catch { e => fail weld.error.from_io(blobs, e) }
+    for shard in shards {
+        if shard.kind != .Dir || shard.name.len() != 2 { continue }
+        let dir = "$blobs/${shard.name}"
+        let files = std.sys.Fs.list(dir) catch { e => fail weld.error.from_io(dir, e) }
+        for file in files {
+            if file.kind != .File || !file.name.starts_with(shard.name) || !weld.model.digest.is_valid_sha256(file.name) || live.contains(file.name) { continue }
+            let path = "$dir/${file.name}"
+            let info = std.sys.Fs.stat(path) catch { e => fail weld.error.from_io(path, e) }
+            if info.kind != .File { continue }
+            if age is .Some(limit) {
+                let (now, days) = limit
+                let elapsed = std.time.between(info.modified, now).ns
+                if elapsed < 0 || elapsed.to_u64() / 86_400_000_000_000 < days { continue }
+            }
+            std.sys.Fs.remove(path) catch { e => fail weld.error.from_io(path, e) }
+            stats.entries_removed += 1
+            stats.bytes_removed += info.len
+        }
+    }
+    stats
+}

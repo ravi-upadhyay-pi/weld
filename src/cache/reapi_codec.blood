@@ -1,0 +1,122 @@
+namespace weld.cache.reapi
+
+priv fn encode_digest(d: weld.model.digest.Digest) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.string(1, d.sha256)
+    out.uint64(2, d.size_bytes)
+    out.finish()
+}
+
+priv fn named_digest(path: str, d: weld.model.digest.Digest, executable: bool) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.string(1, path)
+    out.message(2, encode_digest(d))
+    out.bool(4, executable)
+    out.finish()
+}
+
+priv fn malformed() -> weld.error.WeldError {
+    weld.error.msg("invalid REAPI protobuf")
+}
+
+priv fn reader(data: [u8]) -> proto.Reader fails { weld.error.WeldError } {
+    proto.Reader.new(data, proto.Options.standard()) catch { _ => fail malformed() }
+}
+
+priv fn next_field(mut r: proto.Reader, data: [u8]) -> Option<proto.Field> fails { weld.error.WeldError } {
+    r.next(data) catch { _ => fail malformed() }
+}
+
+priv fn field_bytes(data: [u8], number: u32) -> [u8] fails { weld.error.WeldError } {
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() == number {
+            return r.bytes_view(data, f) catch { _ => fail malformed() }
+        }
+    }
+    fail weld.error.msg("missing REAPI field $number")
+}
+
+priv fn text(data: [u8], number: u32) -> str fails { weld.error.WeldError } {
+    std.text.from_utf8_slice(field_bytes(data, number)?) catch { _ => fail malformed() }
+}
+
+priv fn number_field(data: [u8], number: u32) -> u64 fails { weld.error.WeldError } {
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() == number {
+            return r.uint64(data, f) catch { _ => fail malformed() }
+        }
+    }
+    0
+}
+
+priv fn decode_digest(data: [u8]) -> weld.model.digest.Digest fails { weld.error.WeldError } {
+    let sha256 = text(data, 1)?
+    let size_bytes = number_field(data, 2)?
+    if !weld.model.digest.is_valid_sha256(sha256) || size_bytes > 9223372036854775807 {
+        fail weld.error.msg("invalid REAPI digest")
+    }
+    weld.model.digest.Digest { sha256, size_bytes }
+}
+
+priv struct Upload {
+    body: Vec<u8>
+    trees: Map<weld.model.digest.Digest, Vec<u8>>
+    blobs: Set<weld.model.digest.Digest>
+}
+
+priv fn encode_result(result: weld.model.action.ActionResult) -> Upload fails { weld.error.WeldError } {
+    if result.exit_code != 0 { fail weld.error.msg("cannot cache a failed action") }
+    let trees: Map<weld.model.digest.Digest, Vec<u8>> = Map.new()
+    let blobs: Set<weld.model.digest.Digest> = Set.new()
+    let out = proto.Writer.new()
+    for path in result.outputs.keys_view() {
+        let .Some(value) = result.outputs.get_view(path) else { fail malformed() }
+        match value {
+            .File { digest, executable } => {
+                out.message(2, named_digest(path, digest, executable))
+                let _ = blobs.insert(digest.clone())
+            }
+            .Directory { manifest } => {
+                let tree = encode_tree(manifest)?
+                let d = weld.model.digest.digest_bytes(tree)
+                let dir = proto.Writer.new()
+                dir.string(1, path)
+                dir.message(3, encode_digest(d))
+                out.message(3, dir.view_of())
+                let _ = blobs.insert(d.clone())
+                trees.insert(move d, move tree)
+                for e in manifest.entries {
+                    if e.symlink_target is .None { let _ = blobs.insert(e.digest.clone()) }
+                }
+            }
+        }
+    }
+    Upload { body: out.finish(), trees, blobs }
+}
+
+priv fn decode_result(data: [u8], key: weld.model.digest.Digest, fetch: weld.model.digest.Digest -> Result<Option<Vec<u8>>, weld.error.WeldError>) -> Option<weld.model.action.ActionResult> fails { weld.error.WeldError } {
+    if number_field(data, 4)? != 0 { return .None }
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        // Weld supports symlinks within trees, not as top-level outputs.
+        if f.number() == 10 || f.number() == 11 || f.number() == 12 {
+            fail weld.error.msg("unsupported REAPI output symlink")
+        }
+        if f.number() != 2 && f.number() != 3 { continue }
+        let node = r.bytes_view(data, f) catch { _ => fail malformed() }
+        let path = text(node, 1)?
+        if weld.model.label.normalize_rel_path(path)? != path { fail weld.error.msg("noncanonical REAPI output '$path'") }
+        if outputs.contains(path) { fail weld.error.msg("duplicate REAPI output '$path'") }
+        if f.number() == 2 {
+            let digest = decode_digest(field_bytes(node, 2)?)?
+            outputs.insert(move path, .File { digest, executable: number_field(node, 4)? != 0 })
+        } else {
+            let .Some(tree) = fetch(decode_digest(field_bytes(node, 3)?)?)? else { return .None }
+            outputs.insert(move path, .Directory { manifest: decode_tree(tree)? })
+        }
+    }
+    .Some(weld.model.action.ActionResult { outputs, digest: key.sha256.clone(), stdout: "", stderr: "", exit_code: 0 })
+}

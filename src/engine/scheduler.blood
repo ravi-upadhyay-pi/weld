@@ -1,0 +1,52 @@
+namespace weld.engine.scheduler
+
+pub struct Job {
+    pub cas: str
+    pub owner: weld.model.label.ConfiguredLabel
+    pub spec: weld.model.action.ActionSpec
+    pub inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>
+    pub tsets: Map<str, weld.model.action.TSetNode>
+    pub digest: str
+}
+
+/// Return independent local actions' results in submission order. Zero selects the pool width.
+pub fn run(jobs: Vec<Job>, limit: u64) -> Vec<weld.model.action.ActionResult>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { weld.error.WeldError } {
+    if jobs.len() <= 1 || limit == 1 {
+        let results: Vec<weld.model.action.ActionResult> = []
+        for job in jobs {
+            results.push(weld.exec.local.execute(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest)?)
+        }
+        return results
+    }
+    // The environment is not shareable; resolve the temp root before dispatch.
+    let root = if (jobs.any { job => job.spec.kind is .Run { .. } }) {
+        std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
+    } else { "" }
+    let width = if limit == 0 { std.tasks.Tasks.width() } else { limit }
+    std.tasks.all_n(jobs.len(), width) { i =>
+        let job = jobs[i]
+        try weld.exec.local.execute_in(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest, root)
+    }?
+}
+
+/// Group a topologically sorted plan by dependency depth, preserving order within each wave.
+pub fn waves(steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId> = Set.new()) -> Vec<Vec<weld.engine.plan.Step>> fails { weld.error.WeldError } {
+    let ready: Map<weld.model.key.Key, u64> = Map.new()
+    let groups: Vec<Vec<weld.engine.plan.Step>> = []
+    for step in steps {
+        let depth: u64 = 0
+        for id in step.inputs {
+            if captured.contains(id) { continue }
+            let producer = match id {
+                .Source { .. } => continue
+                .Declared { owner, action_idx, .. } | .Projected { owner, action_idx, .. } => weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
+            }
+            depth = std.num.max(depth, ready.get(producer) ?? fail weld.error.msg("missing producer: ${id.canonical_rel_path()}"))
+        }
+        ready.insert(.ActionExec { owner: step.owner.clone(), action_idx: step.index }, depth + 1)
+        if depth == groups.len() { groups.push([]) }
+        groups[depth].push(step.clone())
+    }
+    groups
+}

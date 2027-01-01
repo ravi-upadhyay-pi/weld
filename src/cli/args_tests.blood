@@ -1,0 +1,62 @@
+namespace weld.cli
+
+test "parse_build_combines_global_and_local_options" {
+    let o = parse(["-j4", "--config", "a.b=c", "build", "//...", "--locked", "--out=a=b", "--show-output"])?
+
+    assert o.globals.jobs == 4 && o.globals.config == ["a.b=c"] && o.globals.locked
+    assert o.args == ["//..."] && o.show_outputs && o.out == "a=b" && o.materialize
+}
+
+test "parse_run_keeps_program_arguments_verbatim" {
+    let o = parse(["run", "--watch", ":bin", "--", "--help", "--", "two words"])?
+
+    assert o.watch && o.help.is_empty() && o.args == [":bin"]
+    assert o.passthrough == ["--help", "--", "two words"]
+}
+
+test "parse_workspace_preserves_its_options" {
+    assert parse(["ws", "init", "demo", "--owner", "me"])?.args == ["init", "demo", "--owner", "me"]
+}
+
+test "parse_install_requires_git_for_revision" {
+    assert (try parse(["install", "--rev", "v1", ":app"])).is_err()
+    assert parse(["install", "--git", "repo", "--rev", "v1", ":app"])?.rev == "v1"
+}
+
+test "parse_invalid_combinations_fail" {
+    assert (try parse(["build", ":app", "--no-materialize", "--out", "file"])).is_err()
+    assert (try parse(["install", "--list", "--force"])).is_err()
+    assert (try parse(["state", "save"])).is_err()
+    assert (try parse(["test", "--jobs", "x", "//..."])).is_err()
+    assert (try parse(["lock", "--watch"])).is_err()
+}
+
+test "parse_stale_clean_distinguishes_config_and_zero_days" {
+    assert parse(["clean", "--stale"])?.stale == "config"
+    assert parse(["clean", "--stale=0"])?.stale == "0"
+    assert parse(["clean", "--stale", "14"])?.stale == "14"
+    assert (try parse(["clean", "14"])).is_err()
+    assert (try parse(["clean", "--stale=-1"])).is_err()
+}
+
+test "parse_query_checks_global_policies" {
+    let o = parse(["--ui=agent", "uquery", "deps(//...)", "--stats-json", "stats.json"])?
+
+    assert o.globals.ui == "agent" && o.args == ["deps(//...)"] && o.globals.stats_json == "stats.json"
+    assert (try parse(["uquery", "//...", "--sandbox", "invalid"])).is_err()
+    assert (try parse(["clean", "--stats-json", "stats.json"])).is_err()
+}
+
+test "parse_native_help_lists_scoped_flags" {
+    assert parse([])?.help.contains("build")
+    assert parse(["build", "--help"])?.help.contains("--show-outputs")
+    assert parse(["help", "install"])?.help.contains("--git")
+    assert parse(["--version"])?.help.trim() == "0.3.0"
+}
+
+test "parse_global_values_do_not_trigger_tail_forwarding" {
+    let o = parse(["--repo", "ws", "--offline", "run", ":app", "--", "--help"])?
+
+    assert o.globals.repo == "ws" && o.globals.offline && o.passthrough == ["--help"]
+    assert parse(["--repo", "run", "ws", "--help"])?.args == ["--help"]
+}

@@ -1,0 +1,65 @@
+namespace weld.exec.staging
+
+/// Stages independent copies so a tool cannot mutate the cached input tree.
+pub fn prepare(root: str, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, owner: weld.model.label.ConfiguredLabel, outputs: [weld.model.action.DeclaredOutput]) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    std.sys.Fs.make_dir_all(root) catch { e => fail weld.error.from_io(root, e) }
+    let directories: Set<str> = Set.new()
+    for id in inputs.keys_view() {
+        if inputs.get_view(id) is .Some(.Directory { .. }) {
+            let _ = directories.insert(relative(id)?)
+        }
+    }
+    for id in inputs.keys_view() {
+        let rel = relative(id)?
+        // A projected child is already included in its enclosing tree.
+        if covered(rel, directories) { continue }
+        let .Some(value) = inputs.get_view(id) else { fail weld.error.msg("missing input '$rel'") }
+        weld.cache.local.materialize(cas, value, "$root/$rel")?
+    }
+    for output in outputs {
+        let path = output_path(root, owner, output.short_path)?
+        let dir = if output.is_dir { path.clone() } else { std.path.parent(path) catch { NotFound {} => fail weld.error.msg("invalid output path '$path'") } }
+        let _ = within(root, dir)?
+        std.sys.Fs.make_dir_all(dir) catch { e => fail weld.error.from_io(dir, e) }
+    }
+}
+
+priv fn covered(rel: str, directories: Set<str>) -> bool {
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' && directories.contains(rel[0..i]) { return true }
+    }
+    false
+}
+
+pub fn relative(id: weld.model.action.ArtifactId) -> str fails { weld.error.WeldError } {
+    weld.model.label.normalize_rel_path(id.canonical_rel_path())?
+}
+
+pub fn output_path(root: str, owner: weld.model.label.ConfiguredLabel, short: str) -> str fails { weld.error.WeldError } {
+    let id = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: 0, short_path: weld.model.label.normalize_rel_path(short)? }
+    "$root/${relative(id)?}"
+}
+
+/// Check after resolving symlinks, including links created by the child.
+pub fn within(root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
+    let base = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
+    if resolved != base && !std.path.is_under_in(std.path.host_flavor(), resolved, base) { fail weld.error.msg("'$path' escapes execution root") }
+    resolved
+}
+
+pub fn capture(root: str, cas: str, owner: weld.model.label.ConfiguredLabel, outputs: [weld.model.action.DeclaredOutput]) -> Map<str, weld.model.action.ArtifactValue> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let values: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    for output in outputs {
+        let path = within(root, output_path(root, owner, output.short_path)?)?
+        let value = weld.cache.local.capture(cas, path)?
+        values.insert(output.short_path.clone(), checked(output, value)?)
+    }
+    values
+}
+
+pub fn checked(output: weld.model.action.DeclaredOutput, value: weld.model.action.ArtifactValue) -> weld.model.action.ArtifactValue fails { weld.error.WeldError } {
+    if output.is_dir != (value is .Directory { .. }) { fail weld.error.msg("output type mismatch for '${output.short_path}'") }
+    if output.executable && value is .File { digest, .. } { return .File { digest: digest.clone(), executable: true } }
+    value.clone()
+}

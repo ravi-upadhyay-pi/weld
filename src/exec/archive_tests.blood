@@ -1,0 +1,63 @@
+namespace weld.exec.archive
+
+test "extract strips complete path components and inflates ZIP files" {
+    provide { std.sys.MemFs } {
+        let archive = zip.Archive.new()
+        archive.put("pkg/file", "content", .Deflated)?
+        archive.put("pkg2/file", "ignored", .Stored)?
+
+        let tree = extract("/cas", archive.to_bytes(), "pkg")?
+
+        assert tree.entries.len() == 1
+        assert tree.entries[0].rel_path == "file"
+        assert weld.cache.local.get_bytes("/cas", tree.entries[0].digest)? == std.bytes.of_str("content")
+    }
+}
+
+test "extract handles tar and gzip and retains executable bits" {
+    provide { std.sys.MemFs } {
+        let writer = tar.Writer.new()
+        let bytes: Vec<u8> = []
+        writer.write_entry(tar.Header { path: "src/tool", mode: 493, size: 3 }, "abc", mut bytes)?
+        writer.finish(mut bytes)?
+
+        let tree = extract("/cas", std.compress.gzip.compress(bytes), "src")?
+
+        assert tree.entries[0].executable
+        assert weld.cache.local.get_bytes("/cas", tree.entries[0].digest)? == std.bytes.of_str("abc")
+        assert extract("/cas", bytes, "")?.entries[0].rel_path == "src/tool"
+    }
+}
+
+test "extract rejects symlink escaping the stripped root" {
+    provide { std.sys.MemFs } {
+        let writer = tar.Writer.new()
+        let bytes: Vec<u8> = []
+        writer.write_entry(tar.Header.symlink("src/link", "../outside"), "", mut bytes)?
+        writer.finish(mut bytes)?
+
+        assert (try extract("/cas", bytes, "src")).is_err()
+    }
+}
+
+test "extract rejects traversal and absolute paths before stripping" {
+    assert (try stripped("pkg/../bad", "pkg")).is_err()
+    assert (try stripped("/pkg/file", "pkg")).is_err()
+    assert (try stripped("C:\\pkg\\file", "pkg")).is_err()
+}
+
+test "extract resolves tar hardlinks from Zstandard archives" {
+    provide { std.sys.MemFs } {
+        let writer = tar.Writer.new()
+        let bytes: Vec<u8> = []
+        writer.write_entry(tar.Header.file("pkg/src", 3), "abc", mut bytes)?
+        writer.write_entry(tar.Header.hardlink("pkg/copy", "pkg/src"), "", mut bytes)?
+        writer.finish(mut bytes)?
+
+        let tree = extract("/cas", std.compress.zstd.compress(bytes), "pkg")?
+
+        assert tree.entries.len() == 2
+        assert tree.entries[1].rel_path == "copy"
+        assert tree.entries[1].digest == tree.entries[0].digest
+    }
+}

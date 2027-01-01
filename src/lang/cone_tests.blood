@@ -1,0 +1,87 @@
+namespace weld.lang.cone
+
+test "manifest follows only transitive header bindings" {
+    verify.property(seed: 241, trials: 12) { mut t =>
+        let n = t.pick(1000) + 1
+        let base = "const root = 0\nlet alias = root\nworkspace(alias)\n"
+        let first = weld.lang.parser.parse_module("BUILD", base) ?? return false
+        let package = weld.lang.parser.parse_module("BUILD", "const other = $n\n${base}target(other)") ?? return false
+        let changed = weld.lang.parser.parse_module("BUILD", base.replace("0", "$n")) ?? return false
+        let hash = split_unified_build(first).manifest_hash
+        let split = split_unified_build(package)
+        split.has_workspace && !split.has_repo && split.manifest_items.len() == 3
+            && split.package_items.len() == 4 && split.manifest_hash == hash
+            && split_unified_build(changed).manifest_hash != hash
+    }
+}
+
+test "loaded member changes invalidate only its transitive consumers" {
+    let module = weld.lang.parser.parse_module("defs.weld", """
+        load("lib.weld", lib)
+        const leaf = lib.x + lib.x
+        const root = leaf
+        fn unchanged(lib) { return lib.x }
+        """)?
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("lib.x", "before")
+    let before = compute_module_cones(module, hashes)?
+    hashes.insert("lib.x", "after")
+    let after = compute_module_cones(module, hashes)?
+    assert before.get("leaf")?.ext_deps == [("lib", "x")]
+    assert before.get("root")?.own_hash == after.get("root")?.own_hash
+    assert before.get("root")?.cone_hash != after.get("root")?.cone_hash
+    assert before.get("unchanged")? == after.get("unchanged")?
+}
+
+test "module cycles fail resolution" {
+    let module = weld.lang.parser.parse_module("defs.weld", "const a = b\nconst b = a")?
+    let result = try compute_module_cones(module, Map.new())
+    assert result.is_err()
+}
+
+test "module cones ignore source location and formatting" {
+    let first = weld.lang.parser.parse_module("one.weld", "const x = 1+2")?
+    let second = weld.lang.parser.parse_module("two.weld", "\n  const x = 1 + 2")?
+    let before = compute_module_cones(first, Map.new())?
+    let after = compute_module_cones(second, Map.new())?
+    assert before.get("x")? == after.get("x")?
+}
+
+test "comprehension scope ends before the next reference" {
+    let module = weld.lang.parser.parse_module("defs.weld", """
+        const x = 1
+        const y = [x for x in [1] if x]
+        const z = [[x for x in [1]], x]
+        """)?
+    let cones = compute_module_cones(module, Map.new())?
+    assert cones.get("y")?.local_deps.is_empty()
+    assert cones.get("z")?.local_deps == ["x"]
+}
+
+test "callee names ignore shadowing but argument values respect it" {
+    let module = weld.lang.parser.parse_module("defs.weld", """
+        load("lib.weld", lib)
+        fn helper(value) { return value }
+        fn caller(helper, lib) { return helper(lib.run(lib.value)) }
+        fn unrelated(lib) { return lib.run.other() }
+        """)?
+    let cones = compute_module_cones(module, Map.new())?
+    assert cones.get("caller")?.local_deps == ["helper"]
+    assert cones.get("caller")?.ext_deps == [("lib", "run")]
+    assert cones.get("unrelated")?.ext_deps.is_empty()
+}
+
+test "tag literals depend on enum defaults" {
+    let source = """
+        const fallback = 1
+        enum Options { Some { value = fallback } }
+        enum Other { Empty }
+        const chosen = .Some
+        """
+    let first = weld.lang.parser.parse_module("defs.weld", source)?
+    let second = weld.lang.parser.parse_module("defs.weld", source.replace("1", "2"))?
+    let before = compute_module_cones(first, Map.new())?
+    let after = compute_module_cones(second, Map.new())?
+    assert before.get("chosen")?.local_deps == ["Options"]
+    assert before.get("chosen")?.cone_hash != after.get("chosen")?.cone_hash
+}

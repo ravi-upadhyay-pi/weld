@@ -1,0 +1,58 @@
+namespace weld.engine.loading
+
+/// Expand wildcard patterns in label order, independently of directory iteration order.
+pub fn expand(roots: Map<str, str>, pattern: weld.model.label.TargetPattern, config: Map<str, str> = Map.new()) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    expand_matching(roots, pattern, false, config)?
+}
+
+pub fn expand_matching(roots: Map<str, str>, pattern: weld.model.label.TargetPattern, tests_only: bool, config: Map<str, str>) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let pair: (weld.model.label.RepoId, Vec<str>) = match pattern {
+        .Single(label) => return [label.clone()]
+        .PackageAll { repo, pkg } => (repo.clone(), [pkg.clone()])
+        .Recursive { repo, prefix } => (repo.clone(), walk_paths(root(roots, repo)?, prefix, .Packages)?)
+    }
+    let (repo, packages) = pair
+    let labels: Vec<weld.model.label.CanonicalLabel> = []
+    for pkg in packages {
+        let package = load(roots, repo, pkg, config)?
+        for name in package.targets.keys_view() {
+            if tests_only && package.targets.get_view(name) is .Some(target) && !target.is_test { continue }
+            labels.push(weld.model.label.CanonicalLabel.new(repo, pkg, name)?)
+        }
+    }
+    labels.sort()
+    labels
+}
+
+@derive(Copy)
+priv enum Search {
+    Packages
+    Files
+}
+
+// Package globs stop at child BUILD files; recursive target patterns cross them.
+priv fn walk_paths(root: str, prefix: str, search: Search) -> Vec<str> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let pending: Vec<str> = [weld.model.label.normalize_package(prefix)?]
+    let paths: Vec<str> = []
+    while !pending.is_empty() {
+        let rel = pending.pop() ?? break
+        let dir = std.path.join(root, rel)
+        let build = std.path.join(dir, "BUILD")
+        if std.sys.Fs.exists(build) catch { e => fail weld.error.from_io(build, e) } {
+            if search is .Files && !rel.is_empty() { continue }
+            if search is .Packages { paths.push(rel.clone()) }
+        }
+        let entries = std.sys.Fs.list(dir) catch { e => fail weld.error.from_io(dir, e) }
+        for entry in entries {
+            let path = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+            if entry.kind is .Dir {
+                if entry.name == ".git" || entry.name == ".weld" || entry.name == "weld-out" { continue }
+                pending.push(move path)
+            } else if search is .Files && entry.kind is .File {
+                paths.push(move path)
+            }
+        }
+    }
+    paths.sort()
+    paths
+}

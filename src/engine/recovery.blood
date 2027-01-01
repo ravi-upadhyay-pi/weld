@@ -1,0 +1,94 @@
+namespace weld.engine.session
+
+priv struct Recipe {
+    spec: weld.model.action.ActionSpec
+    inputs: Vec<weld.model.action.ArtifactId>
+    digest: weld.model.digest.Digest
+    tsets: Vec<weld.model.action.TSetNode>
+    remote: bool
+}
+
+/// Only a consumer or a requested output needs bytes. Removing a recipe before
+/// replay bounds recovery to one execution per producer, even across diamonds.
+priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    if s.aliases.lookup(id) is .Some(producer) { return ensure_bytes(mut s, producer)? }
+    if id is .Projected { owner, action_idx, short_path, .. } {
+        return ensure_bytes(mut s, .Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() })?
+    }
+    if id is .Source { .. } {
+        // A source cache hit needs no bytes until a consuming action actually runs.
+        let .Some(path) = s.sources.remove(id) else { return }
+        let value = s.values.get_view(id) ?? fail weld.error.msg("missing source $path")
+        if !weld.cache.local.available(s.cas, value)? && weld.cache.local.capture(s.cas, path)? != value {
+            fail weld.error.msg("source changed while building: $path")
+        }
+        return
+    }
+    if s.ready.contains(id) { return }
+    let .Declared { owner, action_idx, .. } = id else { fail weld.error.msg("expected declared artifact") }
+    let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
+    let value = s.values.get_view(id) ?? fail weld.error.msg("missing output ${id.canonical_rel_path()}")
+    let recipe = s.deferred.get_view(key) ?? fail weld.error.msg("missing producer ${key.display_short()}")
+    let available = if !recipe.spec.local_only && s.client is .Some(client) {
+        weld.cache.remote.hydrate(client, s.cas, value)?
+    } else { weld.cache.local.available(s.cas, value)? }
+    if available {
+        let _ = s.ready.insert(id.clone())
+        return
+    }
+    let job = s.deferred.remove(key) ?? fail weld.error.msg("repeated recovery for ${key.display_short()}")
+    let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+    for input in job.inputs {
+        ensure_bytes(mut s, input)?
+        inputs.insert(input.clone(), s.values.get(input) ?? fail weld.error.msg("missing recovery input"))
+    }
+    let tsets: Map<str, weld.model.action.TSetNode> = Map.new()
+    for node in job.tsets { tsets.insert(node.id.clone(), node.clone()) }
+    let result = match job.spec.kind {
+        .Download { .. } | .Extract { .. } => weld.exec.download.execute(s.cas, job.spec, inputs, job.digest.sha256, s.offline)?
+        _ => weld.exec.local.execute(s.cas, owner, job.spec, inputs, tsets, job.digest.sha256)?
+    }
+    if result.exit_code != 0 { fail weld.error.msg("${key.display_short()} recovery failed: ${result.stderr}") }
+    for output in job.spec.outputs {
+        let artifact = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: output.short_path.clone() }
+        let actual = result.outputs.get_view(output.short_path) ?? fail weld.error.msg("missing recovered output ${output.short_path}")
+        if s.values.get_view(artifact) != .Some(actual) {
+            fail weld.error.msg("${key.display_short()} reproduced different bytes for ${output.short_path}; check undeclared inputs")
+        }
+        let _ = s.ready.insert(move artifact)
+    }
+    if job.remote { s.build.stats.cache_remote_hits -= 1 } else { s.build.stats.cache_local_hits -= 1 }
+    s.build.stats.evictions_recovered += 1
+    s.build.stats.actions_executed += 1
+    if s.upload && s.frontier.contains(key) && !job.spec.local_only && s.client is .Some(client) {
+        weld.cache.remote.upload(client, s.cas, job.digest, result)?
+    }
+}
+
+/// Project metadata without materializing the parent directory or rereading the CAS.
+priv fn project(mut s: Session, id: weld.model.action.ArtifactId) fails { weld.error.WeldError } {
+    let .Projected { owner, action_idx, short_path, sub_path } = id else { return }
+    if s.values.contains(id) { return }
+    let parent = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() }
+    let .Some(.Directory { manifest }) = s.values.get_view(parent) else { fail weld.error.msg("expected directory '$short_path'") }
+    let value = projection(manifest, sub_path)?
+    let edge = s.revisions.get(parent) ?? fail weld.error.msg("missing producer of '$short_path'")
+    s.revisions.insert(id.clone(), edge)
+    s.values.insert(id.clone(), value)
+}
+
+priv fn projection(manifest: weld.model.digest.TreeManifest, path: str) -> weld.model.action.ArtifactValue fails { weld.error.WeldError } {
+    let entries: Vec<weld.model.digest.TreeEntry> = []
+    for entry in manifest.entries {
+        if entry.rel_path == path && entry.symlink_target.is_none() { return .File { digest: entry.digest.clone(), executable: entry.executable } }
+        if entry.rel_path.starts_with("$path/") {
+            entries.push(weld.model.digest.TreeEntry { rel_path: entry.rel_path[path.len() + 1..entry.rel_path.len()].clone(), ..entry.clone() })
+        }
+    }
+    if entries.is_empty() { fail weld.error.msg("missing projected artifact '$path'") }
+    let tree = weld.model.digest.TreeManifest { entries }
+    weld.cache.tree.validate(tree)?
+    .Directory { manifest: tree }
+}

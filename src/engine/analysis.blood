@@ -1,0 +1,490 @@
+namespace weld.engine.analysis
+
+/// Evaluate the defining module with resolved attributes, keeping the evaluator's action indices.
+pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>, config: Map<str, str> = Map.new()) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
+    let result = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: [] }
+    if call.name == "config_setting" || (call.module.is_empty() && builtin(mut result, call, deps)?) { return result }
+    let evaluated = evaluate(owner, call, module, modules, deps, config)?
+    let paths: Set<str> = Set.new()
+    for i in 0..evaluated.calls.len() {
+        let action = lower(owner, i.to_u32(), evaluated.calls[i], module, deps)?
+        for output in action.outputs {
+            if !paths.insert(output.short_path.clone()) { fail weld.error.msg("duplicate output '${output.short_path}'") }
+            if evaluated.value is .Null {
+                result.default_outputs.push(.Declared { owner: owner.clone(), action_idx: i.to_u32(), short_path: output.short_path.clone() })
+            }
+        }
+        result.actions.push(move action)
+    }
+    collect(mut result, evaluated.value)?
+    for (kind, provider) in result.providers {
+        if kind != "TestInfo" && kind != "ValidationInfo" { continue }
+        let .Map(fields) = provider else { fail weld.error.msg("expected $kind record") }
+        let attrs = Args { fields: fields.clone() }
+        if kind == "TestInfo" && (result.actions.any { action => action.kind is .Map { .. } }) { continue }
+        if kind == "ValidationInfo" && attrs.get("command") is .Null {
+            let .List(validations) = attrs.get("validations") else { fail weld.error.msg("expected validation artifacts or command") }
+            for validation in validations {
+                if !(validation is .Artifact(_)) { fail weld.error.msg("expected validation artifact") }
+            }
+            // Validation producers are part of the rule, even if not default outputs.
+            continue
+        }
+        let cmd = attrs.get("command")
+        let fields: Vec<(str, weld.model.provider.ProviderValue)> = [("cmd", cmd), ("category", .Str(kind.clone()))]
+        for key in ["env", "timeout_ms", "hidden", "cwd", "local_only", "runtime"] {
+            let value = attrs.get(key)
+            if !(value is .Null) { fields.push((key.clone(), value)) }
+        }
+        if attrs.flag("run_from_project_root")? && !(attrs.get("cwd") is .Null) { fail weld.error.msg("project-root command cannot set cwd") }
+        let declaration = weld.lang.eval.Call { name: "ctx.actions.run", args: fields, span: call.span }
+        let action = lower(owner, result.actions.len().to_u32(), declaration, module, deps)?
+        action.validation = kind == "ValidationInfo"
+        result.actions.push(action)
+    }
+    result
+}
+
+/// Resolve a named provider set without duplicating its parent's actions.
+pub fn subtarget(owner: weld.model.label.ConfiguredLabel, parent: weld.model.provider.AnalysisResult, name: str) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
+    for (key, provider) in parent.providers {
+        if key != "DefaultInfo" { continue }
+        let .Map(fields) = provider else { continue }
+        let info = Args { fields: fields.clone() }
+        let .Map(entries) = info.get("sub_targets") else { continue }
+        for (id, value) in entries {
+            if id != name { continue }
+            let result = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [], default_outputs: [], tsets: parent.tsets.clone() }
+            collect(mut result, value)?
+            return result
+        }
+    }
+    fail weld.error.msg("unknown subtarget '${owner.target.format()}'")
+}
+
+priv fn evaluate(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Call, module: weld.lang.ast.Module, modules: Vec<weld.lang.ast.Module>, deps: Map<str, weld.model.provider.AnalysisResult>, config: Map<str, str>) -> weld.lang.eval.Output fails { weld.error.WeldError } {
+    let parts = call.name.split(".")
+    let id = parts[parts.len() - 1]
+    for item in module.items {
+        if item is .RuleDef { name, params, .. } && id == name {
+            let args = call.args.clone()
+            for pair in mut args {
+                for p in params {
+                    if p.name == pair.0 { pair.1 = resolve(owner, p.ty, pair.1, deps)? }
+                }
+            }
+            return weld.lang.eval.rule(module, modules, id, args, owner, config) catch { d => fail weld.error.from_diag(d, "") }
+        }
+    }
+    if call.name == "genrule" || call.name == "test" { return weld.lang.eval.Output { calls: [call.clone()], value: .Null } }
+    fail weld.error.msg("unknown rule '${call.name}'")
+}
+
+priv fn resolve(owner: weld.model.label.ConfiguredLabel, ty: weld.lang.ast.TypeRef, value: weld.model.provider.ProviderValue, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.provider.ProviderValue fails { weld.error.WeldError } {
+    if ty is .Option { inner } && !(value is .Null) { return resolve(owner, inner.get(), value, deps)? }
+    if ty is .List { elem } && value is .List(items) {
+        let resolved: Vec<weld.model.provider.ProviderValue> = []
+        for item in items { resolved.push(resolve(owner, elem.get(), item, deps)?) }
+        return .List(move resolved)
+    }
+    if ty is .Map { val, .. } && value is .Map(fields) {
+        let resolved: Vec<(str, weld.model.provider.ProviderValue)> = []
+        for (key, item) in fields { resolved.push((key.clone(), resolve(owner, val.get(), item, deps)?)) }
+        return .Map(move resolved)
+    }
+    if ty is .File { return .Artifact(artifact(owner, value, deps)?) }
+    if ty is .Dep && value is .Str(label) {
+        let .Some(dep) = deps.get_view(label) else { fail weld.error.msg("unknown dependency '$label'") }
+        let providers = dep.providers.clone()
+        let outputs: Vec<weld.model.provider.ProviderValue> = []
+        for output in dep.default_outputs { outputs.push(.Artifact(output.clone())) }
+        providers.push(("outputs", .List(move outputs)))
+        providers.push(("label", weld.lang.eval.label_value(dep.label.target)))
+        return .Map(move providers)
+    }
+    value.clone()
+}
+
+priv fn artifact(owner: weld.model.label.ConfiguredLabel, value: weld.model.provider.ProviderValue, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ArtifactId fails { weld.error.WeldError } {
+    if value is .Artifact(id) { return id.clone() }
+    let .Str(path) = value else { fail weld.error.msg("expected a file or artifact") }
+    if deps.get_view(path) is .Some(dep) {
+        if dep.default_outputs.len() != 1 { fail weld.error.msg("expected one output from '$path'") }
+        return dep.default_outputs[0].clone()
+    }
+    if path.starts_with(":") || path.starts_with("//") || path.starts_with("@") { fail weld.error.msg("unknown dependency '$path'") }
+    let rel = weld.model.label.normalize_rel_path(path)?
+    let pkg = owner.target.pkg
+    .Source { repo: owner.target.repo.clone(), rel_path: if pkg.is_empty() { rel.clone() } else { "$pkg/$rel" } }
+}
+
+priv fn collect(mut result: weld.model.provider.AnalysisResult, value: weld.model.provider.ProviderValue) fails { weld.error.WeldError } {
+    match value {
+        .Artifact(id) => result.default_outputs.push(id.clone())
+        .List(items) => { for v in items { collect(mut result, v)? } }
+        .Map(fields) => {
+            let attrs = Args { fields: fields.clone() }
+            if attrs.get(r"$type") is .Str(name) {
+                result.providers.push((name.clone(), value.clone()))
+                if name != "DefaultInfo" { return }
+            } else { result.providers = fields.clone() }
+            collect(mut result, attrs.get("outputs"))?
+            collect(mut result, attrs.get("default_outputs"))?
+        }
+        .Null => {}
+        _ => fail weld.error.msg("expected rule to return artifacts or providers")
+    }
+}
+
+priv struct Args {
+    fields: Vec<(str, weld.model.provider.ProviderValue)>
+}
+
+priv fn Args.get(a: Args, key: str) -> weld.model.provider.ProviderValue {
+    for pair in a.fields { if pair.0 == key { return pair.1.clone() } }
+    .Null
+}
+
+priv fn Args.text(a: Args, key: str, fallback: str) -> str fails { weld.error.WeldError } {
+    let v = a.get(key)
+    if v is .Str(s) { return s.clone() }
+    if v is .Null { return fallback.clone() }
+    fail weld.error.msg("expected string '$key'")
+}
+
+priv fn Args.required(a: Args, key: str) -> str fails { weld.error.WeldError } {
+    let .Str(s) = a.get(key) else { fail weld.error.msg("expected string '$key'") }
+    s
+}
+
+priv fn Args.flag(a: Args, key: str) -> bool fails { weld.error.WeldError } {
+    match a.get(key) {
+        .Bool(b) => b
+        .Null => false
+        _ => fail weld.error.msg("expected boolean '$key'")
+    }
+}
+
+priv fn Args.number(a: Args, key: str) -> Option<u64> fails { weld.error.WeldError } {
+    match a.get(key) {
+        .Int(n) if n >= 0 => .Some(n.to_u64())
+        .Null => .None
+        _ => fail weld.error.msg("expected nonnegative integer '$key'")
+    }
+}
+
+priv fn items(value: weld.model.provider.ProviderValue) -> Vec<weld.model.provider.ProviderValue> {
+    match value {
+        .List(values) => values.clone()
+        .Null => []
+        _ => [value.clone()]
+    }
+}
+
+priv fn unknown(kind: str, key: str, candidates: [str]) -> weld.error.WeldError {
+    let message = "unknown $kind '$key'"
+    if weld.lang.diag.did_you_mean(key, candidates) is .Some(hint) { message.push("; did you mean '$hint'?") }
+    weld.error.msg(message)
+}
+
+priv fn validate(call: weld.lang.eval.Call) fails { weld.error.WeldError } {
+    let run = "runtime cmd env cwd timeout_ms inputs srcs tools data executable is_dir"
+    let fields = match call.name {
+        "genrule" | "test" => "0 name deps visibility target_compatible_with exec_compatible_with toolchain_type $run"
+        "ctx.actions.run" => run.clone()
+        "ctx.actions.write" | "ctx.actions.write_json" => "content executable with_inputs"
+        "ctx.actions.copied_dir" | "ctx.actions.symlinked_dir" => "entries"
+        "ctx.actions.filtered_dir" => "src subdir include exclude"
+        "ctx.actions.merged_dir" => "srcs"
+        "ctx.actions.copy" => "src executable is_dir"
+        "ctx.actions.download" => "url urls sha256 size_bytes executable"
+        "ctx.actions.extract" => "archive strip_prefix"
+        "ctx.actions.dynamic" => "inputs srcs captures func_module func_name executable is_dir"
+        "ctx.actions.map" => "runtime inputs srcs discover_cmd batch_cmd env timeout_ms fingerprint_covered_inputs batch max_batch_size"
+        _ => fail unknown("action", call.name, ["ctx.actions.run", "ctx.actions.write", "ctx.actions.copy", "ctx.actions.download", "ctx.actions.extract", "ctx.actions.dynamic", "ctx.actions.map", "genrule", "test"])
+    }
+    let allowed = "category identifier hidden local_only out outs outputs $fields".split(" ")
+    for (key, _) in call.args {
+        if !allowed.contains(key) { fail unknown("argument to ${call.name}", key, allowed) }
+    }
+}
+
+/// Lower one analyzed or dynamically emitted action at its final plan index.
+pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lang.eval.Call, module: weld.lang.ast.Module, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionSpec fails { weld.error.WeldError } {
+    validate(call)?
+    let a = Args { fields: call.args.clone() }
+    let parts = call.name.split(".")
+    let name = parts[parts.len() - 1]
+    let executable = a.flag("executable")?
+    let is_dir = name == "extract" || name.ends_with("_dir") || a.flag("is_dir")?
+    let outputs: Vec<weld.model.action.DeclaredOutput> = []
+    let refs: Map<str, weld.model.action.ArtifactId> = Map.new()
+    for key in ["out", "outs", "outputs"] {
+        for v in items(a.get(key)) {
+            let .Str(path) = v else { fail weld.error.msg("expected output path") }
+            if weld.model.label.normalize_rel_path(path)? != path { fail weld.error.msg("noncanonical output '$path'") }
+            if outputs.is_empty() { refs.insert(r"$(out)", .Declared { owner: owner.clone(), action_idx: index, short_path: path.clone() }) }
+            refs.insert("$$(out:$path)", .Declared { owner: owner.clone(), action_idx: index, short_path: path.clone() })
+            outputs.push(weld.model.action.DeclaredOutput { short_path: path.clone(), is_dir, executable })
+        }
+    }
+    for label in deps.keys_view() {
+        let .Some(dep) = deps.get_view(label) else { continue }
+        if dep.default_outputs.len() == 1 {
+            refs.insert("$$(location $label)", dep.default_outputs[0].clone())
+            refs.insert("$$(exe $label)", dep.default_outputs[0].clone())
+        }
+    }
+    let hidden: Set<weld.model.action.ArtifactId> = Set.new()
+    for id in files(owner, a, ["hidden"], deps)? { let _ = hidden.insert(id.clone()) }
+    for (key, value) in call.args {
+        let track = (key == "content" && a.flag("with_inputs")?) || key == "cmd" || key == "env"
+        if track { references(mut hidden, value) }
+    }
+    let kind: weld.model.action.ActionKind = match name {
+        "copied_dir" | "symlinked_dir" | "filtered_dir" | "merged_dir" => tree(owner, a, deps)?
+        "write" => .Write { content: write_content(a.get("content"), refs)?, executable }
+        "write_json" => .Write { content: weld.lang.eval.encode_json(a.get("content"))?, executable }
+        "copy" => .Copy { src: artifact(owner, a.get("src"), deps)?, executable }
+        "download" => download_kind(a)?
+        "extract" => .Extract { archive: artifact(owner, a.get("archive"), deps)?, strip_prefix: a.text("strip_prefix", "")? }
+        "dynamic" => {
+            let func_module = a.text("func_module", module.file)?
+            for item in module.items {
+                if item is .Load { alias, path, .. } && alias == func_module { func_module = path.clone(); break }
+            }
+            .Dynamic { inputs: files(owner, a, ["inputs", "srcs"], deps)?, func_module, func_name: a.required("func_name")?, captures: files(owner, a, ["captures"], deps)? }
+        }
+        "map" => {
+            let limit = a.number("max_batch_size")? ?? 0
+            let batch = a.get("batch") is .Null || a.flag("batch")?
+            .Map {
+                discover_cmd: command(a.get("discover_cmd"), refs)?, batch_cmd: command(a.get("batch_cmd"), refs)?,
+                inputs: files(owner, a, ["inputs", "srcs"], deps)?, covered: files(owner, a, ["fingerprint_covered_inputs"], deps)?,
+                env: environment(a, refs)?, timeout_ms: a.number("timeout_ms")?, max_batch_size: if batch { limit } else { 1 }
+            }
+        }
+        "run" | "genrule" | "test" => run_action(owner, a, refs, deps)?
+        _ => fail weld.error.msg("unknown action '${call.name}'")
+    }
+    if !(kind is .Run { .. } || kind is .Map { .. } || kind is .Dynamic { .. }) && outputs.len() != 1 { fail weld.error.msg("$name requires one output") }
+    let runtime = strings(a.get("runtime"))?
+    for profile in runtime { let _ = weld.model.policy.runtime_paths(profile)? }
+    weld.model.action.ActionSpec { runtime, category: a.text("category", name)?, identifier: a.text("identifier", "${owner.target.name}-$index")?, kind, outputs, hidden: hidden.items(), local_only: a.flag("local_only")? }
+}
+
+priv fn files(owner: weld.model.label.ConfiguredLabel, a: Args, keys: [str], deps: Map<str, weld.model.provider.AnalysisResult>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
+    let ids: Vec<weld.model.action.ArtifactId> = []
+    for key in keys {
+        for v in items(a.get(key)) {
+            if v is .Str(name) && deps.get_view(name) is .Some(dep) {
+                for output in dep.default_outputs { ids.push(output.clone()) }
+            } else { ids.push(artifact(owner, v, deps)?) }
+        }
+    }
+    ids
+}
+
+priv fn environment(a: Args, refs: Map<str, weld.model.action.ArtifactId>) -> Vec<weld.model.action.EnvVar> fails { weld.error.WeldError } {
+    let env: Vec<weld.model.action.EnvVar> = []
+    let vars = a.get("env")
+    if vars is .Map(fields) {
+        for pair in fields { env.push(weld.model.action.EnvVar { name: pair.0.clone(), value: command(pair.1, refs)? }) }
+    } else if !(vars is .Null) { fail weld.error.msg("expected environment map") }
+    env
+}
+
+priv fn run_action(owner: weld.model.label.ConfiguredLabel, a: Args, refs: Map<str, weld.model.action.ArtifactId>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+    let env = environment(a, refs)?
+    let groups: Vec<(str, Vec<str>)> = [("SRCS", ["inputs", "srcs"]), ("TOOLS", ["tools"]), ("DATA", ["data"])]
+    for (variable, keys) in groups {
+        let parts: Vec<weld.model.action.CmdArgPart> = []
+        for id in files(owner, a, keys, deps)? { parts.push(.Artifact(id.clone())) }
+        if !parts.is_empty() { env.push(weld.model.action.EnvVar { name: variable.clone(), value: weld.model.action.CmdSpec { parts } }) }
+    }
+    let value = a.get("cmd")
+    let cmd = if value is .Str(script) {
+        // Use quoted environment references so paths are data, never shell syntax.
+        let text = script.clone()
+        for key in refs.keys_view() {
+            if !text.contains(key) { continue }
+            let variable = "WELD_PATH_${env.len()}"
+            env.push(weld.model.action.EnvVar { name: variable.clone(), value: command(.Str(key.clone()), refs)? })
+            text = text.replace(key, if std.os.target() is .Windows { "\"%$variable%\"" } else { "\"$$$variable\"" })
+        }
+        validate_refs(text)?
+        if std.os.target() is .Windows {
+            weld.model.action.CmdSpec { parts: [.Literal("C:/Windows/System32/cmd.exe"), .Literal("/d"), .Literal("/c"), .Literal(move text)] }
+        } else {
+            weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(move text)] }
+        }
+    } else { command(value, refs)? }
+    let cwd: Option<str> = if a.get("cwd") is .Null { .None } else { .Some(a.required("cwd")?) }
+    .Run { cmd, env, cwd, timeout_ms: a.number("timeout_ms")? }
+}
+
+priv fn command(value: weld.model.provider.ProviderValue, refs: Map<str, weld.model.action.ArtifactId>) -> weld.model.action.CmdSpec fails { weld.error.WeldError } {
+    let parts: Vec<weld.model.action.CmdArgPart> = []
+    for item in items(value) {
+        if item is .List(_) || item is .Map(_) {
+            let group = arguments(item, refs)?
+            for part in group.parts { parts.push(part.clone()) }
+            continue
+        }
+        if item is .Artifact(id) { parts.push(.Artifact(id.clone())); continue }
+        let .Str(s) = item else { fail weld.error.msg("expected command argument") }
+        if refs.lookup(s) is .Some(id) { parts.push(.Artifact(move id)); continue }
+        validate_refs(s)?
+        parts.push(.Literal(s.clone()))
+    }
+    if parts.is_empty() { fail weld.error.msg("expected nonempty command") }
+    weld.model.action.CmdSpec { parts }
+}
+
+priv fn validate_refs(text: str) fails { weld.error.WeldError } {
+    if text.contains(r"$(out)") || text.contains(r"$(out:") || text.contains(r"$(location ") || text.contains(r"$(exe ") { fail weld.error.msg("unresolved artifact reference in '$text'") }
+}
+
+priv fn tree(owner: weld.model.label.ConfiguredLabel, args: Args, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+    let sources: Vec<weld.model.action.TreeInput> = []
+    if args.get("entries") is .Map(entries) {
+        for (path, value) in entries {
+            sources.push(weld.model.action.TreeInput { path: weld.model.label.normalize_rel_path(path)?, artifact: artifact(owner, value, deps)? })
+        }
+    } else {
+        for id in files(owner, args, ["src", "srcs"], deps)? { sources.push(weld.model.action.TreeInput { path: "", artifact: id.clone() }) }
+        if sources.is_empty() { fail weld.error.msg("expected directory inputs or a map of entries") }
+    }
+    let subdir = weld.model.label.normalize_package(args.text("subdir", "")?)?
+    .Tree { sources, subdir, include: strings(args.get("include"))?, exclude: strings(args.get("exclude"))? }
+}
+
+priv fn strings(raw: weld.model.provider.ProviderValue) -> Vec<str> fails { weld.error.WeldError } {
+    let patterns: Vec<str> = []
+    for item in items(raw) {
+        let .Str(pattern) = item else { fail weld.error.msg("expected a string") }
+        patterns.push(pattern.clone())
+    }
+    patterns
+}
+
+priv fn references(mut ids: Set<weld.model.action.ArtifactId>, value: weld.model.provider.ProviderValue) {
+    match value {
+        .Artifact(id) => { let _ = ids.insert(id.clone()) }
+        .List(items) => { for item in items { references(mut ids, item) } }
+        .Map(fields) => { for pair in fields { references(mut ids, pair.1) } }
+        _ => {}
+    }
+}
+
+priv fn arguments(value: weld.model.provider.ProviderValue, refs: Map<str, weld.model.action.ArtifactId>) -> weld.model.action.CmdSpec fails { weld.error.WeldError } {
+    let .Map(fields) = value else { return command(value, refs)? }
+    let group = Args { fields: fields.clone() }
+    let args = if group.get("args") is .Null { group.get("0") } else { group.get("args") }
+    let input = command(args, refs)?
+    if group.get("format") is .Null && group.get("delimiter") is .Null { return input }
+    let format = group.text("format", "{}")?
+    let words: Vec<str> = []
+    for part in input.parts { words.push(format.replace("{}", word(part)?)) }
+    let parts: Vec<weld.model.action.CmdArgPart> = []
+    if group.get("delimiter") is .Null {
+        for text in words { parts.push(.Literal(text.clone())) }
+    } else { parts.push(.Literal(std.text.join(words, group.required("delimiter")?))) }
+    weld.model.action.CmdSpec { parts }
+}
+
+priv fn word(part: weld.model.action.CmdArgPart) -> str fails { weld.error.WeldError } {
+    match part {
+        .Literal(s) => s.clone()
+        .Artifact(id) => id.canonical_rel_path()
+        .TSetRef(_) => fail weld.error.msg("expected a concrete argument")
+    }
+}
+
+priv fn write_content(value: weld.model.provider.ProviderValue, refs: Map<str, weld.model.action.ArtifactId>) -> str fails { weld.error.WeldError } {
+    if value is .Str(text) { return text.clone() }
+    let cmd = command(value, refs)?
+    let result = ""
+    for part in cmd.parts { result.push(word(part)?) }
+    result
+}
+
+/// Native rules return ordinary providers and actions so they participate in
+/// the same dependency graph and cache as user-defined Weldlang rules.
+priv fn builtin(mut result: weld.model.provider.AnalysisResult, call: weld.lang.eval.Call, deps: Map<str, weld.model.provider.AnalysisResult>) -> bool fails { weld.error.WeldError } {
+    let fields = match call.name {
+        "alias" => "actual"
+        "export_file" => "src"
+        "filegroup" => "srcs"
+        "test_suite" => "tests"
+        "http_file" => "url urls sha256 size_bytes out executable"
+        "http_archive" => "url urls sha256 size_bytes out strip_prefix sub_targets"
+        _ => return false
+    }
+    let allowed = "name 0 visibility target_compatible_with exec_compatible_with $fields".split(" ")
+    for (key, _) in call.args {
+        if !allowed.contains(key) { fail unknown("argument to ${call.name}", key, allowed) }
+    }
+    let args = Args { fields: call.args.clone() }
+    let owner = result.label.clone()
+    match call.name {
+        "alias" => {
+            let actual = args.required("actual")?
+            let dep = deps.get_view(actual) ?? fail weld.error.msg("unknown alias target '$actual'")
+            result.providers = dep.providers.clone()
+            result.default_outputs = dep.default_outputs.clone()
+            result.tsets = dep.tsets.clone()
+        }
+        "export_file" => result.default_outputs.push(artifact(owner, .Str(args.text("src", owner.target.name)?), deps)?)
+        "filegroup" => result.default_outputs = files(owner, args, ["srcs"], deps)?
+        "test_suite" => {
+            let .List(tests) = args.get("tests") else { fail weld.error.msg("test_suite requires a list of tests") }
+            result.providers.push(("TestSuite", .List(tests.clone())))
+        }
+        _ => download(mut result, args, call.name == "http_archive")?
+    }
+    true
+}
+
+priv fn download_kind(a: Args) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
+    let sha256 = a.required("sha256")?
+    if !weld.model.digest.is_valid_sha256(sha256) { fail weld.error.msg("invalid download sha256") }
+    let urls = strings(a.get("urls"))?
+    let url = if a.get("url") is .Null {
+        if urls.is_empty() { fail weld.error.msg("expected a URL or list of mirrors") }
+        let first = urls[0].clone()
+        urls = urls.slice(1, urls.len())
+        first
+    } else { a.required("url")? }
+    .Download { url, mirrors: urls, sha256, size_bytes: a.number("size_bytes")? }
+}
+
+priv fn download(mut result: weld.model.provider.AnalysisResult, args: Args, archive: bool) fails { weld.error.WeldError } {
+    let owner = result.label.clone()
+    let name = args.text("out", owner.target.name)?
+    if weld.model.label.normalize_rel_path(name)? != name { fail weld.error.msg("invalid output '$name'") }
+    let file = if archive { "$name.archive" } else { name.clone() }
+    let executable = args.flag("executable")?
+    result.actions.push(weld.model.action.ActionSpec {
+        category: "download", identifier: file.clone(), kind: download_kind(args)?,
+        outputs: [weld.model.action.DeclaredOutput { short_path: file.clone(), executable, is_dir: false }]
+    })
+    if !archive {
+        result.default_outputs.push(.Declared { owner, action_idx: 0, short_path: file })
+        return
+    }
+    let src = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: 0, short_path: file }
+    result.actions.push(weld.model.action.ActionSpec {
+        category: "extract", identifier: name.clone(), kind: .Extract { archive: src, strip_prefix: args.text("strip_prefix", "")? },
+        outputs: [weld.model.action.DeclaredOutput { short_path: name.clone(), executable: false, is_dir: true }]
+    })
+    result.default_outputs.push(.Declared { owner: owner.clone(), action_idx: 1, short_path: name.clone() })
+    if args.get("sub_targets") is .Map(fields) {
+        let named: Vec<(str, weld.model.provider.ProviderValue)> = []
+        for (key, value) in fields {
+            let .Str(path) = value else { fail weld.error.msg("expected archive path for '$key'") }
+            named.push((key.clone(), .Artifact(.Projected { owner: owner.clone(), action_idx: 1, short_path: name.clone(), sub_path: weld.model.label.normalize_rel_path(path)? })))
+        }
+        result.providers.push(("DefaultInfo", .Map([("sub_targets", .Map(move named))])))
+    } else if !(args.get("sub_targets") is .Null) { fail weld.error.msg("expected sub_targets map") }
+}

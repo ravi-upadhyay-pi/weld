@@ -1,0 +1,27 @@
+namespace weld.model.provider
+
+/// Structured value carried by rule attributes and analysis providers.
+@derive(Eq, Show)
+pub enum ProviderValue {
+    // Deferred package expressions, resolved before analysis.
+    Select(Vec<(str, ProviderValue)>)
+    Toolchain(str)
+    Concat(Vec<ProviderValue>)
+    Null
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Artifact(weld.model.action.ArtifactId)
+    List(Vec<ProviderValue>)
+    Map(Vec<(str, ProviderValue)>)
+}
+
+@derive(Eq, Show)
+pub struct AnalysisResult {
+    pub label: weld.model.label.ConfiguredLabel
+    pub providers: Vec<(str, ProviderValue)>
+    pub actions: Vec<weld.model.action.ActionSpec>
+    pub default_outputs: Vec<weld.model.action.ArtifactId>
+    pub tsets: Vec<weld.model.action.TSetNode>
+    pub compatible: bool = true
+}

@@ -1,0 +1,133 @@
+namespace weld.ws
+
+@derive(cli.Command)
+pub enum WorktreeCommand {
+    /// Create a linked workspace, optionally with only --repos a,b.
+    New {
+        @cli.Command(positional: true)
+        name: str
+        path: Option<str>
+        repos: Vec<str>
+    }
+    /// Attach another primary checkout to this linked workspace.
+    Add {
+        @cli.Command(positional: true)
+        repo: str
+    }
+    /// List linked workspaces and their checkouts.
+    List
+    /// Remove a linked workspace without removing unrelated files.
+    Remove {
+        @cli.Command(positional: true)
+        name: str
+        @cli.Command(short: "f")
+        force: bool
+    }
+}
+
+priv fn worktree(root: str, config: Config, cmd: WorktreeCommand) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    if !config.parent.is_empty() {
+        let .Add { repo } = cmd else { fail weld.error.msg("run this command from the primary workspace") }
+        attach(root, config, repo)?
+        return "Attached $repo\n"
+    }
+    let parent = std.sys.Fs.resolve(root)?
+    let paths = registry(parent)?
+    match cmd {
+        .New { name, path, repos } => {
+            child(parent, name)?
+            if paths.contains(name) { fail weld.error.msg("worktree $name already exists") }
+            let dir = std.path.normalize(std.path.join(parent, path ?? "../$name"))
+            let selected = if repos.is_empty() { members(parent)? } else { std.text.join(repos, ",").split(",") }
+            if selected.is_empty() { fail weld.error.msg("no repositories to attach") }
+            for repo in selected {
+                if !std.sys.Fs.exists("${child(parent, repo)?}/.git")? { fail weld.error.msg("unknown repo $repo") }
+            }
+            let cfg = Config { parent, worktree: name.clone(), ..config.clone() }
+            create(dir, cfg)?
+            for repo in selected { attach(dir, cfg, repo)? }
+            "Created $dir\n"
+        }
+        .List => {
+            let out = std.text.Builder.new()
+            for name in paths.keys_view() {
+                let dir = paths.get(name) ?? ""
+                out.push_line("$name $dir ${std.text.join(members(dir)?, ", ")}")
+            }
+            out.finish()
+        }
+        .Remove { name, force } => {
+            let .Some(dir) = paths.lookup(name) else { fail weld.error.msg("unknown worktree $name") }
+            let cfg = Config { parent, worktree: name.clone(), ..config.clone() }
+            if std.sys.Fs.read("$dir/BUILD")? != std.bytes.of_str(manifest(cfg)) {
+                fail weld.error.msg("$dir/BUILD was modified; refusing to delete it")
+            }
+            let repos = members(dir)?
+            if std.sys.Fs.list(dir)?.len() != repos.len() + 1 {
+                fail weld.error.msg("$dir contains unrelated files; move them before removing this workspace")
+            }
+            for repo in repos {
+                if !linked(child(cfg.parent, repo)?)?.contains("$dir/$repo") { fail weld.error.msg("unexpected checkout: $dir/$repo") }
+                guard("$dir/$repo", force, true)?
+            }
+            for repo in repos {
+                let args: Vec<str> = ["worktree", "remove"]
+                if force { args.push("--force") }
+                args.push("$dir/$repo")
+                git("${cfg.parent}/$repo", args)?
+            }
+            std.sys.Fs.remove("$dir/BUILD")?
+            std.sys.Fs.remove(dir)?
+            "Removed $name\n"
+        }
+        .Add { .. } => fail weld.error.msg("run worktree add inside a linked workspace")
+    }
+}
+
+priv fn attach(dir: str, config: Config, repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    let origin = child(config.parent, repo)?
+    if !(std.sys.Fs.stat(origin)?.kind is .Dir) || !(std.sys.Fs.stat("$origin/.git")?.kind is .Dir) {
+        fail weld.error.msg("expected primary checkout: $origin")
+    }
+    let dest = child(dir, repo)?
+    absent(dest)?
+    let base = "HEAD"
+    for branch in ["HEAD", config.main_branch.clone(), "main", "master"] {
+        let candidate = "refs/remotes/origin/$branch"
+        if resolves(origin, candidate) {
+            base = candidate
+            break
+        }
+    }
+    git(origin, ["worktree", "add", "--detach", dest.clone(), base])?
+    let busy = git(origin, ["worktree", "list", "--porcelain"])?.lines().contains("branch refs/heads/${config.ws_branch}")
+    if !busy { setup(dest, config)? }
+}
+
+/// Git owns worktree registration. Never rewrite the primary BUILD or sibling manifests.
+priv fn linked(dir: str) -> Vec<str> needs { std.sys.Process } fails { weld.error.WeldError } {
+    let paths: Vec<str> = []
+    let first = true
+    for field in git(dir, ["worktree", "list", "--porcelain", "-z"])?.split("\0") {
+        if (try std.text.strip_prefix(field, "worktree ")) is .Ok(path) {
+            if !first { paths.push(path) }
+            first = false
+        }
+    }
+    paths
+}
+
+priv fn registry(root: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    let paths: Map<str, str> = Map.new()
+    for repo in members(root)? {
+        for path in linked("$root/$repo")? {
+            let dir = std.path.parent(path) ?? ""
+            let .Ok(cfg) = try weld.repo.workspace(dir) else { continue }
+            if cfg.parent != root || cfg.worktree.is_empty() { continue }
+            let name = cfg.worktree
+            if paths.lookup(name) is .Some(other) && other != dir { fail weld.error.msg("duplicate worktree $name") }
+            paths.insert(name.clone(), dir.clone())
+        }
+    }
+    paths
+}

@@ -1,0 +1,112 @@
+namespace weld.daemon
+
+test "request_preserves_argument_boundaries_and_newlines" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair()?
+        defer close(move client)
+        defer close(move server)
+        let request = Request { operation: "run", cwd: "/a b", args: ["test", "a\nb", ""] }
+
+        check_peer(server)?
+        send(client, request)?
+        let received = receive<Request>(server, 4096)?
+
+        assert received.cwd == request.cwd
+        assert received.args == request.args
+    }
+}
+
+test "receive_oversized_message_fails" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair()?
+        defer close(move client)
+        defer close(move server)
+
+        send(client, Request { operation: "stop" })?
+
+        assert (try receive<Request>(server, 2)).is_err()
+    }
+}
+
+// macOS TMPDIR can exceed the 103-byte Unix socket limit before the socket name is added.
+priv fn socket_dir() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in("/tmp", "weld")?
+}
+
+test "listener_is_private_and_round_trips_a_reply" {
+    provide { std.sys.Host } {
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "daemon.sock")
+        let listener = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
+        defer close(move listener)
+        let client = std.sys.Unix.connect(path)?
+        defer close(move client)
+        let server = std.sys.Unix.accept(listener)?
+        defer close(move server)
+
+        check_peer(client)?
+        check_peer(server)?
+        send(server, Response { output: "failed", failed: true })?
+        let reply = receive<Response>(client, 4096)?
+
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        assert reply.failed
+        assert reply.output == "failed"
+    }
+}
+
+test "watch_buffers_changes_in_secondary_repository" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("weld-watch-roots")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let roots: Map<str, str> = Map.new()
+        for name in ["app", "library"] {
+            let root = std.path.join(temp.path(), name)
+            std.sys.Fs.make_dir_all(root)?
+            roots.insert(name.clone(), root)
+        }
+        let watcher = weld.changes.open(roots)?
+        defer watch.Watch.close(move watcher)
+
+        std.sys.write_text("${temp.path()}/library/input", "changed")?
+
+        assert weld.changes.wait_batch(mut watcher, 2000)?
+    }
+}
+
+test "acquire_removes_stale_socket_only_after_locking" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = socket_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "daemon.sock")
+        let listener = std.sys.Unix.listen_with_mode(path, 1, 0o600)?
+        close(move listener)
+
+        let lock = acquire(path)?
+        defer std.sys.Fs.close_quiet(move lock)
+
+        assert !std.sys.Fs.exists(path)?
+        let other = std.sys.Fs.open("$path.lock", .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move other)
+        assert (try std.sys.Fs.lock(other, .ExclusiveNonBlocking)).is_err()
+    }
+}
+
+test "capture_failed_test_forwards_report_without_leaking_to_daemon" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let report = "{\"ok\":false}\n"
+
+            let reply = provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.write_out(report)?
+                capture(.Err(weld.error.msg("tests failed")))
+            }
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            let result = try render(std.json.decode<Response>(std.json.encode(reply))?)
+
+            assert result.err() == .Some(weld.error.msg("tests failed"))
+            assert std.sys.Stdio.Capture.stdout_text()? == report
+        }
+    }
+}

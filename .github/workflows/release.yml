@@ -1,0 +1,40 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/presubmit.yml
+    with:
+      upload: true
+  languages:
+    uses: ./.github/workflows/languages.yml
+  publish:
+    needs: [build, languages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: weld-*
+          path: assets
+          merge-multiple: true
+      - name: Verify every platform and create a versioned release
+        working-directory: assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=(weld-linux-x86_64 weld-linux-aarch64 weld-macos-aarch64 weld-windows-x86_64.exe)
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+            sha256sum "$asset" | cmp - "$asset.sha256"
+            cat "$asset.sha256" >> SHA256SUMS.txt
+          done
+          sha256sum --check --strict SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "Weld $GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt

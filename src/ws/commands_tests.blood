@@ -1,0 +1,131 @@
+namespace weld.ws
+
+test "init_workspace_round_trips_defaults_and_overrides" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        // Arrange: an empty parent, no git or GitHub process.
+        std.sys.Fs.make_dir_all("/home")?
+
+        // Act: discover the generated BUILD through the production parser.
+        run("/home", Config {}, ["init", "demo", "--owner", "alice", "--ws-branch", "dev", "--protocol", "https", "--but"])?
+        let config = weld.repo.workspace("/home/demo")?
+
+        // Assert: a single unified config with no extra markers.
+        assert std.sys.Fs.list("/home/demo")?.len() == 1
+        assert config == Config { vcs: "but", ws_branch: "dev", gh: Gh { owner: "alice", protocol: "https" } }
+    }
+}
+
+test "add_bare_name_applies_workspace_defaults" {
+    let gh = Gh { owner: "alice", host: "git.example" }
+    assert clone_source(gh, "demo", .None, false)? == ("demo", "git@git.example:alice/demo.git")
+    assert clone_source(gh, "demo", .Some("bob"), true)? == ("demo", "https://git.example/bob/demo.git")
+    assert clone_source(gh, "../a.git/", .None, false)? == ("a", "../a.git/")
+}
+
+test "remove_force_never_escapes_workspace" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.Fs.make_dir_all("/outside/.git")?
+
+        assert (try run("/ws", Config {}, ["remove", "../outside", "--force"])).is_err()
+        assert std.sys.Fs.exists("/outside/.git")?
+    }
+}
+
+test "remove_checkout_preserves_workspace_targets" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/ws/demo/.git")?
+        let source = "workspace()\nfilegroup(name: \"all\")\n"
+        std.sys.write_text("/ws/BUILD", source)?
+
+        run("/ws", Config {}, ["remove", "demo"])?
+
+        assert !std.sys.Fs.exists("/ws/demo")?
+        assert std.sys.Fs.read_text("/ws/BUILD")? == source
+    }
+}
+
+test "gh_remove_without_confirmation_refuses" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let .Err(err) = try run("/ws", Config {}, ["gh", "remove", "demo", "--force"]) else { assert false; return }
+        assert weld.error.format_error(err).contains("--yes")
+    }
+}
+
+test "worktree_new_selects_only_named_repos" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/ws/lib/.git")?
+
+        run("/ws", Config {}, ["worktree", "new", "feature", "--repos", "lib"])?
+
+        assert weld.repo.workspace("/feature")? == Config { parent: "/ws", worktree: "feature" }
+    }
+}
+
+test "copy_template_substitutes_tokens_without_checkout_metadata" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/template/.git")?
+        std.sys.Fs.make_dir_all("/dest")?
+        std.sys.write_text("/template/README", "{{OWNER}}/{{REPO_NAME}} ({{MAIN_BRANCH}})")?
+
+        copy_template("/template", "/dest", Template { name: "demo", owner: "alice", branch: "main" })?
+
+        assert !std.sys.Fs.exists("/dest/.git")?
+        assert std.sys.Fs.read_text("/dest/README")? == "alice/demo (main)"
+    }
+}
+
+test "status_defaults_to_sorted_immediate_checkouts" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/ws/b/.git")?
+        std.sys.Fs.make_dir_all("/ws/a/.git")?
+        std.sys.Fs.make_dir_all("/ws/other/nested/.git")?
+
+        let result = run("/ws", Config {}, [])?
+
+        assert result == "a:\n\nb:\n\n"
+    }
+}
+
+/// Emulate only the read-only Git probes before removal. Never invoke a real remote.
+priv layer LocalWork: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        let args = cmd.args
+        let stdout = match cmd.cwd {
+            "/ws/ignored" if args[0] == "status" && args.contains("--ignored") => "!! .env\n"
+            "/ws/untracked" if args[0] == "status" && args.contains("--untracked-files=all") => "?? notes\n"
+            "/ws/stash" if args[0] == "stash" => "stash@{0}: WIP\n"
+            "/ws/linked" if args[0] == "worktree" => "worktree /ws/linked\0\0worktree /dev/linked\0\0"
+            _ => ""
+        }
+        std.sys.Output { status: .Code(0), stdout, stderr: "" }
+    }
+    ..
+}
+
+priv fn expect_protected(name: str, reason: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/ws/$name/.git")?
+    std.sys.write_text("/ws/$name/.env", "local")?
+    let commands: Vec<Vec<str>> = [["remove", name.clone()], ["gh", "remove", name.clone(), "--yes"]]
+    for args in commands {
+        let .Err(err) = try run("/ws", Config {}, args) else { assert false; return }
+        assert weld.error.format_error(err).contains(reason)
+        assert std.sys.Fs.read_text("/ws/$name/.env")? == "local"
+    }
+}
+
+test "remove_ignored_env_refuses_local_and_remote_deletion" {
+    provide { std.sys.MemFs, std.sys.Process.Test, LocalWork } { expect_protected("ignored", "ignored files")? }
+}
+
+test "remove_untracked_files_refuses_local_and_remote_deletion" {
+    provide { std.sys.MemFs, std.sys.Process.Test, LocalWork } { expect_protected("untracked", "untracked")? }
+}
+
+test "remove_stash_refuses_local_and_remote_deletion" {
+    provide { std.sys.MemFs, std.sys.Process.Test, LocalWork } { expect_protected("stash", "stashes")? }
+}
+
+test "remove_linked_worktrees_refuses_local_and_remote_deletion" {
+    provide { std.sys.MemFs, std.sys.Process.Test, LocalWork } { expect_protected("linked", "linked worktrees")? }
+}

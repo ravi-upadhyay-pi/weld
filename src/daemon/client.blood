@@ -1,0 +1,93 @@
+namespace weld.daemon
+
+/// Fall back only before connection or after an explicit refusal to start work.
+pub fn request(root: str, cwd: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
+    if runtime_dir().is_empty() { return .None }
+    let message = Request { operation: "run", binary: binary_id()?, cwd: cwd.clone(), args: args.clone() }
+    let .Some(response) = exchange(root, message)? else { return .None }
+    if response.stale { return .None }
+    .Some(render(move response)?)
+}
+
+priv fn render(move response: Response) -> str needs { std.sys.Stdio } fails { weld.error.WeldError } {
+    if response.failed {
+        std.sys.Stdio.write_out_or_broken_pipe(response.report) catch { e => fail weld.error.from_io("stdout", e) }
+        fail weld.error.msg(response.output)
+    }
+    response.output
+}
+
+pub fn control(root: str, command: str) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { weld.error.WeldError } {
+    if command != "start" && command != "stop" && command != "status" {
+        fail weld.error.msg("expected daemon start, status, stop or serve")
+    }
+    let operation = if command == "stop" { "stop" } else { "status" }
+    let probe = Request { operation, binary: binary_id()? }
+    if runtime_dir().is_empty() { fail weld.error.msg("daemon requires Unix") }
+    if exchange(root, probe)? is .Some(reply) {
+        if !reply.stale { return reply.output }
+        if command == "start" { await_retirement(socket(root)) catch { e => fail weld.error.from_io("daemon retirement", e) } }
+    }
+    if command != "start" { return "daemon not running\n" }
+    spawn(root) catch { e => fail weld.error.from_io("daemon start", e) }
+    for _ in 0..100 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        if exchange(root, probe)? is .Some(reply) && !reply.stale { return reply.output }
+    }
+    fail weld.error.msg("daemon did not start; try 'weld daemon serve' for details")
+}
+
+// Stale listeners reply before their deferred socket cleanup runs. Wait for
+// that listener to release the lock before starting its replacement.
+priv fn await_retirement(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    for _ in 0..100 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok() { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: path.clone() }
+}
+
+priv fn exchange(root: str, message: Request) -> Option<Response>
+    needs { std.sys.Unix, std.sys.Net } fails { weld.error.WeldError } {
+    let path = socket(root)
+    let fd = std.sys.Unix.connect(path) catch {
+        err => {
+            if err.kind is .NotFound { return .None }
+            if err.kind is .Other(code) && code == std.os.ECONNREFUSED { return .None }
+            fail weld.error.from_io(path, err)
+        }
+    }
+    defer close(move fd)
+    try {
+        check_peer(fd)?
+        // A queued connection can be reset during shutdown. Only fall back
+        // before sending any command bytes, never after an ambiguous failure.
+        let ready = std.bytes.Bytes.new()
+        if (std.sys.Net.recv_upto(fd, mut ready, 1) ?? 0) != 1 { return .None }
+        if ready.view_of()[0] != '+' { fail invalid() }
+        send(fd, message)?
+        .Some(receive<Response>(fd, 67108864)?)
+    } catch { e => fail weld.error.from_io(path, e) }
+}
+
+priv fn spawn(root: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command {
+        cwd: root.clone(), args: ["daemon", "serve"], ..std.sys.command(std.sys.Process.self_path()?)
+    }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    })?
+    let result = std.sys.IoChild.detach(move child)
+    match move result {
+        .Ok(_) => ()
+        .Err(err) => {
+            let std.sys.IoDetachError { child: running, error } = move err
+            std.sys.IoChild.abort(move running)
+            fail error
+        }
+    }
+}

@@ -1,0 +1,80 @@
+namespace weld.engine.query
+
+priv fn fixture() -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/root/app")?
+    std.sys.Fs.make_dir_all("/root/broken")?
+    std.sys.write_text("/root/broken/BUILD", "not a valid package!")?
+    std.sys.write_text("/root/app/BUILD", """
+        genrule(name: "leaf", srcs: ["in.txt"], cmd: "cat > $$(out)", out: "first")
+        genrule(name: "mid", cmd: "cat $$(location :leaf) > $$(out)", out: "second")
+        test(name: "my-test", cmd: "$$(exe :mid)")
+        """)?
+    let roots: Map<str, str> = Map.new()
+    roots.insert("", "/root")
+    roots
+}
+
+priv fn query(roots: Map<str, str>, command: str, expression: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    run(roots, "app", command, expression, weld.engine.plan.Config.new(Map.new(), [])?)?
+}
+
+test "deps_scoped_query_limits_depth_and_sorts" {
+    provide { std.sys.MemFs } {
+        let roots = fixture()?
+
+        let result = query(roots, "uquery", "deps(:my-test, 1)")?
+
+        assert result == "//app:mid\n//app:my-test\n"
+    }
+}
+
+test "rdeps_traverses_intermediates_outside_universe" {
+    provide { std.sys.MemFs } {
+        let roots = fixture()?
+
+        let result = query(roots, "cquery", "rdeps(:my-test, :leaf)")?
+
+        assert result == "//app:my-test\n"
+    }
+}
+
+test "kind_respects_globs_and_intersection_precedence" {
+    provide { std.sys.MemFs } {
+        let roots = fixture()?
+
+        let result = query(roots, "uquery", "kind('gen*', :all) - set(:mid :leaf) ^ :leaf + :my-test")?
+
+        assert result == "//app:mid\n//app:my-test\n"
+    }
+}
+
+test "aquery_follows_producer_edges_excluding_self_outputs" {
+    provide { std.sys.MemFs } {
+        let roots = fixture()?
+
+        let result = query(roots, "aquery", "outputs(deps(:my-test)) + inputs(:leaf)")?
+
+        assert result == "app/in.txt\nfirst\nsecond\n"
+    }
+}
+
+test "query_rejects_invalid_syntax_depth_and_result_types" {
+    provide { std.sys.MemFs } {
+        let roots = fixture()?
+
+        for expression in ["'oops", "set(:leaf", "deps(:leaf, x)", "outputs(:leaf) + :leaf", "deps(inputs(:leaf))"] {
+            assert (try query(roots, "aquery", expression)).is_err()
+        }
+        assert (try query(roots, "uquery", "inputs(:leaf)")).is_err()
+    }
+}
+
+test "aquery_kind_prints_only_selected_actions" {
+    provide { std.sys.MemFs } {
+        let roots = fixture()?
+
+        let result = query(roots, "aquery", "kind(test, deps(:my-test))")?
+
+        assert result == "//app:my-test #0 test my-test-0\n"
+    }
+}

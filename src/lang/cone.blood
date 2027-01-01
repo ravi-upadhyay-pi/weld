@@ -1,0 +1,554 @@
+namespace weld.lang.cone
+
+/// Manifest-header call names evaluated in Phase 1 (independent of package targets and `load`s).
+pub fn is_manifest_call(name: str) -> bool {
+    name == "workspace"
+        || name == "repo"
+        || name == "git_dep"
+        || name == "local_repo"
+        || name == "storage"
+        || name == "sandbox"
+        || name == "cache"
+        || name == "config"
+        || name == "toolchain"
+}
+
+/// Static summary of one top-level definition in a `.weld` module.
+@derive(Eq, Show)
+pub struct DefCone {
+    pub provides_test: bool = false
+    pub name: str
+    /// Local top-level definitions referenced directly by this item.
+    pub local_deps: Vec<str>
+    /// External `(alias, member)` pairs referenced via `load(path, alias)` + `alias.member`.
+    pub ext_deps: Vec<(str, str)>
+    /// Structural hash of this definition's AST alone (comments, whitespace, and spans stripped).
+    pub own_hash: str
+    /// Transitive cone hash folding `own_hash` + all local and resolved external dependency cone hashes.
+    pub cone_hash: str
+}
+
+/// Result of splitting a unified `BUILD` module into Phase-1 manifest header vs Phase-2 package body.
+pub struct SplitBuild {
+    pub manifest_items: Vec<weld.lang.ast.Item>
+    pub package_items: Vec<weld.lang.ast.Item>
+    pub has_workspace: bool
+    pub has_repo: bool
+    /// Canonical hash of Phase-1 manifest items only (editing Phase-2 targets leaves this unchanged!).
+    pub manifest_hash: str
+}
+
+/// Splits `module` into Phase-1 manifest header items and Phase-2 package items,
+/// pulling in only pure local `const`/`let` bindings transitively referenced by manifest calls.
+pub fn split_unified_build(module: weld.lang.ast.Module) -> SplitBuild {
+    let has_workspace = false
+    let has_repo = false
+    let pending: Vec<u64> = []
+    let bindings: Map<str, Vec<u64>> = Map.new()
+    for i in 0..module.items.len() {
+        if manifest_stmt_name(module.items[i]) is .Some(name) {
+            has_workspace = has_workspace || name == "workspace"
+            has_repo = has_repo || name == "repo"
+            pending.push(i)
+        } else if pure_binding_name(module.items[i]) is .Some(binding) {
+            let indices = bindings.remove(binding) ?? []
+            indices.push(i)
+            bindings.insert(binding, move indices)
+        }
+    }
+    // Follow only header references. Removing each binding once also bounds cycles.
+    let header: Map<u64, std.bytes.Bytes> = Map.new()
+    while !pending.is_empty() {
+        let i = pending.pop() ?? break
+        let walk = Analysis.new()
+        walk.item(module.items[i])
+        for dep in walk.refs.items_view() {
+            if bindings.remove(dep) is .Some(indices) {
+                for index in indices { pending.push(index) }
+            }
+        }
+        header.insert(i, move walk.out)
+    }
+    let manifest_items: Vec<weld.lang.ast.Item> = []
+    let package_items: Vec<weld.lang.ast.Item> = []
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..module.items.len() {
+        if header.get_view(i) is .Some(encoded) {
+            bytes.push_bytes(encoded.view_of())
+            manifest_items.push(module.items[i].clone())
+            if pure_binding_name(module.items[i]) is .None { continue }
+        }
+        package_items.push(module.items[i].clone())
+    }
+    SplitBuild { manifest_items, package_items, has_workspace, has_repo, manifest_hash: blake3_hex(bytes) }
+}
+
+/// `ext_hashes` maps `alias.member` to a loaded definition's transitive hash.
+pub fn compute_module_cones(
+    module: weld.lang.ast.Module,
+    ext_hashes: Map<str, str>,
+) -> Map<str, DefCone> fails { weld.lang.diag.Diagnostic } {
+    let aliases: Set<str> = Set.new()
+    let definitions: Map<str, u64> = Map.new()
+    let tag_owners: Map<str, Vec<str>> = Map.new()
+    for i in 0..module.items.len() {
+        let (name, span) = match module.items[i] {
+            .Load { alias, .. } => {
+                let _ = aliases.insert(alias.clone())
+                continue
+            }
+            .Stmt { stmt } => fail weld.lang.diag.diag_hint(
+                module.file
+                stmt_span(stmt)
+                "top-level executable statements are not allowed in '.weld' rule modules"
+                "move definitions into 'const', 'struct', 'enum', 'fn', or 'rule' for per-definition invalidation"
+            )
+            .Const { name, span, .. } => (name.clone(), span)
+            .StructDef { name, span, .. } => (name.clone(), span)
+            .EnumDef { name, span, variants } => {
+                // The evaluator binds defaults from every enum declaring this tag.
+                for variant in variants {
+                    let owners = tag_owners.remove(variant.name) ?? []
+                    owners.push(name.clone())
+                    tag_owners.insert(variant.name.clone(), move owners)
+                }
+                (name.clone(), span)
+            }
+            .FnDef { name, span, .. } => (name.clone(), span)
+            .RuleDef { name, span, .. } => (name.clone(), span)
+        }
+        if definitions.contains(name) {
+            fail weld.lang.diag.diag(module.file, span, "duplicate top-level definition '$name'")
+        }
+        definitions.insert(name, i)
+    }
+    let cones: Map<str, DefCone> = Map.new()
+    for name in definitions.keys_view() {
+        let walk = Analysis.new()
+        walk.item(module.items[definitions.get(name) ?? continue])
+        for tag in walk.tags.items_view() {
+            if tag_owners.get_view(tag) is .Some(owners) {
+                for owner in owners.view_of() { let _ = walk.refs.insert(owner.clone()) }
+            }
+        }
+        for call in walk.calls.items_view() {
+            let idx = definitions.get(call) ?? continue
+            if module.items[idx] is .FnDef { .. } || module.items[idx] is .RuleDef { .. } {
+                let _ = walk.refs.insert(call.clone())
+            }
+        }
+        let locals: Vec<str> = []
+        for dep in walk.refs.items_view() {
+            if dep != name && definitions.contains(dep) { locals.push(dep.clone()) }
+        }
+        locals.sort()
+        let external: Vec<(str, str)> = []
+        for pair in walk.fields.items_view() {
+            if aliases.contains(pair.0) { external.push(pair.clone()) }
+        }
+        external.sort_by({ a, b =>
+            let order = std.text.cmp(a.0, b.0)
+            if order == Ordering.Equal { std.text.cmp(a.1, b.1) } else { order }
+        })
+        cones.insert(name.clone(), DefCone {
+            name: name.clone(), local_deps: locals, ext_deps: external,
+            provides_test: walk.refs.contains("TestInfo"), own_hash: blake3_hex(walk.out), cone_hash: ""
+        })
+    }
+    for name in definitions.keys_view() {
+        let _ = resolve(module.file, name, ext_hashes, mut cones)?
+    }
+    cones
+}
+
+priv fn resolve(
+    file: str,
+    name: str,
+    ext_hashes: Map<str, str>,
+    mut cones: Map<str, DefCone>,
+) -> str fails { weld.lang.diag.Diagnostic } {
+    // All dependency names are known. An absent entry is already on the DFS stack.
+    let .Some(cone) = cones.remove(name) else {
+        fail weld.lang.diag.diag(file, weld.lang.diag.Span.empty(), "cyclic top-level reference involving '$name'")
+    }
+    if cone.cone_hash.is_empty() {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("def:$name\n${cone.own_hash}\n")
+        for dep in cone.local_deps {
+            let hash = resolve(file, dep, ext_hashes, mut cones)?
+            if cones.get_view(dep) is .Some(child) && child.provides_test { cone.provides_test = true }
+            bytes.push_str("local:$dep=$hash\n")
+        }
+        for pair in cone.ext_deps {
+            let key = "${pair.0}.${pair.1}"
+            let hash = ext_hashes.get_cloned(key) ?? "unresolved"
+            bytes.push_str("ext:$key=$hash\n")
+        }
+        cone.cone_hash = blake3_hex(bytes)
+    }
+    let hash = cone.cone_hash.clone()
+    cones.insert(name.clone(), move cone)
+    hash
+}
+
+priv fn manifest_stmt_name(item: weld.lang.ast.Item) -> Option<str> {
+    let .Stmt { stmt: .Expr { expr: weld.lang.ast.Expr { kind: .Call { callee, .. }, .. }, .. } } = item else {
+        return .None
+    }
+    let .Ident { name } = callee.get().kind else {
+        return .None
+    }
+    if is_manifest_call(name) { .Some(name.clone()) } else { .None }
+}
+
+priv fn pure_binding_name(item: weld.lang.ast.Item) -> Option<str> {
+    match item {
+        .Const { name, .. } => .Some(name.clone())
+        .Stmt { stmt: .Let { name, .. } } => .Some(name.clone())
+        _ => .None
+    }
+}
+
+priv fn stmt_span(stmt: weld.lang.ast.Stmt) -> weld.lang.diag.Span {
+    match stmt {
+        .Let { span, .. } => span
+        .For { span, .. } => span
+        .If { span, .. } => span
+        .Return { span, .. } => span
+        .Expr { span, .. } => span
+    }
+}
+
+// Collect free references while encoding. Bound names form a stack so shadowing
+// in a nested scope never removes a binding from its parent.
+priv struct Analysis {
+    out: std.bytes.Bytes
+    refs: Set<str>
+    calls: Set<str>
+    tags: Set<str>
+    fields: Set<(str, str)>
+    bound: Vec<str>
+}
+
+priv fn Analysis.new() -> Analysis {
+    Analysis {
+        out: std.bytes.Bytes.new(), refs: Set.new(), calls: Set.new(), tags: Set.new(),
+        fields: Set.new(), bound: []
+    }
+}
+
+priv fn Analysis.restore(mut w: Analysis, depth: u64) {
+    while w.bound.len() > depth { let _ = w.bound.pop() ?? break }
+}
+
+priv fn Analysis.item(mut w: Analysis, item: weld.lang.ast.Item) {
+    match item {
+        .Load { path, alias, .. } => {
+            w.out.push_str("L(")
+            w.text(path)
+            w.text(alias)
+            w.out.push_byte(')')
+        }
+        .Const { name, ty, value, .. } => {
+            w.out.push_str("C(")
+            w.text(name)
+            w.ty(ty)
+            w.expr(value)
+            w.out.push_byte(')')
+        }
+        .StructDef { name, fields, .. } => {
+            w.out.push_str("S(")
+            w.text(name)
+            w.params(fields)
+            w.out.push_byte(')')
+        }
+        .EnumDef { name, variants, .. } => {
+            w.out.push_str("E(")
+            w.text(name)
+            for v in variants {
+                w.text(v.name)
+                w.params(v.fields)
+            }
+            w.out.push_byte(')')
+        }
+        .FnDef { name, params, ret_ty, body, .. } => {
+            w.out.push_str("F(")
+            w.text(name)
+            w.params(params)
+            w.ty(ret_ty)
+            for param in params { w.bound.push(param.name.clone()) }
+            w.block(body)
+            w.out.push_byte(')')
+        }
+        .RuleDef { name, params, body, is_test, .. } => {
+            w.out.push_str(if is_test { "TR(" } else { "R(" })
+            w.text(name)
+            w.params(params)
+            w.bound.push("ctx")
+            w.bound.push("name")
+            for param in params { w.bound.push(param.name.clone()) }
+            w.block(body)
+            w.out.push_byte(')')
+        }
+        .Stmt { stmt } => w.stmt(stmt)
+    }
+}
+
+priv fn Analysis.params(mut w: Analysis, params: Vec<weld.lang.ast.Param>) {
+    w.out.push_byte('[')
+    for p in params {
+        w.text(p.name)
+        w.ty(p.ty)
+        if p.default is .Some(d) {
+            w.out.push_byte('=')
+            w.expr(d)
+        }
+        w.out.push_byte(',')
+    }
+    w.out.push_byte(']')
+}
+
+priv fn Analysis.ty(mut w: Analysis, ty: weld.lang.ast.TypeRef) {
+    match ty {
+        .Any => w.out.push_str("t?")
+        .Bool => w.out.push_str("tb")
+        .Int => w.out.push_str("ti")
+        .Str => w.out.push_str("ts")
+        .File => w.out.push_str("tf")
+        .Dep => w.out.push_str("td")
+        .Artifact => w.out.push_str("ta")
+        .Cmd => w.out.push_str("tc")
+        .Providers => w.out.push_str("tp")
+        .Named { name } => { let _ = w.refs.insert(name.clone()); w.out.push_str("tn:"); w.text(name) }
+        .List { elem } => { w.out.push_str("tl<"); w.ty(elem.get()); w.out.push_byte('>') }
+        .Option { inner } => { w.out.push_str("to<"); w.ty(inner.get()); w.out.push_byte('>') }
+        .Map { key, val } => {
+            w.out.push_str("tm<")
+            w.ty(key.get())
+            w.out.push_byte(',')
+            w.ty(val.get())
+            w.out.push_byte('>')
+        }
+    }
+}
+
+priv fn Analysis.block(mut w: Analysis, stmts: Vec<weld.lang.ast.Stmt>) {
+    let depth = w.bound.len()
+    w.out.push_byte('{')
+    for s in stmts {
+        w.stmt(s)
+    }
+    w.restore(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Analysis.stmt(mut w: Analysis, stmt: weld.lang.ast.Stmt) {
+    match stmt {
+        .Let { name, ty, value, .. } => {
+            w.out.push_str("let:")
+            w.text(name)
+            w.ty(ty)
+            w.expr(value)
+            w.bound.push(name.clone())
+        }
+        .For { var_name, iter, body, .. } => {
+            w.out.push_str("for:")
+            w.text(var_name)
+            w.expr(iter)
+            let depth = w.bound.len()
+            w.bound.push(var_name.clone())
+            w.block(body)
+            w.restore(depth)
+        }
+        .If { cond, then_body, else_body, .. } => {
+            w.out.push_str("if:")
+            w.expr(cond)
+            w.block(then_body)
+            w.block(else_body)
+        }
+        .Return { value, .. } => {
+            w.out.push_str("ret:")
+            if value is .Some(v) {
+                w.expr(v)
+            }
+        }
+        .Expr { expr, .. } => {
+            w.out.push_str("ex:")
+            w.expr(expr)
+        }
+    }
+    w.out.push_byte(';')
+}
+
+// A callee is a syntactic path, not a value lookup. Only the full path dispatches,
+// never a prefix, and local variables cannot shadow function names or load aliases.
+@derive(Copy)
+priv enum Lookup { Value, Callee, Prefix }
+
+priv fn Analysis.expr(mut w: Analysis, expr: weld.lang.ast.Expr, lookup: Lookup = .Value) {
+    match expr.kind {
+        .None => w.out.push_str("N")
+        .Bool { value } => w.out.push_str(if value { "B1" } else { "B0" })
+        .Int { value } => { w.out.push_str("I"); w.out.push_i64(value) }
+        .Str { value } => { w.out.push_str("S"); w.text(value) }
+        .Ident { name } => {
+            if lookup is .Callee && name != "glob" { let _ = w.calls.insert(name.clone()) }
+            if lookup is .Value && !w.bound.contains(name) { let _ = w.refs.insert(name.clone()) }
+            w.out.push_str("V")
+            w.text(name)
+        }
+        .Interp { parts } => {
+            w.out.push_str("Q[")
+            for p in parts {
+                match p {
+                    .Lit { text } => { w.out.push_byte('l'); w.text(text) }
+                    .Expr { expr: e } => { w.out.push_byte('e'); w.expr(e) }
+                }
+            }
+            w.out.push_byte(']')
+        }
+        .Tag { name, fields } => {
+            let _ = w.tags.insert(name.clone())
+            w.out.push_str("T")
+            w.text(name)
+            w.inits(fields)
+        }
+        .StructLit { name, fields } => {
+            let _ = w.refs.insert(name.clone())
+            w.out.push_str("K")
+            w.text(name)
+            w.inits(fields)
+        }
+        .List { items } => {
+            w.out.push_str("A[")
+            for it in items {
+                w.expr(it)
+                w.out.push_byte(',')
+            }
+            w.out.push_byte(']')
+        }
+        .Map { entries } => {
+            w.out.push_str("M{")
+            for pair in entries {
+                w.expr(pair.0)
+                w.out.push_byte(':')
+                w.expr(pair.1)
+                w.out.push_byte(',')
+            }
+            w.out.push_byte('}')
+        }
+        .Field { target, name } => {
+            if target.get().kind is .Ident { name: alias }
+                && (lookup is .Callee || (lookup is .Value && !w.bound.contains(alias))) {
+                let _ = w.fields.insert((alias.clone(), name.clone()))
+            }
+            w.out.push_str("P(")
+            w.expr(target.get(), if lookup is .Value { .Value } else { .Prefix })
+            w.out.push_byte('.')
+            w.text(name)
+            w.out.push_byte(')')
+        }
+        .Index { target, index } => {
+            w.out.push_str("X(")
+            w.expr(target.get())
+            w.out.push_byte('[')
+            w.expr(index.get())
+            w.out.push_str("])")
+        }
+        .Call { callee, args } => {
+            w.out.push_str("G(")
+            w.expr(callee.get(), .Callee)
+            w.out.push_byte('(')
+            for a in args {
+                if a.name is .Some(n) {
+                    w.text(n)
+                    w.out.push_byte(':')
+                }
+                w.expr(a.value)
+                w.out.push_byte(',')
+            }
+            w.out.push_str("))")
+        }
+        .Unary { op, expr: inner } => {
+            w.out.push_str(match op {
+                .Not => "U!"
+                .Neg => "U-"
+            })
+            w.expr(inner.get())
+        }
+        .Binary { op, left, right } => {
+            w.out.push_str("O(")
+            w.out.push_str(std.text.show(op))
+            w.out.push_byte(',')
+            w.expr(left.get())
+            w.out.push_byte(',')
+            w.expr(right.get())
+            w.out.push_byte(')')
+        }
+        .If { cond, then_expr, else_expr } => {
+            w.out.push_str("?(")
+            w.expr(cond.get())
+            w.out.push_byte(',')
+            w.expr(then_expr.get())
+            w.out.push_byte(',')
+            w.expr(else_expr.get())
+            w.out.push_byte(')')
+        }
+        .Match { subject, arms } => {
+            w.out.push_str("W(")
+            w.expr(subject.get())
+            for arm in arms {
+                let depth = w.bound.len()
+                match arm.pat {
+                    .Ident { name } => w.bound.push(name.clone())
+                    .Tag { bindings, .. } => {
+                        for binding in bindings { w.bound.push(binding.clone()) }
+                    }
+                    _ => ()
+                }
+                w.out.push_str(std.text.show(arm.pat))
+                w.out.push_str("=>")
+                w.expr(arm.body)
+                w.restore(depth)
+                w.out.push_byte(',')
+            }
+            w.out.push_byte(')')
+        }
+        .ListComp { body, var_name, iter, filter } => {
+            w.out.push_str("LC(")
+            w.text(var_name)
+            w.expr(iter.get())
+            let depth = w.bound.len()
+            w.bound.push(var_name.clone())
+            w.expr(body.get())
+            if filter is .Some(f) {
+                w.out.push_byte('?')
+                w.expr(f.get())
+            }
+            w.restore(depth)
+            w.out.push_byte(')')
+        }
+    }
+}
+
+priv fn Analysis.inits(mut w: Analysis, fields: Vec<weld.lang.ast.FieldInit>) {
+    w.out.push_byte('{')
+    for f in fields {
+        w.text(f.name)
+        w.out.push_byte(':')
+        w.expr(f.value)
+        w.out.push_byte(',')
+    }
+    w.out.push_byte('}')
+}
+
+priv fn Analysis.text(mut w: Analysis, s: str) {
+    w.out.push_u64(s.len())
+    w.out.push_byte(':')
+    w.out.push_str(s)
+}
+
+/// Computes lowercase hex BLAKE3 digest of `bytes`.
+pub fn blake3_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.hash.blake3(bytes))
+}

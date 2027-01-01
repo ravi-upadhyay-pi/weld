@@ -1,0 +1,426 @@
+namespace weld.engine.session
+
+pub struct Build {
+    pub outputs: Vec<weld.model.report.BuiltOutput> = []
+    pub tests: Vec<weld.model.report.TestReport> = []
+    pub stats: weld.model.report.Stats = weld.model.report.Stats {}
+    pub runnable: Option<weld.model.provider.AnalysisResult> = .None
+}
+
+priv struct Session {
+    cas: str
+    delta: weld.changes.Delta
+    offline: bool
+    strict: Option<bool>
+    aliases: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactId> = Map.new()
+    tools: Map<str, str> = Map.new()
+    sources: Map<weld.model.action.ArtifactId, str> = Map.new()
+    deferred: Map<weld.model.key.Key, Recipe> = Map.new()
+    ready: Set<weld.model.action.ArtifactId> = Set.new()
+    client: Option<weld.cache.reapi.Client> = .None
+    upload: bool = false
+    frontier: Set<weld.model.key.Key> = Set.new()
+    ledger: weld.engine.ledger.Ledger = weld.engine.ledger.Ledger {}
+    values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+    revisions: Map<weld.model.action.ArtifactId, weld.model.key.Edge> = Map.new()
+    build: Build = Build {}
+}
+
+pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo) -> Build
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let start = std.sys.Clock.now()
+    let explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
+    let labels = selected(roots, d.current_pkg, options, config, mut explicit)?
+    if labels.is_empty() { return Build {} }
+    let output = "${d.repo_root}/weld-out"
+    std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
+    let db = weld.store.graph.open("$output/graph.db") catch { e => fail weld.error.msg("open build graph: $e") }
+    defer bsqlite.Database.close(move db)
+    let ledger = weld.engine.ledger.Ledger {}
+    let baseline = ledger.begin(mut db, options.globals.persistence == "on-demand") catch { e => fail weld.error.msg("load baseline: $e") }
+    let delta = weld.changes.reconcile(roots, baseline)?
+    let session = Session { cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict: weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox) }
+    let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo)?
+    let active: Vec<weld.model.label.CanonicalLabel> = []
+    for label in labels {
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
+        let result = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
+        if result.compatible { active.push(label.clone()) }
+        else if explicit.contains(label) { fail weld.error.msg("${label.format()} is incompatible with the host platform") }
+    }
+    labels = move active
+    if options.command == "test" {
+        labels = expand_suites(plan, labels, config.id)?
+        validate_tests(plan, labels, config.id, options)?
+    }
+    let endpoint = if options.globals.remote_cache.is_empty() { d.manifest.storage.remote_endpoint.clone() ?? "" } else { options.globals.remote_cache.clone() }
+    if !options.globals.offline && !endpoint.is_empty() {
+        session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, d.manifest.tls)?)
+        session.upload = options.globals.upload || d.manifest.upload
+        if session.upload { session.frontier = frontier(plan, d, options.globals.upload_scope) }
+    }
+    for wave in weld.engine.scheduler.waves(plan.actions)? {
+        let batch = Batch {}
+        for step in wave.view_of() {
+            let target = plan.targets.get_view(step.owner) ?? fail weld.error.msg("unknown owner ${step.owner.format()}")
+            let spec = target.actions[step.index.to_u64()]
+            if plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty() && (options.command != "test" || !labels.contains(step.owner.target)) { continue }
+            session.prepare(mut db, roots, step, spec, target, options, plan, mut batch)?
+        }
+        let results = weld.engine.scheduler.run(batch.jobs, options.globals.jobs)?
+        for i in 0..results.len() { session.finish(batch.pending[i], results[i], false)? }
+    }
+    for label in labels {
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
+        let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
+        if options.command == "run" || options.command == "install" {
+            if labels.len() != 1 { fail weld.error.msg("expected exactly one runnable target") }
+            for id in weld.install.required(target)? { session.publish(d.repo_root, roots, label, id)? }
+            session.build.runnable = plan.targets.lookup(owner)
+        }
+        if options.materialize {
+            for id in target.default_outputs { session.publish(d.repo_root, roots, label, id)? }
+        }
+    }
+    if options.materialize && options.command == "build" {
+        prune_outputs(mut db, mut session.ledger, d.repo_root, plan, labels, config.id)?
+    }
+    let result = session.build
+    result.stats.duration_ms = (std.sys.Clock.now() - start) / 1000000
+    if options.globals.persistence == "on-success" && (result.tests.any { report => !report.passed }) { return result }
+    session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
+    result
+}
+
+priv fn expand_suites(plan: weld.engine.plan.Plan, labels: Vec<weld.model.label.CanonicalLabel>, config: str) -> Vec<weld.model.label.CanonicalLabel> fails { weld.error.WeldError } {
+    let queue = labels.clone()
+    let seen: Set<weld.model.label.CanonicalLabel> = Set.new()
+    let selected: Vec<weld.model.label.CanonicalLabel> = []
+    let i: u64 = 0
+    while i < queue.len() {
+        let label = queue[i].clone()
+        i += 1
+        if !seen.insert(label.clone()) { continue }
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() }
+        let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown test ${label.format()}")
+        let suite = false
+        for (name, value) in target.providers {
+            if name != "TestSuite" { continue }
+            suite = true
+            let .List(items) = value else { fail weld.error.msg("expected a list of tests") }
+            for item in items {
+                let .Str(raw) = item else { fail weld.error.msg("expected a test label") }
+                queue.push(weld.model.label.parse_label(raw, label.repo, label.pkg)?)
+            }
+        }
+        if !suite { selected.push(label) }
+    }
+    selected
+}
+
+priv fn validate_tests(plan: weld.engine.plan.Plan, labels: Vec<weld.model.label.CanonicalLabel>, config: str, options: weld.cli.Options) fails { weld.error.WeldError } {
+    for label in labels {
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() }
+        if !plan.tests.contains(owner) { fail weld.error.msg("${label.format()} is not a test") }
+        let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown test ${label.format()}")
+        let runnable = for action in target.actions {
+            if action.validation || !action.outputs.is_empty() { continue }
+            if action.kind is .Map { .. } { break true }
+            if action.kind is .Run { .. } {
+                if !options.case_filter.is_empty() || !options.filter.is_empty() { fail weld.error.msg("case filters require mapped tests: ${label.format()}") }
+                break true
+            }
+        } else { false }
+        if !runnable { fail weld.error.msg("${label.format()} must declare a test action without build outputs") }
+    }
+}
+
+priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options, config: weld.engine.plan.Config, mut explicit: Set<weld.model.label.CanonicalLabel>) -> Vec<weld.model.label.CanonicalLabel> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let labels: Set<weld.model.label.CanonicalLabel> = Set.new()
+    for arg in options.args {
+        let pattern = weld.model.label.parse_pattern(arg, weld.model.label.RepoId.root(), pkg)?
+        if pattern is .Single(label) { let _ = explicit.insert(label.clone()) }
+        for label in weld.engine.loading.expand_matching(roots, pattern, options.command == "test", config.values)? {
+            let _ = labels.insert(label.clone())
+        }
+    }
+    if labels.len() == 0 && options.command != "test" { fail weld.error.msg("no targets selected") }
+    labels.items()
+}
+
+priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, label: weld.model.label.CanonicalLabel, id: weld.model.action.ArtifactId)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
+    project(mut s, id)?
+    let path = "$root/${weld.exec.staging.relative(id)?}"
+    let entry = weld.model.report.BuiltOutput { label: label.format(), path: path.clone() }
+    if s.build.outputs.contains(entry) { return }
+    if id is .Source { repo, rel_path } {
+        let dir = roots.get(repo.name) ?? fail weld.error.msg("unknown repository ${repo.name}")
+        let src = weld.exec.staging.within(dir, "$dir/$rel_path")?
+        if !(std.sys.Fs.exists(src) catch { e => fail weld.error.from_io(src, e) }) { fail weld.error.msg("missing source $src") }
+        if !repo.is_root() {
+            let _ = weld.exec.staging.within("$root/weld-out", path)?
+            weld.cache.local.materialize(s.cas, weld.cache.local.capture(s.cas, src)?, path)?
+        }
+    } else {
+        ensure_bytes(mut s, id)?
+        let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
+        let _ = weld.exec.staging.within("$root/weld-out", path)?
+        if !current_output(value, path) { weld.cache.local.materialize(s.cas, value, path)? }
+    }
+    s.build.outputs.push(move entry)
+}
+
+// Published files are user-editable. A size or timestamp match alone is insufficient.
+priv fn current_output(value: weld.model.action.ArtifactValue, path: str) -> bool needs { std.sys.Fs } {
+    let .File { digest, executable } = value else { return false }
+    let info = std.sys.Fs.stat(path) ?? return false
+    let mode: u32 = if executable { 0o755 } else { 0o644 }
+    if info.kind != .File || info.len != digest.size_bytes || (!(std.os.target() is .Windows) && (info.mode & 0o7777) != mode) { return false }
+    weld.model.digest.digest_bytes(std.sys.Fs.read(path) ?? return false) == digest
+}
+
+priv struct Batch {
+    jobs: Vec<weld.engine.scheduler.Job> = []
+    pending: Vec<Pending> = []
+}
+
+priv struct Pending {
+    key: weld.model.key.Key
+    old: Option<weld.model.key.NodeRecord>
+    edges: Vec<weld.model.key.Edge>
+    digest: weld.model.digest.Digest
+    upload: bool
+    case_name: Option<str> = .None
+    started: u64
+}
+
+priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, step: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, target: weld.model.provider.AnalysisResult, options: weld.cli.Options, plan: weld.engine.plan.Plan, mut batch: Batch)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+    let edges: Vec<weld.model.key.Edge> = []
+    for id in step.inputs {
+        if id is .Source { repo, rel_path } && !s.values.contains(id) {
+            let root = roots.get(repo.name) ?? fail weld.error.msg("missing repository ${repo.name}")
+            let key = weld.model.key.Key.SourceFile { repo: repo.clone(), rel_path: rel_path.clone() }
+            let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read source: $e") }
+            let path = "$root/$rel_path"
+            let resolved = weld.exec.staging.within(root, path)?
+            // Git reports changes to a symlink's destination under its real name.
+            if resolved == std.path.normalize(path) && old is .Some(record) && record.state is .Valid && !s.delta.affects(repo.name, rel_path)
+                && (try std.json.decode<weld.model.action.ArtifactValue>(record.value_json)) is .Ok(hit) {
+                s.sources.insert(id.clone(), path)
+                s.revisions.insert(id.clone(), weld.model.key.Edge { dep_key: record.key.clone(), ordinal: 0, observed_rev: record.value_rev })
+                s.values.insert(id.clone(), hit)
+            } else {
+                let value = weld.cache.local.capture(s.cas, resolved)?
+                s.revisions.insert(id.clone(), s.ledger.record(key, old, std.json.encode(value), []))
+                s.values.insert(id.clone(), move value)
+            }
+        }
+        project(mut s, id)?
+        let edge = s.revisions.get(id) ?? fail weld.error.msg("missing producer: ${id.canonical_rel_path()}")
+        edge.ordinal = edges.len()
+        edges.push(move edge)
+        inputs.insert(id.clone(), s.values.get(id) ?? fail weld.error.msg("missing input ${id.canonical_rel_path()}"))
+    }
+    if declared.kind is .Dynamic { inputs: manifest, .. } {
+        for id in manifest { ensure_bytes(mut s, id)? }
+        let modules = plan.modules.get_view(step.owner) ?? fail weld.error.msg("missing dynamic module")
+        let expansion = weld.engine.dynamic.expand(step.owner, declared, s.cas, inputs, step.index, modules)?
+        return s.run_callback(mut db, roots, step, declared, expansion, options)?
+    }
+    let spec = declared.clone()
+    spec.host_tools = host_tools(mut db, mut s.ledger, mut s.tools, spec, step.inputs)?
+    if spec.kind is .Map { .. } {
+        spec.strict = s.strict ?? true
+        let key = weld.model.key.Key.MapDiscover { owner: step.owner.clone(), map_name: spec.identifier.clone() }
+        let scope = fingerprint(key, spec, inputs, true)
+        let discovery = fingerprint(key, spec, inputs, false)
+        if weld.engine.mapped.cached(step.owner, spec, "${s.cas}/tests/${scope.sha256}", options, discovery.sha256, inputs)? is .Some(hit) {
+            s.build.tests.push(hit)
+            return
+        }
+        if s.strict.is_none() { s.strict = .Some(weld.exec.sandbox.supported()?) }
+        spec.strict = s.strict ?? true
+        for id in step.inputs { ensure_bytes(mut s, id)? }
+        let report = mapped_test(s.cas, step.owner, spec, inputs, options)?
+        s.build.tests.push(move report)
+        return
+    }
+    let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
+    let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read action: $e") }
+    spec.strict = spec.kind is .Run { .. } && (s.strict ?? true)
+    let digest = fingerprint(key, spec, inputs, false)
+    let is_test = plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty()
+    let rerun = is_test && options.rerun
+    let hit: Option<Hit> = .None
+    if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
+    if hit.is_none() && spec.strict && s.strict.is_none() {
+        let available = weld.exec.sandbox.supported()?
+        s.strict = .Some(available)
+        if !available {
+            spec.strict = false
+            digest = fingerprint(key, spec, inputs, false)
+            if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
+        }
+    }
+    let pending = Pending {
+        key: key.clone(), old, edges, digest: digest.clone(), started: std.sys.Clock.now(),
+        upload: s.upload && !spec.local_only && s.frontier.contains(key),
+        case_name: if is_test { .Some(spec.identifier.clone()) } else { .None }
+    }
+    if hit is .Some(cached) {
+        if !spec.outputs.is_empty() {
+            s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: cached.remote })
+        }
+        s.finish(pending, cached.result, true)?
+        return
+    }
+    for id in step.inputs { ensure_bytes(mut s, id)? }
+    if spec.kind is .Download { .. } || spec.kind is .Extract { .. } {
+        let result = weld.exec.download.execute(s.cas, spec, inputs, digest.sha256, options.globals.offline)?
+        s.finish(pending, result, false)?
+        return
+    }
+    let tsets: Map<str, weld.model.action.TSetNode> = Map.new()
+    for node in target.tsets { tsets.insert(node.id.clone(), node.clone()) }
+    batch.jobs.push(weld.engine.scheduler.Job { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, digest: digest.sha256 })
+    batch.pending.push(move pending)
+}
+
+priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.action.ActionResult, cached: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    let .ActionExec { owner, action_idx } = pending.key else { fail weld.error.msg("expected action key") }
+    if !cached { s.build.stats.actions_executed += 1 }
+    if pending.case_name is .Some(name) {
+        let duration_ms = (std.sys.Clock.now() - pending.started) / 1000000
+        let passed = result.exit_code == 0
+        let verdict = weld.model.report.TestCaseVerdict { key: name.clone(), passed, cached, duration_ms, output: "${result.stdout}${result.stderr}" }
+        s.build.tests.push(weld.model.report.TestReport { label: owner.target.clone(), passed, cases: [move verdict], duration_ms })
+        if !passed {
+            let _ = s.ledger.record(pending.key, pending.old, std.json.encode(result), pending.edges)
+            return
+        }
+    } else if result.exit_code != 0 { fail weld.error.msg("${owner.format()} exited ${result.exit_code}\n${result.stdout}${result.stderr}") }
+    if !cached && pending.upload && s.client is .Some(client) { weld.cache.remote.upload(client, s.cas, pending.digest, result)? }
+    let edge = s.ledger.record(pending.key, pending.old, std.json.encode(result), pending.edges)
+    for path in result.outputs.keys_view() {
+        let id = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: path.clone() }
+        if !cached { let _ = s.ready.insert(id.clone()) }
+        s.revisions.insert(id.clone(), edge.clone())
+        s.values.insert(move id, result.outputs.get(path) ?? fail weld.error.msg("missing output $path"))
+    }
+}
+
+priv struct Hit {
+    result: weld.model.action.ActionResult
+    remote: bool
+}
+
+priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<weld.model.key.NodeRecord>, digest: weld.model.digest.Digest, spec: weld.model.action.ActionSpec) -> Option<Hit>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    if old is .Some(record) && (try std.json.decode<weld.model.action.ActionResult>(record.value_json)) is .Ok(hit) {
+        if hit.digest == digest.sha256 {
+            if hit.exit_code != 0 { return .None }
+            s.build.stats.cache_local_hits += 1
+            return .Some(Hit { result: hit, remote: false })
+        }
+        // Keep displaced build results by content, not test verdicts (reruns can revoke passes).
+        if hit.exit_code == 0 && !hit.outputs.is_empty() {
+            let _ = s.ledger.record(.ActionCache { digest: hit.digest.clone() }, .None, record.value_json, [])
+        }
+        if !spec.outputs.is_empty() {
+            let history = s.ledger.read(mut db, .ActionCache { digest: digest.sha256.clone() }) catch { e => fail weld.error.msg("read action cache: $e") }
+            if history is .Some(entry) && (try std.json.decode<weld.model.action.ActionResult>(entry.value_json)) is .Ok(saved)
+                && saved.exit_code == 0 && saved.digest == digest.sha256 {
+                s.build.stats.cache_local_hits += 1
+                return .Some(Hit { result: saved, remote: false })
+            }
+        }
+    }
+    if spec.local_only { return .None }
+    let .Some(client) = s.client else { return .None }
+    s.build.stats.cache_lookups += 1
+    let .Some(hit) = weld.cache.remote.fetch(client, digest, spec)? else { return .None }
+    s.build.stats.cache_remote_hits += 1
+    .Some(Hit { result: hit, remote: true })
+}
+
+priv fn frontier(plan: weld.engine.plan.Plan, d: weld.repo.Discovery, scope: str) -> Set<weld.model.key.Key> {
+    let all = scope == "all" || (scope.is_empty() && d.manifest.storage.upload_scope is .All)
+    let keys: Set<weld.model.key.Key> = Set.new()
+    for step in plan.actions {
+        let repo = step.owner.target.repo
+        if !all && !repo.is_root() && !d.manifest.locals.contains(repo.name) { continue }
+        let _ = keys.insert(.ActionExec { owner: step.owner.clone(), action_idx: step.index })
+        for id in step.inputs {
+            if id is .Declared { owner, action_idx, .. } {
+                let _ = keys.insert(.ActionExec { owner: owner.clone(), action_idx })
+            }
+        }
+    }
+    keys
+}
+
+priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool) -> weld.model.digest.Digest {
+    let fields: Vec<str> = [key.encode(), std.json.encode(spec)]
+    for id in inputs.keys_view() {
+        if mapped && spec.kind is .Map { inputs: cases, covered, .. } && (cases.contains(id) || covered.contains(id)) { continue }
+        fields.push(id.canonical_rel_path())
+        if inputs.get_view(id) is .Some(v) { fields.push(std.json.encode(v)) }
+    }
+    weld.model.digest.digest_bytes(std.json.encode(fields))
+}
+
+priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, options: weld.cli.Options) -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    let tmp = std.r#test.TempDir.with_prefix("weld-batch") catch { e => fail weld.error.from_io("batch staging", e) }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = "${tmp.path()}/root"
+    weld.exec.staging.prepare(root, cas, inputs, owner, [])?
+    let key = weld.model.key.Key.MapDiscover { owner: owner.clone(), map_name: spec.identifier.clone() }
+    let scope = fingerprint(key, spec, inputs, true)
+    let discovery = fingerprint(key, spec, inputs, false)
+    weld.engine.mapped.run(owner, spec, root, "$cas/tests/${scope.sha256}", options, discovery.sha256)?
+}
+
+// Each emitted action has its own fingerprint, hit/recovery path and worker slot.
+// The enclosing rule sees only the final action's declared outputs.
+priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, outer: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, expansion: weld.model.provider.AnalysisResult, options: weld.cli.Options)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let captured: Set<weld.model.action.ArtifactId> = Set.new()
+    let steps: Vec<weld.engine.plan.Step> = []
+    let owner = expansion.label
+    let plan = weld.engine.plan.Plan {}
+    let upload = s.frontier.contains(.ActionExec { owner: outer.owner.clone(), action_idx: outer.index })
+    for i in 0..expansion.actions.len() {
+        let refs = weld.engine.plan.action_inputs(expansion, i)?
+        for id in refs {
+            if id is .Projected { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
+            if id is .Declared { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
+        }
+        if upload { let _ = s.frontier.insert(.ActionExec { owner: owner.clone(), action_idx: i.to_u32() }) }
+        steps.push(weld.engine.plan.Step { owner: owner.clone(), index: i.to_u32(), inputs: refs })
+    }
+    for wave in weld.engine.scheduler.waves(steps, captured)? {
+        let batch = Batch {}
+        for step in wave.view_of() {
+            s.prepare(mut db, roots, step, expansion.actions[step.index.to_u64()], expansion, options, plan, mut batch)?
+        }
+        let results = weld.engine.scheduler.run(batch.jobs, options.globals.jobs)?
+        for i in 0..results.len() { s.finish(batch.pending[i], results[i], false)? }
+    }
+    for output in declared.outputs {
+        let source = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: (steps.len() - 1).to_u32(), short_path: output.short_path.clone() }
+        let id = weld.model.action.ArtifactId.Declared { owner: outer.owner.clone(), action_idx: outer.index, short_path: output.short_path.clone() }
+        let value = s.values.get(source) ?? fail weld.error.msg("missing callback output ${output.short_path}")
+        let edge = s.revisions.get(source) ?? fail weld.error.msg("missing callback producer ${output.short_path}")
+        s.values.insert(id.clone(), value)
+        s.revisions.insert(id.clone(), edge)
+        s.aliases.insert(id, source)
+    }
+}

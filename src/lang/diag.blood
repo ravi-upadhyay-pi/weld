@@ -1,0 +1,189 @@
+namespace weld.lang.diag
+
+/// Byte-offset source span `[start, end)` within one source file.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+}
+
+pub fn Span.new(start: u32, end: u32) -> Span {
+    Span { start, end: std.num.max(start, end) }
+}
+
+pub fn Span.point(offset: u32) -> Span {
+    Span { start: offset, end: offset }
+}
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    Span { start: std.num.min(a.start, b.start), end: std.num.max(a.end, b.end) }
+}
+
+pub fn Span.empty() -> Span {
+    Span { start: 0, end: 0 }
+}
+
+/// Secondary location note attached to a diagnostic (e.g. call stack or prior definition).
+@derive(Eq, Show)
+pub struct Note {
+    pub file: str
+    pub span: Span
+    pub message: str
+}
+
+/// Rich structured language diagnostic with source span, optional suggestion hint, and notes.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub file: str
+    pub span: Span
+    pub message: str
+    pub hint: Option<str> = .None
+    pub notes: Vec<Note> = []
+}
+
+/// Creates a diagnostic without hints or secondary notes.
+pub fn diag(file: str, span: Span, message: str) -> Diagnostic {
+    Diagnostic { file: file.clone(), span, message: message.clone() }
+}
+
+/// Creates a diagnostic with an explicit hint string.
+pub fn diag_hint(file: str, span: Span, message: str, hint: str) -> Diagnostic {
+    Diagnostic { file: file.clone(), span, message: message.clone(), hint: .Some(hint.clone()) }
+}
+
+/// Attaches a secondary note to `d`.
+pub fn Diagnostic.with_note(move d: Diagnostic, file: str, span: Span, message: str) -> Diagnostic {
+    let out = d
+    out.notes.push(Note { file: file.clone(), span, message: message.clone() })
+    out
+}
+
+/// 1-based line/column and exact source slice for a byte offset.
+@derive(Copy)
+pub struct LineLoc {
+    pub line: u64
+    pub col: u64
+    pub line_start: u64
+    pub line_end: u64
+}
+
+/// Resolves byte `offset` in `source` into 1-based `(line, col)` and line slice bounds.
+pub fn locate(source: str, offset: u32) -> LineLoc {
+    let clamped = std.num.min(offset.to_u64(), source.len())
+    let line: u64 = 1
+    let line_start: u64 = 0
+    for i in 0..clamped {
+        if source.byte(i) == '\n' {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    let line_end = clamped
+    while line_end < source.len() && source.byte(line_end) != '\n' {
+        line_end += 1
+    }
+    if line_end > line_start && source.byte(line_end - 1) == '\r' {
+        line_end -= 1
+    }
+    let col = character_count(source, line_start, std.num.min(clamped, line_end)) + 1
+    LineLoc { line, col, line_start, line_end }
+}
+
+priv fn character_count(source: str, start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    for i in start..end {
+        if source.is_char_boundary(i) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Renders `d` against `source` with line numbers, caret underline, hint, and call-stack notes.
+pub fn render(d: Diagnostic, source: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_line("error: ${d.message}")
+    if source.is_empty() && d.span.start == 0 && d.span.end == 0 {
+        if !d.file.is_empty() {
+            out.push_line(" --> ${d.file}")
+        }
+        if d.hint is .Some(hint) {
+            out.push_line("help: $hint")
+        }
+        append_notes(mut out, d.notes)
+        return out.finish()
+    }
+    let loc = locate(source, d.span.start)
+    let line_num = std.text.show(loc.line)
+    let pad = std.text.repeat(" ", line_num.len())
+    out.push_line("$pad--> ${d.file}:${loc.line}:${loc.col}")
+    out.push_line("$pad |")
+    let snippet = source[loc.line_start..loc.line_end]
+    out.push_line("$line_num | $snippet")
+    let col_off = loc.col - 1
+    let end_clamped = std.num.min(d.span.end.to_u64(), loc.line_end)
+    let span_start = std.num.min(d.span.start.to_u64(), loc.line_end)
+    let width = std.num.max(1, character_count(source, span_start, end_clamped))
+    let carets = std.text.repeat("^", width)
+    let indent = std.text.repeat(" ", col_off)
+    match d.hint {
+        .Some(hint) => out.push_line("$pad | $indent$carets $hint")
+        .None => out.push_line("$pad | $indent$carets")
+    }
+    append_notes(mut out, d.notes)
+    out.finish()
+}
+
+/// Returns the closest candidate to `needle` within Levenshtein edit distance, or `.None`.
+pub fn did_you_mean(needle: str, candidates: [str]) -> Option<str> {
+    if needle.is_empty() || candidates.len() == 0 {
+        return .None
+    }
+    let max_dist = std.num.max(1, std.num.min(3, (needle.len() + 2) / 3))
+    let best: Option<str> = .None
+    let best_dist = max_dist + 1
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand == needle || cand.is_empty() {
+            continue
+        }
+        let dist = edit_distance(needle, cand)
+        if dist < best_dist || (dist == best_dist && best is .Some(prev) && std.text.cmp(cand, prev) == Ordering.Less) {
+            best_dist = dist
+            best = .Some(cand.clone())
+        }
+    }
+    if best_dist <= max_dist { best } else { .None }
+}
+
+/// Computes Levenshtein edit distance between ASCII/UTF-8 byte slices in O(min(m, n)) space.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    if a.len() < b.len() {
+        return edit_distance(b, a)
+    }
+    let row: Vec<u64> = Vec.with_capacity(b.len() + 1)
+    for j in 0..=b.len() {
+        row.push(j)
+    }
+    for i in 1..=a.len() {
+        let diagonal = row[0]
+        row[0] = i
+        for j in 1..=b.len() {
+            let above = row[j]
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            row[j] = std.num.min(diagonal + cost, std.num.min(above, row[j - 1]) + 1)
+            diagonal = above
+        }
+    }
+    row[b.len()]
+}
+
+priv fn append_notes(mut out: std.text.Builder, notes: Vec<Note>) {
+    for note in notes {
+        if note.file.is_empty() {
+            out.push_line("note: ${note.message}")
+        } else {
+            out.push_line("note: ${note.file} (${note.span.start}..${note.span.end}): ${note.message}")
+        }
+    }
+}

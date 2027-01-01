@@ -1,0 +1,56 @@
+namespace weld.engine.dynamic
+
+/// Bind UTF-8 file contents and output short paths in declaration order. The
+/// callback runs against the same immutable module graph as the owning rule.
+pub fn expand(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, index: u32, modules: Vec<weld.lang.ast.Module>) -> weld.model.provider.AnalysisResult
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let .Dynamic { inputs: declared, func_module, func_name, captures } = spec.kind else { fail weld.error.msg("expected a dynamic action") }
+    let module = modules.find { m => m.file == func_module } ?? fail weld.error.msg("dynamic module '$func_module' was not loaded")
+    let contents: Vec<weld.model.provider.ProviderValue> = []
+    for id in declared {
+        let .Some(value) = inputs.get_view(id) else { fail weld.error.msg("missing dynamic input '${id.canonical_rel_path()}'") }
+        let .File { digest, .. } = value else { fail weld.error.msg("expected a file for dynamic input '${id.canonical_rel_path()}'") }
+        let bytes = weld.cache.local.get_bytes(cas, digest)?
+        let text = std.text.from_utf8(bytes) ?? fail weld.error.msg("invalid UTF-8 in dynamic input '${id.canonical_rel_path()}'")
+        contents.push(.Str(move text))
+    }
+    let paths: Vec<weld.model.provider.ProviderValue> = []
+    for output in spec.outputs { paths.push(.Str(output.short_path.clone())) }
+    let args: Vec<(str, weld.model.provider.ProviderValue)> = [("inputs", .List(move contents)), ("outputs", .List(move paths))]
+    if !captures.is_empty() {
+        let files: Vec<weld.model.provider.ProviderValue> = []
+        for id in captures { files.push(.Artifact(id.clone())) }
+        args.push(("captures", .List(move files)))
+    }
+    // Use a distinct owner for intermediate handles. Index zero in a callback
+    // must not alias the first static action in the declaring rule.
+    let inner = weld.model.label.ConfiguredLabel { target: owner.target.clone(), config_id: "${owner.config_id}:dynamic:$index" }
+    let result = weld.lang.eval.rule(module, modules, func_name, args, inner) catch { e => fail weld.error.from_diag(e, "") }
+    if result.calls.is_empty() { fail weld.error.msg("dynamic rule '$func_name' emitted no actions") }
+    let available: Set<weld.model.action.ArtifactId> = Set.new()
+    for id in declared { let _ = available.insert(id.clone()) }
+    for id in captures { let _ = available.insert(id.clone()) }
+    let actions: Vec<weld.model.action.ActionSpec> = []
+    for i in 0..result.calls.len() {
+        let ordinal = i.to_u32()
+        let action = weld.engine.analysis.lower(inner, ordinal, result.calls[i], module, Map.new())?
+        if action.kind is .Dynamic { .. } || action.kind is .Map { .. } {
+            fail weld.error.msg("dynamic rule '$func_name' must emit concrete actions")
+        }
+        if i + 1 == result.calls.len() && action.outputs != spec.outputs { fail weld.error.msg("dynamic rule '$func_name' changed declared outputs") }
+        let refs = weld.engine.plan.spec_inputs(inner, ordinal, action, [])?
+        for id in refs {
+            if id is .Projected { owner: producer, action_idx, short_path, .. } && available.contains(.Declared { owner: producer.clone(), action_idx, short_path: short_path.clone() }) { continue }
+            if id is .Source { repo, rel_path } && (captures.any { capture =>
+                capture is .Source { repo: base, rel_path: path } && repo == base && rel_path.starts_with("$path/")
+            }) { continue }
+            if !available.contains(id) { fail weld.error.msg("undeclared dynamic input '${id.canonical_rel_path()}'") }
+        }
+        action.local_only = spec.local_only || action.local_only
+        for output in action.outputs {
+            let _ = available.insert(.Declared { owner: inner.clone(), action_idx: ordinal, short_path: output.short_path.clone() })
+        }
+        actions.push(move action)
+    }
+    weld.model.provider.AnalysisResult { label: inner, providers: [], actions, default_outputs: [], tsets: [] }
+}

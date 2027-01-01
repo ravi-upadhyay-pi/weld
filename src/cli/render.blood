@@ -1,0 +1,85 @@
+namespace weld.cli
+
+/// Returns stdout on success. Failed tests still emit their report before returning an error.
+pub fn render(build: weld.engine.session.Build, options: Options) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { weld.error.WeldError } {
+    write_stats(options.globals.stats_json, build.stats)?
+    let ok = true
+    for report in build.tests { if !report.passed { ok = false } }
+    let text = if options.globals.json {
+        let result = JsonReport {
+            command: options.command.clone(), ok, targets: options.args.clone(), outputs: build.outputs.map { entry => entry.path.clone() },
+            tests: build.tests.clone(), stats: build.stats
+        }
+        "${std.json.encode(result)}\n"
+    } else { summary(build, options, ui_mode(options.globals.ui), ok) }
+    if ok { return text }
+    std.sys.Stdio.write_out_or_broken_pipe(text) catch { e => fail weld.error.from_io("stdout", e) }
+    fail weld.error.msg("tests failed")
+}
+
+@derive(std.Json)
+priv struct JsonReport {
+    command: str
+    ok: bool
+    targets: Vec<str>
+    outputs: Vec<str>
+    tests: Vec<weld.model.report.TestReport>
+    stats: weld.model.report.Stats
+}
+
+priv fn ui_mode(requested: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    if requested != "auto" { return requested.clone() }
+    let ci = std.sys.Env.var("CI") ?? ""
+    if ci != "" && ci != "false" && ci != "0" { return "ci" }
+    if std.sys.Stdio.is_tty(1) { "interactive" } else { "agent" }
+}
+
+priv fn summary(build: weld.engine.session.Build, options: Options, mode: str, ok: bool) -> str {
+    let text = ""
+    if options.show_outputs {
+        for entry in build.outputs { text.push("${entry.label} ${entry.path}\n") }
+        return text
+    }
+    let total: u64 = 0
+    let failed: u64 = 0
+    for report in build.tests {
+        let label = report.label.format()
+        if mode == "interactive" || mode == "ci" || !report.passed {
+            let status = if report.passed { "PASS" } else { "FAIL" }
+            text.push("$status $label (${report.duration_ms} ms)\n")
+        }
+        for verdict in report.cases {
+            total += 1
+            if verdict.passed {
+                if mode == "interactive" {
+                    let detail = if verdict.cached { "cached" } else { "${verdict.duration_ms} ms" }
+                    text.push("  PASS ${verdict.key} ($detail)\n")
+                }
+                continue
+            }
+            failed += 1
+            text.push("  FAIL ${verdict.key}\n")
+            text.push(verdict.output)
+            if !verdict.output.ends_with("\n") && !verdict.output.is_empty() { text.push("\n") }
+        }
+    }
+    if mode == "quiet" { return text }
+    let status = if ok { "ok" } else { "failed" }
+    text.push("${options.command} $status")
+    if options.command == "test" { text.push(": ${total - failed}/$total passed") }
+    if mode != "agent" {
+        let stats = build.stats
+        text.push(" (${stats.actions_executed} actions, ${stats.cache_local_hits + stats.cache_remote_hits} cached, ${stats.duration_ms} ms)")
+    }
+    text.push("\n")
+    text
+}
+
+pub fn write_stats(path: str, stats: weld.model.report.Stats) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !path.is_empty() {
+        std.sys.Fs.write_atomic(path, std.json.encode(stats)) catch {
+            e => fail weld.error.from_io(path, e)
+        }
+    }
+}

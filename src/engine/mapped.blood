@@ -1,0 +1,225 @@
+namespace weld.engine.mapped
+
+@derive(std.Json)
+priv struct Discovered {
+    id: str
+    fingerprint: str
+    inputs: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct Manifest { cases: Vec<Discovered> }
+
+@derive(std.Json)
+priv struct Case { id: str, fingerprint: str }
+
+@derive(std.Json)
+priv struct Request { cases: Vec<Case> }
+
+@derive(std.Json)
+priv struct Entry {
+    id: str
+    outcome: str
+    diagnostics: Option<str> = .None
+    stdout: Option<str> = .None
+    stderr: Option<str> = .None
+    duration_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct Batch { results: Vec<Entry> }
+
+/// Batch selected cases, reusing passes unless rerun was requested.
+/// The caller scopes cache_dir by runner and shared
+/// inputs; discovery fingerprints identify individual case revisions.
+pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, discovery: str = "") -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    let .Map { discover_cmd, env, timeout_ms, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
+    let temp = std.r#test.TempDir.with_prefix("weld-map") catch { e => fail weld.error.from_io("create map scratch", e) }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let scratch = temp.path()
+    let path = "$scratch/discover/manifest.json"
+    let saved = "$cache_dir/discovery-$discovery.json"
+    let cached = !discovery.is_empty() && !options.rerun
+    let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
+    let manifest = if cached && (try read_json<Manifest>(saved)) is .Ok(hit) { hit } else {
+        let _ = invoke(cwd, "$scratch/discover", discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, context)?
+        let fresh = read_json<Manifest>(weld.exec.staging.within(scratch, path)?)?
+        if !discovery.is_empty() {
+            std.sys.Fs.make_dir_all(cache_dir) catch { e => fail weld.error.from_io(cache_dir, e) }
+            std.sys.Fs.write_atomic(saved, std.json.encode(fresh)) catch { e => fail weld.error.from_io(saved, e) }
+        }
+        fresh
+    }
+    evaluate(owner, spec, cwd, scratch, cache_dir, options, move manifest, Map.new())? ?? fail weld.error.msg("missing mapped runner")
+}
+
+/// A saved discovery document and matching pass files need neither staged
+/// inputs nor a process probe. Never consult this path on an explicit rerun.
+pub fn cached(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cache_dir: str, options: weld.cli.Options, discovery: str, values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if options.rerun { return .None }
+    let manifest = read_json<Manifest>("$cache_dir/discovery-$discovery.json") ?? return .None
+    let digests: Map<str, str> = Map.new()
+    for id in values.keys_view() {
+        let value = values.get_view(id) ?? continue
+        digests.insert(weld.exec.staging.relative(id)?, identity(value))
+    }
+    evaluate(owner, spec, "", "", cache_dir, options, move manifest, move digests)?
+}
+
+priv fn evaluate(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, scratch: str, cache_dir: str, options: weld.cli.Options, move manifest: Manifest, move digests: Map<str, str>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let .Map { batch_cmd, inputs, env, timeout_ms, covered, max_batch_size, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
+    let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
+    let known: Set<str> = Set.new()
+    for input in covered { let _ = known.insert(weld.exec.staging.relative(input)?) }
+    for input in inputs { let _ = known.insert(weld.exec.staging.relative(input)?) }
+    let scope = weld.model.digest.sha256_hex("${std.json.encode(owner)}:${spec.identifier}")
+    manifest.cases.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let paths: Map<str, str> = Map.new()
+    let hits: Map<str, Entry> = Map.new()
+    let request = Request { cases: [] }
+    let previous = ""
+    for item in manifest.cases {
+        if item.id.is_empty() || previous == item.id { fail weld.error.msg("empty or duplicate discovered case '${item.id}'") }
+        previous = item.id.clone()
+        if item.inputs is .Some(names) {
+            for name in names {
+                if !known.contains(name) { fail weld.error.msg("case '${item.id}' references undeclared input '$name'") }
+            }
+        }
+        if !options.case_filter.is_empty() {
+            if item.id != options.case_filter { continue }
+        } else if !options.filter.is_empty() && !item.id.contains(options.filter) { continue }
+        let key = case_key(item, scope, cwd, scratch, mut digests)?
+        let file = "$cache_dir/$key.json"
+        paths.insert(item.id.clone(), file.clone())
+        if !options.rerun && (try read_json<Entry>(file)) is .Ok(hit) && hit.id == item.id && hit.outcome == "pass" {
+            hits.insert(item.id.clone(), hit)
+        } else {
+            request.cases.push(Case { id: item.id.clone(), fingerprint: item.fingerprint.clone() })
+        }
+    }
+    if !options.case_filter.is_empty() && paths.is_empty() {
+        fail weld.error.msg("unknown test case '${options.case_filter}' in target '${owner.target.format()}'")
+    }
+    let fresh: Map<str, Entry> = Map.new()
+    if !request.cases.is_empty() {
+        if cwd.is_empty() { return .None }
+        // Invalidate first: a forced runner may abort without a usable report.
+        if options.rerun {
+            for item in request.cases {
+                let file = paths.get(item.id) ?? fail weld.error.msg("missing cache path for '${item.id}'")
+                if std.sys.Fs.exists(file) catch { e => fail weld.error.from_io(file, e) } {
+                    std.sys.Fs.remove(file) catch { e => fail weld.error.from_io(file, e) }
+                }
+            }
+        }
+        let start: u64 = 0
+        while start < request.cases.len() {
+            let remaining = request.cases.len() - start
+            let size = if max_batch_size == 0 { remaining } else { std.num.min(remaining, max_batch_size) }
+            let part = Request { cases: request.cases.slice(start, start + size) }
+            let entries = execute_batch(cwd, "$scratch/batch-$start", batch_cmd, part, context)?
+            entries.for_each { key, entry => fresh.insert(key.clone(), entry.clone()) }
+            start += size
+        }
+        std.sys.Fs.make_dir_all(cache_dir) catch { e => fail weld.error.from_io(cache_dir, e) }
+    }
+    let report = weld.model.report.TestReport { label: owner.target.clone(), passed: true, cases: [], duration_ms: 0 }
+    for id in paths.keys_view() {
+        let cached = hits.contains(id)
+        let entry = (if cached { hits.remove(id) } else { fresh.remove(id) }) ?? fail weld.error.msg("missing result for '$id'")
+        let passed = entry.outcome == "pass"
+        if !cached && passed {
+            let file = paths.get(id) ?? fail weld.error.msg("missing cache path for '$id'")
+            std.sys.Fs.write_atomic(file, std.json.encode(entry)) catch { e => fail weld.error.from_io(file, e) }
+        }
+        let duration_ms = entry.duration_ms ?? 0
+        let output = "${entry.diagnostics ?? ""}${entry.stdout ?? ""}${entry.stderr ?? ""}"
+        report.cases.push(weld.model.report.TestCaseVerdict { key: id.clone(), passed, cached, duration_ms, output })
+        report.passed = report.passed && passed
+        if duration_ms > std.u64.MAX - report.duration_ms { fail weld.error.msg("test duration overflow") }
+        report.duration_ms += duration_ms
+    }
+    .Some(move report)
+}
+
+priv fn identity(value: weld.model.action.ArtifactValue) -> str {
+    match value {
+        .File { digest, executable } => "file:$executable:${digest.sha256}"
+        .Directory { manifest } => "tree:${manifest.canonical_digest().sha256}"
+    }
+}
+
+priv fn case_key(item: Discovered, scope: str, cwd: str, scratch: str, mut digests: Map<str, str>) -> str
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let fields: Vec<str> = [scope.clone(), item.id.clone(), item.fingerprint.clone()]
+    let names = item.inputs ?? []
+    names.sort()
+    let previous = ""
+    for name in names {
+        if name == previous { continue }
+        previous = name.clone()
+        if !digests.contains(name) {
+            if cwd.is_empty() { fail weld.error.msg("missing mapped input '$name'") }
+            let path = weld.exec.staging.within(cwd, "$cwd/$name")?
+            let identity = identity(weld.cache.local.capture(scratch, path)?)
+            digests.insert(name.clone(), identity)
+        }
+        fields.push(name.clone())
+        fields.push(digests.get(name) ?? fail weld.error.msg("missing digest for '$name'"))
+    }
+    weld.model.digest.sha256_hex(std.json.encode(fields))
+}
+
+priv fn execute_batch(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, request: Request, context: Runner) -> Map<str, Entry>
+    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
+    let path = "$scratch/request.json"
+    let report = "$scratch/report.json"
+    std.sys.write_text(path, std.json.encode(request)) catch { e => fail weld.error.from_io(path, e) }
+    let failed = invoke(cwd, scratch, cmd, [weld.model.action.EnvVar { name: "WELD_REQUEST", value: literal(path) }, weld.model.action.EnvVar { name: "WELD_REPORT", value: literal(report) }], true, context)?
+    let batch = read_json<Batch>(weld.exec.staging.within(scratch, report)?)?
+    let results: Map<str, Entry> = Map.new()
+    let any_failed = false
+    for entry in batch.results {
+        if results.contains(entry.id) { fail weld.error.msg("duplicate batch result '${entry.id}'") }
+        if entry.outcome != "pass" && entry.outcome != "fail" { fail weld.error.msg("invalid test outcome '${entry.outcome}'") }
+        any_failed = any_failed || entry.outcome == "fail"
+        results.insert(entry.id.clone(), entry.clone())
+    }
+    for item in request.cases {
+        if !results.contains(item.id) { fail weld.error.msg("missing batch result '${item.id}'") }
+    }
+    if results.len() != request.cases.len() { fail weld.error.msg("unexpected batch result") }
+    if failed && !any_failed { fail weld.error.msg("runner exited 1 despite all-pass report") }
+    results
+}
+
+priv fn literal(value: str) -> weld.model.action.CmdSpec {
+    weld.model.action.CmdSpec { parts: [.Literal(value.clone())] }
+}
+
+priv struct Runner {
+    runtime: Vec<str>
+    strict: bool
+    env: Vec<weld.model.action.EnvVar>
+    timeout_ms: Option<u64>
+}
+
+priv fn invoke(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], batch: bool, context: Runner) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let variables = context.env.clone()
+    for variable in env { variables.push(variable.clone()) }
+    let command = weld.exec.sandbox.command(cwd, scratch, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict, context.runtime)?
+    let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
+    if out.status == .Code(0) { return false }
+    if batch && out.status == .Code(1) && (std.sys.Fs.exists("$scratch/report.json") ?? false) { return true }
+    fail weld.error.msg("map tool '${command.program}' failed: ${out.stderr}")
+}
+
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let raw = std.sys.Fs.read(path) catch { e => fail weld.error.from_io(path, e) }
+    let text = std.text.from_utf8(raw) catch { _ => fail weld.error.msg("invalid UTF-8 in $path") }
+    std.json.decode<T>(text) catch { e => fail weld.error.msg("invalid JSON in $path: $e") }
+}

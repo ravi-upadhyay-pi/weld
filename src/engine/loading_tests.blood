@@ -1,0 +1,104 @@
+namespace weld.engine.loading
+
+priv fn roots() -> Map<str, str> {
+    let paths: Map<str, str> = Map.new()
+    paths.insert("", "/app")
+    paths.insert("lib", "/lib")
+    paths
+}
+
+test "load_transitive_rule_tracks_only_used_definitions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.make_dir_all("/lib/rules")?
+        std.sys.write_text("/app/BUILD", """
+            repo("app")
+            load("@lib//rules:defs.weld", lib)
+            lib.check(name: "ok", src: ":data", other: "helper")
+            """)?
+        std.sys.write_text("/lib/rules/defs.weld", """
+            load("values.weld", v)
+            test_rule check(src: File, other: Dep) { return v.used }
+            """)?
+        let path = "/lib/rules/values.weld"
+        let repo = weld.model.label.RepoId.root()
+        std.sys.write_text(path, "const used = 1")?
+
+        let package = load(roots(), repo, "")?
+        let target = package.targets.get("ok")?
+        std.sys.write_text(path, "const used = 1\nconst unused = 2")?
+        let same = load(roots(), repo, "")?
+        std.sys.write_text(path, "const used = 2")?
+        let changed = load(roots(), repo, "")?
+
+        assert package.targets.len() == 1 && package.modules.len() == 3
+        assert target.module == "/lib/rules/defs.weld" && target.is_test
+        assert target.deps == [":data", "helper"]
+        assert target.hash == same.targets.get("ok")?.hash
+        assert target.hash != changed.targets.get("ok")?.hash
+    }
+}
+
+test "load_cycle_with_path_aliases_fails" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", "load(\"a.weld\", a)")?
+        std.sys.write_text("/app/a.weld", "load(\"//:a.weld\", a)")?
+
+        let result = try load(roots(), weld.model.label.RepoId.root(), "")
+
+        assert result is .Err(e) && weld.error.format_error(e).contains("cycle")
+    }
+}
+
+test "expand_recurses_but_glob_stops_at_subpackages" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/sub")?
+        std.sys.write_text("/app/BUILD", """
+            genrule(name: "main", srcs: glob(["**/*.txt"]), cmd: "$$(location :f) $$(exe :tool)")
+            """)?
+        std.sys.write_text("/app/sub/BUILD", "test(name: \"child\")")?
+        std.sys.write_text("/app/sub/private.txt", "")?
+        std.sys.write_text("/app/public.txt", "")?
+        let repo = weld.model.label.RepoId.root()
+
+        let labels = expand(roots(), .Recursive { repo: repo.clone(), prefix: "" })?
+        let target = load(roots(), repo, "")?.targets.get("main")?
+
+        assert labels.len() == 2 && labels[1].format() == "//sub:child"
+        assert target.call.args[1].1 == .List([.Str("public.txt")])
+        assert target.deps == [":f", ":tool"]
+    }
+}
+
+test "load_invalid_packages_fail_before_analysis" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/outside.weld", "const x = 1")?
+        for text in ["load(\"../outside.weld\", out)", "genrule(name: \"x\")\ntest(name: \"x\")", "genrule(cmd: \"echo\")"] {
+            std.sys.write_text("/app/BUILD", text)?
+
+            assert (try load(roots(), weld.model.label.RepoId.root(), "")).is_err()
+        }
+    }
+}
+
+test "load_diamond_imports_preserve_macro_rule_origin" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", """
+            load("defs.weld", a)
+            load("macro.weld", b)
+            a.make(name: "a")
+            b.create()
+            """)?
+        std.sys.write_text("/app/macro.weld", "load(\"//:defs.weld\", c)\nfn create() { c.make(name: \"b\") }")?
+        std.sys.write_text("/app/defs.weld", "rule make() {}")?
+
+        let package = load(roots(), weld.model.label.RepoId.root(), "")?
+
+        assert package.modules.len() == 3
+        assert package.targets.get("b")?.module == "/app/defs.weld"
+        assert package.targets.get("a")?.hash != package.targets.get("b")?.hash
+    }
+}

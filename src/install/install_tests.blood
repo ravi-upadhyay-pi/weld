@@ -1,0 +1,161 @@
+namespace weld.install
+
+priv fn tool(args: Vec<weld.model.provider.ProviderValue>) -> weld.model.provider.AnalysisResult {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "tool" }
+    let label = weld.model.label.ConfiguredLabel { target, config_id: "cfg" }
+    weld.model.provider.AnalysisResult { label, providers: [("RunInfo", .Map([("args", .List(args.clone()))]))], actions: [], default_outputs: [], tsets: [] }
+}
+
+test "install rejects unsafe executable names" {
+    for name in ["", "../file", "x/y", "x\\y", "x:y", "-flag", "a b", ".hidden", "a..b", "a\nb"] {
+        assert (try validate(name)).is_err()
+    }
+    validate("my-tool_2.bin")?
+}
+
+test "install bundles runtime files and preserves literal arguments after source removal" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let bin = "$root/bin dir"
+        std.sys.write_text("$root/data", "hello")?
+        let file = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "data" }
+        let target = tool([.Str("/bin/sh"), .Str("-c"), .Str(r#"cat "$1"; echo "$2:$3""#), .Str("sh"), .Artifact(file.clone()), .Str("a'b")])
+
+        assert required(target)? == [file.clone()]
+        let _ = install(root, target, weld.cli.Options { bin_dir: bin.clone() })?
+        std.sys.Fs.remove("$root/data")?
+        let cmd = std.sys.Command { args: ["two words"], ..std.sys.command("$bin/tool") }
+        let output = std.sys.Process.run_status(cmd)?
+
+        assert output.stdout == "helloa'b:two words\n"
+        assert list(bin)?.contains("//:tool")
+        let _ = uninstall("tool", bin)?
+        assert !std.sys.Fs.exists("$bin/tool")?
+        assert list(bin)?.is_empty()
+    }
+}
+
+test "install requires force for unmanaged files and uninstall ignores them" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bin = temp.path()
+        std.sys.write_text("$bin/tool", "original")?
+        let target = tool([.Str("/bin/true")])
+
+        assert (try install(bin, target, weld.cli.Options { bin_dir: bin.clone() })).is_err()
+        assert (try uninstall("tool", bin)).is_err()
+        assert std.sys.Fs.read_text("$bin/tool")? == "original"
+        let _ = install(bin, target, weld.cli.Options { bin_dir: bin.clone(), force: true })?
+        assert std.sys.Fs.read_text("$bin/tool")?.starts_with("#!/bin/sh")
+    }
+}
+
+test "run forwards arguments without shell expansion and reports nonzero exits" {
+    provide { std.sys.Host } {
+        let target = tool([.Str("/bin/sh"), .Str("-c"), .Str(r#"test "$1" = 'two $words'"#), .Str("sh")])
+
+        assert run(".", target, [r"two $words"])? == ""
+        assert (try run(".", target, ["wrong"])).is_err()
+    }
+}
+
+test "install copies a standalone executable without a launcher" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let file = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "original" }
+        let script = "#!/bin/sh\nexit 0\n"
+        let digest = weld.cache.local.put_bytes("$root/cas", script)?
+        weld.cache.local.materialize("$root/cas", .File { digest, executable: true }, "$root/original")?
+
+        let _ = install(root, tool([.Artifact(file.clone())]), weld.cli.Options { name: "alias", bin_dir: root.clone() })?
+
+        assert std.sys.Fs.read_text("$root/alias")? == script
+        assert (std.sys.Fs.stat("$root/alias")?.mode & 0o111) != 0
+    }
+}
+
+test "checkout selects a nested directory and rejects escaping paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-checkout")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.make_dir_all("$dir/repo/tools/cli")?
+        std.sys.Fs.symlink("..", "$dir/repo/outside")?
+
+        provide { std.sys.Process.Test } {
+            let opt = weld.cli.Options { git: "example", rev: "v1", subdir: "tools/cli" }
+            assert checkout(opt, dir)? == "$dir/repo/tools/cli"
+            opt.subdir = "../"
+            assert (try checkout(opt, dir)).is_err()
+            opt.subdir = "outside"
+            assert (try checkout(opt, dir)).is_err()
+            opt.subdir = ""
+            opt.rev = "--help"
+            assert (try checkout(opt, dir)).is_err()
+        }
+    }
+}
+
+test "modified launcher is preserved on uninstall and ordinary reinstall" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let opt = weld.cli.Options { bin_dir: root.clone() }
+        let target = tool([.Str("/bin/true")])
+        let _ = install(root, target, opt)?
+        std.sys.write_text("$root/tool", "replacement")?
+
+        assert (try uninstall("tool", root)).is_err()
+        assert (try install(root, target, opt)).is_err()
+        assert std.sys.Fs.read_text("$root/tool")? == "replacement"
+        opt.force = true
+        let _ = install(root, target, opt)?
+        let _ = uninstall("tool", root)?
+    }
+}
+
+test "git installation identity follows origin and normalized subdirectory across revisions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let opt = weld.cli.Options { bin_dir: temp.path().clone(), git: "example", subdir: "./cli", rev: "v1" }
+        let target = tool([.Str("/bin/true")])
+        let _ = install("/checkout1", target, opt)?
+
+        opt.rev = "v2"
+        opt.subdir = "cli"
+        let _ = install("/checkout2", target, opt)?
+
+        opt.subdir = "other"
+        assert (try install("/checkout3", target, opt)).is_err()
+        opt.subdir = "cli"
+        opt.git = "another-origin"
+        assert (try install("/checkout4", target, opt)).is_err()
+    }
+}
+
+test "windows_launcher_escapes_percent_and_rejects_command_delimiters" {
+    let launcher = windows_launcher(["C:/Program Files/tool.exe", "%NAME%", "a & b"])?
+    assert launcher.contains("\"C:/Program Files/tool.exe\" \"%%NAME%%\" \"a & b\" %*")
+    assert (try windows_launcher(["tool.exe", "a\" & command"])).is_err()
+    assert (try windows_launcher(["tool.exe", "a\ncommand"])).is_err()
+}
+
+test "runinfo_groups_format_artifacts_after_relocation_and_track_hidden_files" {
+    let data = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "some file" }
+    let hidden = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "other" }
+    let target = tool([.Str("java"), .Str("-cp"), .Map([
+        (r"$type", .Str("CmdArgs")), ("args", .List([.Artifact(data.clone()), .Str("lib")])),
+        ("format", .Str("[{}]")), ("delimiter", .Str(":")), ("hidden", .List([.Artifact(hidden.clone())]))
+    ])])
+    let plan = launch(target)?
+    assert plan.files == [data.clone(), hidden.clone()]
+    assert render(plan, "/root dir")? == ["java", "-cp", "[/root dir/some file]:[lib]"]
+    assert render(plan, "/bundle")? == ["java", "-cp", "[/bundle/some file]:[lib]"]
+}

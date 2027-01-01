@@ -1,0 +1,82 @@
+namespace weld.engine.ledger
+
+/// The command overlay is published together with the checkout baseline.
+pub struct Ledger {
+    staged: Map<str, weld.store.graph.Entry> = Map.new()
+    invalid: Set<str> = Set.new()
+    baseline: str = ""
+    deferred: bool = false
+    unchanged: Set<str> = Set.new()
+    entries: Map<str, weld.store.graph.Entry> = Map.new()
+}
+
+pub fn Ledger.read(mut ledger: Ledger, mut db: bsqlite.Database, key: weld.model.key.Key) -> Option<weld.model.key.NodeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = key.encode()
+    if ledger.entries.get_view(id) is .Some(entry) { return .Some(entry.node.clone()) }
+    let saved = if ledger.staged.get_view(id) is .Some(entry) { .Some(entry.node.clone()) } else { weld.store.graph.node(mut db, id)? }
+    if ledger.invalid.contains(id) && saved is .Some(node) { return .Some(weld.model.key.NodeRecord { state: .Dirty, ..node.clone() }) }
+    saved
+}
+
+pub fn Ledger.record(mut ledger: Ledger, key: weld.model.key.Key, previous: Option<weld.model.key.NodeRecord>, payload: str, deps: Vec<weld.model.key.Edge>) -> weld.model.key.Edge {
+    let id = key.encode()
+    let revision: u64 = if previous is .Some(old) {
+        if old.value_json == payload { old.value_rev } else { old.value_rev + 1 }
+    } else { 1 }
+    let node = weld.model.key.NodeRecord {
+        key: id.clone(), kind: key.kind(), state: .Valid, value_rev: revision,
+        value_json: payload.clone(), updated_run_id: 0
+    }
+    if !ledger.entries.contains(id) && previous == .Some(node.clone()) { let _ = ledger.unchanged.insert(id.clone()) }
+    else { let _ = ledger.unchanged.remove(id) }
+    ledger.entries.insert(id.clone(), weld.store.graph.Entry { node, edges: deps.clone() })
+    weld.model.key.Edge { dep_key: id, ordinal: 0, observed_rev: revision }
+}
+
+pub fn Ledger.flush(move ledger: Ledger, mut db: bsqlite.Database, delta: weld.changes.Delta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let updates: Vec<weld.store.graph.Entry> = []
+    let dirty = weld.store.graph.dirty_sources(mut db, delta)?
+    if ledger.deferred && (delta.changed.len() != 0 || delta.cold.len() != 0) {
+        for id in ledger.staged.keys_view() {
+            let entry = ledger.staged.get_view(id) ?? continue
+            if entry.node.kind != .SourceFile { continue }
+            let key = weld.model.key.Key.decode(id) ?? fail bsqlite.Error.Corrupt
+            if key is .SourceFile { repo, rel_path } && delta.affects(repo.name, rel_path) && !dirty.contains(id) { dirty.push(id.clone()) }
+        }
+    }
+    // A dirty file that was actually observed with identical contents needs no downstream mark.
+    dirty = dirty.filter { id => !ledger.unchanged.contains(id) }
+    while ledger.entries.len() != 0 {
+        let key = ledger.entries.keys_view()[ledger.entries.len() - 1].clone()
+        let entry = ledger.entries.remove(key) ?? fail bsqlite.Error.Corrupt
+        if ledger.unchanged.contains(key) {
+            let edges = if ledger.staged.get_view(key) is .Some(previous) { previous.edges.clone() } else { weld.store.graph.edges(mut db, key)? }
+            if edges == entry.edges { continue }
+        }
+        updates.push(move entry)
+    }
+    let baseline = if ledger.deferred { ledger.baseline.clone() } else { weld.store.graph.baseline(mut db)? }
+    if updates.is_empty() && dirty.is_empty() && baseline == delta.baseline { return }
+    if ledger.deferred {
+        weld.store.graph.stage(mut db, weld.store.graph.Change { dirty, updates, baseline: delta.baseline.clone() })?
+    } else { weld.store.graph.checkpoint(mut db, dirty, updates, delta.baseline)? }
+}
+
+/// Rebuild only the pending overlay, never a copy of the committed graph.
+pub fn Ledger.begin(mut ledger: Ledger, mut db: bsqlite.Database, deferred: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !deferred {
+        weld.store.graph.flush_pending(mut db)?
+        return weld.store.graph.baseline(mut db)?
+    }
+    ledger.deferred = true
+    ledger.baseline = weld.store.graph.baseline(mut db)?
+    for change in weld.store.graph.pending(mut db)? {
+        ledger.baseline = change.baseline.clone()
+        for key in change.dirty { let _ = ledger.invalid.insert(key.clone()) }
+        for entry in change.updates {
+            let _ = ledger.invalid.remove(entry.node.key)
+            ledger.staged.insert(entry.node.key.clone(), entry.clone())
+        }
+    }
+    ledger.baseline.clone()
+}

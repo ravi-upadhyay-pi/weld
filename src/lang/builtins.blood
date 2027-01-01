@@ -1,0 +1,64 @@
+namespace weld.lang.eval
+
+pub fn label_value(label: weld.model.label.CanonicalLabel) -> weld.model.provider.ProviderValue {
+    .Map([("repo", .Str(label.repo.name.clone())), ("package", .Str(label.pkg.clone())), ("name", .Str(label.name.clone())), ("raw_target", .Str(label.format()))])
+}
+
+/// Flatten shared transitive values once, preserving the first occurrence.
+priv fn transitive(args: Vec<(str, weld.model.provider.ProviderValue)>, site: Site) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    let result: Vec<weld.model.provider.ProviderValue> = []
+    for (name, value) in args {
+        if name != "items" && name != "children" && name != "0" { fail weld.lang.diag.diag(site.file, site.span, "unknown tset argument '$name'") }
+        let .List(items) = value else { fail weld.lang.diag.diag(site.file, site.span, "expected a list") }
+        for item in items {
+            if name == "children" {
+                let .List(child) = item else { fail weld.lang.diag.diag(site.file, site.span, "expected child set") }
+                for v in child { if !result.contains(v) { result.push(v.clone()) } }
+            } else if !result.contains(item) { result.push(item.clone()) }
+        }
+    }
+    .List(move result)
+}
+
+/// Artifacts in generated specifications use the same paths as process staging.
+pub fn encode_json(value: weld.model.provider.ProviderValue) -> str fails { weld.error.WeldError } {
+    match value {
+        .Null => "null"
+        .Int(n) => "$n"
+        .Bool(b) => "$b"
+        .Str(s) => std.json.encode(s)
+        .Artifact(id) => std.json.encode(id.canonical_rel_path())
+        .List(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(encode_json(item)?) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Map(fields) => {
+            let parts: Vec<str> = []
+            for (key, item) in fields {
+                if key != r"$type" { parts.push("${std.json.encode(key)}:${encode_json(item)?}") }
+            }
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => fail weld.error.msg("cannot encode an unresolved attribute as JSON")
+    }
+}
+
+priv fn decode_json(json: std.json.Value, site: Site) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+    match json {
+        .Null => .Null
+        .Bool { value } => .Bool(value)
+        .Number { .. } => .Int(json.as_i64() ?? fail weld.lang.diag.diag(site.file, site.span, "expected an integer"))
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let result: Vec<weld.model.provider.ProviderValue> = []
+            for i in 0..items.len() { result.push(decode_json(items[i], site)?) }
+            .List(move result)
+        }
+        .Object { keys, values } => {
+            let result: Vec<(str, weld.model.provider.ProviderValue)> = []
+            for i in 0..keys.len() { put(mut result, keys[i], decode_json(values[i], site)?, site.file, site.span)? }
+            .Map(move result)
+        }
+    }
+}

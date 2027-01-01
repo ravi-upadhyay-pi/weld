@@ -1,0 +1,79 @@
+namespace weld.engine.loading
+
+priv struct Graph {
+    modules: Vec<weld.lang.ast.Module> = []
+    sources: Map<str, str> = Map.new()
+    hashes: Map<str, Map<str, str>> = Map.new()
+    test_rules: Set<(str, str)> = Set.new()
+    uses_glob: bool = false
+}
+
+priv fn root(roots: Map<str, str>, repo: weld.model.label.RepoId) -> str fails { weld.error.WeldError } {
+    roots.get(repo.name) ?? fail weld.error.msg("unknown repository '${repo.format()}'")
+}
+
+// A source without hashes is still on the load stack. Emit modules in postorder.
+priv fn visit(mut graph: Graph, roots: Map<str, str>, repo: weld.model.label.RepoId, rel: str, build: bool) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let file = std.path.normalize(std.path.join(root(roots, repo)?, rel))
+    if graph.hashes.contains(file) { return file }
+    if graph.sources.contains(file) { fail weld.error.msg("load cycle at $file") }
+    let source = std.sys.Fs.read_text(file) catch {
+        std.Malformed { .. } => fail weld.error.msg("$file: invalid UTF-8")
+        e => fail weld.error.from_io(file, e)
+    }
+    let module = weld.lang.parser.parse_module(file, source) catch { e => fail weld.error.from_diag(e, source) }
+    if build { module.items = weld.lang.cone.split_unified_build(module).package_items }
+    graph.uses_glob = graph.uses_glob || source.contains("glob")
+    graph.sources.insert(file.clone(), move source)
+    let imports: Map<str, str> = Map.new()
+    let aliases: Set<str> = Set.new()
+    for item in mut module.items {
+        if item is .Load { path, alias, span } {
+            if !aliases.insert(alias.clone()) { fail weld.error.msg("$file: duplicate load alias '$alias'") }
+            let (owner, name) = resolve(repo, rel, path)?
+            let child = visit(mut graph, roots, owner, name, false)?
+            if graph.hashes.get_view(child) is .Some(exports) {
+                for key in exports.keys_view() { imports.insert("$alias.$key", exports.get(key) ?? continue) }
+            }
+            item = .Load { path: child, alias: alias.clone(), span }
+        }
+    }
+    let cones = if build {
+        let definitions = weld.lang.ast.Module { file: file.clone(), items: module.items.filter { item => !(item is .Stmt { .. }) } }
+        weld.lang.cone.compute_module_cones(definitions, imports) catch { e => fail diagnostic(graph, e) }
+    } else {
+        weld.lang.cone.compute_module_cones(module, imports) catch { e => fail diagnostic(graph, e) }
+    }
+    let exports: Map<str, str> = Map.new()
+    for key in cones.keys_view() {
+        if cones.get_view(key) is .Some(cone) {
+            exports.insert(key.clone(), cone.cone_hash.clone())
+            if cone.provides_test { let _ = graph.test_rules.insert((file.clone(), key.clone())) }
+        }
+    }
+    graph.hashes.insert(file.clone(), move exports)
+    graph.modules.push(move module)
+    file
+}
+
+priv fn diagnostic(graph: Graph, diag: weld.lang.diag.Diagnostic) -> weld.error.WeldError {
+    weld.error.from_diag(diag, graph.sources.get(diag.file) ?? "")
+}
+
+priv fn resolve(repo: weld.model.label.RepoId, rel: str, path: str) -> (weld.model.label.RepoId, str) fails { weld.error.WeldError } {
+    let owner = repo.clone()
+    let name = path.clone()
+    if path.starts_with("@") {
+        let parts = std.text.split_once(path, "//") ?? fail weld.error.msg("invalid load '$path'")
+        owner = weld.model.label.RepoId.parse(parts.before[1..parts.before.len()].clone())?
+        name = "//${parts.after}"
+    }
+    if name.starts_with("//") {
+        name = name[2..name.len()].clone()
+        if (try std.text.split_once(name, ":")) is .Ok(pair) { name = std.path.join(pair.before, pair.after) }
+    } else {
+        if name.starts_with(":") { name = name[1..name.len()].clone() }
+        name = std.path.join(std.path.parent(rel) ?? "", weld.model.label.normalize_rel_path(name)?)
+    }
+    (owner, weld.model.label.normalize_rel_path(name)?)
+}

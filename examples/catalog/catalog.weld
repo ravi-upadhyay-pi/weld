@@ -1,0 +1,7 @@
+rule index(tool: File, srcs: Vec<File>) {
+    return ctx.actions.run(cmd: [tool, "index", "$(out)"] + srcs, out: "index.txt")
+}
+
+test_rule check(tool: File, actual: File, expected: File) {
+    ctx.actions.run(cmd: [tool, "check", actual, expected])
+}

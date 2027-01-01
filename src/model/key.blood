@@ -1,0 +1,113 @@
+namespace weld.model.key
+
+/// Compact category identifier for persisted build-graph nodes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KeyKind {
+    SourceFile
+    TargetAnalysis
+    ActionExec
+    MapDiscover
+    ActionCache
+    Published
+    HostTool
+}
+
+pub fn KeyKind.as_i64(kind: KeyKind) -> i64 {
+    match kind {
+        .SourceFile => 2
+        .TargetAnalysis => 6
+        .ActionExec => 7
+        .MapDiscover => 9
+        .ActionCache => 12
+        .Published => 13
+        .HostTool => 14
+    }
+}
+
+pub fn KeyKind.from_i64(raw: i64) -> Option<KeyKind> {
+    match raw {
+        2 => .Some(.SourceFile)
+        6 => .Some(.TargetAnalysis)
+        7 => .Some(.ActionExec)
+        9 => .Some(.MapDiscover)
+        12 => .Some(.ActionCache)
+        13 => .Some(.Published)
+        14 => .Some(.HostTool)
+        _ => .None
+    }
+}
+
+/// Typed identifier of every node in the incremental build graph.
+@derive(Eq, Hash, Show, std.Json)
+pub enum Key {
+    SourceFile { repo: weld.model.label.RepoId, rel_path: str }
+    TargetAnalysis { label: weld.model.label.ConfiguredLabel }
+    ActionExec { owner: weld.model.label.ConfiguredLabel, action_idx: u32 }
+    MapDiscover { owner: weld.model.label.ConfiguredLabel, map_name: str }
+    ActionCache { digest: str }
+    Published
+    HostTool { path: str }
+}
+
+pub fn Key.kind(key: Key) -> KeyKind {
+    match key {
+        .SourceFile { .. } => .SourceFile
+        .TargetAnalysis { .. } => .TargetAnalysis
+        .ActionExec { .. } => .ActionExec
+        .MapDiscover { .. } => .MapDiscover
+        .ActionCache { .. } => .ActionCache
+        .Published => .Published
+        .HostTool { .. } => .HostTool
+    }
+}
+
+/// JSON field and variant names are part of the persisted key.
+pub fn Key.encode(key: Key) -> str {
+    std.json.encode(key)
+}
+
+pub fn Key.decode(raw: str) -> Key fails { weld.error.WeldError } {
+    std.json.decode<Key>(raw) catch {
+        std.json.Bad { .. } => fail weld.error.msg("invalid encoded key '$raw'")
+    }
+}
+
+/// Formats a concise human-readable key label for diagnostics and cycle traces.
+pub fn Key.display_short(key: Key) -> str {
+    match key {
+        .SourceFile { repo, rel_path } => "source:${repo.format()}//$rel_path"
+        .TargetAnalysis { label } => "analysis:${label.format()}"
+        .ActionExec { owner, action_idx } => "action:${owner.format()}#$action_idx"
+        .MapDiscover { owner, map_name } => "map_discover:${owner.format()}:$map_name"
+        .ActionCache { digest } => "ac:$digest"
+        .Published => "published"
+        .HostTool { path } => "host-tool:$path"
+    }
+}
+
+/// Validity state of a persisted computation node.
+@derive(Copy, Eq, Show, std.Json)
+pub enum NodeState {
+    Valid
+    Suspect
+    Dirty
+}
+
+/// Directed dependency edge recording the observed value revision of `dep_key`.
+@derive(Eq, Show, std.Json)
+pub struct Edge {
+    pub dep_key: str
+    pub ordinal: u64
+    pub observed_rev: u64
+}
+
+/// Persisted node metadata and serialized JSON payload.
+@derive(Eq, Show, std.Json)
+pub struct NodeRecord {
+    pub key: str
+    pub kind: KeyKind
+    pub state: NodeState
+    pub value_rev: u64
+    pub value_json: str
+    pub updated_run_id: u64
+}

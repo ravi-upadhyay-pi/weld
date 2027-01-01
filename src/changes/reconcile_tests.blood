@@ -1,0 +1,94 @@
+namespace weld.changes
+
+test "reconcile_local_checkout_detects_edits_and_deletions" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("lib", "/lib")
+        std.sys.Fs.make_dir_all("/lib/weld-out")?
+        std.sys.write_text("/lib/a", "before")?
+        std.sys.write_text("/lib/b", "old")?
+        let first = reconcile(roots, "broken")?
+        assert first.cold.contains("lib")
+
+        std.sys.write_text("/lib/a", "edited")?
+        std.sys.Fs.remove("/lib/b")?
+        std.sys.write_text("/lib/weld-out/output", "noise")?
+        let next = reconcile(roots, first.baseline)?
+
+        assert next.changed.get("lib")? == ["a", "b"]
+        assert reconcile(roots, next.baseline)?.changed.len() == 0
+    }
+}
+
+test "candidates_git_rechecks_reverted_and_untracked_paths" {
+    provide { std.sys.Process.Test } {
+        let old = Checkout { root: "/app", head: "abc", dirty: ["gone", "both"] }
+        let current = Checkout { root: "/app", head: "abc", dirty: ["both", "new"] }
+
+        let paths = candidates(.Some(old), current)
+
+        assert paths == .Some(["both", "gone", "new"])
+    }
+}
+
+test "collect_git_preserves_unusual_names_and_skips_outputs" {
+    let paths: Set<str> = Set.new()
+    collect(mut paths, "line\nbreak\0pkg/weld-out/x\0 spaces \0")
+    assert sorted(paths) == [" spaces ", "line\nbreak"]
+}
+
+test "affects_ignored_prefix_matches_only_its_subtree_and_ancestors" {
+    let dirty: Set<str> = Set.new()
+    collect(mut dirty, "pkg/cache/\0weld-out/\0")
+    let delta = Delta {}
+    delta.changed.insert("app", sorted(dirty))
+
+    assert delta.affects("app", "pkg/cache/generated/x")
+    assert delta.affects("app", "pkg/cache")
+    assert delta.affects("app", "pkg")
+    assert delta.affects("app", "")
+    assert !delta.affects("app", "pkg/cache2/x")
+    assert !delta.affects("app", "weld-out/output")
+    assert !delta.affects("lib", "pkg/cache/x")
+}
+
+test "affects_changed_file_matches_whole_components" {
+    let delta = Delta {}
+    delta.changed.insert("app", ["src/file"])
+
+    assert delta.affects("app", "src/file")
+    assert delta.affects("app", "src")
+    assert delta.affects("app", "src/file/old-child")
+    assert !delta.affects("app", "src/files")
+    assert !delta.affects("app", "sr")
+}
+
+test "affects_cold_checkout_invalidates_only_that_repo" {
+    let delta = Delta {}
+    let _ = delta.cold.insert("app")
+
+    assert delta.affects("app", "any/path")
+    assert !delta.affects("lib", "any/path")
+}
+
+test "porcelain_tracks_edits_conflicts_ignored_and_untracked_without_trimming" {
+    let head = "0123456789abcdef0123456789abcdef01234567"
+    let raw = "# branch.oid $head\0# branch.head main\01 .M N... 100644 100644 100644 $head $head  edited file\0u UU N... 1 2 3 4 a b c both\0? new\nfile\0! ignored/\0! weld-out/\0"
+    let .Some(state) = porcelain("/root", raw) else { assert false; return }
+
+    assert state.head == head
+    assert state.dirty == [" edited file", "both", "ignored/", "new\nfile"]
+    assert porcelain("/root", "# branch.oid $head\02 malformed\0").is_none()
+    assert porcelain("/root", "# branch.oid $head\0? truncated").is_none()
+}
+
+test "candidates_relocated_git_root_reuses_commit_but_rechecks_both_dirty_sets" {
+    provide { std.sys.Process.Test } {
+        let head = "0123456789abcdef0123456789abcdef01234567"
+        let old = Checkout { root: "/a", git_root: true, head: head.clone(), dirty: ["old"] }
+        let next = Checkout { root: "/b", git_root: true, head, dirty: ["new"] }
+        assert candidates(.Some(old.clone()), next) == .Some(["new", "old"])
+        next.git_root = false
+        assert candidates(.Some(old), next).is_none()
+    }
+}

@@ -1,0 +1,34 @@
+load("//rules:haskell.weld", haskell)
+
+haskell.toolchain(name: "ghc")
+
+haskell.library(
+    name: "math",
+    srcs: ["src/Math.hs"],
+    src_dirs: ["src"],
+    tc: ":ghc",
+)
+
+haskell.library(
+    name: "greeting",
+    srcs: ["src/Greeting.hs"],
+    src_dirs: ["src"],
+    deps: [":math"],
+    tc: ":ghc",
+)
+
+haskell.binary(
+    name: "app",
+    srcs: ["src/Main.hs"],
+    src_dirs: ["src"],
+    deps: [":greeting"],
+    tc: ":ghc",
+)
+
+haskell.test(
+    name: "greeting_test",
+    srcs: ["test/Main.hs"],
+    src_dirs: ["test"],
+    deps: [":greeting"],
+    tc: ":ghc",
+)

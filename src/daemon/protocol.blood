@@ -1,0 +1,65 @@
+namespace weld.daemon
+
+@derive(std.Json)
+priv struct Request {
+    operation: str
+    binary: str = ""
+    cwd: str = ""
+    args: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Response {
+    output: str
+    failed: bool = false
+    stale: bool = false
+    report: str = ""
+}
+
+// Compare the client's executable to the one the listener started with, not
+// the possibly replaced file at the server's path at request time.
+priv fn binary_id() -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let path = std.sys.Process.self_path() catch { e => fail weld.error.from_io("executable", e) }
+    let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
+    let info = std.sys.Fs.stat(resolved) catch { e => fail weld.error.from_io(path, e) }
+    "${info.dev}:${info.inode}:${info.len}:${info.modified.ns}:${info.changed.ns}"
+}
+
+priv fn runtime_dir() -> str {
+    if std.os.target() is .Windows { return "" }
+    let .Some(uid) = std.os.current_euid() else { return "" }
+    "/tmp/weld-$uid"
+}
+
+priv fn socket(root: str) -> str {
+    let hash = weld.model.digest.sha256_hex(root)
+    "${runtime_dir()}/${hash[0..32]}-v2.sock"
+}
+
+/// One JSON document per direction, delimited by a write shutdown.
+priv fn send<T: std.Json>(fd: std.os.Fd, message: T) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.json.encode(message))?
+    std.sys.Net.shutdown_write(fd)?
+}
+
+priv fn receive<T: std.Json>(fd: std.os.Fd, limit: u64) -> T
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut buffer, 16384)? != 0 {
+        if buffer.len() > limit { fail invalid() }
+    }
+    let text = buffer.to_str() catch { _ => fail invalid() }
+    std.json.decode<T>(text) catch { _ => fail invalid() }
+}
+
+priv fn invalid() -> std.sys.IoError { std.sys.IoError { path: "daemon message", kind: .Invalid } }
+
+priv fn check_peer(fd: std.os.Fd) needs { std.sys.Unix } fails { std.sys.IoError } {
+    if std.os.current_euid() != .Some(std.sys.Unix.peer(fd)?.uid()) {
+        fail std.sys.IoError { path: "daemon peer", kind: .Denied }
+    }
+}
+
+priv fn close(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = (try std.sys.Net.close(move fd)).ok()
+}

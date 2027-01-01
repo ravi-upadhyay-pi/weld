@@ -1,0 +1,161 @@
+namespace weld.ws
+
+@derive(cli.Command)
+pub enum GhCommand {
+    /// Create a GitHub repository and clone it into the workspace.
+    Add {
+        @cli.Command(positional: true)
+        name: str
+        @cli.Command(short: "u")
+        owner: Option<str>
+        private: bool
+        public: bool
+        internal: bool
+        https: bool
+        ssh: bool
+        desc: Option<str>
+        license: Option<str>
+        template: Option<str>
+        no_template: bool
+        main_branch: Option<str>
+        weld: bool
+    }
+    /// Permanently delete the origin on GitHub and the local checkout.
+    Remove {
+        @cli.Command(positional: true)
+        repo: str
+        @cli.Command(short: "f")
+        force: bool
+        yes: bool
+    }
+    /// Rename both the GitHub origin and local checkout.
+    Rename {
+        @cli.Command(positional: true)
+        old_name: str
+        @cli.Command(positional: true)
+        new_name: str
+    }
+}
+
+priv fn github(root: str, config: Config, cmd: GhCommand) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, weld.error.WeldError } {
+    match cmd {
+        .Add { name, owner, private, public, internal, https, ssh, desc, license, template, no_template, main_branch, weld: init_weld } => {
+            let dir = child(root, name)?
+            absent(dir)?
+            if (private && public) || (internal && (public || private)) || (https && ssh) || (no_template && template.is_some()) {
+                fail weld.error.msg("conflicting GitHub options")
+            }
+            let gh = Gh {
+                owner: owner.clone() ?? config.gh.owner.clone()
+                visibility: if private { "private" } else if public { "public" } else if internal { "internal" } else { config.gh.visibility.clone() }
+                protocol: if ssh { "ssh" } else if https { "https" } else { config.gh.protocol.clone() }
+                license: license.clone() ?? config.gh.license.clone()
+                template: if no_template { "" } else { template.clone() ?? config.gh.template.clone() }
+                ..config.gh.clone()
+            }
+            validate(gh)?
+            let branch = main_branch.clone() ?? config.main_branch.clone()
+            git(root, ["check-ref-format", "--branch", branch.clone()])?
+            let source = clone_source(gh, name, .None, false)?
+            let slug = "${gh.host}/${gh.owner}/$name"
+            let args: Vec<str> = ["repo", "create", slug.clone(), "--${gh.visibility}"]
+            if desc is .Some(text) { args.push("--description=$text") }
+            let src = std.path.join(root, gh.template)
+            let local = !gh.template.is_empty() && std.sys.Fs.exists(src)?
+            if local {
+                let resolved = std.sys.Fs.resolve(src)?
+                if !(std.sys.Fs.stat(src)?.kind is .Dir) || std.path.is_under_in(std.path.host_flavor(), std.sys.Fs.resolve(dir)?, resolved) {
+                    fail weld.error.msg("invalid template directory '$src'")
+                }
+            } else if !gh.template.is_empty() { args.push("--template=${gh.template}") }
+            if !gh.license.is_empty() && !(local && std.sys.Fs.exists("$src/LICENSE")?) {
+                args.push("--license=${gh.license}")
+            }
+            invoke(root, "gh", args)?
+            git(root, ["clone", "--", source.1, dir.clone()])?
+            git(dir, ["branch", "-M", branch.clone()])?
+            if local {
+                copy_template(src, dir, Template { name: name.clone(), owner: gh.owner.clone(), branch: branch.clone() })?
+                git(dir, ["add", "--all"])?
+            }
+            if init_weld && !std.sys.Fs.exists("$dir/BUILD")? {
+                std.sys.write_text("$dir/BUILD", "repo(name: ${quote(name)})\n")?
+                git(dir, ["add", "BUILD"])?
+            }
+            if !resolves(dir, "HEAD") || !git(dir, ["diff", "--cached", "--name-only"])?.is_empty() {
+                git(dir, ["commit", "--allow-empty", "-m", "Initialize $name."])?
+            }
+            git(dir, ["push", "-u", "origin", branch.clone()])?
+            invoke(root, "gh", ["repo", "edit", slug.clone(), "--default-branch", branch.clone()])?
+            setup(dir, config)?
+            "Created $slug\n"
+        }
+        .Remove { repo, force, yes } => {
+            if !yes { fail weld.error.msg("remote deletion requires --yes") }
+            let dir = primary(root, repo)?
+            guard(dir, force, false)?
+            let slug = origin(dir, config.gh.host, repo)?.0
+            invoke(root, "gh", ["repo", "delete", slug.clone(), "--yes"])?
+            std.sys.Fs.remove_tree(dir)?
+            "Deleted $slug\n"
+        }
+        .Rename { old_name, new_name } => {
+            let dir = primary(root, old_name)?
+            let dest = child(root, new_name)?
+            absent(dest)?
+            let current = origin(dir, config.gh.host, old_name)?
+            invoke(root, "gh", ["repo", "rename", new_name.clone(), "--repo", current.0, "--yes"])?
+            git(dir, ["remote", "set-url", "origin", "${current.1}/$new_name.git"])?
+            std.sys.Fs.rename(dir, dest)?
+            "Renamed $old_name to $new_name\n"
+        }
+    }
+}
+
+/// Destructive remote operations must match a known origin, not a guessed owner.
+priv fn origin(dir: str, host: str, name: str) -> (str, str) needs { std.sys.Process } fails { weld.error.WeldError } {
+    let url = git(dir, ["remote", "get-url", "origin"])?.trim()
+    for prefix in ["git@$host:", "https://$host/", "ssh://git@$host/"] {
+        if (try std.text.strip_prefix(url, prefix)) is .Ok(path) {
+            let parts = path.split("/")
+            if parts.len() == 2 && (parts[1] == name || parts[1] == "$name.git") {
+                child("", parts[0])?
+                return ("$host/${parts[0]}/$name", "$prefix${parts[0]}")
+            }
+        }
+    }
+    fail weld.error.msg("origin does not match $host/<owner>/$name")
+}
+
+priv struct Template {
+    name: str
+    owner: str
+    branch: str
+}
+
+priv fn copy_template(src: str, dest: str, vars: Template) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skip: Vec<str> = [".git", "weld-out", "buck-out", ".weld.local", ".weld-ci", ".blood"]
+    for entry in std.sys.Fs.list(src)? {
+        if skip.contains(entry.name) { continue }
+        let from = "$src/${entry.name}"
+        let to = "$dest/${entry.name}"
+        match entry.kind {
+            .Dir => {
+                std.sys.Fs.create_dir(to)?
+                copy_template(from, to, vars)?
+            }
+            .File => {
+                let bytes = std.sys.Fs.read(from)?
+                if (try std.text.from_utf8_slice(bytes)) is .Ok(text) {
+                    bytes = std.bytes.of_str(text.replace("{{REPO_NAME}}", vars.name).replace("{{OWNER}}", vars.owner).replace("{{MAIN_BRANCH}}", vars.branch))
+                }
+                let mode = std.sys.Fs.stat(from)?.mode.to_u32() & 0o777
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, mode)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, bytes)?
+            }
+            .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?
+            .Other => ()
+        }
+    }
+}

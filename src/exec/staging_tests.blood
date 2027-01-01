@@ -1,0 +1,16 @@
+namespace weld.exec.staging
+
+test "within rejects a symlink to a sibling with the same prefix" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-staging")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.path()}/root"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root-sibling")?
+        std.sys.Fs.symlink("../root-sibling", "$root/link")?
+
+        let result = try within(root, "$root/link/output")
+
+        assert result.is_err()
+    }
+}

@@ -1,0 +1,63 @@
+namespace weld.cache.remote
+
+/// Look up metadata without downloading file contents.
+pub fn fetch(client: weld.cache.reapi.Client, key: weld.model.digest.Digest, spec: weld.model.action.ActionSpec) -> Option<weld.model.action.ActionResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let .Some(result) = client.get_action_result(key)? else { return .None }
+    validate(spec, result.outputs)?
+    .Some(result)
+}
+
+/// Populate the local CAS on demand. A missing remote blob makes the hit stale.
+pub fn hydrate(client: weld.cache.reapi.Client, cas: str, value: weld.model.action.ArtifactValue) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs }
+    fails { weld.error.WeldError } {
+    match value {
+        .File { digest, .. } => ensure_blob(client, cas, digest)?
+        .Directory { manifest } => {
+            weld.cache.tree.validate(manifest)?
+            for entry in manifest.entries {
+                if entry.symlink_target.is_none() && !ensure_blob(client, cas, entry.digest)? { return false }
+            }
+            true
+        }
+    }
+}
+
+pub fn upload(client: weld.cache.reapi.Client, cas: str, key: weld.model.digest.Digest, result: weld.model.action.ActionResult)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs }
+    fails { weld.error.WeldError } {
+    client.upload_action_result(key, result, cas)?
+}
+
+/// REAPI already verifies wire digests and tree structure. Check the action contract too.
+priv fn validate(spec: weld.model.action.ActionSpec, outputs: Map<str, weld.model.action.ArtifactValue>) fails { weld.error.WeldError } {
+    if spec.outputs.len() != outputs.len() { fail weld.error.msg("unexpected REAPI output count") }
+    let seen: Set<str> = Set.new()
+    for output in spec.outputs {
+        let path = output.short_path.clone()
+        if weld.model.label.normalize_rel_path(path)? != path || !seen.insert(path.clone()) {
+            fail weld.error.msg("invalid or duplicate output '$path'")
+        }
+        let .Some(value) = outputs.get_view(path) else { fail weld.error.msg("missing REAPI output '$path'") }
+        if output.is_dir != (value is .Directory { .. }) { fail weld.error.msg("REAPI output type mismatch for '$path'") }
+        if value is .File { digest, executable } {
+            if output.executable && !executable { fail weld.error.msg("expected executable REAPI output '$path'") }
+            if spec.kind is .Download { sha256, size_bytes, .. } {
+                if digest.sha256 != sha256 || digest.size_bytes != (size_bytes ?? digest.size_bytes) {
+                    fail weld.error.msg("REAPI output '$path' does not match pinned download")
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_blob(client: weld.cache.reapi.Client, cas: str, digest: weld.model.digest.Digest) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs }
+    fails { weld.error.WeldError } {
+    if weld.cache.local.find_blob(cas, digest.sha256, .Some(digest.size_bytes))?.is_some() { return true }
+    let .Some(bytes) = client.get_blob(digest)? else { return false }
+    let _ = weld.cache.local.put_bytes(cas, bytes)?
+    true
+}

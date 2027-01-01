@@ -1,0 +1,129 @@
+namespace weld.engine.plan
+
+priv fn fixture(build: str, names: Vec<str>) -> Plan needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let roots: Map<str, str> = Map.new()
+    roots.insert("", "/app")
+    std.sys.Fs.make_dir_all("/app") catch { e => fail weld.error.from_io("/app", e) }
+    std.sys.write_text("/app/BUILD", build) catch { e => fail weld.error.from_io("BUILD", e) }
+    let labels: Vec<weld.model.label.CanonicalLabel> = []
+    for name in names { labels.push(weld.model.label.parse_label(name, weld.model.label.RepoId.root(), "")?) }
+    schedule(analyze(roots, labels, Config { id: "cfg" })?)?
+}
+
+test "create_shared_dependency_plans_once_before_consumers" {
+    provide { std.sys.MemFs } {
+        let plan = fixture("""
+            genrule(name: "base", out: "file", cmd: "touch $$(out)")
+            test(name: "left", cmd: "cat $$(location :base)")
+            genrule(name: "right", srcs: ["//:base"], cmd: "true")
+            """, ["left", "right", "left"])?
+
+        assert plan.targets.len() == 3 && plan.actions.len() == 3
+        assert plan.actions[0].owner.target.name == "base" && plan.actions[0].inputs.is_empty()
+        assert plan.actions[1].inputs.len() == 1 && plan.actions[1].inputs == plan.actions[2].inputs
+        assert plan.tests.len() == 1 && plan.tests.contains(plan.actions[1].owner)
+    }
+}
+
+test "create_rule_chain_keeps_previous_output_but_not_own_output" {
+    provide { std.sys.MemFs } {
+        let plan = fixture("""
+            rule build(src: File) {
+                let mid = ctx.actions.copy(src: src, out: "mid")
+                return ctx.actions.run(cmd: ["cp", mid, "$$(out)"], out: "final")
+            }
+            build(name: "lib", src: "x.txt")
+            """, ["lib"])?
+
+        assert plan.actions.len() == 2 && plan.actions[1].index == 1
+        assert plan.actions[0].inputs == [.Source { repo: weld.model.label.RepoId.root(), rel_path: "x.txt" }]
+        assert plan.actions[1].inputs == [.Declared { owner: plan.actions[0].owner.clone(), action_idx: 0, short_path: "mid" }]
+    }
+}
+
+test "create_dependency_cycle_names_repeated_target" {
+    provide { std.sys.MemFs } {
+        let result = try fixture("""
+            genrule(name: "a", deps: [":b"], cmd: "true")
+            genrule(name: "b", deps: ["//:a"], cmd: "true")
+            """, ["a"])
+
+        assert result is .Err(e) && weld.error.format_error(e).contains("cycle at //:a")
+    }
+}
+
+test "select_rejects_unmatched_duplicate_unknown_and_ambiguous_conditions" {
+    provide { std.sys.MemFs } {
+        for (branches, message) in [
+            ("\":absent\": []", "no select condition matched"),
+            ("\":one\": [], \"//:one\": []", "duplicate select branch"),
+            ("\":bad\": [], DEFAULT: []", "unknown target"),
+            ("\":one\": [], \":two\": []", "ambiguous select match"),
+        ] {
+            let result = try fixture("""
+                config_setting(name: "one")
+                config_setting(name: "two")
+                config_setting(name: "absent", values: {"unknown.key": "yes"})
+                test(name: "check", srcs: select({$branches}), cmd: "true")
+                """, ["check"])
+
+            assert result is .Err(e) && weld.error.format_error(e).contains(message)
+        }
+    }
+}
+
+test "config_last_override_wins_and_key_order_does_not_affect_identity" {
+    let first = Config.new(Map.new(), ["a.b=x", "b.a=", "a.b=x=y"])?
+    let second = Config.new(Map.new(), ["a.b=x=y", "b.a="])?
+
+    assert first.id == second.id && first.values.get("a.b")? == "x=y"
+    for raw in ["a.b", "a=1", "a.=1", ".b=1", "a.b.c=1"] {
+        assert (try Config.new(Map.new(), [raw.clone()])).is_err()
+    }
+}
+
+test "select_host_constraint_and_default_resolve_nested_file_lists" {
+    provide { std.sys.MemFs } {
+        let arch = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x86_64" }
+        let plan = fixture("""
+            config_setting(name: "missing", values: {"build.unknown": "yes"})
+            rule check(files: Vec<File>) { ctx.actions.run(cmd: files) }
+            check(name: "check", files: ["base"] + select({
+                "@weld//cpu:$arch": [select({":missing": ":unreachable", DEFAULT: "selected"})],
+            }))
+            """, ["check"])?
+
+        assert plan.actions[0].inputs.len() == 2
+        assert plan.actions[0].inputs[1].canonical_rel_path() == "selected"
+    }
+}
+
+test "visibility_rejects_cross_package_private_dependency" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/lib/BUILD", "genrule(name: \"private\", visibility: [], cmd: \"true\")")?
+        let result = try fixture("test(name: \"check\", deps: [\"//lib:private\"], cmd: \"true\")", ["check"])
+        assert result is .Err(e) && weld.error.format_error(e).contains("visibility error")
+    }
+}
+
+test "plan_incompatible_dependency_drops_unrequested_siblings" {
+    provide { std.sys.MemFs } {
+        let foreign = if std.os.target() is .Linux { "macos" } else { "linux" }
+        let plan = fixture("""
+            genrule(name: "orphan", cmd: "false")
+            genrule(name: "foreign", cmd: "false", target_compatible_with: ["@weld//os:$foreign"])
+            test(name: "check", deps: [":orphan", ":foreign"], cmd: "true")
+            """, ["check"])?
+        assert plan.actions.is_empty() && plan.targets.len() == 1
+    }
+}
+
+test "visibility_private_cross_package_select_condition_is_rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/lib/BUILD", "config_setting(name: \"private\", visibility: [])")?
+        let result = try fixture("test(name: \"check\", cmd: select({\"//lib:private\": \"true\"}))", ["check"])
+        assert result is .Err(e) && weld.error.format_error(e).contains("visibility error")
+    }
+}

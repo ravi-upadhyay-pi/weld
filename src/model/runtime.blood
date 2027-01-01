@@ -1,0 +1,29 @@
+namespace weld.model.policy
+
+/// Fixed, read-only system dependencies for Linux actions. A compiler staged
+/// as a File remains an ordinary tracked input, not a host mount request.
+pub fn runtime_paths(profile: str) -> Vec<str> fails { weld.error.WeldError } {
+    match profile {
+        "shell" => ["/bin", "/usr/bin"]
+        "clang" => {
+            let paths: Vec<str> = ["/usr/bin/clang", "/usr/bin/clang++", "/usr/bin/ld", "/usr/bin/ld.lld"]
+            for version in 16..=23 {
+                paths.push("/usr/bin/clang-$version")
+                paths.push("/usr/bin/clang++-$version")
+            }
+            paths
+        }
+        "gcc" => ["/usr/bin/cc", "/usr/bin/c++", "/usr/bin/gcc", "/usr/bin/g++", "/usr/bin/x86_64-linux-gnu-gcc", "/usr/bin/aarch64-linux-gnu-gcc", "/usr/bin/as", "/usr/bin/ld", "/usr/bin/ld.bfd", "/usr/bin/ar", "/usr/bin/ranlib", "/usr/include", "/usr/libexec/gcc"]
+        "go" => {
+            let paths: Vec<str> = ["/usr/bin/go", "/usr/local/go"]
+            for minor in 20..=28 { paths.push("/usr/share/go-1.$minor") }
+            paths
+        }
+        "zig" => ["/usr/bin/zig", "/usr/local/bin/zig", "/usr/local/lib/zig", "/opt/zig"]
+        "jvm" => ["/usr/bin/java", "/usr/bin/javac", "/usr/bin/jar", "/usr/bin/kotlinc", "/usr/share/java", "/usr/share/kotlin", "/etc/java-17-openjdk", "/etc/java-21-openjdk", "/etc/java-25-openjdk"]
+        "ghc" => ["/usr/bin/ghc", "/usr/bin/ghc-pkg", "/var/lib/ghc"]
+        "node" => ["/usr/bin/node", "/usr/share/nodejs"]
+        "chrome" => ["/opt/google/chrome"]
+        _ => fail weld.error.msg("unknown system runtime '$profile'")
+    }
+}

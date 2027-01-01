@@ -1,0 +1,171 @@
+namespace weld.exec.sandbox
+
+/// An unresolved automatic policy can still reuse a previously isolated hit.
+pub fn requested(policy: weld.model.policy.SandboxMode, flag: str) -> Option<bool> needs { std.sys.Fs } {
+    if policy is .Strict || flag == "strict" { return .Some(true) }
+    if flag == "off" || (flag.is_empty() && policy is .Off) { return .Some(false) }
+    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return .Some(false) }
+    .None
+}
+
+/// Probe namespace support at most once, never after an action launch failure.
+pub fn supported() -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
+    let probe = launcher("/bin/true", [])?
+    probe.args.push("--")
+    probe.args.push("/bin/true")
+    let out = std.sys.Process.run_status(probe) catch { e => fail weld.error.from_io(probe.program, e) }
+    if out.status == .Code(0) { return true }
+    if out.stderr.contains("namespace") || out.stderr.contains("Operation not permitted") || out.stderr.contains("Permission denied") { return false }
+    fail weld.error.msg("cannot determine sandbox support: ${out.stderr}")
+}
+
+/// Set the working directory, scratch paths and explicit environment without
+/// inheriting the host's PATH. Strict actions always launch through bubblewrap.
+pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, strict: bool = false, runtime: Vec<str> = []) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
+    let dir = root.clone()
+    if cwd is .Some(path) && path != "." && !path.is_empty() {
+        dir = weld.exec.staging.within(root, "$root/${weld.model.label.normalize_rel_path(path)?}")?
+    }
+    let prefix = if dir == root { "" } else { "$root/" }
+    let argv = render(spec, prefix, tsets)?
+    if argv.is_empty() { fail weld.error.msg("command expanded to empty argv") }
+    let vars: Map<str, str> = Map.new()
+    if std.os.target() is .Windows {
+        vars.insert("TEMP", scratch.clone())
+        vars.insert("TMP", scratch.clone())
+    }
+    vars.insert("TMPDIR", scratch.clone())
+    vars.insert("WELD_SCRATCH_PATH", scratch.clone())
+    for entry in env {
+        let name = entry.name
+        if name.is_empty() || name.contains("=") { fail weld.error.msg("invalid environment key '$name'") }
+        vars.insert(name.clone(), std.text.join(render(entry.value, prefix, tsets)?, "\n").replace(r"$(scratch)", scratch))
+    }
+    let tool = program(root, argv[0], vars.lookup("PATH") ?? "")?
+    let cmd = if strict {
+        isolated(root, scratch, dir, argv, tool, vars, runtime)?
+    } else {
+        let entries: Vec<str> = []
+        vars.for_each { key, value => entries.push("$key=$value") }
+        let direct = std.sys.command(tool)
+        direct.args = argv.slice(1, argv.len())
+        direct.cwd = dir
+        direct.env = .Some(entries)
+        direct
+    }
+    if std.os.target() is .Windows && cmd.program == "C:/Windows/System32/cmd.exe" && cmd.args.len() == 3 && cmd.args[0] == "/d" && cmd.args[1] == "/c" {
+        cmd.raw_win_args = .Some("/d /s /c \"${cmd.args[2]}\"")
+        cmd.args = []
+    }
+    if timeout_ms is .Some(ms) {
+        if ms > std.u64.MAX / 1000000 { fail weld.error.msg("action timeout too large") }
+        cmd.timeout_ns = ms * 1000000
+    }
+    cmd
+}
+
+priv fn launcher(tool: str, runtime: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let cmd = std.sys.command("/usr/bin/bwrap")
+    cmd.env = .Some([])
+    cmd.args = ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    let paths: Set<str> = Set.new()
+    for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] { let _ = paths.insert(path.clone()) }
+    let shell = tool == "/bin/sh" || tool == "/bin/bash" || tool == "/usr/bin/bash" || tool == "/usr/bin/sh" || runtime.contains("shell")
+    if shell {
+        for path in weld.model.policy.runtime_paths("shell")? { let _ = paths.insert(path.clone()) }
+    } else {
+        // A staged binary gets no host bin directory. A named system tool
+        // exposes only that executable, never arbitrary PATH entries.
+        let parent = std.path.parent(tool) ?? ""
+        if (parent == "/bin" || parent == "/usr/bin") && executable(tool) && std.path.normalize(tool) == tool {
+            let _ = paths.insert(tool.clone())
+        }
+    }
+    for profile in runtime {
+        for path in weld.model.policy.runtime_paths(profile)? {
+            if shell && (path.starts_with("/usr/bin/") || path.starts_with("/bin/")) { continue }
+            let _ = paths.insert(path.clone())
+        }
+    }
+    for path in paths.items_view() {
+        cmd.args.push("--ro-bind-try")
+        cmd.args.push(path.clone())
+        cmd.args.push(path.clone())
+    }
+    cmd
+}
+
+// Keep action environment variables out of the host launcher's process.
+priv fn isolated(root: str, scratch: str, dir: str, argv: Vec<str>, tool: str, vars: Map<str, str>, runtime: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") {
+        fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
+    }
+    let cmd = launcher(tool, runtime)?
+    for path in [root.clone(), scratch.clone()] {
+        cmd.args.push("--bind")
+        cmd.args.push(path.clone())
+        cmd.args.push(path.clone())
+    }
+    cmd.args.push("--chdir")
+    cmd.args.push(dir.clone())
+    vars.for_each { key, value =>
+        cmd.args.push("--setenv")
+        cmd.args.push(key.clone())
+        cmd.args.push(value.clone())
+    }
+    cmd.args.push("--")
+    cmd.args.push(tool.clone())
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd
+}
+
+priv fn program(root: str, name: str, search: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if std.path.OsPath.from_str(name).is_absolute() { return name.clone() }
+    let staged = "$root/${weld.model.label.normalize_rel_path(name)?}"
+    if executable(staged) { return staged }
+    if std.os.target() is .Windows && executable("$staged.exe") { return "$staged.exe" }
+    if host_program(name, search) is .Some(path) { return path }
+    fail weld.error.msg("tool '$name' not executable in staged inputs or explicit PATH")
+}
+
+/// Use exactly the same explicit PATH lookup for execution and action keys.
+pub fn host_program(name: str, search: str) -> Option<str> needs { std.sys.Fs } {
+    if std.path.OsPath.from_str(name).is_absolute() { return .Some(name.clone()) }
+    if !name.contains("/") && !name.contains("\\") {
+        for dir in search.split(if std.os.target() is .Windows { ";" } else { ":" }) {
+            if !std.path.OsPath.from_str(dir).is_absolute() { continue }
+            if executable("$dir/$name") { return .Some("$dir/$name") }
+            if std.os.target() is .Windows && executable("$dir/$name.exe") { return .Some("$dir/$name.exe") }
+        }
+    }
+    .None
+}
+
+priv fn executable(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let stat = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+    weld.model.policy.executable(resolved, stat)
+}
+
+priv fn render(spec: weld.model.action.CmdSpec, prefix: str, tsets: Map<str, weld.model.action.TSetNode>) -> Vec<str> fails { weld.error.WeldError } {
+    let args: Vec<str> = []
+    for part in spec.parts {
+        match part {
+            .Literal(s) => args.push(s.clone())
+            .Artifact(id) => args.push("$prefix${weld.exec.staging.relative(id)?}")
+            .TSetRef(id) => {
+                let seen: Set<str> = Set.new()
+                let stack: Vec<str> = [id.clone()]
+                while !stack.is_empty() {
+                    let key = stack.pop() ?? ""
+                    if !seen.insert(key.clone()) { continue }
+                    let .Some(node) = tsets.get_view(key) else { fail weld.error.msg("missing transitive set '$key'") }
+                    for item in node.items { args.push("$prefix${weld.exec.staging.relative(item)?}") }
+                    for i in 0..node.children.len() { stack.push(node.children[node.children.len() - i - 1].clone()) }
+                }
+            }
+        }
+    }
+    args
+}

@@ -1,0 +1,208 @@
+// Reusable Zig build rules using explicit module graphs and offline execution.
+//
+// Targets:
+//   zig.toolchain(name, compiler, compiler_file, lib, path, flags)
+//   zig.library(name, root, srcs, deps, module, flags, tc)
+//   zig.binary(name, root, srcs, deps, flags, tc)
+//   zig.test(name, root, srcs, deps, flags, timeout_ms, tc)
+
+load("common.weld", common)
+
+const DEFAULT_PATH: str = "/opt/zig:/usr/local/bin:/usr/bin"
+
+struct ZigModule {
+    name: str
+    root: File
+    deps: Vec<str>
+}
+
+struct ZigToolchainInfo {
+    compiler: str = "zig"
+    compiler_file: Option<File> = None
+    lib: Option<File> = None
+    path: str = DEFAULT_PATH
+    flags: Vec<str> = []
+}
+
+struct ZigInfo {
+    name: str
+    root: File
+    modules: Vec<ZigModule>
+    srcs: Vec<File>
+}
+
+struct ZigBuild {
+    tool: any
+    runtime: Vec<str>
+    tools: Vec<File>
+    lib_args: Cmd
+    env: Map<str, str>
+    flags: Vec<str>
+    dep_names: Vec<str>
+    dep_modules: Vec<ZigModule>
+    all_modules: Vec<ZigModule>
+    all_srcs: Vec<File>
+}
+
+fn toolchain_env(info: ZigToolchainInfo) -> Map<str, str> {
+    let cache = "$(scratch)"
+    if info.compiler_file != None {
+        return {
+            HOME: cache,
+            ZIG_GLOBAL_CACHE_DIR: "$cache/global",
+            ZIG_LOCAL_CACHE_DIR: "$cache/local",
+        }
+    }
+    return {
+        PATH: info.path,
+        HOME: cache,
+        ZIG_GLOBAL_CACHE_DIR: "$cache/global",
+        ZIG_LOCAL_CACHE_DIR: "$cache/local",
+    }
+}
+
+fn validate_modules(modules: Vec<ZigModule>) {
+    for a in modules {
+        if a.name == "root" {
+            fail("zig: library module name 'root' conflicts with entry module")
+        }
+        for b in modules {
+            if a.name == b.name && a.root != b.root {
+                fail("zig: duplicate module '${a.name}': ${a.root.path} vs ${b.root.path}")
+            }
+        }
+    }
+}
+
+fn module_args(mod_name: str, root: File, dep_names: Vec<str>) -> Cmd {
+    return [["--dep", name] for name in dep_names] + [
+        cmd_args([root], format: "-M$mod_name={}"),
+    ]
+}
+
+fn prepare(
+    tc: Option<Dep>,
+    root: File,
+    srcs: Vec<File>,
+    deps: Vec<Dep>,
+    own_name: Option<str> = None,
+) -> ZigBuild {
+    let info = if tc != None { tc.ZigToolchainInfo } else { ZigToolchainInfo {} }
+    let staged = info.compiler_file != None
+    let dep_names = tset(items: [dep.ZigInfo.name for dep in deps])
+    let dep_modules = tset(children: [dep.ZigInfo.modules for dep in deps])
+    let all_modules = if own_name != None {
+        tset(
+            items: [ZigModule { name: own_name, root: root, deps: dep_names }],
+            children: [dep_modules],
+        )
+    } else {
+        dep_modules
+    }
+    validate_modules(all_modules)
+    return ZigBuild {
+        tool: if staged { info.compiler_file } else { info.compiler },
+        runtime: if staged { [] } else { ["zig"] },
+        tools: if staged { [info.compiler_file] + common.opt_list(info.lib) } else { [] },
+        lib_args: if info.lib != None { ["--zig-lib-dir", info.lib] } else { [] },
+        env: toolchain_env(info),
+        flags: info.flags,
+        dep_names: dep_names,
+        dep_modules: dep_modules,
+        all_modules: all_modules,
+        all_srcs: tset(items: [root] + srcs, children: [dep.ZigInfo.srcs for dep in deps]),
+    }
+}
+
+fn compile(
+    ctx: any,
+    build: ZigBuild,
+    subcommand: str,
+    category: str,
+    out_name: str,
+    executable: bool,
+    root_name: str,
+    root: File,
+    pre_flags: Vec<str>,
+    flags: Vec<str>,
+) -> Artifact {
+    let cmd = [build.tool, subcommand, cmd_args(["$(out)"], format: "-femit-bin={}")] +
+        pre_flags +
+        build.flags +
+        flags +
+        build.lib_args +
+        module_args(root_name, root, build.dep_names) +
+        [module_args(m.name, m.root, m.deps) for m in build.dep_modules]
+    return ctx.actions.run(
+        runtime: build.runtime,
+        category: category,
+        identifier: ctx.name,
+        cmd: cmd,
+        env: build.env,
+        inputs: build.all_srcs,
+        tools: build.tools,
+        out: out_name,
+        executable: executable,
+    )
+}
+
+rule toolchain(
+    compiler: str = "zig",
+    compiler_file: Option<File> = None,
+    lib: Option<File> = None,
+    path: str = DEFAULT_PATH,
+    flags: Vec<str> = [],
+) {
+    if compiler_file != None && compiler != "zig" {
+        fail("zig.toolchain: specify either 'compiler' or 'compiler_file', not both")
+    }
+    return [ZigToolchainInfo {
+        compiler: compiler,
+        compiler_file: compiler_file,
+        lib: lib,
+        path: path,
+        flags: flags,
+    }]
+}
+
+rule library(
+    root: File,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    module: Option<str> = None,
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let mod_name = if module != None { module } else { ctx.name }
+    let build = prepare(tc, root, srcs, deps, own_name: mod_name)
+    let archive = compile(ctx, build, "build-lib", "zig-lib", "lib${ctx.name}.a", false, mod_name, root, [], flags)
+    return [
+        DefaultInfo { outputs: [archive] },
+        ZigInfo { name: mod_name, root: root, modules: build.all_modules, srcs: build.all_srcs },
+    ]
+}
+
+rule binary(
+    root: File,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let build = prepare(tc, root, srcs, deps)
+    let exe = compile(ctx, build, "build-exe", "zig-bin", ctx.name, true, "root", root, [], flags)
+    return common.exe_binary_providers(exe)
+}
+
+test_rule test(
+    root: File,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    flags: Vec<str> = [],
+    timeout_ms: Option<int> = None,
+    tc: Option<ExecDep> = None,
+) {
+    let build = prepare(tc, root, srcs, deps)
+    let exe = compile(ctx, build, "test", "zig-test-compile", ctx.name, true, "root", root, ["--test-no-exec"], flags)
+    return common.exe_test_providers(exe, timeout_ms: timeout_ms)
+}

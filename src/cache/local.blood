@@ -1,0 +1,142 @@
+namespace weld.cache.local
+
+/// Captures one output, storing file bytes independently of their executable mode.
+pub fn capture(root: str, path: str) -> weld.model.action.ArtifactValue needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let info = stat(path)?
+    match info.kind {
+        .File => .File { digest: ingest(root, path)?, executable: weld.model.policy.executable(path, info) }
+        .Dir => {
+            let entries: Vec<weld.model.digest.TreeEntry> = []
+            walk(root, path, "", mut entries)?
+            entries.sort_by { a, b => std.text.cmp(a.rel_path, b.rel_path) }
+            let manifest = weld.model.digest.TreeManifest { entries }
+            weld.cache.tree.validate(manifest)?
+            .Directory { manifest }
+        }
+        _ => fail weld.error.msg("unsupported output: $path")
+    }
+}
+
+/// Missing or corrupt blobs are cache misses, not valid hits.
+pub fn available(root: str, value: weld.model.action.ArtifactValue) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    match value {
+        .File { digest, .. } => verified(root, digest)?.is_some()
+        .Directory { manifest } => {
+            weld.cache.tree.validate(manifest)?
+            for entry in manifest.entries {
+                if entry.symlink_target.is_none() && verified(root, entry.digest)?.is_none() { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Stage beside the destination so a missing blob never replaces an existing output.
+pub fn materialize(root: str, value: weld.model.action.ArtifactValue, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let parent = std.path.parent(path) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let stage = std.path.join(parent, ".weld-$pid-$nonce")
+    std.sys.Fs.make_dir_all(parent) catch { e => fail weld.error.from_io(parent, e) }
+    std.sys.Fs.create_dir_mode(stage, 0o700) catch { e => fail weld.error.from_io(stage, e) }
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    let output = "$stage/out"
+    match value {
+        .File { digest, executable } => restore(root, digest, executable, output)?
+        .Directory { manifest } => {
+            weld.cache.tree.validate(manifest)?
+            std.sys.Fs.create_dir(output) catch { e => fail weld.error.from_io(output, e) }
+            for entry in manifest.entries {
+                let dest = "$output/${entry.rel_path}"
+                let dir = std.path.parent(dest) catch { _ => fail weld.error.msg("invalid tree path: $dest") }
+                std.sys.Fs.make_dir_all(dir) catch { e => fail weld.error.from_io(dir, e) }
+                if entry.symlink_target is .Some(target) {
+                    std.sys.Fs.symlink(target, dest) catch { e => fail weld.error.from_io(dest, e) }
+                } else {
+                    restore(root, entry.digest, entry.executable, dest)?
+                }
+            }
+        }
+    }
+    let replacing = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
+    if replacing && std.os.target() is .Windows {
+        // Windows has no exchange primitive. Keep the old tree until publication succeeds.
+        let backup = "$stage.previous"
+        std.sys.Fs.rename(path, backup) catch { e => fail weld.error.from_io(path, e) }
+        std.sys.Fs.rename(output, path) catch { e => {
+            std.sys.Fs.rename(backup, path) catch { err => fail weld.error.from_io(path, err) }
+            fail weld.error.from_io(path, e)
+        } }
+        std.sys.Fs.remove_tree(backup) catch { e => fail weld.error.from_io(backup, e) }
+    } else if replacing {
+        std.sys.Fs.exchange(output, path) catch { e => fail weld.error.from_io(path, e) }
+    } else {
+        std.sys.Fs.rename(output, path) catch { e => fail weld.error.from_io(path, e) }
+    }
+}
+
+priv fn walk(root: str, dir: str, prefix: str, mut entries: Vec<weld.model.digest.TreeEntry>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let listing = std.sys.Fs.list_lossless(dir) catch { e => fail weld.error.from_io(dir, e) }
+    if !listing.invalid.is_empty() { fail weld.error.msg("non-UTF-8 entry in $dir") }
+    for item in listing.entries {
+        let path = std.path.join(dir, item.name)
+        let rel_path = "$prefix${item.name}"
+        let info = stat(path)?
+        match info.kind {
+            .Dir => walk(root, path, "$rel_path/", mut entries)?
+            .File => entries.push(weld.model.digest.TreeEntry { rel_path, digest: ingest(root, path)?, executable: weld.model.policy.executable(path, info) })
+            .Symlink => {
+                let target = std.sys.Fs.read_link(path) catch { e => fail weld.error.from_io(path, e) }
+                entries.push(weld.model.digest.TreeEntry { rel_path, digest: weld.model.digest.digest_bytes(target), executable: false, symlink_target: .Some(target) })
+            }
+            .Other => fail weld.error.msg("unsupported tree entry: $path")
+        }
+    }
+}
+
+priv fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { weld.error.WeldError } {
+    std.sys.Fs.stat(path) catch { e => fail weld.error.from_io(path, e) }
+}
+
+priv fn blob_path(root: str, hash: str) -> str fails { weld.error.WeldError } {
+    if !weld.model.digest.is_valid_sha256(hash) { fail weld.error.msg("invalid CAS digest: $hash") }
+    "$root/sha256/${hash[0..2]}/$hash"
+}
+
+priv fn ingest(root: str, path: str) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail weld.error.from_io(path, e) }
+    put_bytes(root, bytes)?
+}
+
+pub fn put_bytes(root: str, bytes: [u8]) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let digest = weld.model.digest.digest_bytes(bytes)
+    let blob = blob_path(root, digest.sha256)?
+    std.sys.Fs.make_dir_all(std.path.parent(blob) ?? root.clone()) catch { e => fail weld.error.from_io(blob, e) }
+    std.sys.Fs.write_atomic(blob, bytes) catch { e => fail weld.error.from_io(blob, e) }
+    digest
+}
+
+priv fn verified(root: str, digest: weld.model.digest.Digest) -> Option<Vec<u8>> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    find_blob(root, digest.sha256, .Some(digest.size_bytes))?
+}
+
+pub fn find_blob(root: str, hash: str, size: Option<u64>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let blob = blob_path(root, hash)?
+    let .Ok(info) = try std.sys.Fs.stat(blob) else { return .None }
+    if info.kind != .File || info.len != (size ?? info.len) { return .None }
+    let bytes = std.sys.Fs.read(blob) catch { e => fail weld.error.from_io(blob, e) }
+    if weld.model.digest.sha256_hex(bytes) == hash && bytes.len() == info.len { .Some(bytes) } else { .None }
+}
+
+priv fn restore(root: str, digest: weld.model.digest.Digest, executable: bool, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let bytes = get_bytes(root, digest)?
+    let mode: u32 = if executable { 0o755 } else { 0o644 }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode) catch { e => fail weld.error.from_io(path, e) }
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd) catch { e => fail weld.error.from_io(path, e) }
+    if result is .Err(e) { fail weld.error.from_io(path, e) }
+}
+
+pub fn get_bytes(root: str, digest: weld.model.digest.Digest) -> Vec<u8> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let .Some(bytes) = verified(root, digest)? else { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
+    bytes
+}

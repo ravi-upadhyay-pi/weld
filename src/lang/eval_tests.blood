@@ -1,0 +1,115 @@
+namespace weld.lang.eval
+
+test "comprehensions and nested returns preserve lexical bindings" {
+    let m = weld.lang.parser.parse_module("BUILD", """
+        fn first(xs: Vec<int>) -> int {
+            for x in xs { if x > 2 { return x } }
+            return 0
+        }
+        let x = 8
+        let xs = [x * 2 for x in [1, 2, 3] if x != 3]
+        for n in xs { target(name: "t$$n", value: first(xs) + x) }
+        """)?
+
+    let result = calls(m, [])?
+
+    assert result.len() == 2
+    assert field(result[0].args, "name") == .Some(.Str("t2"))
+    assert field(result[1].args, "value") == .Some(.Int(12))
+}
+
+test "short circuit skips failures and actions" {
+    let m = weld.lang.parser.parse_module("BUILD", "target(false && fail(), true || 1 / 0 == 1)")?
+
+    let result = calls(m, [])?
+
+    assert result.len() == 1
+    assert field(result[0].args, "0") == .Some(.Bool(false))
+    assert field(result[0].args, "1") == .Some(.Bool(true))
+}
+
+test "bad expressions report diagnostics instead of trapping" {
+    for expr in ["1 / 0", "9223372036854775807 + 1", "[1][-1]", "true + 1", "{a: 1}.b", "f(a: 1, a: 2)"] {
+        let m = weld.lang.parser.parse_module("BUILD", "target($expr)")?
+
+        assert (try calls(m, [])).is_err()
+    }
+}
+
+test "recursive definitions fail with call notes" {
+    let m = weld.lang.parser.parse_module("BUILD", "fn f() { return f() }\nf()")?
+
+    let result = try calls(m, [])
+
+    assert result is .Err(d) && d.message.contains("recursive") && !d.notes.is_empty()
+}
+
+test "enum matches and struct field defaults" {
+    let m = weld.lang.parser.parse_module("BUILD", """
+        struct Pair { left: int, right: int = 2 }
+        enum Choice { Skip, Use { pair: Pair } }
+        let item: Choice = .Use { pair: Pair { left: 5 } }
+        target(n: match item { .Use { pair } => pair.left + pair.right, _ => 0 })
+        """)?
+
+    let result = calls(m, [])?
+
+    assert field(result[0].args, "n") == .Some(.Int(7))
+}
+
+test "loaded rule binds defaults and returns declared artifact" {
+    let m = weld.lang.parser.parse_module("BUILD", "load(\"rules.weld\", lib)\nlib.generate(name: \"demo\")")?
+    let rules = weld.lang.parser.parse_module("rules.weld", """
+        const suffix = ".txt"
+        rule generate(msg: str = "ok") {
+            return ctx.actions.write(out: ctx.name + suffix, content: ctx.attrs.msg)
+        }
+        """)?
+    let label = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "demo" }
+    let owner = weld.model.label.ConfiguredLabel { target: label, config_id: "" }
+
+    let decls = calls(m, [rules.clone()])?
+    let output = rule(rules, [], "generate", decls[0].args, owner)?
+
+    assert decls[0].name == "lib.generate"
+    assert decls[0].module == "rules.weld"
+    assert output.calls[0].name == "ctx.actions.write"
+    assert field(output.calls[0].args, "content") == .Some(.Str("ok"))
+    assert output.value == .Artifact(.Declared { owner, action_idx: 0, short_path: "demo.txt" })
+}
+
+test "call boundaries validate argument names types and defaults" {
+    for args in ["", "true", "amount: [1, false]", "amuont: [1]", "[1], amount: [2]"] {
+        let m = weld.lang.parser.parse_module("BUILD", "fn total(amount: Vec<int>) { return amount[0] }\ntotal($args)")?
+
+        assert (try calls(m, [])).is_err()
+    }
+}
+
+test "self referencing field defaults fail without infinite recursion" {
+    let m = weld.lang.parser.parse_module("BUILD", "struct Loop { next = Loop {} }\nlet l = Loop {}")?
+
+    assert (try calls(m, [])).is_err()
+}
+
+test "misspelled imported argument points to the caller with a hint" {
+    let m = weld.lang.parser.parse_module("BUILD", "load(\"lib\", a)\na.f(amunt: 1)")?
+    let lib = weld.lang.parser.parse_module("lib", "fn f(amount: int) { return amount }")?
+
+    let result = try calls(m, [lib])
+
+    assert result is .Err(d) && d.file == "BUILD" && d.span.start == 19 && d.hint == .Some("did you mean 'amount'?")
+}
+
+test "package glob combines anchored patterns without duplicates" {
+    let m = weld.lang.parser.parse_module("BUILD", """
+        target(srcs: glob(["**/*.c", "*.c"], exclude: ["tmp/**"]), headers: glob("*.h"))
+        """)?
+
+    let result = package_calls(m, [], ["a.c", "a.h", "lib/b.c", "lib/b.h", "tmp/a.c"])?
+
+    assert result.len() == 1
+    assert field(result[0].args, "srcs") == .Some(.List([.Str("a.c"), .Str("lib/b.c")]))
+    assert field(result[0].args, "headers") == .Some(.List([.Str("a.h")]))
+    assert (try calls(m, [])).is_err()
+}

@@ -1,0 +1,48 @@
+namespace weld.exec.local
+
+/// Execute a trusted local action. Staging is not an OS sandbox. Nonzero exits
+/// return captured streams without publishing any outputs.
+pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    let root = if spec.kind is .Run { .. } {
+        std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
+    } else { "" }
+    execute_in(cas, owner, spec, inputs, tsets, digest, root)?
+}
+
+/// Use a pre-resolved temporary root so workers need no access to the environment.
+pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let result = weld.model.action.ActionResult { outputs: Map.new(), stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
+    if spec.kind is .Run { cmd, env, cwd, timeout_ms } {
+        let temp = std.r#test.TempDir.new_in(tmp_root, "weld") catch { e => fail weld.error.from_io("create execution directory", e) }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.path()}/root"
+        weld.exec.staging.prepare(root, cas, inputs, owner, spec.outputs)?
+        let command = weld.exec.sandbox.command(root, "${temp.path()}/tmp", cmd, env, cwd, timeout_ms, tsets, spec.strict, spec.runtime)?
+        let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
+        result.stdout = out.stdout.clone()
+        result.stderr = out.stderr.clone()
+        result.exit_code = match out.status {
+            .Code(n) => n.to_i32()
+            .Signal(n) => 128 + n.to_i32()
+            .Unknown => fail weld.error.msg("unknown exit status for '${command.program}'")
+        }
+        if result.exit_code == 0 { result.outputs = weld.exec.staging.capture(root, cas, owner, spec.outputs)? }
+        return result
+    }
+    if spec.outputs.len() != 1 { fail weld.error.msg("expected one output for '${spec.identifier}'") }
+    let output = spec.outputs[0]
+    let short = weld.model.label.normalize_rel_path(output.short_path)?
+    let value = match spec.kind {
+        .Tree { sources, subdir, include, exclude } => tree(inputs, sources, subdir, include, exclude)?
+        .Copy { src, executable } => {
+            let .Some(input) = inputs.lookup(src) else { fail weld.error.msg("missing copy source '${src.canonical_rel_path()}'") }
+            if executable && input is .File { digest: hash, .. } {
+                weld.model.action.ArtifactValue.File { digest: hash.clone(), executable: true }
+            } else { input }
+        }
+        .Write { content, executable } => weld.model.action.ArtifactValue.File { digest: weld.cache.local.put_bytes(cas, content)?, executable }
+        _ => fail weld.error.msg("unsupported local action '${spec.identifier}'")
+    }
+    result.outputs.insert(short, weld.exec.staging.checked(output, value)?)
+    result
+}

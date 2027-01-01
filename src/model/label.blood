@@ -1,0 +1,233 @@
+namespace weld.model.label
+
+/// Canonical repository identifier (`""` for root, non-empty name for external repos).
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct RepoId {
+    pub name: str
+}
+
+pub fn RepoId.root() -> RepoId {
+    RepoId { name: "" }
+}
+
+pub fn RepoId.is_root(repo: RepoId) -> bool {
+    repo.name.is_empty()
+}
+
+pub fn RepoId.parse(raw: str) -> RepoId fails { weld.error.WeldError } {
+    if raw.contains("@") || has_invalid_segment_chars(raw) {
+        fail weld.error.msg("invalid repository id '$raw'")
+    }
+    RepoId { name: raw.clone() }
+}
+
+/// Formats a repository prefix (`""` for root, `"@name"` for external repos).
+pub fn RepoId.format(repo: RepoId) -> str {
+    if repo.is_root() { "" } else { "@${repo.name}" }
+}
+
+/// Canonical target label within a repository (`//pkg:name` or `@repo//pkg:name`).
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct CanonicalLabel {
+    pub repo: RepoId
+    pub pkg: str
+    pub name: str
+}
+
+pub fn CanonicalLabel.new(repo: RepoId, pkg: str, name: str) -> CanonicalLabel fails { weld.error.WeldError } {
+    let norm_pkg = normalize_package(pkg)?
+    validate_target_name(name)?
+    CanonicalLabel { repo: repo.clone(), pkg: norm_pkg, name: name.clone() }
+}
+
+pub fn CanonicalLabel.format(label: CanonicalLabel) -> str {
+    "${label.repo.format()}//${label.pkg}:${label.name}"
+}
+
+/// Canonical target label paired with a resolved build configuration identifier.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct ConfiguredLabel {
+    pub target: CanonicalLabel
+    pub config_id: str
+}
+
+pub fn ConfiguredLabel.format(label: ConfiguredLabel) -> str {
+    "${label.target.format()} (${label.config_id})"
+}
+
+/// Parsed target specification or wildcard pattern bound to a single repository.
+@derive(Eq, Show)
+pub enum TargetPattern {
+    Single(CanonicalLabel)
+    PackageAll { repo: RepoId, pkg: str }
+    Recursive { repo: RepoId, prefix: str }
+}
+
+/// Parses `@repo//pkg:name`, `//pkg:name`, `//pkg` (shorthand `//pkg:pkg`), `:name`, or relative names.
+pub fn parse_label(raw: str, current_repo: RepoId, current_pkg: str) -> CanonicalLabel fails { weld.error.WeldError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail weld.error.msg("target label cannot be empty")
+    }
+    if trimmed.ends_with("]") {
+        let split = std.text.split_once(trimmed, "[") ?? fail weld.error.msg("invalid subtarget '$raw'")
+        if split.after.is_empty() { fail weld.error.msg("invalid subtarget '$raw'") }
+        let name = split.after[0..split.after.len() - 1].clone()
+        validate_target_name(name)?
+        let base = parse_label(split.before, current_repo, current_pkg)?
+        base.name.push("[$name]")
+        return base
+    }
+    if trimmed.starts_with(":") {
+        return CanonicalLabel.new(current_repo, current_pkg, trimmed[1..trimmed.len()].clone())?
+    }
+    if !trimmed.starts_with("@") && !trimmed.starts_with("//") {
+        if trimmed.contains(":") {
+            fail weld.error.msg("invalid target label '$trimmed': expected '//', '@repo//', or ':' prefix")
+        }
+        return CanonicalLabel.new(current_repo, current_pkg, trimmed)?
+    }
+    let (repo, rest) = split_repo_prefix(trimmed, current_repo)?
+    if (try std.text.split_once(rest, ":")) is .Ok(pair) {
+        if pair.after.contains(":") {
+            fail weld.error.msg("invalid target label '$trimmed': multiple ':' separators")
+        }
+        return CanonicalLabel.new(repo, pair.before, pair.after)?
+    }
+    let pkg = normalize_package(rest)?
+    if pkg.is_empty() {
+        fail weld.error.msg("invalid target label '$trimmed': root target requires ':name'")
+    }
+    let name = last_segment(pkg)
+    CanonicalLabel.new(repo, pkg, name)?
+}
+
+/// A subtarget shares the declaration and producers of its base target.
+pub fn CanonicalLabel.subtarget(label: CanonicalLabel) -> Option<(CanonicalLabel, str)> {
+    let split = std.text.split_once(label.name, "[") ?? return .None
+    if split.after.is_empty() || !label.name.ends_with("]") { return .None }
+    .Some((CanonicalLabel { name: split.before, ..label.clone() }, split.after[0..split.after.len() - 1].clone()))
+}
+
+/// Parses a single target, package wildcard (`:all`, `//pkg:all`), or recursive pattern (`//...`, `//pkg/...`).
+pub fn parse_pattern(raw: str, current_repo: RepoId, current_pkg: str) -> TargetPattern fails { weld.error.WeldError } {
+    let trimmed = raw.trim()
+    if trimmed == ":all" {
+        return .PackageAll { repo: current_repo.clone(), pkg: normalize_package(current_pkg)? }
+    }
+    if trimmed == "..." {
+        return .Recursive { repo: current_repo.clone(), prefix: "" }
+    }
+    if trimmed.starts_with("@") || trimmed.starts_with("//") {
+        let (repo, rest) = split_repo_prefix(trimmed, current_repo)?
+        if parse_repo_pattern(trimmed, repo, rest)? is .Some(pattern) {
+            return pattern
+        }
+    }
+    .Single(parse_label(trimmed, current_repo, current_pkg)?)
+}
+
+/// Normalizes a repository-relative package path (`""` for root) and rejects traversal.
+pub fn normalize_package(raw: str) -> str fails { weld.error.WeldError } {
+    if raw.is_empty() || raw == "." {
+        return ""
+    }
+    if raw.contains(":") || raw.contains("[") || raw.contains("]") || has_whitespace(raw) {
+        fail weld.error.msg("invalid package path '$raw'")
+    }
+    normalize_rel_path(raw)?
+}
+
+/// Normalizes a repository-relative path with `/` separators, rejecting `..`, leading `/`, and NUL.
+pub fn normalize_rel_path(raw: str) -> str fails { weld.error.WeldError } {
+    if raw.is_empty() || has_nul(raw) {
+        fail weld.error.msg("invalid relative path '$raw'")
+    }
+    let unified = raw.replace("\\", "/")
+    if unified.starts_with("/") {
+        fail weld.error.msg("absolute path rejected: '$raw'")
+    }
+    let path = ""
+    for segment in std.text.split_views(unified, "/") {
+        if segment.is_empty() || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            fail weld.error.msg("path traversal rejected in '$raw'")
+        }
+        if !path.is_empty() {
+            path.push("/")
+        }
+        path.push(segment)
+    }
+    if path.is_empty() {
+        fail weld.error.msg("relative path '$raw' resolves to empty path")
+    }
+    path
+}
+
+priv fn parse_repo_pattern(trimmed: str, repo: RepoId, rest: str) -> Option<TargetPattern> fails { weld.error.WeldError } {
+    if rest == "..." {
+        return .Some(.Recursive { repo: repo.clone(), prefix: "" })
+    }
+    if rest.ends_with("/...") {
+        let pkg = rest[0..rest.len() - 4]
+        if pkg.is_empty() {
+            fail weld.error.msg("invalid recursive target pattern '$trimmed'")
+        }
+        return .Some(.Recursive { repo: repo.clone(), prefix: normalize_package(pkg)? })
+    }
+    if rest.ends_with(":all") {
+        let pkg = rest[0..rest.len() - 4]
+        return .Some(.PackageAll { repo: repo.clone(), pkg: normalize_package(pkg)? })
+    }
+    .None
+}
+
+priv fn split_repo_prefix(raw: str, default_repo: RepoId) -> (RepoId, str) fails { weld.error.WeldError } {
+    if raw.starts_with("@") {
+        let pair = std.text.split_once(raw[1..raw.len()], "//") catch {
+            NotFound {} => fail weld.error.msg("invalid target label '$raw': expected '//' after repository name")
+        }
+        return (RepoId.parse(pair.before)?, pair.after)
+    }
+    if raw.starts_with("//") {
+        return (default_repo.clone(), raw[2..raw.len()].clone())
+    }
+    fail weld.error.msg("invalid target label '$raw': expected '//', '@repo//', or ':' prefix")
+}
+
+priv fn last_segment(pkg: str) -> str {
+    let pair = std.text.rsplit_once(pkg, "/") catch {
+        NotFound {} => return pkg.clone()
+    }
+    pair.after
+}
+
+priv fn validate_target_name(name: str) -> () fails { weld.error.WeldError } {
+    if name.is_empty() || has_invalid_segment_chars(name) {
+        fail weld.error.msg("invalid target name '$name'")
+    }
+}
+
+priv fn has_invalid_segment_chars(raw: str) -> bool {
+    raw == "." || raw == ".." || raw.contains("/") || raw.contains("\\") || raw.contains(":") || raw.contains("[") || raw.contains("]") || has_nul(raw) || has_whitespace(raw)
+}
+
+priv fn has_nul(raw: str) -> bool {
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_whitespace(raw: str) -> bool {
+    for i in 0..raw.len() {
+        if std.text.is_ascii_space(raw.byte(i)) {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,75 @@
+namespace weld.cache.local
+
+test "materialize restores nested files and replaces stale outputs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src/sub")?
+        std.sys.write_text("/src/sub/data", "content")?
+        let value = capture("/cas", "/src")?
+        std.sys.write_text("/out", "stale")?
+
+        materialize("/cas", value, "/out")?
+
+        assert std.sys.Fs.read_text("/out/sub/data")? == "content"
+    }
+}
+
+test "prune retains live tree blobs and drops unreachable files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/data", "live")?
+        std.sys.write_text("/other", "unused")?
+        let tree = capture("/cas", "/src")?
+        let other = capture("/cas", "/other")?
+        let live: Set<str> = Set.new()
+        mark(mut live, tree)
+
+        let stats = prune_unreferenced("/cas", live)?
+
+        assert stats.entries_removed == 1 && stats.bytes_removed == 6
+        assert available("/cas", tree)?
+        assert !available("/cas", other)?
+    }
+}
+
+test "materialize rejects same-size corruption without replacing previous output" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/data", "ok")?
+        let value = capture("/cas", "/data")?
+        let hash = weld.model.digest.sha256_hex("ok")
+        std.sys.write_text("/cas/sha256/${hash[0..2]}/$hash", "no")?
+
+        let result = try materialize("/cas", value, "/data")
+
+        assert result.is_err()
+        assert !available("/cas", value)?
+        assert std.sys.Fs.read_text("/data")? == "ok"
+    }
+}
+
+test "materialize preserves executable mode and relative links" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let src = temp.join("src")?
+        let out = temp.join("out")?
+        let digest = put_bytes(root, "tool")?
+        materialize(root, .File { digest, executable: true }, "$src/tool")?
+        std.sys.Fs.symlink("tool", "$src/link")?
+
+        let value = capture(root, src)?
+        materialize(root, value, out)?
+
+        assert (std.sys.Fs.stat("$out/tool")?.mode & 0o111) != 0
+        assert std.sys.Fs.read_link("$out/link")? == "tool"
+    }
+}
+
+test "validate rejects escape through a chained link" {
+    let links = weld.model.digest.TreeManifest { entries: [
+        weld.model.digest.TreeEntry { rel_path: "sub/up", digest: weld.model.digest.digest_bytes(".."), executable: false, symlink_target: .Some("..") },
+        weld.model.digest.TreeEntry { rel_path: "escape", digest: weld.model.digest.digest_bytes("sub/up/.."), executable: false, symlink_target: .Some("sub/up/..") }
+    ] }
+
+    assert (try weld.cache.tree.validate(links)).is_err()
+}

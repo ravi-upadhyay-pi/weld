@@ -1,0 +1,59 @@
+namespace weld.engine.plan
+
+// Use named fields instead of serializing tuples. A map's order is observable
+// and provider artifacts must retain their owner, not just the output path.
+@derive(std.Json)
+priv struct SavedField {
+    key: str
+    value: SavedValue
+}
+
+@derive(std.Json)
+priv enum SavedValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Artifact(weld.model.action.ArtifactId)
+    List(Vec<SavedValue>)
+    Map(Vec<SavedField>)
+}
+
+priv fn save_fields(fields: Vec<(str, weld.model.provider.ProviderValue)>) -> Vec<SavedField> fails { weld.error.WeldError } {
+    let result: Vec<SavedField> = []
+    for (key, value) in fields { result.push(SavedField { key: key.clone(), value: save_value(value)? }) }
+    result
+}
+
+priv fn save_value(value: weld.model.provider.ProviderValue) -> SavedValue fails { weld.error.WeldError } {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Str(text) => .Str(text.clone())
+        .Artifact(id) => .Artifact(id.clone())
+        .Map(fields) => .Map(save_fields(fields)?)
+        .List(items) => {
+            let result: Vec<SavedValue> = []
+            for item in items { result.push(save_value(item)?) }
+            .List(move result)
+        }
+        _ => fail weld.error.msg("unresolved provider in configured plan")
+    }
+}
+
+priv fn load_fields(fields: Vec<SavedField>) -> Vec<(str, weld.model.provider.ProviderValue)> {
+    fields.map { pair => (pair.key.clone(), load_value(pair.value)) }
+}
+
+priv fn load_value(value: SavedValue) -> weld.model.provider.ProviderValue {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Str(text) => .Str(text.clone())
+        .Artifact(id) => .Artifact(id.clone())
+        .List(items) => .List(items.map { item => load_value(item) })
+        .Map(fields) => .Map(load_fields(fields))
+    }
+}

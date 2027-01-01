@@ -1,0 +1,133 @@
+name: Presubmit
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      upload:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  weld:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            asset: weld-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+            asset: weld-linux-aarch64
+          - runner: macos-15
+            platform: macos-arm64
+            sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+            asset: weld-macos-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        env:
+          VERSION: 0.0.22
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="blood-$VERSION-${{ matrix.platform }}.tar.gz"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$VERSION/$archive" -o "$archive"
+          echo "${{ matrix.sha256 }}  $archive" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$archive" -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint src
+      - run: blood test --engine native
+      - name: Build and smoke-test release binary
+        run: |
+          binary="$RUNNER_TEMP/${{ matrix.asset }}"
+          blood build --release -o "$binary"
+          version=$("$binary" --version)
+          echo "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$version" == "${GITHUB_REF_NAME#v}" ]]
+          fi
+          cd "$RUNNER_TEMP"
+          shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            ${{ runner.temp }}/${{ matrix.asset }}
+            ${{ runner.temp }}/${{ matrix.asset }}.sha256
+          if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          $archive = "$env:RUNNER_TEMP/blood.zip"
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-windows-x86_64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff') { throw 'Blood checksum mismatch' }
+          Expand-Archive $archive "$env:RUNNER_TEMP/toolchain"
+          "$env:RUNNER_TEMP/toolchain/bin" >> $env:GITHUB_PATH
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint src
+      - run: blood test --engine native src/cli/args_tests.blood src/lang src/model src/engine/plan_tests.blood src/engine/query_tests.blood
+      - name: Build and exercise the Windows binary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $asset = 'weld-windows-x86_64.exe'
+          $binary = "$env:RUNNER_TEMP/$asset"
+          blood build --release -o $binary
+          $version = & $binary --version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag does not match Weld version' }
+          $fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP/weld smoke"
+          Copy-Item $binary "$fixture/input.exe"
+          Copy-Item .github/windows.BUILD "$fixture/BUILD"
+          Set-Location $fixture
+          & $binary build :tool --out exported.exe
+          if ((& ./exported.exe --version) -ne $version) { throw 'Export failed' }
+          & $binary test //...
+          & $binary state save graph.snapshot
+          & $binary clean
+          & $binary state restore graph.snapshot
+          $warm = & $binary --json test //... | ConvertFrom-Json
+          if (!$warm.ok -or $warm.tests.Count -ne 1 -or $warm.stats.actions_executed -ne 0) { throw 'Expected a restored test verdict' }
+          & $binary install :tool --bin-dir bin
+          if ((& ./bin/tool.exe --version) -ne $version) { throw 'Install failed' }
+          & $binary uninstall tool --bin-dir bin
+          if (Test-Path ./bin/tool.exe) { throw 'Uninstall failed' }
+          & $binary install :version_tool --bin-dir bin
+          if ((& ./bin/version_tool.cmd) -ne $version) { throw 'Bundle failed' }
+          & $binary uninstall version_tool --bin-dir bin
+          if (Test-Path ./bin/version_tool.cmd) { throw 'Bundle uninstall failed' }
+          $hash = (Get-FileHash $binary).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$binary.sha256", "$hash  $asset`n")
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: weld-windows-x86_64.exe
+          path: |
+            ${{ runner.temp }}/weld-windows-x86_64.exe
+            ${{ runner.temp }}/weld-windows-x86_64.exe.sha256
+          if-no-files-found: error
