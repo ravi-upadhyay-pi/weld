@@ -34,7 +34,7 @@ priv struct Batch { results: Vec<Entry> }
 /// inputs; discovery fingerprints identify individual case revisions.
 pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, discovery: str = "") -> weld.model.report.TestReport
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
-    let .Map { discover_cmd, batch_cmd, inputs, env, timeout_ms, covered, max_batch_size } = spec.kind else { fail weld.error.msg("expected a mapped test") }
+    let .Map { discover_cmd, env, timeout_ms, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
     let temp = std.r#test.TempDir.with_prefix("weld-map") catch { e => fail weld.error.from_io("create map scratch", e) }
     defer std.r#test.TempDir.close_quiet(move temp)
     let scratch = temp.path()
@@ -51,10 +51,28 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
         }
         fresh
     }
+    evaluate(owner, spec, cwd, scratch, cache_dir, options, move manifest, Map.new())? ?? fail weld.error.msg("missing mapped runner")
+}
+
+/// A saved discovery document and matching pass files need neither staged
+/// inputs nor a process probe. Never consult this path on an explicit rerun.
+pub fn cached(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cache_dir: str, options: weld.cli.Options, discovery: str, values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if options.rerun { return .None }
+    let manifest = read_json<Manifest>("$cache_dir/discovery-$discovery.json") ?? return .None
+    let digests: Map<str, str> = Map.new()
+    for id in values.keys_view() {
+        let value = values.get_view(id) ?? continue
+        digests.insert(weld.exec.staging.relative(id)?, identity(value))
+    }
+    evaluate(owner, spec, "", "", cache_dir, options, move manifest, move digests)?
+}
+
+priv fn evaluate(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, scratch: str, cache_dir: str, options: weld.cli.Options, move manifest: Manifest, move digests: Map<str, str>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let .Map { batch_cmd, inputs, env, timeout_ms, covered, max_batch_size, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
+    let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
     let known: Set<str> = Set.new()
     for input in covered { let _ = known.insert(weld.exec.staging.relative(input)?) }
     for input in inputs { let _ = known.insert(weld.exec.staging.relative(input)?) }
-    let digests: Map<str, str> = Map.new()
     let scope = weld.model.digest.sha256_hex("${std.json.encode(owner)}:${spec.identifier}")
     manifest.cases.sort_by { a, b => std.text.cmp(a.id, b.id) }
     let paths: Map<str, str> = Map.new()
@@ -86,6 +104,7 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
     }
     let fresh: Map<str, Entry> = Map.new()
     if !request.cases.is_empty() {
+        if cwd.is_empty() { return .None }
         // Invalidate first: a forced runner may abort without a usable report.
         if options.rerun {
             for item in request.cases {
@@ -122,7 +141,14 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
         if duration_ms > std.u64.MAX - report.duration_ms { fail weld.error.msg("test duration overflow") }
         report.duration_ms += duration_ms
     }
-    report
+    .Some(move report)
+}
+
+priv fn identity(value: weld.model.action.ArtifactValue) -> str {
+    match value {
+        .File { digest, executable } => "file:$executable:${digest.sha256}"
+        .Directory { manifest } => "tree:${manifest.canonical_digest().sha256}"
+    }
 }
 
 priv fn case_key(item: Discovered, scope: str, cwd: str, scratch: str, mut digests: Map<str, str>) -> str
@@ -135,11 +161,9 @@ priv fn case_key(item: Discovered, scope: str, cwd: str, scratch: str, mut diges
         if name == previous { continue }
         previous = name.clone()
         if !digests.contains(name) {
+            if cwd.is_empty() { fail weld.error.msg("missing mapped input '$name'") }
             let path = weld.exec.staging.within(cwd, "$cwd/$name")?
-            let identity = match weld.cache.local.capture(scratch, path)? {
-                .File { digest, executable } => "file:$executable:${digest.sha256}"
-                .Directory { manifest } => "tree:${manifest.canonical_digest().sha256}"
-            }
+            let identity = identity(weld.cache.local.capture(scratch, path)?)
             digests.insert(name.clone(), identity)
         }
         fields.push(name.clone())

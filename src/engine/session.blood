@@ -11,7 +11,7 @@ priv struct Session {
     cas: str
     delta: weld.changes.Delta
     offline: bool
-    strict: bool
+    strict: Option<bool>
     aliases: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactId> = Map.new()
     sources: Map<weld.model.action.ArtifactId, str> = Map.new()
     deferred: Map<weld.model.key.Key, Recipe> = Map.new()
@@ -38,7 +38,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     defer bsqlite.Database.close(move db)
     let baseline = weld.store.graph.baseline(mut db) catch { e => fail weld.error.msg("load baseline: $e") }
     let delta = weld.changes.reconcile(roots, baseline)?
-    let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict: false }
+    let session = Session { cas: "$output/cas", delta, offline: options.globals.offline, strict: weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox) }
     let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo)?
     let active: Vec<weld.model.label.CanonicalLabel> = []
     for label in labels {
@@ -48,13 +48,6 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
         else if explicit.contains(label) { fail weld.error.msg("${label.format()} is incompatible with the host platform") }
     }
     labels = move active
-    for owner in plan.targets.keys_view() {
-        let target = plan.targets.get_view(owner) ?? continue
-        if (target.actions.any { action => action.kind is .Run { .. } || action.kind is .Map { .. } || action.kind is .Dynamic { .. } }) {
-            session.strict = weld.exec.sandbox.enabled(d.manifest.sandbox, options.globals.sandbox)?
-            break
-        }
-    }
     if options.command == "test" {
         labels = expand_suites(plan, labels, config.id)?
         validate_tests(plan, labels, config.id, options)?
@@ -237,8 +230,17 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         return s.run_callback(mut db, roots, step, declared, expansion, options)?
     }
     let spec = declared.clone()
-    spec.strict = s.strict && (spec.kind is .Run { .. } || spec.kind is .Map { .. })
     if spec.kind is .Map { .. } {
+        spec.strict = s.strict ?? true
+        let key = weld.model.key.Key.MapDiscover { owner: step.owner.clone(), map_name: spec.identifier.clone() }
+        let scope = fingerprint(key, spec, inputs, true)
+        let discovery = fingerprint(key, spec, inputs, false)
+        if weld.engine.mapped.cached(step.owner, spec, "${s.cas}/tests/${scope.sha256}", options, discovery.sha256, inputs)? is .Some(hit) {
+            s.build.tests.push(hit)
+            return
+        }
+        if s.strict.is_none() { s.strict = .Some(weld.exec.sandbox.supported()?) }
+        spec.strict = s.strict ?? true
         for id in step.inputs { ensure_bytes(mut s, id)? }
         let report = mapped_test(s.cas, step.owner, spec, inputs, options)?
         s.build.tests.push(move report)
@@ -246,18 +248,31 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     }
     let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
     let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read action: $e") }
+    spec.strict = spec.kind is .Run { .. } && (s.strict ?? true)
     let digest = fingerprint(key, spec, inputs, false)
     let is_test = plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty()
+    let rerun = is_test && options.rerun
+    let hit: Option<Hit> = .None
+    if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
+    if hit.is_none() && spec.strict && s.strict.is_none() {
+        let available = weld.exec.sandbox.supported()?
+        s.strict = .Some(available)
+        if !available {
+            spec.strict = false
+            digest = fingerprint(key, spec, inputs, false)
+            if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
+        }
+    }
     let pending = Pending {
         key: key.clone(), old, edges, digest: digest.clone(), started: std.sys.Clock.now(),
         upload: s.upload && !spec.local_only && s.frontier.contains(key),
         case_name: if is_test { .Some(spec.identifier.clone()) } else { .None }
     }
-    if !(is_test && options.rerun) && s.lookup(mut db, pending.old, digest, spec)? is .Some(hit) {
+    if hit is .Some(cached) {
         if !spec.outputs.is_empty() {
-            s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: hit.remote })
+            s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: cached.remote })
         }
-        s.finish(pending, hit.result, true)?
+        s.finish(pending, cached.result, true)?
         return
     }
     for id in step.inputs { ensure_bytes(mut s, id)? }

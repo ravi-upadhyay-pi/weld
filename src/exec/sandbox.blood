@@ -1,10 +1,15 @@
 namespace weld.exec.sandbox
 
-/// Probe namespace support before scheduling. Never retry an action outside its sandbox.
-pub fn enabled(policy: weld.model.policy.SandboxMode, requested: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
-    if policy is .Strict || requested == "strict" { return true }
-    if requested == "off" || (requested.is_empty() && policy is .Off) { return false }
-    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return false }
+/// An unresolved automatic policy can still reuse a previously isolated hit.
+pub fn requested(policy: weld.model.policy.SandboxMode, flag: str) -> Option<bool> needs { std.sys.Fs } {
+    if policy is .Strict || flag == "strict" { return .Some(true) }
+    if flag == "off" || (flag.is_empty() && policy is .Off) { return .Some(false) }
+    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return .Some(false) }
+    .None
+}
+
+/// Probe namespace support at most once, never after an action launch failure.
+pub fn supported() -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
     let probe = launcher("/bin/true", [])?
     probe.args.push("--")
     probe.args.push("/bin/true")

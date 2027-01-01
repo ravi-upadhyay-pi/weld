@@ -220,3 +220,17 @@ test "run_limits_batch_size_and_reuses_discovery_with_environment" {
         assert warm.passed && warm.cases[0].cached && warm.cases[1].cached
     }
 }
+
+test "cached_full_verdict_needs_no_worktree_or_runner_and_honors_rerun" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-verdict")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let spec = mapped_action(r#"echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let path = temp.path()
+        let _ = run(test_owner(), spec, path, path, weld.cli.Options {}, "abc")?
+        let report = cached(test_owner(), spec, path, weld.cli.Options {}, "abc", Map.new())?
+        assert report is .Some(hit) && hit.cases.len() == 2 && hit.cases[0].cached
+        assert cached(test_owner(), spec, path, weld.cli.Options {}, "other", Map.new())?.is_none()
+        assert cached(test_owner(), spec, path, weld.cli.Options { rerun: true }, "abc", Map.new())?.is_none()
+    }
+}
