@@ -52,7 +52,7 @@ contain `navy`. Weld finds the library by its declared name, `shared_ui`,
 even though its directory is called `ui`.
 
 ```sh
-mkdir -p demo/app demo/ui
+mkdir demo && mkdir demo/app demo/ui
 printf 'workspace()\n' > demo/BUILD
 cat > demo/ui/BUILD <<'EOF'
 repo(name: "shared_ui")
@@ -63,7 +63,7 @@ stylesheet(name: "theme", src: "theme.css")
 EOF
 cat > demo/app/BUILD <<'EOF'
 repo(name: "app")
-test(name: "contrast", cmd: ["/bin/grep", "navy", "$(location @shared_ui//:theme)"])
+test(name: "contrast", cmd: ["/usr/bin/grep", "navy", "$(location @shared_ui//:theme)"])
 EOF
 (
     cd demo/app
@@ -180,7 +180,10 @@ building this branch's CLI and staging the toolchain, a read-only step is:
 Set `CACHE_HOST_PORT` to a reachable `host:port`. Add `--remote-cache-upload`
 for trusted writers. `--offline` disables remote cache access and requires
 Git dependencies to be available locally. `build --no-materialize` skips
-writing final outputs, not all cache downloads.
+writing final outputs. A hit supplies metadata first. Weld fetches the file
+only when another action needs its contents or you ask for the output. If
+the blob has been evicted, Weld reruns its producer and verifies that the
+new bytes match the recorded digest.
 
 ### Sizing the CI cache
 

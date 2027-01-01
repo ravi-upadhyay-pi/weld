@@ -82,3 +82,23 @@ test "dispatch_test_source_edit_invalidates_passing_verdict" {
         }
     }
 }
+
+test "dispatch_cached_consumer_does_not_recreate_its_inputs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        // Arrange: the test consumes a generated file; its verdict needs no bytes.
+        let temp = std.r#test.TempDir.with_prefix("weld-demand")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        write_repo(root)?
+        let args = session_args(root, "test", "//:check")
+        let _ = successful_report(args)?
+
+        // Act: evict the blobs and request the same verdict.
+        std.sys.Fs.remove_tree("$root/weld-out/cas")?
+        let warm = successful_report(args)?
+
+        // Assert: a metadata-only hit must not run the generator.
+        assert warm.tests[0].cases[0].cached
+        assert warm.stats.evictions_recovered == 0 && warm.stats.actions_executed == 0
+    }
+}
