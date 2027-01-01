@@ -3,7 +3,7 @@ namespace weld.exec.local
 /// Execute a trusted local action. Staging is not an OS sandbox. Nonzero exits
 /// return captured streams without publishing any outputs.
 pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
-    let root = if spec.kind is .Run { .. } {
+    let root = if spec.kind is .Run { .. } || spec.kind is .Sequence { .. } {
         std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
     } else { "" }
     execute_in(cas, owner, spec, inputs, tsets, digest, root)?
@@ -12,6 +12,29 @@ pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.mod
 /// Use a pre-resolved temporary root so workers need no access to the environment.
 pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     let result = weld.model.action.ActionResult { outputs: Map.new(), stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
+    if spec.kind is .Sequence { owner: inner, steps } {
+        let available = inputs.clone()
+        for i in 0..steps.len() {
+            let step = steps[i]
+            let staged: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+            for id in step.inputs {
+                staged.insert(id.clone(), available.get(id) ?? fail weld.error.msg("missing callback input ${id.canonical_rel_path()}"))
+            }
+            let action = step.spec.clone()
+            action.strict = spec.strict
+            let child = execute_in(cas, inner, action, staged, tsets, digest, tmp_root)?
+            result.stdout.push(child.stdout)
+            result.stderr.push(child.stderr)
+            result.exit_code = child.exit_code
+            if child.exit_code != 0 { return result }
+            if i + 1 == steps.len() { result.outputs = child.outputs; return result }
+            for path in child.outputs.keys_view() {
+                let id = weld.model.action.ArtifactId.Declared { owner: inner.clone(), action_idx: i.to_u32(), short_path: path.clone() }
+                available.insert(id, child.outputs.get(path) ?? fail weld.error.msg("missing callback output $path"))
+            }
+        }
+        fail weld.error.msg("empty dynamic callback")
+    }
     if spec.kind is .Run { cmd, env, cwd, timeout_ms } {
         let temp = std.r#test.TempDir.new_in(tmp_root, "weld") catch { e => fail weld.error.from_io("create execution directory", e) }
         defer std.r#test.TempDir.close_quiet(move temp)

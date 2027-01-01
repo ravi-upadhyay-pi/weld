@@ -20,7 +20,7 @@ pub fn run(jobs: Vec<Job>, limit: u64) -> Vec<weld.model.action.ActionResult>
         return results
     }
     // The environment is not shareable; resolve the temp root before dispatch.
-    let root = if (jobs.any { job => job.spec.kind is .Run { .. } }) {
+    let root = if (jobs.any { job => job.spec.kind is .Run { .. } || job.spec.kind is .Sequence { .. } }) {
         std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
     } else { "" }
     let width = if limit == 0 { std.tasks.Tasks.width() } else { limit }

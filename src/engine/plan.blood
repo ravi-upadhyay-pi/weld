@@ -181,7 +181,11 @@ pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: we
             collect(mut ids, discover_cmd, sets)?
             collect(mut ids, batch_cmd, sets)?
         }
-        .Dynamic { inputs, .. } => { for id in inputs { let _ = ids.insert(id.clone()) } }
+        .Dynamic { inputs, captures, .. } => {
+            for id in inputs { let _ = ids.insert(id.clone()) }
+            for id in captures { let _ = ids.insert(id.clone()) }
+        }
+        .Sequence { .. } => fail weld.error.msg("nested dynamic expansion")
         .Write { .. } | .Download { .. } => {}
     }
     let inputs: Vec<weld.model.action.ArtifactId> = []

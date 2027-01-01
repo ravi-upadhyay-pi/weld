@@ -256,3 +256,31 @@ test "dispatch_rule_helpers_encode_json_and_track_formatted_arguments" {
         assert meta.get("value")?.encode() == "[true,42]"
     }
 }
+
+test "dispatch_dynamic_pipeline_captures_static_artifact_and_binds_named_outputs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-dynamic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            rule generate(inputs: Vec<str>, outputs: Vec<str>, captures: Vec<Artifact>) {
+                let data = ctx.actions.write(out: "mid", content: inputs[0])
+                let copied = ctx.actions.copy(out: "copy", src: captures[0])
+                ctx.actions.run(outs: outputs, cmd: ["/bin/sh", "-c", "cat \\"$$1\\" \\"$$2\\" > \\"$$3\\"; cp \\"$$3\\" \\"$$4\\"", "sh", data, copied, "$$(out:first)", "$$(out:second)"])
+            }
+            rule build() {
+                let text = ctx.actions.write(out: "manifest", content: "ab")
+                let capture = ctx.actions.write(out: "capture", content: "cd")
+                let files = ctx.actions.dynamic(outs: ["first", "second"], inputs: [text], captures: [capture], func_name: "generate")
+                return [DefaultInfo { outputs: [files[1]] }]
+            }
+            build(name: "target")
+            """)?
+        let args = session_args(root, "build", ":target")
+        let cold = successful_report(args)?
+        let warm = successful_report(args)?
+        assert std.sys.Fs.read_text(cold.outputs[0])? == "abcd"
+        assert warm.stats.actions_executed == 0
+    }
+}

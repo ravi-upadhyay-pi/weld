@@ -4,7 +4,7 @@ namespace weld.engine.dynamic
 /// callback runs against the same immutable module graph as the owning rule.
 pub fn expand(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, index: u32, modules: Vec<weld.lang.ast.Module>) -> weld.model.action.ActionSpec
     needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let .Dynamic { inputs: declared, func_module, func_name } = spec.kind else { fail weld.error.msg("expected a dynamic action") }
+    let .Dynamic { inputs: declared, func_module, func_name, captures } = spec.kind else { fail weld.error.msg("expected a dynamic action") }
     let module = modules.find { m => m.file == func_module } ?? fail weld.error.msg("dynamic module '$func_module' was not loaded")
     let contents: Vec<weld.model.provider.ProviderValue> = []
     for id in declared {
@@ -17,14 +17,41 @@ pub fn expand(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.A
     let paths: Vec<weld.model.provider.ProviderValue> = []
     for output in spec.outputs { paths.push(.Str(output.short_path.clone())) }
     let args: Vec<(str, weld.model.provider.ProviderValue)> = [("inputs", .List(move contents)), ("outputs", .List(move paths))]
-    let result = weld.lang.eval.rule(module, modules, func_name, args, owner) catch { e => fail weld.error.from_diag(e, "") }
-    if result.calls.len() != 1 { fail weld.error.msg("dynamic rule '$func_name' must emit exactly one action") }
-    let action = weld.engine.analysis.lower(owner, index, result.calls[0], module, Map.new())?
-    if action.outputs != spec.outputs { fail weld.error.msg("dynamic rule '$func_name' changed declared outputs") }
-    if action.kind is .Dynamic { .. } || action.kind is .Map { .. } { fail weld.error.msg("dynamic rule '$func_name' must emit a concrete action") }
-    for id in weld.engine.plan.spec_inputs(owner, index, action, [])? {
-        if !declared.contains(id) { fail weld.error.msg("undeclared dynamic input '${id.canonical_rel_path()}'") }
+    if !captures.is_empty() {
+        let files: Vec<weld.model.provider.ProviderValue> = []
+        for id in captures { files.push(.Artifact(id.clone())) }
+        args.push(("captures", .List(move files)))
     }
-    action.local_only = action.local_only || spec.local_only
-    action
+    // Use a distinct owner for intermediate handles. Index zero in a callback
+    // must not alias the first static action in the declaring rule.
+    let inner = weld.model.label.ConfiguredLabel { target: owner.target.clone(), config_id: "${owner.config_id}:dynamic:$index" }
+    let result = weld.lang.eval.rule(module, modules, func_name, args, inner) catch { e => fail weld.error.from_diag(e, "") }
+    if result.calls.is_empty() { fail weld.error.msg("dynamic rule '$func_name' emitted no actions") }
+    let available: Set<weld.model.action.ArtifactId> = Set.new()
+    for id in declared { let _ = available.insert(id.clone()) }
+    for id in captures { let _ = available.insert(id.clone()) }
+    let steps: Vec<weld.model.action.Subaction> = []
+    let local_only = spec.local_only
+    for i in 0..result.calls.len() {
+        let single = result.calls.len() == 1
+        let label = if single { owner.clone() } else { inner.clone() }
+        let ordinal = if single { index } else { i.to_u32() }
+        let action = weld.engine.analysis.lower(label, ordinal, result.calls[i], module, Map.new())?
+        if action.kind is .Dynamic { .. } || action.kind is .Map { .. } || action.kind is .Sequence { .. } {
+            fail weld.error.msg("dynamic rule '$func_name' must emit concrete actions")
+        }
+        if i + 1 == result.calls.len() && action.outputs != spec.outputs { fail weld.error.msg("dynamic rule '$func_name' changed declared outputs") }
+        let refs = weld.engine.plan.spec_inputs(label, ordinal, action, [])?
+        for id in refs {
+            if !available.contains(id) { fail weld.error.msg("undeclared dynamic input '${id.canonical_rel_path()}'") }
+        }
+        local_only = local_only || action.local_only
+        if single { action.local_only = local_only; return action }
+        if action.kind is .Download { .. } || action.kind is .Extract { .. } { fail weld.error.msg("download archives outside dynamic callbacks") }
+        for output in action.outputs {
+            let _ = available.insert(.Declared { owner: label.clone(), action_idx: ordinal, short_path: output.short_path.clone() })
+        }
+        steps.push(weld.model.action.Subaction { spec: action, inputs: refs })
+    }
+    weld.model.action.ActionSpec { kind: .Sequence { owner: inner, steps }, local_only, ..spec.clone() }
 }
