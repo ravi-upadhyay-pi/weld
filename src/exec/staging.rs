@@ -456,8 +456,8 @@ fn capture_file(
     if !target_meta.is_file() {
         bail!("declared output '{label}' is not a regular file");
     }
-    let digest = cache.put_file(&resolved)?;
     let executable = is_executable(&target_meta);
+    let digest = cache.local().put_file_with_mode(&resolved, executable)?;
     Ok(ArtifactValue::File { digest, executable })
 }
 
@@ -492,11 +492,12 @@ fn walk_capture_dir(
         }
         if meta.is_file() {
             // `root` is already canonical within `exec_canon` and symlinks are filtered above.
-            let digest = cache.put_file(&path)?;
+            let executable = is_executable(&meta);
+            let digest = cache.local().put_file_with_mode(&path, executable)?;
             out.push(TreeEntry {
                 rel_path: rel,
                 digest,
-                executable: is_executable(&meta),
+                executable,
                 symlink_target: None,
             });
             continue;

@@ -144,7 +144,9 @@ impl LocalCache {
 
     fn populate_tree_file(&self, root: &Path, rel: &str, entry: &TreeEntry) -> Result<()> {
         let dest = prepare_entry_dest(root, rel)?;
-        let Some((verified, meta)) = self.verified_blob_with_meta(&entry.digest.sha256)? else {
+        let Some((verified, meta, matched_mode)) =
+            self.verified_blob_with_meta_for_mode(&entry.digest.sha256, entry.executable)?
+        else {
             bail!(
                 "missing CAS blob '{}' for tree entry '{rel}'",
                 entry.digest.sha256
@@ -156,9 +158,7 @@ impl LocalCache {
                 entry.digest.sha256
             );
         }
-        let link_source =
-            self.materialize_source_path(&entry.digest.sha256, &verified, entry.executable)?;
-        if fs::hard_link(&link_source, &dest).is_ok() {
+        if matched_mode && fs::hard_link(&verified, &dest).is_ok() {
             return Ok(());
         }
         let _exec_guard = entry.executable.then(lock_exec_write);

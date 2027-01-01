@@ -48,6 +48,7 @@ use crate::store::pool::ReaderPool;
 use crate::store::pool::fingerprints_match;
 use crate::store::pool::read_db_fingerprint;
 use crate::store::prune::PruneOutcome;
+use crate::store::prune::collect_frontier_cas_refs;
 use crate::store::prune::collect_owned_keys;
 use crate::store::prune::prune_dead_nodes_in_tx;
 use crate::store::schema::INCREMENTAL_VACUUM_PAGES;
@@ -82,6 +83,8 @@ pub use crate::model::PersistencePolicy;
 pub use crate::model::parse_persistence_policy;
 pub use crate::store::prune::LiveCasRefs;
 pub use crate::store::prune::collect_dropped_prune_seeds;
+pub use crate::store::prune::collect_frontier_cas_refs as collect_frontier_cas_refs_conn;
+pub use crate::store::prune::collect_frontier_cas_refs_from_db;
 pub use crate::store::prune::collect_live_cas_refs_from_db;
 pub(crate) use crate::store::schema::lock_state;
 
@@ -123,6 +126,11 @@ pub trait GraphStore: Send + Sync {
         prune_cas: bool,
         on_prune_cas: &mut dyn FnMut(&LiveCasRefs) -> Result<()>,
     ) -> Result<bool>;
+    fn with_frontier_cas_refs(
+        &self,
+        immutable_repos: &HashSet<RepoId>,
+        on_refs: &mut dyn FnMut(&LiveCasRefs) -> Result<()>,
+    ) -> Result<()>;
     fn apply_stats(&self, stats: &mut Stats);
 }
 
@@ -349,6 +357,23 @@ impl GraphSession {
             on_prune_cas(live_refs)?;
         }
         Ok(true)
+    }
+
+    /// Computes frontier CAS references while holding `commit_lock` and `graph.lock`.
+    pub fn with_frontier_cas_refs<T>(
+        &self,
+        immutable_repos: &HashSet<RepoId>,
+        on_refs: impl FnOnce(&LiveCasRefs) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.commit_lock.write();
+        let _lock = lock_state(&self.state_dir)?;
+        let refs = if !self.db_path.is_file() {
+            LiveCasRefs::default()
+        } else {
+            let conn = open_read_conn(&self.db_path)?;
+            collect_frontier_cas_refs(&conn, immutable_repos)?
+        };
+        on_refs(&refs)
     }
 
     fn refresh_monitor_fingerprint(&self) -> Result<DbFingerprint> {
@@ -1291,6 +1316,14 @@ impl GraphStore for GraphSession {
             prune_cas,
             |refs| on_prune_cas(refs),
         )
+    }
+
+    fn with_frontier_cas_refs(
+        &self,
+        immutable_repos: &HashSet<RepoId>,
+        on_refs: &mut dyn FnMut(&LiveCasRefs) -> Result<()>,
+    ) -> Result<()> {
+        GraphSession::with_frontier_cas_refs(self, immutable_repos, |refs| on_refs(refs))
     }
 
     fn apply_stats(&self, stats: &mut Stats) {

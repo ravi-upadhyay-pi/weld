@@ -11,6 +11,7 @@ pub mod testing;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -48,10 +49,11 @@ use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::daemon::PreparedRun;
 use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
+use crate::engine::commands::collect_immutable_repos;
 use crate::engine::commands::command_name;
 use crate::engine::commands::failed_output_from_error;
 use crate::engine::commands::parse_repo_overrides;
-use crate::engine::commands::resolve_stale_clean_days;
+use crate::engine::commands::resolve_stale_clean_policy;
 use crate::engine::commands::run_clean;
 use crate::engine::commands::run_clean_stale;
 use crate::engine::commands::run_clean_stale_locked;
@@ -67,6 +69,7 @@ use crate::fs_util::FileStamp;
 use crate::fs_util::canonicalize_clean;
 use crate::model::CacheUploadScope;
 use crate::model::CanonicalLabel;
+use crate::model::CasRetention;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
 use crate::model::DEFAULT_DAEMON_MAX_NODES;
@@ -317,10 +320,23 @@ fn execute_on_runtime_with_policy(
 ) -> Result<CommandOutput> {
     if let Command::Clean { stale: Some(stale) } = &args.command {
         progress.set_phase(BuildPhase::Resolving);
-        let days = resolve_stale_clean_days(&runtime.root_repo_dir, *stale)?;
+        let (days, cas_retention) = resolve_stale_clean_policy(&runtime.root_repo_dir, *stale)?;
         runtime.flush_state()?;
+        let immutable_repos = if days == 0 && cas_retention == CasRetention::Frontier {
+            let graph = runtime.resolve_repo_graph_cached(false, true, BTreeMap::new())?;
+            collect_immutable_repos(&graph)
+        } else {
+            HashSet::new()
+        };
         let _lock = lock_state(&runtime.out_dir)?;
-        return run_clean_stale_locked(&runtime.out_dir, &runtime.local_cache, days, start);
+        return run_clean_stale_locked(
+            &runtime.out_dir,
+            &runtime.local_cache,
+            days,
+            cas_retention,
+            &immutable_repos,
+            start,
+        );
     }
     let (output, ()) = run_session_command(
         runtime,
@@ -463,6 +479,20 @@ fn commit_session_state_with_policy(
     };
     if session.persistence_trigger.should_flush(event) {
         session.runtime.flush_state()?;
+        let frontier_retention = session
+            .runtime
+            .storage_config
+            .lock()
+            .is_some_and(|cfg| cfg.cas_retention == CasRetention::Frontier);
+        if frontier_retention && session.counters.actions_executed.load(Ordering::Relaxed) > 0 {
+            let immutable_repos = collect_immutable_repos(&session.repo_graph);
+            session
+                .store
+                .with_frontier_cas_refs(&immutable_repos, &mut |refs| {
+                    let _ = session.runtime.local_cache.prune_unreferenced(refs)?;
+                    Ok(())
+                })?;
+        }
     }
     Ok(())
 }

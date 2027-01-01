@@ -1006,3 +1006,89 @@ fn local_cache_action_cache_directory_manifest_round_trips() {
     // Assert: directory output and manifest round-trip losslessly.
     assert_eq!(loaded, Some(result));
 }
+
+#[cfg(unix)]
+#[test]
+fn put_file_with_mode_executable_stores_only_in_exec_shard_without_duplicating() {
+    // Arrange: write a script file and open a fresh local cache.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let src = dir.path().join("tool.sh");
+    let payload = b"#!/bin/sh\necho ok\n";
+    fs::write(&src, payload).unwrap();
+
+    // Act: ingest as executable and read through contains_blob, get_bytes, and get_to_file.
+    let digest = local.put_file_with_mode(&src, true).unwrap();
+    let exec_path = local.exec_blob_path(&digest.sha256).unwrap();
+    let ro_path = local.blob_path(&digest.sha256).unwrap();
+    let dest = dir.path().join("out/tool.sh");
+    let exists = local.contains_blob(&digest).unwrap();
+    let bytes = local.get_bytes(&digest).unwrap();
+    let materialized = local.get_to_file(&digest, &dest, true).unwrap();
+
+    // Assert: blob lives exclusively in cas/exec (0o555) and hardlinks directly to executable dest.
+    assert!(exec_path.is_file());
+    assert!(!ro_path.exists());
+    assert_eq!(
+        fs::metadata(&exec_path).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert!(exists);
+    assert_eq!(bytes.as_deref(), Some(&payload[..]));
+    assert!(materialized);
+    assert!(local.is_materialized_from_cas(&digest, &dest, true));
+}
+
+#[cfg(unix)]
+#[test]
+fn get_to_file_cross_mode_collision_copies_cleanly_between_peer_shards() {
+    // Arrange: store one payload exclusively in cas/exec and another exclusively in cas/sha256.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let exec_src = dir.path().join("exec.bin");
+    let ro_src = dir.path().join("ro.bin");
+    fs::write(&exec_src, b"exec-peer-payload").unwrap();
+    fs::write(&ro_src, b"ro-peer-payload").unwrap();
+    let exec_digest = local.put_file_with_mode(&exec_src, true).unwrap();
+    let ro_digest = local.put_file_with_mode(&ro_src, false).unwrap();
+    let exec_as_ro = dir.path().join("out/exec_as_ro");
+    let ro_as_exec = dir.path().join("out/ro_as_exec");
+
+    // Act: materialize each blob with the opposite executable bit.
+    let ok_exec_to_ro = local.get_to_file(&exec_digest, &exec_as_ro, false).unwrap();
+    let ok_ro_to_exec = local.get_to_file(&ro_digest, &ro_as_exec, true).unwrap();
+
+    // Assert: opposite-mode materializations copy without mutating or duplicating peer shards.
+    assert!(ok_exec_to_ro);
+    assert!(ok_ro_to_exec);
+    assert_eq!(fs::read(&exec_as_ro).unwrap(), b"exec-peer-payload");
+    assert_eq!(fs::read(&ro_as_exec).unwrap(), b"ro-peer-payload");
+    assert_eq!(
+        fs::metadata(&exec_as_ro).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(&ro_as_exec).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(!local.is_materialized_from_cas(&exec_digest, &exec_as_ro, false));
+    assert!(!local.is_materialized_from_cas(&ro_digest, &ro_as_exec, true));
+    assert!(!local.blob_path(&exec_digest.sha256).unwrap().exists());
+    assert!(!local.exec_blob_path(&ro_digest.sha256).unwrap().exists());
+    assert_eq!(
+        fs::metadata(local.exec_blob_path(&exec_digest.sha256).unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        fs::metadata(local.blob_path(&ro_digest.sha256).unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+}

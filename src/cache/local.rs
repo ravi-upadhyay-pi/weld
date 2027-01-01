@@ -146,18 +146,62 @@ impl LocalCache {
 
     /// Returns the canonical path and metadata of an existing verified CAS blob in a single `stat`.
     pub fn verified_blob_with_meta(&self, sha256: &str) -> Result<Option<(PathBuf, Metadata)>> {
-        let path = self.blob_path(sha256)?;
-        self.verify_blob_at(
-            path,
-            sha256,
-            #[cfg(unix)]
-            false,
-        )
+        Ok(self
+            .verified_blob_with_meta_for_mode(sha256, false)?
+            .map(|(path, meta, _)| (path, meta)))
     }
 
-    /// Returns the expected on-disk path for `sha256` without verifying contents.
+    /// Looks up a verified blob preferring the mode-matched shard (`cas/exec` for executables
+    /// on Unix) and falling back to the peer shard. The returned bool is true when the shard mode matches.
+    pub fn verified_blob_with_meta_for_mode(
+        &self,
+        sha256: &str,
+        executable: bool,
+    ) -> Result<Option<(PathBuf, Metadata, bool)>> {
+        #[cfg(unix)]
+        {
+            let (primary_path, primary_exec, peer_path, peer_exec) = if executable {
+                (
+                    self.exec_blob_path(sha256)?,
+                    true,
+                    self.blob_path(sha256)?,
+                    false,
+                )
+            } else {
+                (
+                    self.blob_path(sha256)?,
+                    false,
+                    self.exec_blob_path(sha256)?,
+                    true,
+                )
+            };
+            if let Some((path, meta)) = self.verify_blob_at(primary_path, sha256, primary_exec)? {
+                return Ok(Some((path, meta, true)));
+            }
+            if let Some((path, meta)) = self.verify_blob_at(peer_path, sha256, peer_exec)? {
+                return Ok(Some((path, meta, false)));
+            }
+            Ok(None)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = executable;
+            let path = self.blob_path(sha256)?;
+            Ok(self
+                .verify_blob_at(path, sha256)?
+                .map(|(path, meta)| (path, meta, true)))
+        }
+    }
+
+    /// Returns the expected on-disk path for `sha256` in the read-only shard without verifying contents.
     pub fn blob_path(&self, sha256: &str) -> Result<PathBuf> {
         sharded_blob_path(&self.cas_root, sha256)
+    }
+
+    /// Returns the expected on-disk path for `sha256` in the executable shard without verifying contents.
+    #[cfg(unix)]
+    pub fn exec_blob_path(&self, sha256: &str) -> Result<PathBuf> {
+        sharded_blob_path(&self.exec_cas_root, sha256)
     }
 
     /// Returns true if a verified blob with `digest.sha256` and matching size exists locally.
@@ -177,7 +221,7 @@ impl LocalCache {
         }
         let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
         tmp.write_all(bytes)?;
-        self.finalize_tmp_blob(tmp, &sha256)?;
+        self.finalize_tmp_blob_with_mode(tmp, &sha256, false)?;
         Ok(Digest { sha256, size_bytes })
     }
 
@@ -244,21 +288,31 @@ impl LocalCache {
 
     /// Streams `src_path` into a read-only CAS blob in a single read-and-hash pass.
     pub fn put_file(&self, src_path: &Path) -> Result<Digest> {
+        self.put_file_with_mode(src_path, false)
+    }
+
+    /// Streams `src_path` into the mode-matched CAS shard (`cas/exec` on Unix when `executable`).
+    pub fn put_file_with_mode(&self, src_path: &Path, executable: bool) -> Result<Digest> {
         let mut reader = File::open(src_path)
             .with_context(|| format!("open {} for CAS ingest", src_path.display()))?;
         let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
         let (sha256, size_bytes) = copy_and_hash(&mut reader, tmp.as_file_mut())
             .with_context(|| format!("hash and copy {}", src_path.display()))?;
-        self.finalize_tmp_blob(tmp, &sha256)?;
+        self.finalize_tmp_blob_with_mode(tmp, &sha256, executable)?;
         Ok(Digest { sha256, size_bytes })
     }
 
     /// Streams arbitrary bytes from `reader` directly into a read-only CAS blob in a single pass.
     pub fn put_reader(&self, reader: &mut impl Read) -> Result<Digest> {
+        self.put_reader_with_mode(reader, false)
+    }
+
+    /// Streams arbitrary bytes from `reader` into the mode-matched CAS shard in a single pass.
+    pub fn put_reader_with_mode(&self, reader: &mut impl Read, executable: bool) -> Result<Digest> {
         let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
         let (sha256, size_bytes) =
             copy_and_hash(reader, tmp.as_file_mut()).context("stream reader into CAS")?;
-        self.finalize_tmp_blob(tmp, &sha256)?;
+        self.finalize_tmp_blob_with_mode(tmp, &sha256, executable)?;
         Ok(Digest { sha256, size_bytes })
     }
 
@@ -274,39 +328,33 @@ impl LocalCache {
         })
     }
 
-    /// Reads and verifies a CAS blob into memory in a single pass.
+    /// Reads and verifies a CAS blob into memory in a single pass across peer shards.
     pub fn get_bytes(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
-        let path = self.blob_path(&digest.sha256)?;
-        let Some(meta) = self.stat_regular_blob(&path)? else {
-            return Ok(None);
-        };
-        let bytes = match fs::read(&path) {
-            Ok(bytes) if sha256_bytes(&bytes) == digest.sha256 => bytes,
-            _ => {
-                self.evict_blob(&path)?;
-                return Ok(None);
-            }
-        };
-        if bytes.len() as u64 != digest.size_bytes {
-            return Ok(None);
+        let primary = self.blob_path(&digest.sha256)?;
+        if let Some(bytes) = self.read_verified_blob_bytes(&primary, digest)? {
+            return Ok(Some(bytes));
         }
-        let (fresh_meta, touched) = touch_mtime_if_stale(&path, meta);
-        if touched {
-            self.insert_verified_stamp(path, BlobStamp::from_meta(&fresh_meta));
+        #[cfg(unix)]
+        {
+            let exec_path = self.exec_blob_path(&digest.sha256)?;
+            return self.read_verified_blob_bytes(&exec_path, digest);
         }
-        Ok(Some(bytes))
+        #[cfg(not(unix))]
+        Ok(None)
     }
 
-    /// Materializes a verified CAS blob to `dest` via hardlink (using `cas/exec` for executables on Unix).
+    /// Materializes a verified CAS blob to `dest`, hardlinking from the mode-matched shard
+    /// and copying only on a cross-mode collision in the peer shard.
     pub fn get_to_file(&self, digest: &Digest, dest: &Path, executable: bool) -> Result<bool> {
-        let Some((blob_path, meta)) = self.verified_blob_with_meta(&digest.sha256)? else {
+        let Some((blob_path, meta, _)) =
+            self.verified_blob_with_meta_for_mode(&digest.sha256, executable)?
+        else {
             return Ok(false);
         };
         if meta.len() != digest.size_bytes {
             return Ok(false);
         }
-        let source_path = self.materialize_source_path(&digest.sha256, &blob_path, executable)?;
-        link_or_copy_file(&source_path, dest, executable)?;
+        link_or_copy_file(&blob_path, dest, executable)?;
         Ok(true)
     }
 
@@ -342,7 +390,7 @@ impl LocalCache {
             let _ = remove_if_exists(&path);
             return Ok(None);
         }
-        self.finalize_tmp_blob(tmp, &actual_sha256)?;
+        self.finalize_tmp_blob_with_mode(tmp, &actual_sha256, false)?;
         Ok(Some(Digest {
             sha256: actual_sha256,
             size_bytes,
@@ -391,19 +439,25 @@ impl LocalCache {
         }
     }
 
-    pub(super) fn materialize_source_path(
-        &self,
-        sha256: &str,
-        blob_path: &Path,
-        executable: bool,
-    ) -> Result<PathBuf> {
-        #[cfg(unix)]
-        if executable {
-            return self.ensure_exec_blob(sha256, blob_path);
+    fn read_verified_blob_bytes(&self, path: &Path, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        let Some(meta) = self.stat_regular_blob(path)? else {
+            return Ok(None);
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) if sha256_bytes(&bytes) == digest.sha256 => bytes,
+            _ => {
+                self.evict_blob(path)?;
+                return Ok(None);
+            }
+        };
+        if bytes.len() as u64 != digest.size_bytes {
+            return Ok(None);
         }
-        #[cfg(not(unix))]
-        let _ = (sha256, executable);
-        Ok(blob_path.to_path_buf())
+        let (fresh_meta, touched) = touch_mtime_if_stale(path, meta);
+        if touched {
+            self.insert_verified_stamp(path.to_path_buf(), BlobStamp::from_meta(&fresh_meta));
+        }
+        Ok(Some(bytes))
     }
 
     fn verify_blob_at(
@@ -541,46 +595,49 @@ impl LocalCache {
         Ok(false)
     }
 
-    #[cfg(unix)]
-    fn exec_blob_path(&self, sha256: &str) -> Result<PathBuf> {
-        sharded_blob_path(&self.exec_cas_root, sha256)
-    }
-
-    #[cfg(unix)]
-    fn ensure_exec_blob(&self, sha256: &str, ro_blob: &Path) -> Result<PathBuf> {
-        let exec_path = self.exec_blob_path(sha256)?;
-        // Cache hits return without taking EXEC_FILE_LOCK; only slow-path creation opens a writable fd.
-        if let Some((existing, _)) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
-            return Ok(existing);
-        }
-        let parent = exec_path
-            .parent()
-            .ok_or_else(|| anyhow!("exec CAS blob has no parent: {}", exec_path.display()))?;
-        fs::create_dir_all(parent)?;
-        // Linux fork() inherits open writable fds before execve, so sibling spawns can hit ETXTBSY until close.
-        let _exec_guard = lock_exec_write();
-        if let Some((existing, _)) = self.verify_blob_at(exec_path.clone(), sha256, true)? {
-            return Ok(existing);
-        }
-        let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
-        let mut reader = File::open(ro_blob)
-            .with_context(|| format!("open {} for exec CAS materialization", ro_blob.display()))?;
-        io::copy(&mut reader, tmp.as_file_mut())
-            .with_context(|| format!("copy {} to exec CAS", ro_blob.display()))?;
-        if !self.install_or_verify_blob(tmp, &exec_path, sha256, true)? {
-            bail!(
-                "failed to install verified exec CAS blob {}",
-                exec_path.display()
-            );
-        }
-        Ok(exec_path)
-    }
-
-    fn finalize_tmp_blob(&self, tmp: NamedTempFile, sha256: &str) -> Result<()> {
-        if self.verified_blob_path(sha256)?.is_some() {
+    fn finalize_tmp_blob_with_mode(
+        &self,
+        tmp: NamedTempFile,
+        sha256: &str,
+        executable: bool,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        if executable {
+            let dest = self.exec_blob_path(sha256)?;
+            if self.verify_blob_at(dest.clone(), sha256, true)?.is_some() {
+                return Ok(());
+            }
+            let parent = dest
+                .parent()
+                .ok_or_else(|| anyhow!("exec CAS blob has no parent: {}", dest.display()))?;
+            fs::create_dir_all(parent)?;
+            // Linux fork() inherits open writable fds before execve, so sibling spawns can hit ETXTBSY until close.
+            let _exec_guard = lock_exec_write();
+            if self.verify_blob_at(dest.clone(), sha256, true)?.is_some() {
+                return Ok(());
+            }
+            if !self.install_or_verify_blob(tmp, &dest, sha256, true)? {
+                bail!(
+                    "failed to install verified exec CAS blob {}",
+                    dest.display()
+                );
+            }
             return Ok(());
         }
+        #[cfg(not(unix))]
+        let _ = executable;
         let dest = self.blob_path(sha256)?;
+        if self
+            .verify_blob_at(
+                dest.clone(),
+                sha256,
+                #[cfg(unix)]
+                false,
+            )?
+            .is_some()
+        {
+            return Ok(());
+        }
         let parent = dest
             .parent()
             .ok_or_else(|| anyhow!("CAS blob has no parent: {}", dest.display()))?;
@@ -629,7 +686,8 @@ impl BlobStreamWriter<'_> {
                 self.size_bytes
             );
         }
-        self.cache.finalize_tmp_blob(self.tmp, &actual_sha)
+        self.cache
+            .finalize_tmp_blob_with_mode(self.tmp, &actual_sha, false)
     }
 }
 

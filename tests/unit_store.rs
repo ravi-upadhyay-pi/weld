@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
@@ -19,15 +20,21 @@ use tempfile::tempdir;
 use super::GraphSession;
 use super::GraphStore;
 use super::collect_dropped_prune_seeds;
+use super::collect_frontier_cas_refs_from_db;
 use crate::cache::local::LocalCache;
+use crate::model::ActionKind;
 use crate::model::ActionResultValue;
+use crate::model::ActionSpec;
 use crate::model::AnalysisResult;
+use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
 use crate::model::Baseline;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
+use crate::model::CmdArgsSpec;
 use crate::model::ConfigId;
 use crate::model::ConfiguredLabel;
+use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::Edge;
 use crate::model::FileObservation;
@@ -1986,4 +1993,373 @@ fn extract_artifact_refs_from_blob_empty_or_unknown_tag_returns_error() {
     // Assert: both malformed blobs fail instead of silently dropping live CAS refs.
     assert!(empty_err.is_err());
     assert!(unknown_err.is_err());
+}
+
+#[test]
+fn collect_frontier_cas_refs_keeps_mutable_and_projected_boundary_evicting_immutable_internals() {
+    // Arrange: mutable app depending on immutable internal -> boundary -> copy_file and a projected archive entry.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let cache = LocalCache::open(dir.path()).unwrap();
+    let live_src = cache.put_bytes(b"live-root-src").unwrap();
+    let ext_src = cache.put_bytes(b"ext-src").unwrap();
+    let app_out = cache.put_bytes(b"app-out").unwrap();
+    let boundary_out = cache.put_bytes(b"boundary-out").unwrap();
+    let internal_out = cache.put_bytes(b"internal-out").unwrap();
+    let tool_blob = cache.put_bytes(b"tool-bin").unwrap();
+    let unused_doc = cache.put_bytes(b"unused-doc").unwrap();
+    let full_archive = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "bin/tool".to_string(),
+            digest: tool_blob.clone(),
+            executable: true,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "docs/huge.txt".to_string(),
+            digest: unused_doc.clone(),
+            executable: false,
+            symlink_target: None,
+        },
+    ])
+    .unwrap();
+    let store = GraphSession::open(&db_path, "/repo").unwrap();
+    let (run_1, _) = store.begin_run().unwrap();
+    let cfg = ConfigId("cfg".to_string());
+    let ext_repo = RepoId::parse("ext").unwrap();
+    let label = |repo: &RepoId, name: &str| ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "", name).unwrap(),
+        config: cfg.clone(),
+    };
+    let app_label = label(&RepoId::root(), "app");
+    let internal_label = label(&ext_repo, "internal");
+    let boundary_label = label(&ext_repo, "boundary");
+    let copy_label = label(&ext_repo, "copy");
+    let extract_label = label(&ext_repo, "extract");
+    let put_valid = |key: &Key, kind: KeyKind, value: Value, edges: Option<Vec<Edge>>| {
+        store
+            .put_node(
+                NodeRecord {
+                    key: key.encode(),
+                    kind,
+                    state: NodeState::Valid,
+                    value_rev: store.alloc_rev(),
+                    value: Some(Arc::new(value)),
+                    error: None,
+                    updated_run_id: run_1,
+                },
+                edges.map(Into::into),
+            )
+            .unwrap();
+    };
+    let run_spec = |idx: u32, short_path: &str| ActionSpec {
+        idx,
+        category: "Run".to_string(),
+        identifier: short_path.to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: short_path.to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::Run {
+            cmd: CmdArgsSpec::default(),
+            env: BTreeMap::new(),
+            cwd: None,
+            local_only: false,
+            allow_cache_upload: true,
+        },
+    };
+    let copy_spec = ActionSpec {
+        idx: 0,
+        category: "Copy".to_string(),
+        identifier: "copied".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "copied.txt".to_string(),
+            is_dir: false,
+        }],
+        kind: ActionKind::CopyFile {
+            src: ArtifactId::Declared {
+                owner: boundary_label.clone(),
+                action_idx: 0,
+                short_path: "boundary.txt".to_string(),
+                is_dir: false,
+            },
+            output_idx: 0,
+        },
+    };
+    let extract_spec = ActionSpec {
+        idx: 0,
+        category: "Extract".to_string(),
+        identifier: "archive".to_string(),
+        outputs: vec![DeclaredOutput {
+            short_path: "sdk".to_string(),
+            is_dir: true,
+        }],
+        kind: ActionKind::ExtractArchive {
+            archive: ArtifactId::Source {
+                repo: ext_repo.clone(),
+                path: "sdk.tar.gz".to_string(),
+                package: String::new(),
+            },
+            strip_prefix: String::new(),
+            format: None,
+            output_idx: 0,
+        },
+    };
+    let analysis_with = |action: ActionSpec| {
+        let mut analysis = empty_analysis(ProviderMap::new());
+        analysis.actions.push(action);
+        Value::TargetAnalysis(analysis)
+    };
+    put_valid(
+        &Key::SourceFile {
+            repo: RepoId::root(),
+            path: "main.rs".to_string(),
+        },
+        KeyKind::SourceFile,
+        Value::SourceFile(FileObservation::File {
+            sha256: live_src.sha256.clone(),
+            executable: false,
+        }),
+        None,
+    );
+    put_valid(
+        &Key::SourceFile {
+            repo: ext_repo.clone(),
+            path: "ext.txt".to_string(),
+        },
+        KeyKind::SourceFile,
+        Value::SourceFile(FileObservation::File {
+            sha256: ext_src.sha256.clone(),
+            executable: false,
+        }),
+        None,
+    );
+    put_valid(
+        &Key::TargetAnalysis {
+            label: internal_label.clone(),
+        },
+        KeyKind::TargetAnalysis,
+        analysis_with(run_spec(0, "internal.txt")),
+        Some(Vec::new()),
+    );
+    put_valid(
+        &Key::TargetAnalysis {
+            label: boundary_label.clone(),
+        },
+        KeyKind::TargetAnalysis,
+        analysis_with(run_spec(0, "boundary.txt")),
+        Some(Vec::new()),
+    );
+    put_valid(
+        &Key::TargetAnalysis {
+            label: copy_label.clone(),
+        },
+        KeyKind::TargetAnalysis,
+        analysis_with(copy_spec),
+        Some(Vec::new()),
+    );
+    put_valid(
+        &Key::TargetAnalysis {
+            label: extract_label.clone(),
+        },
+        KeyKind::TargetAnalysis,
+        analysis_with(extract_spec),
+        Some(Vec::new()),
+    );
+    let internal_key = Key::ActionExec {
+        owner: internal_label.clone(),
+        action_idx: 0,
+    };
+    let internal_digest = "c".repeat(64);
+    put_valid(
+        &internal_key,
+        KeyKind::ActionExec,
+        Value::ActionExec(ActionResultValue {
+            action_digest: internal_digest.clone(),
+            outputs: BTreeMap::from([(
+                "internal.txt".to_string(),
+                ArtifactValue::File {
+                    digest: internal_out.clone(),
+                    executable: false,
+                },
+            )]),
+            duration_ms: 1,
+        }),
+        Some(Vec::new()),
+    );
+    let boundary_key = Key::ActionExec {
+        owner: boundary_label.clone(),
+        action_idx: 0,
+    };
+    let boundary_digest = "b".repeat(64);
+    let boundary_proj = Key::ArtifactProjection {
+        owner: boundary_label,
+        action_idx: 0,
+        output_short_path: "boundary.txt".to_string(),
+        sub_path: String::new(),
+    };
+    put_valid(
+        &boundary_key,
+        KeyKind::ActionExec,
+        Value::ActionExec(ActionResultValue {
+            action_digest: boundary_digest.clone(),
+            outputs: BTreeMap::from([(
+                "boundary.txt".to_string(),
+                ArtifactValue::File {
+                    digest: boundary_out.clone(),
+                    executable: false,
+                },
+            )]),
+            duration_ms: 1,
+        }),
+        Some(vec![Edge {
+            ordinal: 0,
+            dep_key: internal_key.encode(),
+            observed_rev: 1,
+        }]),
+    );
+    put_valid(
+        &boundary_proj,
+        KeyKind::ArtifactProjection,
+        Value::ArtifactProjection(ArtifactValue::File {
+            digest: boundary_out.clone(),
+            executable: false,
+        }),
+        Some(vec![Edge {
+            ordinal: 0,
+            dep_key: boundary_key.encode(),
+            observed_rev: 1,
+        }]),
+    );
+    let copy_key = Key::ActionExec {
+        owner: copy_label.clone(),
+        action_idx: 0,
+    };
+    let copy_proj = Key::ArtifactProjection {
+        owner: copy_label,
+        action_idx: 0,
+        output_short_path: "copied.txt".to_string(),
+        sub_path: String::new(),
+    };
+    put_valid(
+        &copy_key,
+        KeyKind::ActionExec,
+        Value::ActionExec(ActionResultValue {
+            action_digest: String::new(),
+            outputs: BTreeMap::from([(
+                "copied.txt".to_string(),
+                ArtifactValue::File {
+                    digest: boundary_out.clone(),
+                    executable: false,
+                },
+            )]),
+            duration_ms: 1,
+        }),
+        Some(vec![Edge {
+            ordinal: 0,
+            dep_key: boundary_proj.encode(),
+            observed_rev: 1,
+        }]),
+    );
+    put_valid(
+        &copy_proj,
+        KeyKind::ArtifactProjection,
+        Value::ArtifactProjection(ArtifactValue::File {
+            digest: boundary_out.clone(),
+            executable: false,
+        }),
+        Some(vec![Edge {
+            ordinal: 0,
+            dep_key: copy_key.encode(),
+            observed_rev: 1,
+        }]),
+    );
+    let extract_key = Key::ActionExec {
+        owner: extract_label.clone(),
+        action_idx: 0,
+    };
+    let tool_proj = Key::ArtifactProjection {
+        owner: extract_label,
+        action_idx: 0,
+        output_short_path: "sdk".to_string(),
+        sub_path: "bin/tool".to_string(),
+    };
+    put_valid(
+        &extract_key,
+        KeyKind::ActionExec,
+        Value::ActionExec(ActionResultValue {
+            action_digest: String::new(),
+            outputs: BTreeMap::from([(
+                "sdk".to_string(),
+                ArtifactValue::Directory {
+                    manifest: full_archive.clone(),
+                },
+            )]),
+            duration_ms: 1,
+        }),
+        Some(Vec::new()),
+    );
+    put_valid(
+        &tool_proj,
+        KeyKind::ArtifactProjection,
+        Value::ArtifactProjection(ArtifactValue::File {
+            digest: tool_blob.clone(),
+            executable: true,
+        }),
+        Some(vec![Edge {
+            ordinal: 0,
+            dep_key: extract_key.encode(),
+            observed_rev: 1,
+        }]),
+    );
+    let app_digest = "a".repeat(64);
+    put_valid(
+        &Key::ActionExec {
+            owner: app_label,
+            action_idx: 0,
+        },
+        KeyKind::ActionExec,
+        Value::ActionExec(ActionResultValue {
+            action_digest: app_digest.clone(),
+            outputs: BTreeMap::from([(
+                "app.txt".to_string(),
+                ArtifactValue::File {
+                    digest: app_out.clone(),
+                    executable: false,
+                },
+            )]),
+            duration_ms: 1,
+        }),
+        Some(vec![
+            Edge {
+                ordinal: 0,
+                dep_key: copy_proj.encode(),
+                observed_rev: 1,
+            },
+            Edge {
+                ordinal: 1,
+                dep_key: tool_proj.encode(),
+                observed_rev: 1,
+            },
+        ]),
+    );
+    store.commit().unwrap();
+    let immutable = HashSet::from([ext_repo]);
+
+    // Act: compute frontier CAS refs from the committed graph database.
+    let refs = collect_frontier_cas_refs_from_db(&db_path, &immutable).unwrap();
+
+    // Assert: mutable + boundary + projected tool stay live; internal/unused archive/ext source drop; graph stays intact.
+    assert!(refs.blobs.contains(&live_src.sha256));
+    assert!(refs.blobs.contains(&app_out.sha256));
+    assert!(refs.blobs.contains(&boundary_out.sha256));
+    assert!(refs.blobs.contains(&tool_blob.sha256));
+    assert!(!refs.blobs.contains(&internal_out.sha256));
+    assert!(!refs.blobs.contains(&unused_doc.sha256));
+    assert!(!refs.blobs.contains(&ext_src.sha256));
+    assert!(!refs.trees.contains(&full_archive.tree_digest.sha256));
+    assert!(refs.actions.contains(&app_digest));
+    assert!(refs.actions.contains(&boundary_digest));
+    assert!(!refs.actions.contains(&internal_digest));
+    assert!(store.get_node(&internal_key.encode()).unwrap().is_some());
 }

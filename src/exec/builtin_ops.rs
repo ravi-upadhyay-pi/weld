@@ -133,7 +133,15 @@ pub fn execute_builtin_action_with_tsets(
             output_idx,
         } => {
             let output = require_output(&action.outputs, *output_idx)?;
-            let digest = download_verified(urls, sha256, *size_bytes, exec_root, cache, offline)?;
+            let digest = download_verified(
+                urls,
+                sha256,
+                *size_bytes,
+                *executable,
+                exec_root,
+                cache,
+                offline,
+            )?;
             Ok(single_output(
                 output,
                 ArtifactValue::File {
@@ -294,6 +302,7 @@ fn download_verified(
     urls: &[String],
     sha256: &str,
     size_bytes: Option<u64>,
+    executable: bool,
     exec_root: &Path,
     cache: &LayeredCache,
     offline: bool,
@@ -312,7 +321,7 @@ fn download_verified(
     for url in urls {
         match download_url_verified(url, sha256, size_bytes, exec_root) {
             Ok(tmp) => {
-                let digest = cache.put_file(&tmp)?;
+                let digest = cache.local().put_file_with_mode(&tmp, executable)?;
                 cache.save_download_cache(sha256, &tmp)?;
                 return Ok(digest);
             }

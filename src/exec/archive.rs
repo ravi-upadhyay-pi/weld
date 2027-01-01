@@ -269,8 +269,9 @@ fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<T
             continue;
         }
         if entry_type == EntryType::Regular || entry_type == EntryType::Continuous {
-            let digest = cache.local().put_reader(&mut entry)?;
-            tracker.record_file(&rel, digest, (mode & 0o111) != 0)?;
+            let executable = (mode & 0o111) != 0;
+            let digest = cache.local().put_reader_with_mode(&mut entry, executable)?;
+            tracker.record_file(&rel, digest, executable)?;
         }
     }
     // Drain trailing tar padding and compressed trailers so piped decompressors exit cleanly and verify checksums.
@@ -311,8 +312,9 @@ fn extract_zip(file: &mut File, strip: &str, cache: &LayeredCache) -> Result<Tre
             tracker.record_symlink(&rel, &link_target)?;
             continue;
         }
-        let digest = store_zip_entry(file, &entry, cache)?;
-        tracker.record_file(&rel, digest, is_unix && (unix_mode & 0o111) != 0)?;
+        let executable = is_unix && (unix_mode & 0o111) != 0;
+        let digest = store_zip_entry(file, &entry, executable, cache)?;
+        tracker.record_file(&rel, digest, executable)?;
     }
     tracker.finish()
 }
@@ -441,6 +443,7 @@ fn seek_zip_entry_data(
 fn store_zip_entry(
     file: &mut File,
     entry: &ZipCdEntry<'_>,
+    executable: bool,
     cache: &LayeredCache,
 ) -> Result<Digest> {
     with_zip_entry_reader(
@@ -448,7 +451,9 @@ fn store_zip_entry(
         entry,
         entry.uncomp_size.saturating_add(1),
         |mut reader| {
-            let digest = cache.local().put_reader(&mut reader)?;
+            let digest = cache
+                .local()
+                .put_reader_with_mode(&mut reader, executable)?;
             let size = digest.size_bytes;
             Ok((digest, size))
         },

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -40,6 +41,7 @@ use crate::model::ActionFailure;
 use crate::model::ArtifactId;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
+use crate::model::CasRetention;
 use crate::model::CleanReport;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
@@ -50,12 +52,14 @@ use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
 use crate::model::ProviderValue;
+use crate::model::RepoId;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
 use crate::model::TSet;
 use crate::model::Value;
 use crate::repo::DefaultRepoResolver;
+use crate::repo::RepoGraph;
 use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
@@ -67,6 +71,7 @@ use crate::repo::manifest::LockedRepo;
 use crate::repo::manifest::format_lock_file;
 use crate::repo::user_config_path;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
+use crate::store::collect_frontier_cas_refs_from_db;
 use crate::store::collect_live_cas_refs_from_db;
 use crate::store::lock_state;
 
@@ -641,24 +646,52 @@ pub(super) fn run_clean_stale(
     stale_arg: StaleCleanArg,
     start: Instant,
 ) -> Result<CommandOutput> {
-    let days = resolve_stale_clean_days(repo_root, stale_arg)?;
+    let (days, cas_retention) = resolve_stale_clean_policy(repo_root, stale_arg)?;
     let out_dir = checked_out_dir(repo_root, "clean")?;
     if !out_dir.is_dir() {
         return Ok(clean_stale_output(SweepStats::default(), start));
     }
+    let immutable_repos = if days == 0 && cas_retention == CasRetention::Frontier {
+        let resolver = DefaultRepoResolver::new(GitCache::default_location()?);
+        let graph = resolver.resolve(
+            repo_root,
+            &ResolveOptions {
+                offline: true,
+                user_config_path: user_config_path(),
+                ..ResolveOptions::default()
+            },
+        )?;
+        collect_immutable_repos(&graph)
+    } else {
+        HashSet::new()
+    };
     let _lock = lock_state(&out_dir)?;
     let local_cache = LocalCache::open(&out_dir)?;
-    run_clean_stale_locked(&out_dir, &local_cache, days, start)
+    run_clean_stale_locked(
+        &out_dir,
+        &local_cache,
+        days,
+        cas_retention,
+        &immutable_repos,
+        start,
+    )
 }
 
 pub(super) fn run_clean_stale_locked(
     out_dir: &Path,
     local_cache: &LocalCache,
     days: u32,
+    cas_retention: CasRetention,
+    immutable_repos: &HashSet<RepoId>,
     start: Instant,
 ) -> Result<CommandOutput> {
     let swept = if days == 0 {
-        let live_refs = collect_live_cas_refs_from_db(&out_dir.join("graph.db"))?;
+        let db_path = out_dir.join("graph.db");
+        let live_refs = if cas_retention == CasRetention::Frontier {
+            collect_frontier_cas_refs_from_db(&db_path, immutable_repos)?
+        } else {
+            collect_live_cas_refs_from_db(&db_path)?
+        };
         let mut stats = local_cache.prune_unreferenced(&live_refs)?;
         let tmp_stats = local_cache.sweep_tmp_older_than(TMP_STALE_ZERO_AGE)?;
         stats.entries_removed += tmp_stats.entries_removed;
@@ -670,15 +703,25 @@ pub(super) fn run_clean_stale_locked(
     Ok(clean_stale_output(swept, start))
 }
 
-pub(super) fn resolve_stale_clean_days(repo_root: &Path, stale_arg: StaleCleanArg) -> Result<u32> {
-    match stale_arg {
-        StaleCleanArg::Days(days) => Ok(days),
-        StaleCleanArg::ConfigDefault => Ok(load_effective_storage_config(
-            repo_root,
-            user_config_path().as_deref(),
-        )?
-        .stale_cas_days),
-    }
+pub(super) fn resolve_stale_clean_policy(
+    repo_root: &Path,
+    stale_arg: StaleCleanArg,
+) -> Result<(u32, CasRetention)> {
+    let storage = load_effective_storage_config(repo_root, user_config_path().as_deref())?;
+    let days = match stale_arg {
+        StaleCleanArg::Days(days) => days,
+        StaleCleanArg::ConfigDefault => storage.stale_cas_days,
+    };
+    Ok((days, storage.cas_retention))
+}
+
+pub(super) fn collect_immutable_repos(graph: &RepoGraph) -> HashSet<RepoId> {
+    graph
+        .repos
+        .keys()
+        .filter(|repo| graph.is_immutable(repo))
+        .cloned()
+        .collect()
 }
 
 pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Result<CommandOutput> {

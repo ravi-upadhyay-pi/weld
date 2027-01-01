@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::path::Path;
 
 use anyhow::Context;
@@ -11,9 +13,11 @@ use rusqlite::Result as RusqliteResult;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 
+use crate::model::ConfiguredLabel;
 use crate::model::FileObservation;
 use crate::model::Key;
 use crate::model::KeyKind;
+use crate::model::RepoId;
 use crate::model::TSetNode;
 use crate::model::TreeManifest;
 use crate::model::Value;
@@ -41,6 +45,82 @@ pub(crate) struct PruneOutcome {
 
 /// Computes live CAS references from `db_path`, returning empty refs if the DB does not exist yet.
 pub fn collect_live_cas_refs_from_db(db_path: &Path) -> Result<LiveCasRefs> {
+    with_compatible_read_conn(db_path, |conn| {
+        let mut refs = collect_live_artifact_refs(conn)?;
+        collect_tree_entry_blobs(conn, &refs.trees, &mut refs.blobs)?;
+        collect_live_source_blobs(conn, &mut refs.blobs)?;
+        Ok(refs)
+    })
+}
+
+/// Computes frontier CAS references from `db_path`, returning empty refs if the DB does not exist yet.
+pub fn collect_frontier_cas_refs_from_db(
+    db_path: &Path,
+    immutable_repos: &HashSet<RepoId>,
+) -> Result<LiveCasRefs> {
+    with_compatible_read_conn(db_path, |conn| {
+        collect_frontier_cas_refs(conn, immutable_repos)
+    })
+}
+
+/// Computes CAS references for the mutable workspace and its direct immutable boundary while
+/// keeping `graph.db` intact. Subpath directory projections retain only the projected entry.
+pub fn collect_frontier_cas_refs(
+    conn: &Connection,
+    immutable_repos: &HashSet<RepoId>,
+) -> Result<LiveCasRefs> {
+    let mut refs = LiveCasRefs::default();
+    collect_mutable_source_blobs(conn, immutable_repos, &mut refs.blobs)?;
+    collect_mutable_action_refs(conn, immutable_repos, &mut refs)?;
+    let mut queue = collect_mutable_to_immutable_seeds(conn, immutable_repos)?;
+    let mut visited = HashSet::new();
+    let mut forwarding_cache: HashMap<ConfiguredLabel, HashMap<u32, bool>> = HashMap::new();
+    while let Some(key_blob) = queue.pop_front() {
+        if !visited.insert(key_blob.clone()) {
+            continue;
+        }
+        let Ok(key) = Key::decode(&key_blob) else {
+            continue;
+        };
+        let Some((node_id, value_blob)) = read_node_id_and_blob(conn, &key_blob)? else {
+            continue;
+        };
+        if let Some(blob) = value_blob {
+            extract_artifact_refs_from_blob(
+                &key_blob,
+                &blob,
+                &mut refs.blobs,
+                &mut refs.trees,
+                &mut refs.actions,
+            )?;
+        }
+        match key {
+            Key::ArtifactProjection {
+                owner,
+                action_idx,
+                sub_path,
+                ..
+            } => {
+                if sub_path.is_empty() && immutable_repos.contains(&owner.target.repo) {
+                    queue.push_back(Key::ActionExec { owner, action_idx }.encode());
+                }
+            }
+            Key::ActionExec { owner, action_idx } => {
+                if is_forwarding_action(conn, &owner, action_idx, &mut forwarding_cache)? {
+                    enqueue_immutable_artifact_deps(conn, node_id, immutable_repos, &mut queue)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_tree_entry_blobs(conn, &refs.trees, &mut refs.blobs)?;
+    Ok(refs)
+}
+
+fn with_compatible_read_conn(
+    db_path: &Path,
+    read: impl FnOnce(&Connection) -> Result<LiveCasRefs>,
+) -> Result<LiveCasRefs> {
     if !db_path.is_file() {
         return Ok(LiveCasRefs::default());
     }
@@ -51,10 +131,7 @@ pub fn collect_live_cas_refs_from_db(db_path: &Path) -> Result<LiveCasRefs> {
             db_path.display()
         );
     }
-    let mut refs = collect_live_artifact_refs(&conn)?;
-    collect_tree_entry_blobs(&conn, &refs.trees, &mut refs.blobs)?;
-    collect_live_source_blobs(&conn, &mut refs.blobs)?;
-    Ok(refs)
+    read(&conn)
 }
 
 /// Computes encoded keys for owned downstream nodes dropped when overwriting `old` with `new`.
@@ -362,6 +439,182 @@ fn collect_live_source_blobs(conn: &Connection, blobs_out: &mut BTreeSet<String>
         }
         Ok(())
     })
+}
+
+fn collect_mutable_source_blobs(
+    conn: &Connection,
+    immutable_repos: &HashSet<RepoId>,
+    blobs_out: &mut BTreeSet<String>,
+) -> Result<()> {
+    for_each_node_blob_by_kinds(conn, &[KeyKind::SourceFile], |key_blob, blob| {
+        let Ok(Key::SourceFile { repo, .. }) = Key::decode(key_blob) else {
+            return Ok(());
+        };
+        if immutable_repos.contains(&repo) {
+            return Ok(());
+        }
+        let decoded = decode_value_blob(key_blob, blob, &|_| Ok(None))?;
+        if let Value::SourceFile(FileObservation::File { sha256, .. }) = decoded.as_ref() {
+            blobs_out.insert(sha256.clone());
+        }
+        Ok(())
+    })
+}
+
+fn collect_mutable_action_refs(
+    conn: &Connection,
+    immutable_repos: &HashSet<RepoId>,
+    refs: &mut LiveCasRefs,
+) -> Result<()> {
+    for_each_node_blob_by_kinds(conn, &[KeyKind::ActionExec], |key_blob, blob| {
+        let Ok(Key::ActionExec { owner, .. }) = Key::decode(key_blob) else {
+            return Ok(());
+        };
+        if immutable_repos.contains(&owner.target.repo) {
+            return Ok(());
+        }
+        extract_artifact_refs_from_blob(
+            key_blob,
+            blob,
+            &mut refs.blobs,
+            &mut refs.trees,
+            &mut refs.actions,
+        )
+    })
+}
+
+fn collect_mutable_to_immutable_seeds(
+    conn: &Connection,
+    immutable_repos: &HashSet<RepoId>,
+) -> Result<VecDeque<Vec<u8>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT owner.key_blob, dep.key_blob
+         FROM edges e
+         JOIN nodes owner ON owner.node_id = e.node_id
+         JOIN nodes dep ON dep.node_id = e.dep_id
+         WHERE owner.kind IN (?1, ?2, ?3, ?4, ?5)
+           AND dep.kind IN (?6, ?7)",
+    )?;
+    let mut rows = stmt.query(params![
+        KeyKind::ActionExec.as_i64(),
+        KeyKind::TargetAnalysis.as_i64(),
+        KeyKind::MapDiscover.as_i64(),
+        KeyKind::DynamicPlan.as_i64(),
+        KeyKind::MapItem.as_i64(),
+        KeyKind::ActionExec.as_i64(),
+        KeyKind::ArtifactProjection.as_i64(),
+    ])?;
+    let mut queue = VecDeque::new();
+    while let Some(row) = rows.next()? {
+        let owner_blob = row.get_ref(0)?.as_blob()?;
+        let dep_blob = row.get_ref(1)?.as_blob()?;
+        let (Ok(owner_key), Ok(dep_key)) = (Key::decode(owner_blob), Key::decode(dep_blob)) else {
+            continue;
+        };
+        if key_repo(&owner_key).is_some_and(|repo| !immutable_repos.contains(repo))
+            && key_repo(&dep_key).is_some_and(|repo| immutable_repos.contains(repo))
+        {
+            queue.push_back(dep_blob.to_vec());
+        }
+    }
+    Ok(queue)
+}
+
+fn enqueue_immutable_artifact_deps(
+    conn: &Connection,
+    node_id: i64,
+    immutable_repos: &HashSet<RepoId>,
+    queue: &mut VecDeque<Vec<u8>>,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT dep.key_blob
+         FROM edges e
+         JOIN nodes dep ON dep.node_id = e.dep_id
+         WHERE e.node_id = ?1
+           AND dep.kind IN (?2, ?3)",
+    )?;
+    let mut rows = stmt.query(params![
+        node_id,
+        KeyKind::ActionExec.as_i64(),
+        KeyKind::ArtifactProjection.as_i64(),
+    ])?;
+    while let Some(row) = rows.next()? {
+        let dep_blob = row.get_ref(0)?.as_blob()?;
+        if let Ok(dep_key) = Key::decode(dep_blob)
+            && key_repo(&dep_key).is_some_and(|repo| immutable_repos.contains(repo))
+        {
+            queue.push_back(dep_blob.to_vec());
+        }
+    }
+    Ok(())
+}
+
+fn is_forwarding_action(
+    conn: &Connection,
+    owner: &ConfiguredLabel,
+    action_idx: u32,
+    cache: &mut HashMap<ConfiguredLabel, HashMap<u32, bool>>,
+) -> Result<bool> {
+    if let Some(actions) = cache.get(owner) {
+        return Ok(actions.get(&action_idx).copied().unwrap_or(false));
+    }
+    let mut actions_map = HashMap::new();
+    let analysis_key = Key::TargetAnalysis {
+        label: owner.clone(),
+    }
+    .encode();
+    if let Some((_, Some(blob))) = read_node_id_and_blob(conn, &analysis_key)?
+        && let Value::TargetAnalysis(analysis) =
+            decode_value_blob(&analysis_key, &blob, &|_| Ok(None))?.as_ref()
+    {
+        for action in &analysis.actions {
+            actions_map.insert(action.idx, action.kind.forwards_input_blobs());
+        }
+        for dynamic in &analysis.dynamics {
+            let dyn_key = Key::DynamicPlan {
+                owner: owner.clone(),
+                dynamic_idx: dynamic.dynamic_idx,
+            }
+            .encode();
+            if let Some((_, Some(dyn_blob))) = read_node_id_and_blob(conn, &dyn_key)?
+                && let Value::DynamicPlan { actions } =
+                    decode_value_blob(&dyn_key, &dyn_blob, &|_| Ok(None))?.as_ref()
+            {
+                for action in actions {
+                    actions_map.insert(action.idx, action.kind.forwards_input_blobs());
+                }
+            }
+        }
+    }
+    let result = actions_map.get(&action_idx).copied().unwrap_or(false);
+    cache.insert(owner.clone(), actions_map);
+    Ok(result)
+}
+
+fn read_node_id_and_blob(
+    conn: &Connection,
+    key_blob: &[u8],
+) -> Result<Option<(i64, Option<Vec<u8>>)>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT node_id, value_blob FROM nodes WHERE key_blob = ?1")?;
+    let mut rows = stmt.query(params![key_blob])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    Ok(Some((row.get(0)?, row.get(1)?)))
+}
+
+fn key_repo(key: &Key) -> Option<&RepoId> {
+    match key {
+        Key::SourceFile { repo, .. } => Some(repo),
+        Key::ActionExec { owner, .. }
+        | Key::ArtifactProjection { owner, .. }
+        | Key::MapDiscover { owner, .. }
+        | Key::MapItem { owner, .. }
+        | Key::DynamicPlan { owner, .. } => Some(&owner.target.repo),
+        Key::TargetAnalysis { label } => Some(&label.target.repo),
+        _ => None,
+    }
 }
 
 fn prune_orphaned_tree_manifests(
