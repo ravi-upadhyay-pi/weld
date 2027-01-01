@@ -25,6 +25,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::ensure;
 use clap::Parser;
@@ -100,7 +101,9 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
             ..
         }
     );
-    if daemon::is_daemon_eligible(parsed) {
+    if daemon::is_daemon_eligible(parsed)
+        && let Ok(raw_args) = collect_utf8_args()
+    {
         return run_via_daemon(
             parsed,
             &repo_root,
@@ -109,6 +112,7 @@ fn run(parsed: &CliArgs) -> Result<ExitCode> {
             stream_events,
             show_outputs,
             &progress,
+            &raw_args,
         );
     }
     run_direct(parsed, &repo_root, &cwd, ui_ctx, show_outputs, &progress)
@@ -232,10 +236,10 @@ fn run_via_daemon(
     stream_events: bool,
     show_outputs: bool,
     progress: &ProgressReporter,
+    raw_args: &[String],
 ) -> Result<ExitCode> {
-    let raw_args: Vec<String> = env::args().collect();
     let guard = ProgressFinishGuard::start(progress);
-    let resp = daemon::run_command_via_daemon(repo_root, &raw_args, cwd, stream_events, progress)?;
+    let resp = daemon::run_command_via_daemon(repo_root, raw_args, cwd, stream_events, progress)?;
     drop(guard);
     let decoded_output = resp.decode_output()?;
     if let Some(run_exec) = resp.run_exec {
@@ -261,28 +265,34 @@ fn run_direct(
     show_outputs: bool,
     progress: &ProgressReporter,
 ) -> Result<ExitCode> {
-    if matches!(parsed.command, Command::Run { .. }) {
-        let guard = ProgressFinishGuard::start(progress);
-        let (output, run_exec) =
-            engine::prepare_run_with_progress_in_root(repo_root, parsed, cwd, progress)?;
-        drop(guard);
-        if let Some(run_exec) = run_exec {
-            return exec_prepared_run(parsed, cwd, Some(output), run_exec);
-        }
-        finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
-        return Ok(ExitCode::FAILURE);
-    }
     let guard = ProgressFinishGuard::start(progress);
-    let output = engine::execute_with_progress_in_root(repo_root, parsed, cwd, progress)?;
+    let (output, run_exec) = if matches!(parsed.command, Command::Run { .. }) {
+        engine::prepare_run_with_progress_in_root(repo_root, parsed, cwd, progress)?
+    } else {
+        (
+            engine::execute_with_progress_in_root(repo_root, parsed, cwd, progress)?,
+            None,
+        )
+    };
     drop(guard);
+    if let Some(run_exec) = run_exec {
+        return exec_prepared_run(parsed, cwd, Some(output), run_exec);
+    }
     finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
     Ok(if output.ok {
         ExitCode::SUCCESS
-    } else if let Some(code) = output.run_exit_code {
-        ExitCode::from(code.clamp(1, 255) as u8)
     } else {
         ExitCode::FAILURE
     })
+}
+
+pub(crate) fn collect_utf8_args() -> Result<Vec<String>> {
+    env::args_os()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|raw| anyhow!("argument is not valid UTF-8: {}", raw.to_string_lossy()))
+        })
+        .collect()
 }
 
 pub(crate) fn finalize_command_output(
@@ -373,7 +383,7 @@ fn exec_prepared_run(
     })
 }
 
-pub(crate) fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
+fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
     if fs::metadata(dest).is_ok_and(|meta| meta.is_dir())
         || fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir())
     {

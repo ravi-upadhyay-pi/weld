@@ -6,7 +6,6 @@ mod protocol;
 #[cfg(unix)]
 mod server;
 
-use std::env;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -19,6 +18,7 @@ use crate::cli::Command;
 use crate::cli::DaemonCommand;
 use crate::cli::progress::ProgressReporter;
 use crate::fs_util::env_truthy;
+use crate::fs_util::non_empty_env_os;
 
 pub use crate::daemon::protocol::CommandResponse;
 pub use crate::daemon::protocol::PreparedRun;
@@ -32,30 +32,30 @@ pub enum DaemonWaitResult {
 
 /// Returns true when this CLI invocation should execute through the resident workspace daemon.
 pub fn is_daemon_eligible(args: &CliArgs) -> bool {
-    if !cfg!(unix) || args.no_daemon {
-        return false;
-    }
-    if env_truthy("WELD_NO_DAEMON")
-        || env_truthy("WELD_VERIFY_CAS")
-        || env_non_empty("GIT_DIR")
-        || env_non_empty("GIT_WORK_TREE")
-    {
-        return false;
-    }
-    supports_daemon_command(&args.command)
+    daemon_ineligible_reason(args).is_none() && supports_daemon_command(&args.command)
 }
 
-pub(super) fn supports_daemon_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Build { .. }
-            | Command::Test { .. }
-            | Command::Run { .. }
-            | Command::Uquery { .. }
-            | Command::Cquery { .. }
-            | Command::Aquery { .. }
-            | Command::Clean { stale: Some(_) }
-    )
+/// Returns the human-readable reason daemon execution is disallowed for `args`, if any.
+pub(crate) fn daemon_ineligible_reason(args: &CliArgs) -> Option<&'static str> {
+    if !cfg!(unix) {
+        return Some("on non-Unix platforms");
+    }
+    if args.no_daemon {
+        return Some("with --no-daemon");
+    }
+    if env_truthy("WELD_NO_DAEMON") {
+        return Some("when WELD_NO_DAEMON is set");
+    }
+    if env_truthy("WELD_VERIFY_CAS") {
+        return Some("when WELD_VERIFY_CAS is set");
+    }
+    if non_empty_env_os("GIT_DIR").is_some() {
+        return Some("when GIT_DIR is set");
+    }
+    if non_empty_env_os("GIT_WORK_TREE").is_some() {
+        return Some("when GIT_WORK_TREE is set");
+    }
+    None
 }
 
 /// Dispatches `weld daemon <start|stop|status|serve>`.
@@ -133,6 +133,15 @@ pub fn wait_for_changes_via_daemon(
     }
 }
 
-fn env_non_empty(name: &str) -> bool {
-    env::var_os(name).is_some_and(|val| !val.is_empty())
+pub(super) fn supports_daemon_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Build { .. }
+            | Command::Test { .. }
+            | Command::Run { .. }
+            | Command::Uquery { .. }
+            | Command::Cquery { .. }
+            | Command::Aquery { .. }
+            | Command::Clean { stale: Some(_) }
+    )
 }

@@ -7,6 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command as ProcessCommand;
 use std::process::Stdio;
 use std::ptr;
@@ -49,6 +50,7 @@ use crate::daemon::protocol::write_frame;
 use crate::daemon::server::serve_daemon;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const WATCH_POLL_TIMEOUT_MS: i32 = 200;
 const WATCH_RETRY_BACKOFF_MS: i32 = 200;
 
@@ -62,11 +64,7 @@ pub(super) fn handle_daemon_command(
         DaemonCommand::Start => {
             let expected = current_exe_meta(Path::new(""))?;
             let meta = ensure_daemon(&canonical, &expected)?;
-            if json_out {
-                println!("{}", json!({"ok": true, "running": true, "meta": meta}));
-            } else {
-                println!("Daemon running (pid {})", meta.pid);
-            }
+            print_daemon_running(&meta, false, json_out);
             Ok(0)
         }
         DaemonCommand::Stop => {
@@ -81,24 +79,12 @@ pub(super) fn handle_daemon_command(
             Ok(0)
         }
         DaemonCommand::Status => {
-            match query_live_daemon(&canonical) {
-                Some(meta) => {
-                    if json_out {
-                        println!("{}", json!({"ok": true, "running": true, "meta": meta}));
-                    } else {
-                        println!(
-                            "Daemon running (pid {}, version {})",
-                            meta.pid, meta.version
-                        );
-                    }
-                }
-                None => {
-                    if json_out {
-                        println!("{}", json!({"ok": true, "running": false}));
-                    } else {
-                        println!("Daemon not running");
-                    }
-                }
+            if let Some(meta) = query_live_daemon(&canonical) {
+                print_daemon_running(&meta, true, json_out);
+            } else if json_out {
+                println!("{}", json!({"ok": true, "running": false}));
+            } else {
+                println!("Daemon not running");
             }
             Ok(0)
         }
@@ -155,10 +141,8 @@ pub(super) fn flush_if_running(repo_root: &Path) -> Result<bool> {
     if !daemon_lock_held(&canonical) {
         return Ok(false);
     }
-    let sock_path = read_meta(&meta_path(&canonical))
-        .map(|meta| PathBuf::from(meta.socket_path))
-        .or_else(|| socket_path(&canonical).ok());
-    let Some(path) = sock_path else {
+    let meta = read_meta(&meta_path(&canonical));
+    let Some(path) = resolve_socket_path(&canonical, meta.as_ref()) else {
         return Ok(false);
     };
     let Ok(mut stream) = UnixStream::connect(&path) else {
@@ -288,12 +272,32 @@ fn try_run_once(
     }
 }
 
+fn print_daemon_running(meta: &DaemonMeta, show_version: bool, json_out: bool) {
+    if json_out {
+        println!("{}", json!({"ok": true, "running": true, "meta": meta}));
+    } else if show_version {
+        println!(
+            "Daemon running (pid {}, version {})",
+            meta.pid, meta.version
+        );
+    } else {
+        println!("Daemon running (pid {})", meta.pid);
+    }
+}
+
+fn resolve_socket_path(repo_root: &Path, meta: Option<&DaemonMeta>) -> Option<PathBuf> {
+    meta.map(|item| PathBuf::from(&item.socket_path))
+        .or_else(|| socket_path(repo_root).ok())
+}
+
 fn is_retryable_daemon_error(err: &Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<IoError>().is_some_and(|io_err| {
             matches!(
                 io_err.kind(),
                 ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
                     | ErrorKind::BrokenPipe
                     | ErrorKind::UnexpectedEof
                     | ErrorKind::NotFound
@@ -315,42 +319,60 @@ fn ensure_daemon(repo_root: &Path, expected: &DaemonMeta) -> Result<DaemonMeta> 
         }
         stop_daemon_inner(repo_root)?;
     } else if daemon_lock_held(repo_root) {
-        let deadline = Instant::now() + STARTUP_TIMEOUT;
-        while Instant::now() < deadline {
+        let existing = poll_until(STARTUP_TIMEOUT, || {
             if let Some(live) = query_live_daemon(repo_root) {
-                if meta_matches(&live, expected) {
-                    return Ok(live);
-                }
+                return Ok(Some(Some(live)));
+            }
+            Ok((!daemon_lock_held(repo_root)).then_some(None))
+        })?;
+        match existing {
+            Some(Some(live)) if meta_matches(&live, expected) => return Ok(live),
+            Some(Some(_)) => {
                 stop_daemon_inner(repo_root)?;
-                break;
             }
-            if !daemon_lock_held(repo_root) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        if daemon_lock_held(repo_root) {
-            bail!(
+            Some(None) => {}
+            None => bail!(
                 "timed out waiting for weld daemon at {}",
                 socket_display(repo_root)
-            );
+            ),
         }
     }
-    cleanup_stale_files(repo_root);
-    spawn_daemon(repo_root)?;
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    while Instant::now() < deadline {
+    let mut child = spawn_daemon(repo_root)?;
+    poll_until(STARTUP_TIMEOUT, || {
         if let Some(live) = query_live_daemon(repo_root)
             && meta_matches(&live, expected)
         {
-            return Ok(live);
+            return Ok(Some(live));
         }
-        thread::sleep(Duration::from_millis(20));
+        if let Some(status) = child.try_wait()?
+            && !status.success()
+        {
+            bail!("weld daemon exited during startup with status {status}");
+        }
+        Ok(None)
+    })?
+    .ok_or_else(|| {
+        anyhow!(
+            "timed out waiting for weld daemon at {}",
+            socket_display(repo_root)
+        )
+    })
+}
+
+fn poll_until<T>(
+    timeout: Duration,
+    mut check: impl FnMut() -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = check()? {
+            return Ok(Some(value));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        thread::sleep(POLL_INTERVAL);
     }
-    bail!(
-        "timed out waiting for weld daemon at {}",
-        socket_display(repo_root)
-    )
 }
 
 fn socket_display(repo_root: &Path) -> String {
@@ -359,7 +381,7 @@ fn socket_display(repo_root: &Path) -> String {
         .unwrap_or_else(|_| "<unknown>".to_string())
 }
 
-fn spawn_daemon(repo_root: &Path) -> Result<()> {
+fn spawn_daemon(repo_root: &Path) -> Result<Child> {
     let exe = env::current_exe().context("locate current weld executable")?;
     let mut cmd = ProcessCommand::new(exe);
     cmd.arg("--repo")
@@ -376,8 +398,7 @@ fn spawn_daemon(repo_root: &Path) -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("spawn weld daemon process")?;
-    Ok(())
+    cmd.spawn().context("spawn weld daemon process")
 }
 
 fn query_live_daemon(repo_root: &Path) -> Option<DaemonMeta> {
@@ -404,10 +425,7 @@ fn stop_daemon_inner(repo_root: &Path) -> Result<bool> {
         .as_ref()
         .map(|item| item.pid)
         .or_else(|| read_lock_pid(repo_root));
-    let sock_path = meta
-        .as_ref()
-        .map(|item| PathBuf::from(&item.socket_path))
-        .or_else(|| socket_path(repo_root).ok());
+    let sock_path = resolve_socket_path(repo_root, meta.as_ref());
     let mut sent_stop = false;
     if let Some(path) = &sock_path
         && let Ok(mut stream) = UnixStream::connect(path)
@@ -440,12 +458,6 @@ fn stop_daemon_inner(repo_root: &Path) -> Result<bool> {
 }
 
 fn wait_for_daemon_unlock(repo_root: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if !daemon_lock_held(repo_root) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    !daemon_lock_held(repo_root)
+    poll_until(timeout, || Ok((!daemon_lock_held(repo_root)).then_some(())))
+        .is_ok_and(|res| res.is_some())
 }

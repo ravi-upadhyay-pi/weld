@@ -35,12 +35,14 @@ use libc::c_void;
 use libc::pollfd;
 use libc::sigaction;
 use libc::sigemptyset;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::changes::WatchWaitStatus;
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::ProgressReporter;
+use crate::daemon::paths::cleanup_stale_files;
 use crate::daemon::paths::current_exe_meta;
 use crate::daemon::paths::meta_path;
 use crate::daemon::paths::prepare_socket_path;
@@ -66,6 +68,7 @@ const DEFAULT_IDLE_SECS: u64 = 1800;
 const POLL_INTERVAL_MS: i32 = 200;
 const AUTO_SWEEP_IDLE: Duration = Duration::from_secs(60);
 const AUTO_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const WATCH_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +84,12 @@ struct ServerState {
     last_sweep: Mutex<Option<Instant>>,
     sweep_running: AtomicBool,
     shutdown: AtomicBool,
+}
+
+impl ServerState {
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) || SHUTDOWN_SIGNALED.load(Ordering::Acquire)
+    }
 }
 
 struct ActiveActivityGuard<'a> {
@@ -117,12 +126,12 @@ impl Drop for SweepRunningGuard<'_> {
 pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     let out_dir = repo_root.join("weld-out");
     fs::create_dir_all(&out_dir)?;
-    let Some(mut _daemon_lock) = try_lock_daemon(repo_root)? else {
+    let Some(mut daemon_lock) = try_lock_daemon(repo_root)? else {
         return Ok(());
     };
-    write_lock_pid(&mut _daemon_lock);
+    write_lock_pid(&mut daemon_lock);
+    cleanup_stale_files(repo_root);
     let meta_file = meta_path(repo_root);
-    let _ = fs::remove_file(&meta_file);
     SHUTDOWN_SIGNALED.store(false, Ordering::Release);
     install_shutdown_handlers();
     let runtime = WorkspaceRuntime::open(repo_root, true, None)?;
@@ -153,7 +162,7 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     loop {
         reap_finished_workers(&mut workers);
-        if state.shutdown.load(Ordering::Acquire) || SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
+        if state.is_shutting_down() {
             break;
         }
         if state.active_runs.load(Ordering::Acquire) == 0
@@ -184,7 +193,14 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
                     handle_client(worker_state, stream);
                 }));
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
             Err(_) => break,
         }
     }
@@ -193,11 +209,9 @@ pub(super) fn serve_daemon(repo_root: &Path) -> Result<()> {
     for handle in workers {
         let _ = handle.join();
     }
-    let _drain_guard = state.command_lock.lock();
     let socket_to_remove = state.socket_path.clone();
     let meta_to_remove = state.meta_path.clone();
     let _ = state.runtime.flush_state();
-    drop(_drain_guard);
     drop(state);
     let _ = fs::remove_file(&socket_to_remove);
     let _ = fs::remove_file(&meta_to_remove);
@@ -251,20 +265,24 @@ fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle
     if state.sweep_running.swap(true, Ordering::AcqRel) {
         return;
     }
-    *state.last_sweep.lock() = Some(Instant::now());
     let sweep_state = Arc::clone(state);
     workers.push(thread::spawn(move || {
         let _guard = SweepRunningGuard(&sweep_state.sweep_running);
         let max_age = Duration::from_secs(u64::from(stale_days) * 86_400);
         let cancel = || {
-            sweep_state.shutdown.load(Ordering::Acquire)
-                || SHUTDOWN_SIGNALED.load(Ordering::Acquire)
-                || sweep_state.active_runs.load(Ordering::Acquire) > 0
+            sweep_state.is_shutting_down() || sweep_state.active_runs.load(Ordering::Acquire) > 0
         };
-        let _ = sweep_state
+        let _cmd_guard = sweep_state.command_lock.lock();
+        if cancel() {
+            return;
+        }
+        let sweep_res = sweep_state
             .runtime
             .local_cache
             .sweep_stale(max_age, &cancel);
+        if sweep_res.is_ok() && !cancel() {
+            *sweep_state.last_sweep.lock() = Some(Instant::now());
+        }
     }));
 }
 
@@ -338,20 +356,18 @@ fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
         return;
     };
     match request {
-        ClientRequest::Status => {
-            let _ = write_frame(
-                &mut stream,
-                &ServerFrame::Finished(CommandResponse::ok(state.meta.pid, None)),
-            );
-        }
-        ClientRequest::Stop => {
-            state.shutdown.store(true, Ordering::Release);
+        ClientRequest::Status | ClientRequest::Stop => {
+            if matches!(request, ClientRequest::Stop) {
+                state.shutdown.store(true, Ordering::Release);
+            }
             let _ = write_frame(
                 &mut stream,
                 &ServerFrame::Finished(CommandResponse::ok(state.meta.pid, None)),
             );
         }
         ClientRequest::Flush => {
+            let _active_guard =
+                ActiveActivityGuard::enter(&state.active_runs, &state.last_activity);
             let _cmd_guard = state.command_lock.lock();
             let frame = match state.runtime.flush_state() {
                 Ok(flushed) => ServerFrame::Flushed(flushed),
@@ -371,7 +387,7 @@ fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
             cwd,
             stream_events,
         } => {
-            if state.shutdown.load(Ordering::Acquire) {
+            if state.is_shutting_down() {
                 return;
             }
             let _active_guard =
@@ -436,39 +452,56 @@ fn execute_daemon_request(
 fn handle_wait_changes(state: &ServerState, stream: &mut UnixStream, debounce_ms: u64) {
     let _guard = ActiveActivityGuard::enter(&state.active_watchers, &state.last_activity);
     let debounce = Duration::from_millis(debounce_ms);
-    let slice = Duration::from_millis(POLL_INTERVAL_MS as u64);
+    let timeout = WATCH_WAIT_TIMEOUT.max(debounce.saturating_mul(2));
     let cancel = AtomicBool::new(false);
-    loop {
-        if state.shutdown.load(Ordering::Acquire) || SHUTDOWN_SIGNALED.load(Ordering::Acquire) {
-            let _ = write_frame(stream, &ServerFrame::Shutdown);
-            return;
-        }
-        if client_disconnected(stream) {
-            return;
-        }
-        match state
-            .runtime
-            .change_source
-            .wait_for_changes(debounce, slice, &cancel)
-        {
-            WatchWaitStatus::Changed => {
-                let _ = write_frame(stream, &ServerFrame::WatchChanged);
-                return;
+    let done = (Mutex::new(false), Condvar::new());
+    let poll_slice = Duration::from_millis(POLL_INTERVAL_MS as u64);
+    let status = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let result = loop {
+                match state
+                    .runtime
+                    .change_source
+                    .wait_for_changes(debounce, timeout, &cancel)
+                {
+                    WatchWaitStatus::Timeout => continue,
+                    other => break other,
+                }
+            };
+            *done.0.lock() = true;
+            done.1.notify_one();
+            result
+        });
+        let mut finished = done.0.lock();
+        while !*finished {
+            if state.is_shutting_down() || client_disconnected(stream) {
+                cancel.store(true, Ordering::Release);
+                break;
             }
-            WatchWaitStatus::Unsupported => {
-                let _ = write_frame(
-                    stream,
-                    &ServerFrame::Finished(CommandResponse::err(
-                        state.meta.pid,
-                        1,
-                        "OS filesystem watcher is unavailable for --watch".to_string(),
-                    )),
-                );
-                return;
-            }
-            WatchWaitStatus::Cancelled => return,
-            WatchWaitStatus::Timeout => {}
+            let _ = done.1.wait_for(&mut finished, poll_slice);
         }
+        drop(finished);
+        watcher.join().unwrap_or(WatchWaitStatus::Cancelled)
+    });
+    if state.is_shutting_down() {
+        let _ = write_frame(stream, &ServerFrame::Shutdown);
+        return;
+    }
+    match status {
+        WatchWaitStatus::Changed => {
+            let _ = write_frame(stream, &ServerFrame::WatchChanged);
+        }
+        WatchWaitStatus::Unsupported => {
+            let _ = write_frame(
+                stream,
+                &ServerFrame::Finished(CommandResponse::err(
+                    state.meta.pid,
+                    1,
+                    "OS filesystem watcher is unavailable for --watch".to_string(),
+                )),
+            );
+        }
+        WatchWaitStatus::Cancelled | WatchWaitStatus::Timeout => {}
     }
 }
 
@@ -496,7 +529,11 @@ fn client_disconnected(stream: &UnixStream) -> bool {
             )
         };
         return peeked == 0
-            || (peeked < 0 && IoError::last_os_error().kind() != ErrorKind::WouldBlock);
+            || (peeked < 0
+                && !matches!(
+                    IoError::last_os_error().kind(),
+                    ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ));
     }
     false
 }

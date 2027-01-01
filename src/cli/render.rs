@@ -14,6 +14,7 @@ use crate::cli::ui::format_duration;
 use crate::cli::ui::green_bold;
 use crate::cli::ui::red_bold;
 use crate::cli::ui::strip_ansi;
+use crate::fs_util::atomic_write_bytes;
 use crate::model::ActionFailure;
 use crate::model::CleanReport;
 use crate::model::CommandOutput;
@@ -31,13 +32,7 @@ const LAST_FAILURE_LOG_REL: &str = "weld-out/logs/last-failure.log";
 
 /// Writes `output.stats` as pretty JSON to `path`, creating parent directories as needed.
 pub fn write_stats_json(path: &Path, output: &CommandOutput) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_vec_pretty(&output.stats)?)?;
-    Ok(())
+    atomic_write_bytes(path, &serde_json::to_vec_pretty(&output.stats)?, false)
 }
 
 /// Renders command output using strict stream discipline: pure data on stdout, UX/errors on stderr.
@@ -542,13 +537,7 @@ fn write_failure_or_error(
     }
     if let Some(message) = &output.error {
         let text: Cow<'_, str> = if ctx.mode == ResolvedUi::Agent {
-            let (body, truncated) = bound_agent_text(message);
-            if truncated {
-                let log_written = write_last_failure_log(message, repo_root);
-                Cow::Owned(append_truncation_note(body, log_written))
-            } else {
-                Cow::Owned(body)
-            }
+            Cow::Owned(bound_agent_output_with_log(message, repo_root))
         } else {
             Cow::Borrowed(message.as_str())
         };
@@ -574,14 +563,10 @@ fn format_agent_action_failure(failure: &ActionFailure, repo_root: Option<&Path>
     if raw_body.is_empty() {
         return header;
     }
-    let (body, truncated) = bound_agent_text(&raw_body);
-    let bounded = if truncated {
-        let log_written = write_last_failure_log(&raw_body, repo_root);
-        append_truncation_note(body, log_written)
-    } else {
-        body
-    };
-    format!("{header}\n{bounded}")
+    format!(
+        "{header}\n{}",
+        bound_agent_output_with_log(&raw_body, repo_root)
+    )
 }
 
 fn format_ci_action_failure(failure: &ActionFailure, ctx: UiContext) -> String {
@@ -638,6 +623,15 @@ fn combine_logs(stderr_text: &str, stdout_text: &str) -> String {
         return err.to_string();
     }
     format!("{err}\n{out}")
+}
+
+fn bound_agent_output_with_log(raw: &str, repo_root: Option<&Path>) -> String {
+    let (body, truncated) = bound_agent_text(raw);
+    if !truncated {
+        return body;
+    }
+    let log_written = write_last_failure_log(raw, repo_root);
+    append_truncation_note(body, log_written)
 }
 
 fn bound_agent_text(raw: &str) -> (String, bool) {

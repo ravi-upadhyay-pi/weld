@@ -15,6 +15,7 @@ use serde::Serialize;
 #[cfg(unix)]
 use serde::de::DeserializeOwned;
 
+#[cfg(unix)]
 use crate::cli::progress::UiEvent;
 use crate::model::CommandOutput;
 
@@ -22,6 +23,7 @@ use crate::model::CommandOutput;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Persisted metadata identifying a live workspace daemon process, socket, and environment fingerprint.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonMeta {
     pub pid: u32,
@@ -40,11 +42,11 @@ pub struct PreparedRun {
     pub program: String,
     pub fixed_args: Vec<String>,
     pub run_args: Vec<String>,
-    #[serde(default)]
     pub watch_notify: bool,
 }
 
 /// Request sent from the thin CLI client to the resident workspace daemon.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientRequest {
     Run {
@@ -61,6 +63,7 @@ pub enum ClientRequest {
 }
 
 /// Streamed response frame emitted by the resident workspace daemon.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerFrame {
     Event(UiEvent),
@@ -83,6 +86,7 @@ pub struct CommandResponse {
 
 impl CommandResponse {
     /// Builds a successful daemon response with optional serialized payload text.
+    #[cfg(unix)]
     pub fn ok(daemon_pid: u32, output_json: Option<String>) -> Self {
         Self {
             ok: true,
@@ -95,6 +99,7 @@ impl CommandResponse {
     }
 
     /// Builds a failing daemon response with explicit exit status and error text.
+    #[cfg(unix)]
     pub fn err(daemon_pid: u32, exit_code: u8, error: String) -> Self {
         Self {
             ok: false,
@@ -107,6 +112,7 @@ impl CommandResponse {
     }
 
     /// Builds a daemon response from a completed `CommandOutput` and optional prepared `run` payload.
+    #[cfg(unix)]
     pub fn from_output(
         daemon_pid: u32,
         output: CommandOutput,
@@ -119,10 +125,14 @@ impl CommandResponse {
                 .run_exit_code
                 .map_or(1, |code| code.clamp(1, 255) as u8)
         };
-        let ok = output.ok;
-        let output_json = serde_json::to_string(&output).ok();
+        let output_json = match serde_json::to_string(&output) {
+            Ok(json) => Some(json),
+            Err(err) => {
+                return Self::err(daemon_pid, 1, format!("serialize command output: {err}"));
+            }
+        };
         Self {
-            ok,
+            ok: output.ok,
             exit_code,
             output_json,
             run_exec,

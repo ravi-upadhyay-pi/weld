@@ -17,100 +17,6 @@ use crate::model::WatcherMode;
 /// Semantic version string shared by CLI `--version` and daemon binary checks.
 pub const WELD_VERSION: &str = "0.2.0";
 
-/// Controls when dirty graph state and CAS stamps are persisted to SQLite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum PersistenceArg {
-    Always,
-    OnDemand,
-    OnSuccess,
-}
-
-impl From<PersistenceArg> for PersistencePolicy {
-    fn from(arg: PersistenceArg) -> Self {
-        match arg {
-            PersistenceArg::Always => Self::Always,
-            PersistenceArg::OnDemand => Self::OnDemand,
-            PersistenceArg::OnSuccess => Self::OnSuccess,
-        }
-    }
-}
-
-/// Selects OS filesystem watching vs Git delta reconciliation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum WatcherArg {
-    Auto,
-    Os,
-    Vcs,
-}
-
-impl From<WatcherArg> for WatcherMode {
-    fn from(arg: WatcherArg) -> Self {
-        match arg {
-            WatcherArg::Auto => Self::Auto,
-            WatcherArg::Os => Self::Os,
-            WatcherArg::Vcs => Self::Vcs,
-        }
-    }
-}
-
-/// Controls whether local action execution uses OS sandboxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum SandboxArg {
-    Auto,
-    Off,
-}
-
-impl From<SandboxArg> for SandboxMode {
-    fn from(arg: SandboxArg) -> Self {
-        match arg {
-            SandboxArg::Auto => Self::Auto,
-            SandboxArg::Off => Self::Off,
-        }
-    }
-}
-
-/// Controls CLI presentation style across terminals, AI agents, and CI environments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum UiArg {
-    Auto,
-    Interactive,
-    Agent,
-    Ci,
-    Quiet,
-}
-
-impl From<UiArg> for UiMode {
-    fn from(arg: UiArg) -> Self {
-        match arg {
-            UiArg::Auto => Self::Auto,
-            UiArg::Interactive => Self::Interactive,
-            UiArg::Agent => Self::Agent,
-            UiArg::Ci => Self::Ci,
-            UiArg::Quiet => Self::Quiet,
-        }
-    }
-}
-
-/// Parsed argument value for `weld clean --stale [DAYS]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaleCleanArg {
-    ConfigDefault,
-    Days(u32),
-}
-
-impl FromStr for StaleCleanArg {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        if raw.eq_ignore_ascii_case("config") {
-            return Ok(Self::ConfigDefault);
-        }
-        raw.parse::<u32>().map(Self::Days).map_err(|_| {
-            format!("invalid --stale value '{raw}': expected non-negative integer days")
-        })
-    }
-}
-
 /// Build, test, run, and query Starlark targets using a persistent local graph.
 #[derive(Debug, Parser)]
 #[command(
@@ -301,6 +207,100 @@ pub enum StateCommand {
     Restore { file: PathBuf },
     /// Flush any pending daemon graph overlay and CAS stamps to SQLite.
     Flush,
+}
+
+/// Parsed argument value for `weld clean --stale [DAYS]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleCleanArg {
+    ConfigDefault,
+    Days(u32),
+}
+
+impl FromStr for StaleCleanArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.eq_ignore_ascii_case("config") {
+            return Ok(Self::ConfigDefault);
+        }
+        raw.parse::<u32>().map(Self::Days).map_err(|_| {
+            format!("invalid --stale value '{raw}': expected non-negative integer days")
+        })
+    }
+}
+
+/// Controls when dirty graph state and CAS stamps are persisted to SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PersistenceArg {
+    Always,
+    OnDemand,
+    OnSuccess,
+}
+
+impl From<PersistenceArg> for PersistencePolicy {
+    fn from(arg: PersistenceArg) -> Self {
+        match arg {
+            PersistenceArg::Always => Self::Always,
+            PersistenceArg::OnDemand => Self::OnDemand,
+            PersistenceArg::OnSuccess => Self::OnSuccess,
+        }
+    }
+}
+
+/// Selects OS filesystem watching vs Git delta reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WatcherArg {
+    Auto,
+    Os,
+    Vcs,
+}
+
+impl From<WatcherArg> for WatcherMode {
+    fn from(arg: WatcherArg) -> Self {
+        match arg {
+            WatcherArg::Auto => Self::Auto,
+            WatcherArg::Os => Self::Os,
+            WatcherArg::Vcs => Self::Vcs,
+        }
+    }
+}
+
+/// Controls whether local action execution uses OS sandboxing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxArg {
+    Auto,
+    Off,
+}
+
+impl From<SandboxArg> for SandboxMode {
+    fn from(arg: SandboxArg) -> Self {
+        match arg {
+            SandboxArg::Auto => Self::Auto,
+            SandboxArg::Off => Self::Off,
+        }
+    }
+}
+
+/// Controls CLI presentation style across terminals, AI agents, and CI environments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UiArg {
+    Auto,
+    Interactive,
+    Agent,
+    Ci,
+    Quiet,
+}
+
+impl From<UiArg> for UiMode {
+    fn from(arg: UiArg) -> Self {
+        match arg {
+            UiArg::Auto => Self::Auto,
+            UiArg::Interactive => Self::Interactive,
+            UiArg::Agent => Self::Agent,
+            UiArg::Ci => Self::Ci,
+            UiArg::Quiet => Self::Quiet,
+        }
+    }
 }
 
 #[cfg(test)]

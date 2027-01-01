@@ -1,20 +1,14 @@
-use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
 #[cfg(not(unix))]
 use anyhow::bail;
-use anyhow::ensure;
 
 use crate::cli::CliArgs;
 use crate::cli::Command;
 use crate::cli::progress::ProgressReporter;
 use crate::cli::ui::UiContext;
-use crate::fs_util::env_truthy;
-use crate::model::CommandOutput;
-use crate::model::WatcherMode;
-use crate::model::resolve_watcher_mode;
 
 /// Returns true when `command` requests continuous daemon-backed watching.
 pub fn is_watch_command(command: &Command) -> bool {
@@ -24,18 +18,6 @@ pub fn is_watch_command(command: &Command) -> bool {
             | Command::Test { watch: true, .. }
             | Command::Run { watch: true, .. }
     )
-}
-
-/// Returns true when a succeeding rebuild observed zero suspect nodes, work, or materializations.
-pub fn is_noop_watch_rebuild(prev_ok: Option<bool>, output: &CommandOutput) -> bool {
-    prev_ok == Some(true)
-        && output.ok
-        && output.stats.nodes_marked_suspect == 0
-        && output.stats.actions_executed == 0
-        && output.stats.map_items_executed == 0
-        && output.stats.starlark_build_evals == 0
-        && output.stats.starlark_bzl_evals == 0
-        && output.stats.artifacts_materialized == 0
 }
 
 /// Runs `build --watch`, `test --watch`, or `run --watch` until interrupted by `SIGINT`/`SIGTERM`.
@@ -54,34 +36,14 @@ pub fn run_watch_mode(
     }
     #[cfg(unix)]
     {
-        validate_watch_args(parsed)?;
         unix::run(parsed, repo_root, cwd, ui_ctx, stream_events, progress)
     }
 }
 
 #[cfg(unix)]
-fn validate_watch_args(parsed: &CliArgs) -> Result<()> {
-    ensure!(!parsed.no_daemon, "--watch cannot be used with --no-daemon");
-    ensure!(
-        !env_truthy("WELD_NO_DAEMON"),
-        "--watch cannot be used when WELD_NO_DAEMON is set"
-    );
-    let watcher_env = env::var("WELD_WATCHER").ok();
-    let effective = resolve_watcher_mode(
-        parsed.watcher.map(WatcherMode::from),
-        watcher_env.as_deref(),
-        None,
-    )?;
-    ensure!(
-        effective != WatcherMode::Vcs,
-        "--watch cannot be used with --watcher=vcs or WELD_WATCHER=vcs"
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
 mod unix {
     use std::env;
+    use std::io::Error as IoError;
     use std::io::ErrorKind;
     use std::io::Write;
     use std::mem;
@@ -100,6 +62,7 @@ mod unix {
 
     use anyhow::Result;
     use anyhow::bail;
+    use anyhow::ensure;
     use libc::SIGINT;
     use libc::SIGKILL;
     use libc::SIGTERM;
@@ -109,13 +72,13 @@ mod unix {
     use serde_json::Value;
     use serde_json::json;
 
-    use super::is_noop_watch_rebuild;
     use crate::ProgressFinishGuard;
     use crate::cli::CliArgs;
     use crate::cli::Command;
     use crate::cli::progress::ProgressReporter;
     use crate::cli::render::write_stats_json;
     use crate::cli::ui::UiContext;
+    use crate::collect_utf8_args;
     use crate::daemon;
     use crate::daemon::CommandResponse;
     use crate::daemon::DaemonWaitResult;
@@ -123,6 +86,8 @@ mod unix {
     use crate::emit_command_error;
     use crate::finalize_command_output;
     use crate::model::CommandOutput;
+    use crate::model::WatcherMode;
+    use crate::model::resolve_watcher_mode;
 
     const WATCH_DEBOUNCE_MS: u64 = 50;
     const WATCH_EXIT_INTERRUPTED: u8 = 130;
@@ -147,15 +112,39 @@ mod unix {
         notify: bool,
     }
 
+    impl ManagedProcess {
+        fn spawn(prepared: &PreparedRun, cwd: &Path, notify: bool) -> Result<Self> {
+            let mut command = ProcessCommand::new(&prepared.program);
+            command
+                .args(&prepared.fixed_args)
+                .args(&prepared.run_args)
+                .current_dir(cwd)
+                .process_group(0);
+            if notify {
+                command.env("WELD_WATCH", "1").stdin(Stdio::piped());
+            }
+            Ok(Self {
+                child: command.spawn()?,
+                notify,
+            })
+        }
+    }
+
     impl Drop for ManagedProcess {
         fn drop(&mut self) {
+            let pid = self.child.id();
             if self.notify {
                 drop(self.child.stdin.take());
-                if wait_child_exit(&mut self.child, NOTIFY_EOF_GRACE) {
+                if wait_leader_exit(pid, NOTIFY_EOF_GRACE) {
+                    kill_and_reap(&mut self.child, pid);
                     return;
                 }
             }
-            stop_process_group(&mut self.child, STOP_TERM_GRACE);
+            if !leader_exited_no_reap(pid) {
+                signal_process_group(pid, SIGTERM);
+                let _ = wait_leader_exit(pid, STOP_TERM_GRACE);
+            }
+            kill_and_reap(&mut self.child, pid);
         }
     }
 
@@ -167,8 +156,9 @@ mod unix {
         stream_events: bool,
         progress: &ProgressReporter,
     ) -> Result<ExitCode> {
+        validate_watch_args(parsed)?;
         install_watch_signal_handlers();
-        let raw_args: Vec<String> = env::args().collect();
+        let raw_args = collect_utf8_args()?;
         let daemon_args = strip_watch_flags(&raw_args);
         let ctx = WatchContext {
             parsed,
@@ -185,6 +175,34 @@ mod unix {
             Command::Run { watch_notify, .. } => run_target_watch(&ctx, *watch_notify),
             _ => bail!("--watch is only supported for build, test, and run"),
         }
+    }
+
+    fn validate_watch_args(parsed: &CliArgs) -> Result<()> {
+        if let Some(reason) = daemon::daemon_ineligible_reason(parsed) {
+            bail!("--watch cannot be used {reason}");
+        }
+        let watcher_env = env::var("WELD_WATCHER").ok();
+        let effective = resolve_watcher_mode(
+            parsed.watcher.map(WatcherMode::from),
+            watcher_env.as_deref(),
+            None,
+        )?;
+        ensure!(
+            effective != WatcherMode::Vcs,
+            "--watch cannot be used with --watcher=vcs or WELD_WATCHER=vcs"
+        );
+        Ok(())
+    }
+
+    fn is_noop_watch_rebuild(prev_ok: Option<bool>, output: &CommandOutput) -> bool {
+        prev_ok == Some(true)
+            && output.ok
+            && output.stats.nodes_marked_suspect == 0
+            && output.stats.actions_executed == 0
+            && output.stats.map_items_executed == 0
+            && output.stats.starlark_build_evals == 0
+            && output.stats.starlark_bzl_evals == 0
+            && output.stats.artifacts_materialized == 0
     }
 
     fn install_watch_signal_handlers() {
@@ -207,18 +225,10 @@ mod unix {
         let mut stripped = Vec::with_capacity(raw_args.len());
         let mut after_separator = false;
         for arg in raw_args {
-            if after_separator {
-                stripped.push(arg.clone());
+            if !after_separator && (arg == "--watch" || arg == "--watch-notify") {
                 continue;
             }
-            if arg == "--" {
-                after_separator = true;
-                stripped.push(arg.clone());
-                continue;
-            }
-            if arg == "--watch" || arg == "--watch-notify" {
-                continue;
-            }
+            after_separator |= arg == "--";
             stripped.push(arg.clone());
         }
         stripped
@@ -234,22 +244,35 @@ mod unix {
             }
             ctx.progress.reset();
             let guard = ProgressFinishGuard::start(ctx.progress);
-            let resp = daemon::run_command_via_daemon(
+            let run_result = daemon::run_command_via_daemon(
                 ctx.repo_root,
                 ctx.daemon_args,
                 ctx.cwd,
                 ctx.stream_events,
                 ctx.progress,
-            )?;
+            );
             drop(guard);
+            let resp = match run_result {
+                Ok(resp) => resp,
+                Err(_) if WATCH_STOP.load(Ordering::Acquire) => {
+                    return Ok(ExitCode::from(WATCH_EXIT_INTERRUPTED));
+                }
+                Err(err) => return Err(err),
+            };
             if WATCH_STOP.load(Ordering::Acquire) {
                 return Ok(ExitCode::from(WATCH_EXIT_INTERRUPTED));
             }
             on_response(resp)?;
-            if daemon::wait_for_changes_via_daemon(ctx.repo_root, WATCH_DEBOUNCE_MS, &WATCH_STOP)?
-                == DaemonWaitResult::Cancelled
+            match daemon::wait_for_changes_via_daemon(ctx.repo_root, WATCH_DEBOUNCE_MS, &WATCH_STOP)
             {
-                return Ok(ExitCode::from(WATCH_EXIT_INTERRUPTED));
+                Ok(DaemonWaitResult::Cancelled) => {
+                    return Ok(ExitCode::from(WATCH_EXIT_INTERRUPTED));
+                }
+                Ok(DaemonWaitResult::Changed) => {}
+                Err(_) if WATCH_STOP.load(Ordering::Acquire) => {
+                    return Ok(ExitCode::from(WATCH_EXIT_INTERRUPTED));
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -257,27 +280,14 @@ mod unix {
     fn run_build_or_test_watch(ctx: &WatchContext<'_>, show_outputs: bool) -> Result<ExitCode> {
         let mut prev_ok = None;
         run_watch_loop(ctx, |resp| {
-            match resp.decode_output()? {
-                Some(output) => {
-                    if ctx.parsed.json || !is_noop_watch_rebuild(prev_ok, &output) {
-                        finalize_command_output(
-                            ctx.parsed,
-                            &output,
-                            ctx.ui_ctx,
-                            show_outputs,
-                            ctx.progress,
-                            ctx.repo_root,
-                        )?;
-                    }
-                    prev_ok = Some(output.ok);
-                }
-                None => {
-                    if let Some(err) = resp.error {
-                        emit_command_error(ctx.ui_ctx, ctx.progress, &err);
-                    }
-                    prev_ok = Some(false);
-                }
+            let decoded = resp.decode_output()?;
+            if decoded
+                .as_ref()
+                .is_none_or(|output| ctx.parsed.json || !is_noop_watch_rebuild(prev_ok, output))
+            {
+                emit_watch_response(ctx, decoded.as_ref(), resp.error.as_deref(), show_outputs)?;
             }
+            prev_ok = Some(decoded.as_ref().is_some_and(|output| output.ok));
             Ok(())
         })
     }
@@ -287,68 +297,79 @@ mod unix {
         let mut prev_ok = None;
         run_watch_loop(ctx, |resp| {
             let decoded = resp.decode_output()?;
-            match (resp.run_exec, decoded) {
-                (Some(prepared), Some(output)) => {
-                    let notify_mode = prepared.watch_notify || cli_watch_notify;
-                    let unchanged = is_noop_watch_rebuild(prev_ok, &output)
-                        && active
-                            .as_ref()
-                            .is_some_and(|proc_state| proc_state.notify == notify_mode);
-                    if !unchanged {
-                        if let Some(stats_path) = &ctx.parsed.stats_json {
-                            write_stats_json(stats_path, &output)?;
-                        }
-                        if notify_mode {
-                            handle_notify_rebuild(&mut active, &prepared, &output, ctx.cwd)?;
-                        } else {
-                            drop(active.take());
-                            active = Some(ManagedProcess {
-                                child: spawn_target_process(&prepared, ctx.cwd, false)?,
-                                notify: false,
-                            });
-                        }
-                    }
-                    prev_ok = Some(true);
+            let (Some(prepared), Some(output)) = (resp.run_exec, decoded.as_ref()) else {
+                handle_target_failure(ctx, &mut active, decoded.as_ref(), resp.error.as_deref())?;
+                prev_ok = Some(false);
+                return Ok(());
+            };
+            let notify_mode = prepared.watch_notify || cli_watch_notify;
+            let unchanged = is_noop_watch_rebuild(prev_ok, output)
+                && active
+                    .as_ref()
+                    .is_some_and(|proc_state| proc_state.notify == notify_mode);
+            if !unchanged {
+                if let Some(stats_path) = &ctx.parsed.stats_json {
+                    write_stats_json(stats_path, output)?;
                 }
-                (_, maybe_output) => {
-                    let err_text = match &maybe_output {
-                        Some(output) => {
-                            finalize_command_output(
-                                ctx.parsed,
-                                output,
-                                ctx.ui_ctx,
-                                false,
-                                ctx.progress,
-                                ctx.repo_root,
-                            )?;
-                            output
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| "build failed".to_string())
-                        }
-                        None => {
-                            let text = resp.error.unwrap_or_else(|| "build failed".to_string());
-                            emit_command_error(ctx.ui_ctx, ctx.progress, &text);
-                            text
-                        }
-                    };
-                    if let Some(proc_state) = active.as_mut()
-                        && proc_state.notify
-                    {
-                        let event = json!({
-                            "event": "build_failed",
-                            "ok": false,
-                            "error": err_text,
-                        });
-                        if !write_notify_event(&mut proc_state.child, &event)? {
-                            drop(active.take());
-                        }
-                    }
-                    prev_ok = Some(false);
+                if notify_mode {
+                    handle_notify_rebuild(&mut active, &prepared, output, ctx.cwd)?;
+                } else {
+                    active = None;
+                    active = Some(ManagedProcess::spawn(&prepared, ctx.cwd, false)?);
                 }
             }
+            prev_ok = Some(true);
             Ok(())
         })
+    }
+
+    fn handle_target_failure(
+        ctx: &WatchContext<'_>,
+        active: &mut Option<ManagedProcess>,
+        output: Option<&CommandOutput>,
+        resp_error: Option<&str>,
+    ) -> Result<()> {
+        let err_text = emit_watch_response(ctx, output, resp_error, false)?;
+        if let Some(proc_state) = active.as_mut()
+            && proc_state.notify
+        {
+            let event = json!({
+                "event": "build_failed",
+                "ok": false,
+                "error": err_text,
+            });
+            if !write_notify_event(&mut proc_state.child, &event)? {
+                *active = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_watch_response(
+        ctx: &WatchContext<'_>,
+        output: Option<&CommandOutput>,
+        resp_error: Option<&str>,
+        show_outputs: bool,
+    ) -> Result<String> {
+        if let Some(output) = output {
+            finalize_command_output(
+                ctx.parsed,
+                output,
+                ctx.ui_ctx,
+                show_outputs,
+                ctx.progress,
+                ctx.repo_root,
+            )?;
+            return Ok(output
+                .error
+                .clone()
+                .unwrap_or_else(|| "build failed".to_string()));
+        }
+        let text = resp_error.unwrap_or("build failed");
+        if resp_error.is_some() {
+            emit_command_error(ctx.ui_ctx, ctx.progress, text);
+        }
+        Ok(text.to_string())
     }
 
     fn handle_notify_rebuild(
@@ -358,7 +379,7 @@ mod unix {
         cwd: &Path,
     ) -> Result<()> {
         if active.as_ref().is_some_and(|proc_state| !proc_state.notify) {
-            drop(active.take());
+            *active = None;
         }
         if let Some(proc_state) = active.as_mut() {
             let outputs: Vec<&str> = output
@@ -376,30 +397,14 @@ mod unix {
             if write_notify_event(&mut proc_state.child, &event)? {
                 return Ok(());
             }
-            drop(active.take());
+            *active = None;
         }
-        *active = Some(ManagedProcess {
-            child: spawn_target_process(prepared, cwd, true)?,
-            notify: true,
-        });
+        *active = Some(ManagedProcess::spawn(prepared, cwd, true)?);
         Ok(())
     }
 
-    fn spawn_target_process(prepared: &PreparedRun, cwd: &Path, notify: bool) -> Result<Child> {
-        let mut command = ProcessCommand::new(&prepared.program);
-        command
-            .args(&prepared.fixed_args)
-            .args(&prepared.run_args)
-            .current_dir(cwd)
-            .process_group(0);
-        if notify {
-            command.env("WELD_WATCH", "1").stdin(Stdio::piped());
-        }
-        command.spawn().map_err(Into::into)
-    }
-
     fn write_notify_event(child: &mut Child, event: &Value) -> Result<bool> {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if leader_exited_no_reap(child.id()) {
             return Ok(false);
         }
         let Some(stdin) = child.stdin.as_mut() else {
@@ -414,10 +419,10 @@ mod unix {
         }
     }
 
-    fn wait_child_exit(child: &mut Child, grace: Duration) -> bool {
+    fn wait_leader_exit(pid: u32, grace: Duration) -> bool {
         let deadline = Instant::now() + grace;
         loop {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if leader_exited_no_reap(pid) {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -428,24 +433,40 @@ mod unix {
         }
     }
 
-    fn stop_process_group(child: &mut Child, grace: Duration) {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+    fn leader_exited_no_reap(pid: u32) -> bool {
+        // Poll without reaping so the zombie pins `pid`/`pgid` until stragglers are killed.
+        loop {
+            let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if rc == 0 {
+                return info.si_signo != 0;
+            }
+            let err = IoError::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return err.raw_os_error() == Some(libc::ECHILD);
         }
-        let pid = child.id() as i32;
-        if pid > 1 {
+    }
+
+    fn signal_process_group(pid: u32, signal: c_int) {
+        let pgid = pid as i32;
+        if pgid > 1 {
             unsafe {
-                libc::kill(-pid, SIGTERM);
+                libc::kill(-pgid, signal);
             }
         }
-        if wait_child_exit(child, grace) {
-            return;
-        }
-        if pid > 1 {
-            unsafe {
-                libc::kill(-pid, SIGKILL);
-            }
-        }
+    }
+
+    fn kill_and_reap(child: &mut Child, pid: u32) {
+        signal_process_group(pid, SIGKILL);
         let _ = child.wait();
     }
 }

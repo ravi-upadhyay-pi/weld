@@ -89,6 +89,25 @@ struct RendererState {
     next_ci_milestone: Duration,
 }
 
+impl RendererState {
+    fn has_counted_work(&self) -> bool {
+        matches!(self.phase, BuildPhase::Building | BuildPhase::Testing) && self.total > 0
+    }
+
+    fn slowest_active(&self, now: Instant) -> Option<(&str, &str, u64)> {
+        self.active
+            .values()
+            .min_by_key(|(_, _, started)| *started)
+            .map(|(category, identifier, started)| {
+                (
+                    category.as_str(),
+                    identifier.as_str(),
+                    now.duration_since(*started).as_secs(),
+                )
+            })
+    }
+}
+
 impl Default for RendererState {
     fn default() -> Self {
         Self {
@@ -126,10 +145,8 @@ impl UiRenderer {
     /// Creates a renderer emitting raw output chunks to `sink` instead of stderr (for unit tests).
     pub fn with_sink(ctx: UiContext, sink: OutputSink) -> Self {
         Self {
-            ctx,
             sink: Some(sink),
-            state: Mutex::new(RendererState::default()),
-            error_reported: AtomicBool::new(false),
+            ..Self::new(ctx)
         }
     }
 
@@ -159,8 +176,19 @@ impl UiRenderer {
             return;
         }
         match event {
+            UiEvent::ActionFailed { failure } => {
+                self.report_immediate_error(|| format_action_failure(&failure, self.ctx, None));
+                return;
+            }
+            UiEvent::ErrorMessage { message } => {
+                self.report_immediate_error(|| format!("error: {message}"));
+                return;
+            }
+            _ => {}
+        }
+        let mut state = self.state.lock();
+        match event {
             UiEvent::PhaseChanged { phase } => {
-                let mut state = self.state.lock();
                 if state.phase == phase {
                     return;
                 }
@@ -172,19 +200,12 @@ impl UiRenderer {
                     state.total = 0;
                     state.active.clear();
                 }
-                if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now);
-                }
             }
             UiEvent::WorkAdded { count } => {
                 if count == 0 {
                     return;
                 }
-                let mut state = self.state.lock();
                 state.total = state.total.saturating_add(count);
-                if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now);
-                }
             }
             UiEvent::WorkItemStarted {
                 owner,
@@ -192,31 +213,21 @@ impl UiRenderer {
                 category,
                 identifier,
             } => {
-                let mut state = self.state.lock();
                 state
                     .active
                     .insert((owner, idx), (category, identifier, now));
-                if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now);
-                }
             }
             UiEvent::WorkItemFinished { owner, idx, failed } => {
-                let mut state = self.state.lock();
                 state.active.remove(&(owner, idx));
                 if !failed {
                     state.done = state.done.saturating_add(1);
                     state.total = state.total.max(state.done);
                 }
-                if self.ctx.mode == ResolvedUi::Interactive {
-                    self.draw_interactive(&mut state, now);
-                }
             }
-            UiEvent::ActionFailed { failure } => {
-                self.report_immediate_error(|| format_action_failure(&failure, self.ctx, None));
-            }
-            UiEvent::ErrorMessage { message } => {
-                self.report_immediate_error(|| format!("error: {message}"));
-            }
+            UiEvent::ActionFailed { .. } | UiEvent::ErrorMessage { .. } => unreachable!(),
+        }
+        if self.ctx.mode == ResolvedUi::Interactive {
+            self.draw_interactive(&mut state, now);
         }
     }
 
@@ -227,21 +238,21 @@ impl UiRenderer {
             self.draw_interactive(&mut state, now);
             return;
         }
-        if self.ctx.mode == ResolvedUi::Ci {
-            let mut state = self.state.lock();
-            if self.error_reported() {
-                return;
-            }
-            let elapsed = now.duration_since(state.started_at);
-            if elapsed < state.next_ci_milestone {
-                return;
-            }
-            while state.next_ci_milestone <= elapsed {
-                state.next_ci_milestone += CI_REPEAT_INTERVAL;
-            }
-            let line = format_ci_milestone(&state, now);
-            self.write_raw(&format!("{line}\n"));
+        if self.ctx.mode != ResolvedUi::Ci {
+            return;
         }
+        let mut state = self.state.lock();
+        if self.error_reported() {
+            return;
+        }
+        let elapsed = now.duration_since(state.started_at);
+        if elapsed < state.next_ci_milestone {
+            return;
+        }
+        while state.next_ci_milestone <= elapsed {
+            state.next_ci_milestone += CI_REPEAT_INTERVAL;
+        }
+        self.write_raw(&format!("{}\n", format_ci_milestone(&state, now)));
     }
 
     /// Resets transient progress state before retrying a daemon command.
@@ -509,27 +520,21 @@ fn format_interactive_lines(
 ) -> (String, Option<String>) {
     let elapsed_secs = now.duration_since(state.started_at).as_secs();
     let phase = state.phase.as_str();
-    let active_count = state.active.len();
-    let header =
-        if matches!(state.phase, BuildPhase::Building | BuildPhase::Testing) && state.total > 0 {
-            format!(
-                "[{}/{}] {phase} ({elapsed_secs}s, {active_count} running)",
-                state.done, state.total
-            )
-        } else {
-            format!("{phase} ({elapsed_secs}s)")
-        };
+    let header = if state.has_counted_work() {
+        format!(
+            "[{}/{}] {phase} ({elapsed_secs}s, {} running)",
+            state.done,
+            state.total,
+            state.active.len()
+        )
+    } else {
+        format!("{phase} ({elapsed_secs}s)")
+    };
     let line_one = truncate_visible(&header, max_cols);
     let line_two = state
-        .active
-        .values()
-        .min_by_key(|(_, _, started)| *started)
-        .map(|(category, identifier, started)| {
-            let item_secs = now.duration_since(*started).as_secs();
-            truncate_visible(
-                &format!("  {category} {identifier} ({item_secs}s)"),
-                max_cols,
-            )
+        .slowest_active(now)
+        .map(|(category, identifier, secs)| {
+            truncate_visible(&format!("  {category} {identifier} ({secs}s)"), max_cols)
         });
     (line_one, line_two)
 }
@@ -537,21 +542,17 @@ fn format_interactive_lines(
 fn format_ci_milestone(state: &RendererState, now: Instant) -> String {
     let clock = format_elapsed_clock(now.duration_since(state.started_at));
     let phase = state.phase.as_str();
-    if !matches!(state.phase, BuildPhase::Building | BuildPhase::Testing) || state.total == 0 {
+    if !state.has_counted_work() {
         return format!("[{clock}] {phase}");
     }
-    let active_count = state.active.len();
     let slowest = state
-        .active
-        .values()
-        .min_by_key(|(_, _, started)| *started)
-        .map(|(category, identifier, started)| {
-            let item_secs = now.duration_since(*started).as_secs();
-            format!("; slowest: {category} {identifier} {item_secs}s")
-        })
+        .slowest_active(now)
+        .map(|(category, identifier, secs)| format!("; slowest: {category} {identifier} {secs}s"))
         .unwrap_or_default();
     format!(
-        "[{clock}] {phase} [{}/{}] ({active_count} running{slowest})",
-        state.done, state.total
+        "[{clock}] {phase} [{}/{}] ({} running{slowest})",
+        state.done,
+        state.total,
+        state.active.len()
     )
 }

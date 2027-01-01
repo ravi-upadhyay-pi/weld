@@ -1,8 +1,6 @@
 use std::env;
-use std::iter::Peekable;
 #[cfg(unix)]
 use std::mem::MaybeUninit;
-use std::str::Chars;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -96,14 +94,12 @@ pub fn dim(ctx: UiContext, text: &str) -> String {
 /// Strips ANSI CSI, OSC, and single-character escape sequences from `input`.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            consume_ansi_escape(&mut chars, |_| {});
-            continue;
+    scan_ansi(input, |segment, is_escape| {
+        if !is_escape {
+            out.push_str(segment);
         }
-        out.push(ch);
-    }
+        true
+    });
     out
 }
 
@@ -112,34 +108,44 @@ pub fn truncate_visible(input: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    if visible_char_count(input) <= max_width {
-        return input.to_string();
-    }
-    if max_width <= 3 {
-        return strip_ansi(input).chars().take(max_width).collect();
-    }
-    let keep = max_width - 3;
-    let mut out = String::new();
+    let keep = if max_width <= 3 {
+        max_width
+    } else {
+        max_width - 3
+    };
+    let mut prefix = String::new();
     let mut count = 0usize;
     let mut saw_ansi = false;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            saw_ansi = true;
-            consume_ansi_escape(&mut chars, |seq| out.push(seq));
-            continue;
+    let mut truncated = false;
+    scan_ansi(input, |segment, is_escape| {
+        if is_escape {
+            if max_width > 3 && count < keep {
+                saw_ansi = true;
+                prefix.push_str(segment);
+            }
+            return true;
         }
-        if count >= keep {
-            break;
-        }
-        out.push(ch);
         count += 1;
+        if count <= keep {
+            prefix.push_str(segment);
+            return true;
+        }
+        if count > max_width {
+            truncated = true;
+            return false;
+        }
+        true
+    });
+    if !truncated {
+        return input.to_string();
     }
-    out.push_str("...");
-    if saw_ansi {
-        out.push_str("\x1b[0m");
+    if max_width > 3 {
+        prefix.push_str("...");
+        if saw_ansi {
+            prefix.push_str("\x1b[0m");
+        }
     }
-    out
+    prefix
 }
 
 /// Formats milliseconds compactly (`12ms` or `45.2s`).
@@ -163,48 +169,43 @@ fn style_ansi(ctx: UiContext, code: &str, text: &str) -> String {
     format!("\x1b[{code}m{text}\x1b[0m")
 }
 
-fn visible_char_count(input: &str) -> usize {
-    let mut count = 0usize;
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            consume_ansi_escape(&mut chars, |_| {});
-            continue;
+fn scan_ansi(input: &str, mut on_segment: impl FnMut(&str, bool) -> bool) {
+    let mut rest = input;
+    while !rest.is_empty() {
+        let (len, is_escape) = if rest.starts_with('\x1b') {
+            (ansi_escape_len(rest), true)
+        } else {
+            (rest.chars().next().map_or(0, char::len_utf8), false)
+        };
+        if !on_segment(&rest[..len], is_escape) {
+            return;
         }
-        count += 1;
+        rest = &rest[len..];
     }
-    count
 }
 
-fn consume_ansi_escape(chars: &mut Peekable<Chars<'_>>, mut emit: impl FnMut(char)) {
-    emit('\x1b');
-    match chars.peek().copied() {
-        Some('[') => {
-            emit(chars.next().expect("peeked '['"));
-            for seq in chars.by_ref() {
-                emit(seq);
-                if ('\x40'..='\x7e').contains(&seq) {
-                    break;
+fn ansi_escape_len(input: &str) -> usize {
+    let mut chars = input.char_indices().peekable();
+    let _ = chars.next();
+    match chars.next() {
+        Some((_, '[')) => chars
+            .find(|(_, ch)| ('\x40'..='\x7e').contains(ch))
+            .map_or(input.len(), |(idx, ch)| idx + ch.len_utf8()),
+        Some((_, ']')) => {
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\x07' {
+                    return idx + 1;
+                }
+                if ch == '\x1b'
+                    && let Some((st_idx, _)) = chars.next_if(|(_, next)| *next == '\\')
+                {
+                    return st_idx + 1;
                 }
             }
+            input.len()
         }
-        Some(']') => {
-            emit(chars.next().expect("peeked ']'"));
-            while let Some(seq) = chars.next() {
-                emit(seq);
-                if seq == '\x07' {
-                    break;
-                }
-                if seq == '\x1b' && chars.peek() == Some(&'\\') {
-                    emit(chars.next().expect("peeked '\\'"));
-                    break;
-                }
-            }
-        }
-        Some(_) => {
-            emit(chars.next().expect("peeked escape byte"));
-        }
-        None => {}
+        Some((idx, ch)) => idx + ch.len_utf8(),
+        None => input.len(),
     }
 }
 

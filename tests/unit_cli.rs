@@ -856,6 +856,18 @@ fn truncate_visible_osc_and_two_char_escapes_preserve_sequences() {
 }
 
 #[test]
+fn truncate_visible_boundary_escape_omits_discarded_suffix_escape() {
+    // Arrange: ANSI escape placed exactly at the kept character boundary (`keep = 5`).
+    let input = "hello\x1b[31m world";
+
+    // Act: truncate to 8 visible chars so the escape lies in the discarded suffix.
+    let truncated = truncate_visible(input, 8);
+
+    // Assert: discarded suffix escape and unnecessary reset are not emitted.
+    assert_eq!(truncated, "hello...");
+}
+
+#[test]
 fn write_command_output_agent_multiple_truncated_failures_preserves_all_logs() {
     // Arrange: two failing test cases each exceeding AGENT_MAX_LINES.
     let dir = tempdir().unwrap();
