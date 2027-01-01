@@ -70,3 +70,14 @@ test "affects_cold_checkout_invalidates_only_that_repo" {
     assert delta.affects("app", "any/path")
     assert !delta.affects("lib", "any/path")
 }
+
+test "porcelain_tracks_edits_conflicts_ignored_and_untracked_without_trimming" {
+    let head = "0123456789abcdef0123456789abcdef01234567"
+    let raw = "# branch.oid $head\0# branch.head main\01 .M N... 100644 100644 100644 $head $head  edited file\0u UU N... 1 2 3 4 a b c both\0? new\nfile\0! ignored/\0! weld-out/\0"
+    let .Some(state) = porcelain("/root", raw) else { assert false; return }
+
+    assert state.head == head
+    assert state.dirty == [" edited file", "both", "ignored/", "new\nfile"]
+    assert porcelain("/root", "# branch.oid $head\02 malformed\0").is_none()
+    assert porcelain("/root", "# branch.oid $head\0? truncated").is_none()
+}

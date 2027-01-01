@@ -100,6 +100,7 @@ test "dispatch_cached_consumer_does_not_recreate_its_inputs" {
         // Assert: a metadata-only hit must not run the generator.
         assert warm.tests[0].cases[0].cached
         assert warm.stats.evictions_recovered == 0 && warm.stats.actions_executed == 0
+        assert !std.sys.Fs.exists("$root/weld-out/cas")?
     }
 }
 

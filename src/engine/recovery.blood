@@ -13,7 +13,16 @@ priv struct Recipe {
 priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
-    if id is .Source { .. } || s.ready.contains(id) { return }
+    if id is .Source { .. } {
+        // A source cache hit needs no bytes until a consuming action actually runs.
+        let .Some(path) = s.sources.remove(id) else { return }
+        let value = s.values.get_view(id) ?? fail weld.error.msg("missing source $path")
+        if !weld.cache.local.available(s.cas, value)? && weld.cache.local.capture(s.cas, path)? != value {
+            fail weld.error.msg("source changed while building: $path")
+        }
+        return
+    }
+    if s.ready.contains(id) { return }
     let .Declared { owner, action_idx, .. } = id else { fail weld.error.msg("expected declared artifact") }
     let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
     let value = s.values.get_view(id) ?? fail weld.error.msg("missing output ${id.canonical_rel_path()}")

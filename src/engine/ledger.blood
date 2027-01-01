@@ -2,6 +2,7 @@ namespace weld.engine.ledger
 
 /// The command overlay is published together with the checkout baseline.
 pub struct Ledger {
+    unchanged: Set<str> = Set.new()
     entries: Map<str, weld.store.graph.Entry> = Map.new()
 }
 
@@ -20,6 +21,8 @@ pub fn Ledger.record(mut ledger: Ledger, key: weld.model.key.Key, previous: Opti
         key: id.clone(), kind: key.kind(), state: .Valid, value_rev: revision,
         value_json: payload.clone(), updated_run_id: 0
     }
+    if !ledger.entries.contains(id) && previous == .Some(node.clone()) { let _ = ledger.unchanged.insert(id.clone()) }
+    else { let _ = ledger.unchanged.remove(id) }
     ledger.entries.insert(id.clone(), weld.store.graph.Entry { node, edges: deps.clone() })
     weld.model.key.Edge { dep_key: id, ordinal: 0, observed_rev: revision }
 }
@@ -30,7 +33,7 @@ pub fn Ledger.flush(move ledger: Ledger, mut db: bsqlite.Database, delta: weld.c
     while ledger.entries.len() != 0 {
         let key = ledger.entries.keys_view()[ledger.entries.len() - 1].clone()
         let entry = ledger.entries.remove(key) ?? fail bsqlite.Error.Corrupt
-        if dirty.is_empty() && weld.store.graph.node(mut db, key)? == .Some(entry.node.clone()) && weld.store.graph.edges(mut db, key)? == entry.edges { continue }
+        if dirty.is_empty() && ledger.unchanged.contains(key) && weld.store.graph.edges(mut db, key)? == entry.edges { continue }
         updates.push(move entry)
     }
     if updates.is_empty() && dirty.is_empty() && weld.store.graph.baseline(mut db)? == delta.baseline { return }
