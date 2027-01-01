@@ -1,23 +1,31 @@
 # Weld
 
-Weld is a build system written in Rust. You declare repositories in `WELD`,
-define targets in Starlark `BUILD` files, and use the `weld` CLI to build,
-test, run, or inspect those targets. Actions run locally. Weld can share their
-results through a remote cache.
+**Incremental builds, even on a fresh CI runner.**
+
+Change one line of TypeScript. Your CI job starts on a new machine. Should it
+have to rediscover how to build the Rust bundler?
+
+Weld saves the dependency graph alongside the Git revision that produced it.
+On a [997-target web app](#sizing-the-ci-cache), a fresh runner restored a
+6.3 MiB graph, hashed one changed file, and rebuilt the affected bundle in
+**5.26–7.50 seconds**. It didn't evaluate a single build file.
+
+[Try the catalog](#quick-start) · [Compare timings](#9-benchmarks-vs-buck2) · [Check the trade-offs](#11-when-not-to-use-weld)
 
 ## Why Weld
 
-Weld saves the dependency graph separately from build outputs. A new process
-can reuse the graph to decide what changed, even if the output files are no
-longer on disk. In CI, you can restore the graph and fetch only the artifacts
-needed for the current build.
+Weld is a native build system with Bazel-style labels and Starlark rules.
+Declare repositories in `WELD` and targets in `BUILD`. Actions run locally;
+a remote cache lets other machines reuse their results.
 
-The unit of reuse can be smaller than the unit of execution. For example,
-if three of twelve tests depend on a changed helper, a rule can ask Weld to
-reuse nine results and run the remaining three in a single process.
+| When you… | Weld can… |
+|---|---|
+| Restart your build daemon | Reuse the graph on disk instead of analyzing the project from scratch. |
+| Edit a helper used by 3 of 12 tests | Reuse 9 passes and run the other 3 in one process, when the rule tracks per-case dependencies. |
+| Change a library and its app together | Test the app against a sibling checkout without pushing the library or changing the lockfile. |
+| Build your own compiler or bundler | Cache the finished tool without storing every intermediate from its dependencies. |
 
-For work spanning several Git repositories, you can replace a pinned dependency
-with a local checkout without editing the consuming repository's manifest.
+This guide covers the Rust release. The Blood rewrite is under development and uses a different build language.
 
 ## Quick start
 
