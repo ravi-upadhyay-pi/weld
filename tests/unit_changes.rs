@@ -1,8 +1,13 @@
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -160,6 +165,7 @@ fn parse_porcelain_z_subdir_prefix_strips_prefix_and_maps_ancestor_gitignore() {
 }
 
 #[test]
+#[cfg(unix)]
 fn observe_file_leaf_and_intermediate_symlinks_return_symlink_observation() {
     // Arrange: create a regular file, a leaf symlink, and a directory symlink.
     let dir = tempdir().unwrap();
@@ -180,6 +186,7 @@ fn observe_file_leaf_and_intermediate_symlinks_return_symlink_observation() {
 }
 
 #[test]
+#[cfg(unix)]
 fn observe_file_fifo_returns_missing_without_blocking() {
     // Arrange: create a POSIX FIFO inside the temporary repo root.
     let dir = tempdir().unwrap();
@@ -247,6 +254,7 @@ fn reconcile_repo_subdir_repo_weld_detects_dirty_and_committed_edits() {
 }
 
 #[test]
+#[cfg(unix)]
 fn reconcile_repo_core_filemode_false_detects_executable_bit_change() {
     // Arrange: Git repo with core.fileMode=false and persisted tool.sh.
     let dir = tempdir().unwrap();
@@ -687,6 +695,7 @@ fn reconcile_repo_nested_repo_weld_added_invalidates_repo_packages() {
 }
 
 #[test]
+#[cfg(unix)]
 fn observe_host_file_follows_symlink_to_target_bytes() {
     // Arrange: create a real file and a symlink pointing to it.
     let dir = tempdir().unwrap();

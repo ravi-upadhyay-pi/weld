@@ -324,7 +324,7 @@ fn download_verified(
     fs::create_dir_all(exec_root)?;
     let mut last_err = None;
     for url in urls {
-        let tmp = NamedTempFile::new_in(exec_root)?;
+        let tmp = NamedTempFile::new_in(exec_root)?.into_temp_path();
         let mut cmd = Command::new("curl");
         cmd.args([
             "--fail",
@@ -341,7 +341,7 @@ fn download_verified(
             "2",
             "--output",
         ])
-        .arg(tmp.path())
+        .arg(&tmp)
         .arg("--")
         .arg(url)
         .stdin(Stdio::null())
@@ -371,7 +371,7 @@ fn download_verified(
             ));
             continue;
         }
-        let (actual_hash, actual_size) = sha256_file(tmp.path())?;
+        let (actual_hash, actual_size) = sha256_file(&tmp)?;
         if actual_hash != sha256 {
             last_err = Some(anyhow!(
                 "sha256 mismatch for {url}: expected {sha256}, got {actual_hash}"
@@ -386,8 +386,8 @@ fn download_verified(
             ));
             continue;
         }
-        let digest = cache.put_file(tmp.path())?;
-        cache.save_download_cache(sha256, tmp.path())?;
+        let digest = cache.put_file(&tmp)?;
+        cache.save_download_cache(sha256, &tmp)?;
         return Ok(digest);
     }
     Err(last_err.unwrap_or_else(|| anyhow!("failed to download '{sha256}'")))

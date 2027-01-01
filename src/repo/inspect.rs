@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -8,6 +7,7 @@ use anyhow::Context;
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::fs_util::canonicalize_clean;
 use crate::repo::canonical_origin_with_subdir;
 use crate::repo::load_required_file;
 use crate::repo::manifest::DepSpec;
@@ -120,14 +120,14 @@ pub fn inspect_repo(dir: &Path) -> Result<RepoInspectReport> {
 
 /// Parses `<dir>/WELD` (workspace manifest) and every member's `WELD`, checking paths and pin conflicts.
 pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
-    let root = fs::canonicalize(dir)
+    let root = canonicalize_clean(dir)
         .with_context(|| format!("canonicalize workspace root {}", dir.display()))?;
     let ws = load_required_file(&root.join(MANIFEST_FILE), parse_workspace_manifest)?;
     let mut scanned: BTreeMap<PathBuf, (String, RepoManifest)> = BTreeMap::new();
     for member in &ws.members {
         let member_dir = resolve_relative_dir(&root, member);
         if member_dir.join(MANIFEST_FILE).is_file() {
-            let canonical = fs::canonicalize(&member_dir)?;
+            let canonical = canonicalize_clean(&member_dir)?;
             let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
             let owner = if manifest.name.is_empty() {
                 member.clone()
@@ -143,7 +143,7 @@ pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
         let exists = resolved.is_dir();
         let mut repo_name = None;
         if exists && resolved.join(MANIFEST_FILE).is_file() {
-            let canonical = fs::canonicalize(&resolved)?;
+            let canonical = canonicalize_clean(&resolved)?;
             let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
             if !manifest.name.is_empty() {
                 repo_name = Some(manifest.name.clone());

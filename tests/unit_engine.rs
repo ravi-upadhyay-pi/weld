@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use tempfile::tempdir;
+use url::Url;
 
 use super::*;
 use crate::cli::CliArgs;
@@ -39,6 +40,16 @@ use crate::model::NodeState;
 use crate::model::RepoId;
 use crate::model::Value;
 use crate::store::GraphSession;
+
+fn file_url(path: &Path) -> String {
+    Url::from_directory_path(path)
+        .expect("directory path URL")
+        .to_string()
+}
+
+fn path_ends_with(path: &str, suffix: &str) -> bool {
+    path.replace('\\', "/").ends_with(suffix)
+}
 
 fn write_text(path: &Path, body: &str) {
     if let Some(parent) = path.parent() {
@@ -688,6 +699,7 @@ filegroup(name = "keep", srcs = ["a.txt"], deps = [":doomed"])
 }
 
 #[test]
+#[cfg(unix)]
 fn build_transitive_validation_info_blocks_consumer_build() {
     // Arrange: transitive dependency attaches a failing ValidationInfo action.
     let dir = tempdir().unwrap();
@@ -990,6 +1002,7 @@ fn scheduler_nested_map_parallel_with_inflight_guard_completes_without_deadlock(
 }
 
 #[test]
+#[cfg(unix)]
 fn build_dynamic_output_multi_output_captured_artifact_intermediate_and_with_inputs() {
     // Arrange: a dynamic_output rule binding 2 outputs in one action, an internal intermediate, and captured artifact arg.
     let dir = tempdir().unwrap();
@@ -1053,6 +1066,7 @@ dyn_multi(name = "m", trigger = "trigger.txt", payload = ":p")
 }
 
 #[test]
+#[cfg(unix)]
 fn build_alias_does_not_prune_target_sibling_outputs() {
     // Arrange: a producer emitting two outputs and an alias pointing only at one subtarget.
     let dir = tempdir().unwrap();
@@ -1140,6 +1154,7 @@ genrule(
 }
 
 #[test]
+#[cfg(unix)]
 fn build_genrule_single_string_exe_cmd_and_at_scope_env_succeed() {
     // Arrange: a genrule with cmd = ":exe" (single string label) and env value starting with '@'.
     let dir = tempdir().unwrap();
@@ -1349,6 +1364,7 @@ use_arm = rule(impl = _use_impl, attrs = {"_tc": attrs.toolchain_dep(providers =
 }
 
 #[test]
+#[cfg(unix)]
 fn build_eviction_digest_changed_recovers_transitively_and_concurrently() {
     // Arrange: producer reading an untracked marker file and two parallel consumers sharing it.
     let dir = tempdir().unwrap();
@@ -1518,6 +1534,7 @@ wrap(name = "b", dep = ":boom")
 }
 
 #[test]
+#[cfg(unix)]
 fn test_single_test_stages_env_artifacts_in_exec_root() {
     // Arrange: a test rule referencing an artifact in env (with run_from_project_root accepted for compatibility).
     let dir = tempdir().unwrap();
@@ -1995,6 +2012,7 @@ fn compute_critical_path_priorities_ranks_deep_heavy_chain_before_shallow_leaf()
 }
 
 #[test]
+#[cfg(unix)]
 fn build_deep_tset_chain_normalizes_action_indices_and_deduplicates_tset_nodes() {
     // Arrange: a 5-target chain where the leaf binds two outputs to one action and stores the second in a tset.
     let dir = tempdir().unwrap();
@@ -2727,6 +2745,7 @@ mode_tc(name = "slow", tag = "slow", visibility = ["PUBLIC"])
 }
 
 #[test]
+#[cfg(unix)]
 fn build_tset_projection_keeps_target_analysis_blob_constant_size() {
     // Arrange: 10-target tset chain passing project_as_args into ctx.actions.run.
     let dir = tempdir().unwrap();
@@ -2987,6 +3006,7 @@ chain = rule(impl = _chain_impl, attrs = {})
 }
 
 #[test]
+#[cfg(unix)]
 fn dynamic_output_persists_tset_nodes_for_downstream_actions() {
     // Arrange: a rule whose dynamic_output creates a tset projection consumed by a dynamic run action.
     let dir = tempdir().unwrap();
@@ -3156,8 +3176,8 @@ fn build_repointing_weld_git_dep_alias_invalidates_alias_consumer_only() {
     write_text(
         &root.join("WELD"),
         &format!(
-            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"file://{}\", rev = \"{rev_a}\")\n",
-            repo_a.display()
+            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"{}\", rev = \"{rev_a}\")\n",
+            file_url(&repo_a)
         ),
     );
     write_text(&root.join("plain.txt"), "ok");
@@ -3190,18 +3210,18 @@ export_file(name = "plain", src = "plain.txt")
     write_text(
         &root.join("WELD"),
         &format!(
-            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"file://{}\", rev = \"{rev_a}\")\ngit_dep(name = \"other\", url = \"file://{}\", rev = \"{rev_unused}\")\n",
-            repo_a.display(),
-            repo_unused.display()
+            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"{}\", rev = \"{rev_a}\")\ngit_dep(name = \"other\", url = \"{}\", rev = \"{rev_unused}\")\n",
+            file_url(&repo_a),
+            file_url(&repo_unused)
         ),
     );
     let unrelated = execute(&args, &root).unwrap();
     write_text(
         &root.join("WELD"),
         &format!(
-            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"file://{}\", rev = \"{rev_b}\")\ngit_dep(name = \"other\", url = \"file://{}\", rev = \"{rev_unused}\")\n",
-            repo_b.display(),
-            repo_unused.display()
+            "repo(name = \"root\")\ngit_dep(name = \"foo\", url = \"{}\", rev = \"{rev_b}\")\ngit_dep(name = \"other\", url = \"{}\", rev = \"{rev_unused}\")\n",
+            file_url(&repo_b),
+            file_url(&repo_unused)
         ),
     );
     let repointed = execute(&args, &root).unwrap();
@@ -3770,7 +3790,7 @@ consumer(name = "cons", proj = ":prod")
         fs::read_to_string(&short_res.materialized[0].path).unwrap(),
         "a/b"
     );
-    assert!(prod_res.materialized[0].path.ends_with("bundle/a/b"));
+    assert!(path_ends_with(&prod_res.materialized[0].path, "bundle/a/b"));
     assert_eq!(prod_v1, "v1");
     assert_eq!(cons_v1_text, "v1");
     assert_eq!(

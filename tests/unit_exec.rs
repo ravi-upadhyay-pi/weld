@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
+#[cfg(unix)]
 use std::fs::Permissions;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -45,6 +48,7 @@ use crate::config::Os;
 use crate::config::PlatformSpec;
 use crate::fs_util::glob_matches;
 use crate::fs_util::is_abs_host_path;
+#[cfg(unix)]
 use crate::fs_util::is_executable;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionKind;
@@ -626,6 +630,7 @@ fn copy_file_mismatched_dir_type_returns_error() {
 }
 
 #[test]
+#[cfg(unix)]
 fn staging_symlinks_directory_input_and_rejects_escape_and_redirected_ancestor() {
     // Arrange: stage inputs and prepare both an intermediate symlink output escape and redirected repo dir.
     let dir = tempdir().unwrap();
@@ -716,6 +721,7 @@ fn staging_symlinks_directory_input_and_rejects_escape_and_redirected_ancestor()
 }
 
 #[test]
+#[cfg(unix)]
 fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
     // Arrange: build a directory input artifact and a Run action using it as cwd.
     let dir = tempdir().unwrap();
@@ -808,6 +814,7 @@ fn run_action_writable_cwd_stages_copy_and_sets_weld_scratch_path() {
 }
 
 #[test]
+#[cfg(unix)]
 fn run_subprocess_non_executable_tool_returns_error() {
     // Arrange: write a non-executable script inside exec_root.
     let dir = tempdir().unwrap();

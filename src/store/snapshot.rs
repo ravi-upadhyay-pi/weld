@@ -62,7 +62,7 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
     io::copy(&mut raw_reader, &mut encoder)?;
     encoder.finish()?;
     gz_tmp.as_file().sync_all()?;
-    gz_tmp.persist_noclobber(dest)?;
+    gz_tmp.into_temp_path().persist_noclobber(dest)?;
     sync_dir(dest_dir)?;
     Ok(dest.to_path_buf())
 }
@@ -79,18 +79,19 @@ pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
         dest.display()
     );
     let staged = stage_candidate_db(src, state_dir)?;
-    let validation = Connection::open_with_flags(staged.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+    staged.as_file().sync_all()?;
+    let staged = staged.into_temp_path();
+    let validation = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open checkpoint {}", src.display()))
         .and_then(|conn| {
             let result = validate_checkpoint(&conn);
             drop(conn);
             result
         });
-    let cleanup = remove_sidecar_files(staged.path());
+    let cleanup = remove_sidecar_files(&staged);
     validation?;
     cleanup?;
     remove_sidecar_files(&dest)?;
-    staged.as_file().sync_all()?;
     staged.persist_noclobber(&dest)?;
     sync_dir(state_dir)?;
     Ok(dest)

@@ -5,6 +5,8 @@ use std::io;
 #[cfg(unix)]
 use std::io::ErrorKind;
 use std::io::Read;
+#[cfg(windows)]
+use std::iter;
 #[cfg(unix)]
 use std::mem;
 #[cfg(unix)]
@@ -26,6 +28,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 
 use crate::fs_util::is_abs_host_path;
+#[cfg(not(windows))]
 use crate::fs_util::is_executable;
 use crate::fs_util::lock_exec_spawn;
 use crate::fs_util::relative_path_from;
@@ -35,6 +38,24 @@ use crate::model::CmdArgsSpec;
 use crate::model::TSet;
 use crate::model::TSetNode;
 use crate::model::label::normalize_rel_path;
+
+#[cfg(windows)]
+const WINDOWS_SYSTEM_ENV_VARS: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "COMSPEC",
+    "PATHEXT",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+#[cfg(windows)]
+const WINDOWS_EXEC_EXTS: &[&str] = &[".exe", ".com", ".cmd", ".bat"];
 
 /// Captured stdout, stderr, exit code, and elapsed runtime for one subprocess invocation.
 pub struct SubprocessOutput {
@@ -128,7 +149,14 @@ pub fn run_subprocess(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
-    cmd.env("TEMP", tmp_dir).env("TMP", tmp_dir);
+    {
+        cmd.env("TEMP", tmp_dir).env("TMP", tmp_dir);
+        for name in WINDOWS_SYSTEM_ENV_VARS {
+            if let Some(value) = env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+    }
     for (key, value) in env_map {
         cmd.env(key, value);
     }
@@ -264,29 +292,65 @@ fn resolve_program(
     env_map: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     if is_abs_host_path(program_raw) {
-        let path = PathBuf::from(program_raw);
-        if is_executable_file(&path) {
-            return Ok(path);
+        if let Some(found) = find_executable_candidate(Path::new(program_raw), false) {
+            return Ok(found);
         }
         bail!("declared absolute tool '{program_raw}' does not exist or is not executable");
     }
-    let staged = exec_root.join(program_raw);
-    if is_executable_file(&staged) {
-        return Ok(staged);
+    if let Some(found) = find_executable_candidate(&exec_root.join(program_raw), false) {
+        return Ok(found);
     }
     if !program_raw.contains('/')
-        && let Some(explicit_path) = env_map.get("PATH")
+        && !program_raw.contains('\\')
+        && let Some(explicit_path) = lookup_path_env(env_map)
     {
         for dir in env::split_paths(explicit_path) {
-            let candidate = dir.join(program_raw);
-            if is_executable_file(&candidate) {
-                return Ok(candidate);
+            if let Some(found) = find_executable_candidate(&dir.join(program_raw), true) {
+                return Ok(found);
             }
         }
     }
     bail!("tool '{program_raw}' not found or not executable in staged inputs or explicit PATH")
 }
 
+fn lookup_path_env(env_map: &BTreeMap<String, String>) -> Option<&str> {
+    #[cfg(windows)]
+    {
+        return env_map
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_str());
+    }
+    #[cfg(not(windows))]
+    env_map.get("PATH").map(String::as_str)
+}
+
+fn find_executable_candidate(base: &Path, prefer_exts: bool) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if base.extension().is_none() {
+        let raw = base.to_string_lossy();
+        let exts = WINDOWS_EXEC_EXTS
+            .iter()
+            .map(|ext| PathBuf::from(format!("{raw}{ext}")));
+        let candidates: Vec<PathBuf> = if prefer_exts {
+            exts.chain(iter::once(base.to_path_buf())).collect()
+        } else {
+            iter::once(base.to_path_buf()).chain(exts).collect()
+        };
+        return candidates
+            .into_iter()
+            .find(|candidate| is_executable_file(candidate));
+    }
+    let _ = prefer_exts;
+    is_executable_file(base).then(|| base.to_path_buf())
+}
+
+#[cfg(windows)]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+#[cfg(not(windows))]
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && is_executable(&meta))
 }

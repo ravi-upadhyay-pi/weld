@@ -58,6 +58,7 @@ use crate::engine::scheduler::Scheduler;
 use crate::engine::scheduler::SlotError;
 use crate::engine::testing::TestOptions;
 use crate::fs_util::FileStamp;
+use crate::fs_util::canonicalize_clean;
 use crate::model::CanonicalLabel;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
@@ -381,7 +382,7 @@ fn commit_session_state_with_policy(
 impl WorkspaceRuntime {
     /// Opens long-lived graph, cache, scheduler, and optional OS-watcher state for `repo_root`.
     pub fn open(repo_root: &Path, use_watcher: bool, jobs: Option<usize>) -> Result<Self> {
-        let canonical_root = fs::canonicalize(repo_root)?;
+        let canonical_root = canonicalize_clean(repo_root)?;
         let out_dir = canonical_root.join("weld-out");
         let store: Arc<dyn GraphStore> = Arc::new(GraphSession::open(
             &out_dir.join("graph.db"),
@@ -412,7 +413,7 @@ impl WorkspaceRuntime {
         persistence_trigger: Arc<dyn PersistenceTrigger>,
         jobs: Option<usize>,
     ) -> Result<Self> {
-        let canonical_root = fs::canonicalize(&root_repo_dir).unwrap_or(root_repo_dir);
+        let canonical_root = canonicalize_clean(&root_repo_dir).unwrap_or(root_repo_dir);
         let out_dir = canonical_root.join("weld-out");
         let exec_tmp_root = out_dir.join("exec");
         fs::create_dir_all(&exec_tmp_root)?;

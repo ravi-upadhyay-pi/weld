@@ -94,9 +94,13 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
     };
     let prefix = normalize_git_prefix(prefix_raw)?;
     let pathspecs = git_pathspecs(&prefix);
+    #[cfg(unix)]
+    let file_mode_arg = "core.fileMode=true";
+    #[cfg(not(unix))]
+    let file_mode_arg = "core.fileMode=false";
     let status_args: Vec<&str> = [
         "-c",
-        "core.fileMode=true",
+        file_mode_arg,
         "-c",
         "diff.ignoreSubmodules=none",
         "status",
@@ -506,10 +510,15 @@ fn default_global_excludes_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(xdg).join("git/ignore"));
     }
-    env::var("HOME")
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(PathBuf::from(home).join(".config/git/ignore"));
+    }
+    env::var("USERPROFILE")
         .ok()
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".config/git/ignore"))
+        .filter(|profile| !profile.is_empty())
+        .map(|profile| PathBuf::from(profile).join(".config/git/ignore"))
 }
 
 fn normalize_git_prefix(raw: &str) -> Option<String> {

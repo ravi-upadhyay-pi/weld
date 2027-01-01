@@ -27,6 +27,7 @@ use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
 use crate::exec::local::render_cmd_args_with_tsets;
+use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::remove_if_exists;
 use crate::model::ActionFailure;
 use crate::model::ArtifactId;
@@ -638,7 +639,7 @@ pub(super) fn parse_repo_overrides(raw: &[String]) -> Result<BTreeMap<String, Pa
 
 pub(super) fn run_clean(repo_root: &Path, start: Instant) -> Result<CommandOutput> {
     let out_dir = repo_root.join("weld-out");
-    if out_dir.is_symlink() {
+    if fs::symlink_metadata(&out_dir).is_ok_and(|meta| is_symlink_or_reparse(&meta)) {
         bail!(
             "refusing to remove symlinked output dir {}",
             out_dir.display()

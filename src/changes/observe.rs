@@ -6,6 +6,7 @@ use anyhow::Result;
 use crate::changes::git::filter_git_ignored_rules;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::is_executable;
+use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::sha256_file;
 use crate::model::DirEntryInfo;
 use crate::model::DirObservation;
@@ -38,7 +39,7 @@ pub fn observe_file(
         let Ok(meta) = fs::symlink_metadata(&cursor) else {
             return Ok(FileObservation::Missing);
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             let target = fs::read_link(&cursor)?;
             return Ok(FileObservation::Symlink {
                 target: target.to_string_lossy().to_string(),

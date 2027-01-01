@@ -1,5 +1,7 @@
 use std::env;
 use std::fs;
+use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -11,9 +13,41 @@ use serde_json::json;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
+fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(text) = canonical.to_str() {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            return Ok(PathBuf::from(rest));
+        }
+    }
+    Ok(canonical)
+}
+
+fn starlark_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn file_url(path: &Path) -> String {
+    let normalized = starlark_path(path);
+    if normalized.starts_with('/') {
+        return format!("file://{normalized}");
+    }
+    format!("file:///{normalized}")
+}
+
 fn abs_env_bin(var_name: &str) -> PathBuf {
     let raw = env::var(var_name).unwrap_or_else(|_| panic!("{var_name} must be set"));
-    fs::canonicalize(&raw).unwrap_or_else(|err| panic!("canonicalize {var_name}={raw}: {err}"))
+    canonicalize_clean(Path::new(&raw))
+        .unwrap_or_else(|err| panic!("canonicalize {var_name}={raw}: {err}"))
 }
 
 fn weld_bin() -> PathBuf {
@@ -97,10 +131,14 @@ fn first_materialized_path(json: &Value) -> PathBuf {
 }
 
 fn install_repo_fixture(repo: &Path) -> &'static str {
+    #[cfg(windows)]
+    let rel = "tools/fixture_tool.exe";
+    #[cfg(not(windows))]
     let rel = "tools/fixture_tool";
     let dest = repo.join(rel);
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
     fs::copy(fixture_bin(), &dest).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o755)).unwrap();
     rel
 }
@@ -763,10 +801,17 @@ fn build_genrule_cmd0_location_label_executes_built_tool() {
     // Arrange: formatter target in //tools executed via cmd[0] = "$(location //tools:formatter)".
     let dir = create_git_weld_repo();
     let repo = dir.path();
-    install_repo_fixture(repo);
+    let fixture_rel = install_repo_fixture(repo);
+    let fixture_name = Path::new(fixture_rel)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
     write_file(
         &repo.join("tools/BUILD"),
-        r#"export_file(name = "formatter", src = "fixture_tool", executable = True, visibility = ["PUBLIC"])"#,
+        &format!(
+            r#"export_file(name = "formatter", src = "{fixture_name}", executable = True, visibility = ["PUBLIC"])"#
+        ),
     );
     write_file(&repo.join("in.txt"), "hello");
     write_file(
@@ -825,22 +870,7 @@ fn build_corrupt_and_truncated_graph_db_recovers_cold() {
     assert_eq!(j2["stats"]["cold_start"], true);
 }
 
-fn host_true_bin() -> &'static str {
-    if Path::new("/usr/bin/true").exists() {
-        "/usr/bin/true"
-    } else {
-        "/bin/true"
-    }
-}
-
-fn host_false_bin() -> &'static str {
-    if Path::new("/usr/bin/false").exists() {
-        "/usr/bin/false"
-    } else {
-        "/bin/false"
-    }
-}
-
+#[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
     let _ = fs::remove_file(path);
     write_file(path, body);
@@ -849,25 +879,26 @@ fn write_exec_script(path: &Path, body: &str) {
 
 #[test]
 fn test_single_test_rule_tool_change_invalidates_stale_pass() {
-    // Arrange: test_rule passes using the platform's host `true` binary.
+    // Arrange: test_rule passes using fixture_tool exit-with 0.
     let dir = create_git_weld_repo();
     let repo = dir.path();
+    let fixture = fixture_arg();
     write_file(
         &repo.join("BUILD"),
-        &format!(r#"test_rule(name = "t", tool = "{}")"#, host_true_bin()),
+        &format!(r#"test_rule(name = "t", tool = {fixture}, args = ["exit-with", "0"])"#),
     );
     git_commit_all(repo, "initial");
     let (r1, j1) = run_weld(repo, &["test", "//:t"]);
     assert!(r1.status.success(), "{j1}");
 
-    // Act: switch tool to host `false` and rerun without --rerun.
+    // Act: switch exit code argument to 1 and rerun without --rerun.
     write_file(
         &repo.join("BUILD"),
-        &format!(r#"test_rule(name = "t", tool = "{}")"#, host_false_bin()),
+        &format!(r#"test_rule(name = "t", tool = {fixture}, args = ["exit-with", "1"])"#),
     );
     let (r2, j2) = run_weld(repo, &["test", "//:t"]);
 
-    // Assert: TargetDecl edge invalidates the cached pass and host `false` fails.
+    // Assert: TargetDecl edge invalidates the cached pass and exit-with 1 fails.
     assert!(!r2.status.success(), "{j2}");
     assert_eq!(j2["stats"]["map_items_reused"], 0);
 }
@@ -1026,6 +1057,7 @@ mapped_test_rule(
     assert_eq!(j2["stats"]["map_items_reused"], 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn build_and_test_host_tool_update_invalidates_clean_noop() {
     // Arrange: place real host executables outside the repo and use them as absolute tool paths.
@@ -1178,6 +1210,7 @@ fn build_reverted_input_recovers_a_previous_action_result() {
     assert_eq!(repeat["stats"]["action_cache_lookups"], 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn build_redirected_output_directory_preserves_unrelated_files() {
     // Arrange: a local link points outside the target's owned output tree.
@@ -1676,8 +1709,8 @@ fn lock_and_locked_build_with_git_subdir_succeed() {
     write_file(
         &root.path().join("WELD"),
         &format!(
-            "repo(name = \"app\")\ngit_dep(\"subdep\", \"file://{}\", branch = \"main\", subdir = \"sub\")\n",
-            remote.path().display()
+            "repo(name = \"app\")\ngit_dep(\"subdep\", \"{}\", branch = \"main\", subdir = \"sub\")\n",
+            file_url(remote.path())
         ),
     );
     write_file(
@@ -1721,7 +1754,7 @@ fn run_from_subdir_and_external_repo_exec_and_reject_multi_match() {
         &root.path().join("WELD"),
         &format!(
             "repo(name = \"runner\")\nlocal_dep(\"ext\", \"{}\")\n",
-            ext.path().display()
+            starlark_path(ext.path())
         ),
     );
     write_file(

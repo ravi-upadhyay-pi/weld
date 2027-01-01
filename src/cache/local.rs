@@ -28,8 +28,10 @@ use crate::cache::stamps::BlobStamp;
 use crate::cache::stamps::HostFileStamp;
 use crate::cache::stamps::STAMP_CACHE_FILE;
 use crate::fs_util::hex_encode;
+#[cfg(unix)]
 use crate::fs_util::is_executable;
 use crate::fs_util::is_same_inode_and_mode;
+use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::link_or_copy_file;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
@@ -146,7 +148,7 @@ impl LocalCache {
         };
         if !meta.is_file() {
             self.remove_verified_stamp(&path);
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 remove_if_exists(&path)?;
             }
             return Ok(None);
@@ -343,7 +345,12 @@ impl LocalCache {
         let Ok(dest_meta) = fs::symlink_metadata(dest) else {
             return false;
         };
+        #[cfg(unix)]
         if !dest_meta.is_file() || is_executable(&dest_meta) != executable {
+            return false;
+        }
+        #[cfg(not(unix))]
+        if !dest_meta.is_file() {
             return false;
         }
         let Ok(Some((_, blob_meta))) = self.verified_blob_with_meta(&digest.sha256) else {
@@ -466,7 +473,7 @@ impl LocalCache {
         };
         if !meta.is_file() {
             self.remove_verified_stamp(&path);
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
                 remove_if_exists(&path)?;
             }
             return Ok(None);
@@ -655,18 +662,21 @@ fn persist_cas_blob(tmp: NamedTempFile, dest: &Path, executable: bool) -> Result
 }
 
 fn default_download_cache_dir() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("WELD_DOWNLOAD_CACHE")
-        && !explicit.is_empty()
-    {
+    if let Some(explicit) = non_empty_env("WELD_DOWNLOAD_CACHE") {
         return Some(PathBuf::from(explicit));
     }
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty()
-    {
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
         return Some(PathBuf::from(xdg).join("weld/downloads"));
     }
-    env::var("HOME")
-        .ok()
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".cache/weld/downloads"))
+    if let Some(home) = non_empty_env("HOME") {
+        return Some(PathBuf::from(home).join(".cache/weld/downloads"));
+    }
+    if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
+        return Some(PathBuf::from(local_app_data).join("weld/downloads"));
+    }
+    non_empty_env("USERPROFILE").map(|profile| PathBuf::from(profile).join(".cache/weld/downloads"))
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
 }

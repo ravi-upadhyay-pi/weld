@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -12,6 +11,7 @@ use anyhow::anyhow;
 use anyhow::bail;
 
 use crate::fs_util::FileStamp;
+use crate::fs_util::canonicalize_clean;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::short_hash;
 use crate::model::MANIFEST_FILE;
@@ -62,7 +62,7 @@ impl DefaultRepoResolver {
         root_dir: &Path,
         options: &ResolveOptions,
     ) -> Result<(RepoGraph, Vec<(PathBuf, Option<FileStamp>)>)> {
-        let canonical_root = fs::canonicalize(root_dir)
+        let canonical_root = canonicalize_clean(root_dir)
             .with_context(|| format!("canonicalize repo root {}", root_dir.display()))?;
         let mut stamped = Vec::new();
         let mut root_manifest = load_optional_file_tracked(
@@ -349,7 +349,7 @@ impl ResolverState<'_> {
         let checkout_root =
             self.git_cache
                 .checkout_rev(url, &selected_rev, self.options.offline)?;
-        let canonical_checkout = fs::canonicalize(&checkout_root)
+        let canonical_checkout = canonicalize_clean(&checkout_root)
             .with_context(|| format!("canonicalize checkout {}", checkout_root.display()))?;
         let root_dir = apply_subdir(&canonical_checkout, subdir)?;
         let manifest = load_optional_file_tracked(
@@ -557,7 +557,7 @@ fn load_scoped_path_dep(
         return load_local_dep(&resolve_relative_dir(owner_dir, raw_path), subdir, stamped);
     }
     let joined = resolve_within_root(owner_id, &owner_scope.root_dir, owner_dir, raw_path)?;
-    let canonical = fs::canonicalize(&joined)
+    let canonical = canonicalize_clean(&joined)
         .with_context(|| format!("canonicalize dependency dir {}", joined.display()))?;
     if !canonical.starts_with(&owner_scope.root_dir) {
         bail!("remote repository '{owner_id}' path dependency '{raw_path}' escapes checkout root");
@@ -612,7 +612,7 @@ fn load_local_dep(
     subdir: Option<&str>,
     stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
 ) -> Result<ResolvedDep> {
-    let canonical = fs::canonicalize(base_dir)
+    let canonical = canonicalize_clean(base_dir)
         .with_context(|| format!("canonicalize dependency dir {}", base_dir.display()))?;
     let scope = CheckoutScope {
         root_dir: canonical.clone(),

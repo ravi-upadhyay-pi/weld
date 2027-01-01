@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::fs::Permissions;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+#[cfg(unix)]
 use std::path::Path;
 
 use tempfile::tempdir;
@@ -39,15 +41,15 @@ fn local_cache_put_and_materialize_verified_blob_sets_requested_mode() {
     let digest = local.put_bytes(payload).unwrap();
     let dest = dir.path().join("bin/tool");
     let materialized = local.get_to_file(&digest, &dest, true).unwrap();
-    let blob_mode = fs::metadata(local.blob_path(&digest.sha256).unwrap())
+    let blob_perms = fs::metadata(local.blob_path(&digest.sha256).unwrap())
         .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
+        .permissions();
 
-    // Assert: CAS blob stays read-only 0444 while materialized copy is executable and matches.
+    // Assert: CAS blob stays read-only while materialized copy matches requested payload.
     assert!(materialized);
-    assert_eq!(blob_mode, 0o444);
+    assert!(blob_perms.readonly());
+    #[cfg(unix)]
+    assert_eq!(blob_perms.mode() & 0o777, 0o444);
     assert!(file_matches(&dest, &digest.sha256, true));
     assert_eq!(fs::read(&dest).unwrap(), payload);
 }
@@ -60,7 +62,12 @@ fn local_cache_corrupted_blob_is_evicted_and_replaced() {
     let payload = b"verified-content";
     let digest = local.put_bytes(payload).unwrap();
     let blob_path = local.blob_path(&digest.sha256).unwrap();
-    fs::set_permissions(&blob_path, Permissions::from_mode(0o644)).unwrap();
+    let mut writable = fs::metadata(&blob_path).unwrap().permissions();
+    #[cfg(unix)]
+    writable.set_mode(0o644);
+    #[cfg(not(unix))]
+    writable.set_readonly(false);
+    fs::set_permissions(&blob_path, writable).unwrap();
     fs::write(&blob_path, b"corrupted").unwrap();
 
     // Act: attempt to read corrupt blob, then re-store valid payload.
@@ -75,6 +82,44 @@ fn local_cache_corrupted_blob_is_evicted_and_replaced() {
 }
 
 #[test]
+fn local_cache_materialize_tree_creates_readonly_dirs_and_files() {
+    // Arrange: store two blobs and construct a TreeManifest with an executable and a data file.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let lib_digest = local.put_bytes(b"lib-bytes").unwrap();
+    let bin_digest = local.put_bytes(b"tool-bytes").unwrap();
+    let manifest = TreeManifest::from_entries(vec![
+        TreeEntry {
+            rel_path: "bin/app".to_string(),
+            digest: bin_digest,
+            executable: true,
+            symlink_target: None,
+        },
+        TreeEntry {
+            rel_path: "lib/data.txt".to_string(),
+            digest: lib_digest,
+            executable: false,
+            symlink_target: None,
+        },
+    ])
+    .unwrap();
+
+    // Act: materialize the immutable tree twice.
+    let tree_dir = local.materialize_tree(&manifest).unwrap();
+    let second_dir = local.materialize_tree(&manifest).unwrap();
+
+    // Assert: materialization is idempotent, root is read-only, and file bytes match.
+    assert_eq!(tree_dir, second_dir);
+    assert!(fs::metadata(&tree_dir).unwrap().permissions().readonly());
+    assert_eq!(fs::read(tree_dir.join("bin/app")).unwrap(), b"tool-bytes");
+    assert_eq!(
+        fs::read(tree_dir.join("lib/data.txt")).unwrap(),
+        b"lib-bytes"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn local_cache_materialize_tree_creates_readonly_dirs_files_and_relative_symlink() {
     // Arrange: store two blobs and construct a TreeManifest with an executable file and symlink.
     let dir = tempdir().unwrap();

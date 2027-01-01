@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process;
@@ -166,6 +167,7 @@ fn make_runner(args: &[String]) {
     }
     let self_exe = env::current_exe().expect("resolve current executable");
     fs::copy(self_exe, dst).expect("copy fixture executable");
+    #[cfg(unix)]
     fs::set_permissions(Path::new(dst), fs::Permissions::from_mode(0o755))
         .expect("mark generated runner executable");
 }

@@ -21,6 +21,7 @@ use crate::cache::local::copy_and_hash;
 use crate::cache::local::validate_sha256;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
+use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_readonly_mode;
@@ -38,7 +39,7 @@ impl LocalCache {
         let Ok(meta) = fs::symlink_metadata(&target_dir) else {
             return Ok(None);
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
             return Ok(None);
         }
         #[cfg(unix)]
@@ -119,7 +120,7 @@ impl LocalCache {
         let Ok(meta) = fs::symlink_metadata(target_dir) else {
             return Ok(None);
         };
-        if !meta.file_type().is_symlink() && meta.is_dir() {
+        if !is_symlink_or_reparse(&meta) && meta.is_dir() {
             if let Some(existing) = self.await_existing_tree_dir(tree_sha)? {
                 return Ok(Some(existing));
             }
@@ -161,11 +162,7 @@ impl LocalCache {
         };
         let link_source =
             self.materialize_source_path(&entry.digest.sha256, &verified, entry.executable)?;
-        #[cfg(unix)]
-        let can_hardlink = true;
-        #[cfg(not(unix))]
-        let can_hardlink = !entry.executable;
-        if can_hardlink && fs::hard_link(&link_source, &dest).is_ok() {
+        if fs::hard_link(&link_source, &dest).is_ok() {
             return Ok(());
         }
         let _exec_guard = entry.executable.then(lock_exec_write);

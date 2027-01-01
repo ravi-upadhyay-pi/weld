@@ -45,6 +45,7 @@ use crate::cli::ui::ResolvedUi;
 use crate::cli::ui::detect_terminal_width;
 use crate::cli::ui::resolve_ui_context;
 use crate::fs_util::atomic_write_from;
+use crate::fs_util::canonicalize_clean;
 use crate::model::BuiltOutput;
 use crate::model::CommandOutput;
 use crate::repo::find_repo_root;
@@ -359,7 +360,7 @@ fn resolve_inspect_dir(
     cwd: &Path,
 ) -> Result<PathBuf> {
     if let Some(dir) = explicit_dir {
-        return dir.canonicalize().map_err(Into::into);
+        return canonicalize_clean(dir).map_err(Into::into);
     }
     find_repo_root(repo_override, cwd)
 }
@@ -370,7 +371,7 @@ fn resolve_workspace_dir(
     cwd: &Path,
 ) -> Result<PathBuf> {
     if let Some(dir) = explicit_dir.or(repo_override) {
-        return dir.canonicalize().map_err(Into::into);
+        return canonicalize_clean(dir).map_err(Into::into);
     }
     Ok(find_workspace_manifest(cwd)?.unwrap_or_else(|| cwd.to_path_buf()))
 }

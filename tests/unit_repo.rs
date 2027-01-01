@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use tempfile::TempDir;
+use url::Url;
 
 use super::DefaultRepoResolver;
 use super::RepoResolver;
@@ -25,6 +26,7 @@ use super::manifest::parse_repo_manifest;
 use super::manifest::parse_workspace_manifest;
 use super::resolve::apply_subdir;
 use crate::changes::WatcherMode;
+use crate::fs_util::canonicalize_clean;
 use crate::model::CanonicalLabel;
 use crate::model::RepoId;
 use crate::store::PersistencePolicy;
@@ -281,6 +283,16 @@ fn normalize_git_origin_unifies_scp_ssh_https_and_drops_ssh_port_22() {
     assert_eq!(file_norm, "/tmp/my demo");
 }
 
+fn starlark_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn file_url(path: &Path) -> String {
+    Url::from_directory_path(path)
+        .expect("directory path URL")
+        .to_string()
+}
+
 #[test]
 fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
     // Arrange: shared git repo referenced via both `file://` and local path from two deps.
@@ -296,7 +308,7 @@ fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
             ("lib.txt", "v1"),
         ],
     );
-    let shared_file_url = format!("file://{}", shared_dir.display());
+    let shared_file_url = file_url(&shared_dir);
     let dep_a_dir = tmp.path().join("dep_a");
     let dep_a_manifest = format!(
         "repo(name = \"dep_a\", toolchains = [\"//tc:a\"])\ngit_dep(\"shared\", \"{shared_file_url}\", rev = \"{shared_rev}\")\n"
@@ -305,15 +317,15 @@ fn resolve_git_diamond_unifies_shared_origin_and_checks_out_immutably() {
     let dep_b_dir = tmp.path().join("dep_b");
     let dep_b_manifest = format!(
         "repo(name = \"dep_b\")\ngit_dep(\"shared\", \"{}\", rev = \"{shared_rev}\")\n",
-        shared_dir.display()
+        starlark_path(&shared_dir)
     );
     init_git_repo(&dep_b_dir, &[("WELD", &dep_b_manifest)]);
     let root_dir = tmp.path().join("root");
     fs::create_dir_all(&root_dir).unwrap();
     let root_manifest = format!(
         "repo(name = \"root\", toolchains = [\"//tc:root\"])\nlocal_dep(\"a\", \"{}\")\nlocal_dep(\"b\", \"{}\")\n",
-        dep_a_dir.display(),
-        dep_b_dir.display()
+        starlark_path(&dep_a_dir),
+        starlark_path(&dep_b_dir)
     );
     fs::write(root_dir.join("WELD"), root_manifest).unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
@@ -360,8 +372,8 @@ fn resolve_git_branch_wildcard_missing_branch_falls_back_to_default() {
     fs::write(
         root_dir.join("WELD"),
         format!(
-            "git_dep(\"dep\", \"file://{}\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
-            dep_dir.display()
+            "git_dep(\"dep\", \"{}\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
+            file_url(&dep_dir)
         ),
     )
     .unwrap();
@@ -392,8 +404,8 @@ fn resolve_git_branch_network_error_does_not_fall_back_to_default() {
     fs::write(
         root_dir.join("WELD"),
         format!(
-            "git_dep(\"dep\", \"file://{}/does-not-exist\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
-            tmp.path().display()
+            "git_dep(\"dep\", \"{}\", branches = {{\"*\": \"*\", \"default\": \"main\"}})\n",
+            file_url(&tmp.path().join("does-not-exist"))
         ),
     )
     .unwrap();
@@ -467,8 +479,8 @@ fn resolve_git_offline_missing_mirror_returns_error() {
     fs::write(
         root_dir.join("WELD"),
         format!(
-            "git_dep(\"dep\", \"file://{}\", rev = \"{dep_rev}\")\n",
-            dep_dir.display()
+            "git_dep(\"dep\", \"{}\", rev = \"{dep_rev}\")\n",
+            file_url(&dep_dir)
         ),
     )
     .unwrap();
@@ -503,13 +515,13 @@ fn resolve_nested_same_named_repos_allocate_distinct_ids() {
         outer.join("WELD"),
         format!(
             "repo(name = \"dup\")\nlocal_dep(\"inner\", \"{}\")\n",
-            inner.display()
+            starlark_path(&inner)
         ),
     )
     .unwrap();
     fs::write(
         root.join("WELD"),
-        format!("local_dep(\"outer\", \"{}\")\n", outer.display()),
+        format!("local_dep(\"outer\", \"{}\")\n", starlark_path(&outer)),
     )
     .unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
@@ -559,8 +571,8 @@ fn resolve_remote_git_path_dep_escape_returns_error() {
     fs::write(
         root.join("WELD"),
         format!(
-            "git_dep(\"remote\", \"file://{}\", rev = \"{rev}\")\n",
-            remote.display()
+            "git_dep(\"remote\", \"{}\", rev = \"{rev}\")\n",
+            file_url(&remote)
         ),
     )
     .unwrap();
@@ -600,7 +612,7 @@ fn resolve_root_override_unifies_transitive_git_dep() {
         root.join("WELD"),
         format!(
             "local_dep(\"app\", \"{}\")\ngit_dep(\"lib\", \"{unreachable}\", rev = \"{}\")\n",
-            mid.display(),
+            starlark_path(&mid),
             "0".repeat(40),
         ),
     )
@@ -635,7 +647,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
         cyc_a.join("WELD"),
         format!(
             "repo(name = \"a\")\nlocal_dep(\"b\", \"{}\")\n",
-            cyc_b.display()
+            starlark_path(&cyc_b)
         ),
     )
     .unwrap();
@@ -643,7 +655,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
         cyc_b.join("WELD"),
         format!(
             "repo(name = \"b\")\nlocal_dep(\"a\", \"{}\")\n",
-            cyc_a.display()
+            starlark_path(&cyc_a)
         ),
     )
     .unwrap();
@@ -663,7 +675,7 @@ fn resolve_workspace_override_and_cycle_detection_work_cleanly() {
     .unwrap();
     fs::write(
         ws_parent.join("WELD"),
-        format!("local_repo(\"lib\", \"{}\")\n", local_dep.display()),
+        format!("local_repo(\"lib\", \"{}\")\n", starlark_path(&local_dep)),
     )
     .unwrap();
     let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
@@ -793,7 +805,7 @@ fn parse_local_config_rejects_legacy_remote_cache_alias() {
 fn resolve_workspace_manifest_in_parent_dir_resolves_relative_to_workspace_dir() {
     // Arrange: parent workspace holding WELD with a sibling lib and nested member app.
     let tmp = TempDir::new().unwrap();
-    let ws = tmp.path().canonicalize().unwrap();
+    let ws = canonicalize_clean(tmp.path()).unwrap();
     let app = ws.join("app");
     let lib = ws.join("lib");
     fs::create_dir_all(&app).unwrap();

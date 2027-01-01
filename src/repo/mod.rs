@@ -15,6 +15,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::fs_util::canonicalize_clean;
 use crate::fs_util::check_no_symlinks;
 use crate::model::MANIFEST_FILE;
 use crate::model::label::CanonicalLabel;
@@ -126,8 +127,7 @@ impl RepoGraph {
 /// Discovers the repository root from explicit override or walking up for a repo `WELD` manifest or `.git`.
 pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(path) = explicit {
-        return path
-            .canonicalize()
+        return canonicalize_clean(path)
             .map_err(|err| anyhow!("invalid --repo '{}': {err}", path.display()));
     }
     let mut cursor = cwd;
@@ -138,10 +138,10 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
                 classify_manifest(&manifest_path)?,
                 ParsedManifest::Workspace(_)
             ) {
-                return cursor.canonicalize().map_err(Into::into);
+                return canonicalize_clean(cursor).map_err(Into::into);
             }
         } else if cursor.join(".git").exists() {
-            return cursor.canonicalize().map_err(Into::into);
+            return canonicalize_clean(cursor).map_err(Into::into);
         }
         let Some(parent) = cursor.parent() else {
             break;
@@ -168,7 +168,7 @@ pub fn find_workspace_manifest(start_dir: &Path) -> Result<Option<PathBuf>> {
         if candidate.is_file()
             && matches!(classify_manifest(&candidate)?, ParsedManifest::Workspace(_))
         {
-            return Ok(Some(cursor.canonicalize()?));
+            return Ok(Some(canonicalize_clean(cursor)?));
         }
         let Some(parent) = cursor.parent() else {
             return Ok(None);
@@ -190,7 +190,7 @@ pub(super) fn find_workspace_manifest_tracked(
             && matches!(classify_manifest(&candidate)?, ParsedManifest::Workspace(_));
         stamped.push((candidate, stamp));
         if found {
-            return Ok(Some(cursor.canonicalize()?));
+            return Ok(Some(canonicalize_clean(cursor)?));
         }
         let Some(parent) = cursor.parent() else {
             return Ok(None);

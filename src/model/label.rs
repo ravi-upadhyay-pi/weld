@@ -1,7 +1,6 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::fs;
 use std::path::Component;
 use std::path::Path;
 use std::result::Result as StdResult;
@@ -15,6 +14,7 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::de::Error as DeError;
 
+use crate::fs_util::canonicalize_clean;
 use crate::fs_util::short_hash;
 
 /// Deterministic identifier representing a resolved build configuration.
@@ -412,7 +412,7 @@ pub fn infer_current_package(repo_root: &Path, cwd: &Path) -> String {
     let rel_buf = match cwd.strip_prefix(repo_root) {
         Ok(path) => path.to_path_buf(),
         Err(_) => {
-            let Some(canon) = fs::canonicalize(cwd).ok() else {
+            let Some(canon) = canonicalize_clean(cwd).ok() else {
                 return String::new();
             };
             let Ok(path) = canon.strip_prefix(repo_root) else {

@@ -15,14 +15,17 @@ use tempfile::TempDir;
 
 use crate::cache::CasStore;
 use crate::cache::LayeredCache;
+use crate::fs_util::canonicalize_clean;
 use crate::fs_util::check_no_symlinks;
 use crate::fs_util::create_symlink;
 use crate::fs_util::file_matches;
 use crate::fs_util::is_executable;
+use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::lock_exec_write;
 use crate::fs_util::remove_if_exists;
 use crate::fs_util::set_file_mode;
 use crate::fs_util::sha256_bytes;
+use crate::fs_util::stage_dir_link;
 use crate::fs_util::validate_tree_symlink;
 use crate::model::ArtifactId;
 use crate::model::ArtifactValue;
@@ -157,7 +160,7 @@ pub fn stage_inputs_with_writable_cwd(
                         .ok_or_else(|| anyhow!("destination has no parent: {}", dest.display()))?;
                     fs::create_dir_all(parent)?;
                     remove_if_exists(&dest)?;
-                    create_symlink(&tree_dir, &dest)?;
+                    stage_dir_link(&tree_dir, &dest)?;
                 }
             }
         }
@@ -206,8 +209,7 @@ pub fn capture_outputs(
     outputs: &[DeclaredOutput],
     cache: &LayeredCache,
 ) -> Result<BTreeMap<String, ArtifactValue>> {
-    let exec_canon = exec_root
-        .canonicalize()
+    let exec_canon = canonicalize_clean(exec_root)
         .with_context(|| format!("canonicalize exec root {}", exec_root.display()))?;
     let mut captured = BTreeMap::new();
     for output in outputs {
@@ -227,8 +229,7 @@ pub fn capture_outputs(
 
 /// Captures a directory tree into CAS and returns its deterministic sorted `TreeManifest`.
 pub fn capture_directory(dir: &Path, cache: &LayeredCache) -> Result<TreeManifest> {
-    let dir_canon = dir
-        .canonicalize()
+    let dir_canon = canonicalize_clean(dir)
         .with_context(|| format!("canonicalize output dir {}", dir.display()))?;
     capture_directory_within(dir, &dir_canon, cache)
 }
@@ -305,7 +306,7 @@ pub fn prune_stale_outputs(
     let Ok(meta) = fs::symlink_metadata(target_dir) else {
         return Ok(());
     };
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&meta) {
         bail!("output directory is a symlink: {}", target_dir.display());
     }
     if !meta.is_dir() {
@@ -325,8 +326,8 @@ pub fn prune_stale_outputs(
             if is_within_expected_dir(&rel, expected_dirs) {
                 continue;
             }
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() && !file_type.is_symlink() {
+            let entry_meta = fs::symlink_metadata(&path)?;
+            if entry_meta.is_dir() && !is_symlink_or_reparse(&entry_meta) {
                 stack.push(path);
                 continue;
             }
@@ -373,7 +374,7 @@ pub fn declared_output_path(
 pub fn check_no_redirected_ancestors(target: &Path, stop_at: &Path) -> Result<()> {
     for ancestor in target.ancestors().skip(1).take_while(|p| *p != stop_at) {
         if let Ok(meta) = fs::symlink_metadata(ancestor)
-            && meta.file_type().is_symlink()
+            && is_symlink_or_reparse(&meta)
         {
             bail!(
                 "output directory ancestor is a symlink: {}",
@@ -397,8 +398,7 @@ fn capture_directory_within(
             dir.display()
         );
     }
-    let dir_canon = dir
-        .canonicalize()
+    let dir_canon = canonicalize_clean(dir)
         .with_context(|| format!("canonicalize output dir {}", dir.display()))?;
     if !dir_canon.starts_with(root_canon) {
         bail!(
@@ -419,9 +419,8 @@ fn capture_file(
     cache: &LayeredCache,
 ) -> Result<ArtifactValue> {
     fs::symlink_metadata(path).with_context(|| format!("missing declared output '{label}'"))?;
-    let resolved = path
-        .canonicalize()
-        .with_context(|| format!("resolve output path '{label}'"))?;
+    let resolved =
+        canonicalize_clean(path).with_context(|| format!("resolve output path '{label}'"))?;
     if !resolved.starts_with(exec_canon) {
         bail!("output '{label}' escapes execution root");
     }
@@ -450,7 +449,7 @@ fn walk_capture_dir(
             .to_string_lossy()
             .replace('\\', "/");
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             let target = fs::read_link(&path)?.to_string_lossy().to_string();
             validate_tree_symlink(&rel, &target)?;
             out.push(TreeEntry {
@@ -469,8 +468,7 @@ fn walk_capture_dir(
             continue;
         }
         if meta.is_file() {
-            let resolved = path
-                .canonicalize()
+            let resolved = canonicalize_clean(&path)
                 .with_context(|| format!("resolve captured file '{rel}'"))?;
             if !resolved.starts_with(exec_canon) {
                 bail!("captured file '{rel}' escapes execution root");
@@ -568,7 +566,7 @@ fn copy_tree_writable(root: &Path, src: &Path, dest: &Path) -> Result<()> {
         let entry_path = entry.path();
         let meta = fs::symlink_metadata(&entry_path)?;
         let target_path = dest.join(entry.file_name());
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(&meta) {
             let rel = entry_path
                 .strip_prefix(root)?
                 .to_string_lossy()
