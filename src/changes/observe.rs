@@ -1,11 +1,15 @@
 use std::fs;
+use std::fs::Metadata;
+use std::io::Error as IoError;
+use std::io::ErrorKind;
 use std::path::Path;
+use std::path::PathBuf;
 
+use anyhow::Context;
 use anyhow::Result;
 
 use crate::cache::local::LocalCache;
 use crate::changes::git::filter_git_ignored_rules;
-use crate::fs_util::check_no_symlinks;
 use crate::fs_util::is_executable;
 use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::sha256_file;
@@ -16,14 +20,8 @@ use crate::model::MANIFEST_FILE;
 use crate::model::Stats;
 use crate::model::label::is_ignored_repo_entry;
 use crate::model::label::join_repo_rel;
+use crate::model::label::normalize_package;
 use crate::model::label::normalize_rel_path;
-
-struct RawEntry {
-    name: String,
-    rel: String,
-    is_dir: bool,
-    is_file: bool,
-}
 
 /// Observes a single repo-relative file path without mutating the graph.
 /// Reports `FileObservation::Symlink` for leaf or intermediate symlink components.
@@ -44,19 +42,24 @@ pub(crate) fn observe_file_with_cache(
     stats: &mut Stats,
 ) -> Result<FileObservation> {
     let norm = normalize_rel_path(rel_path)?;
+    let leaf = repo_root.join(&norm);
     let mut cursor = repo_root.to_path_buf();
     let mut last_meta = None;
     for part in norm.split('/') {
         cursor.push(part);
-        let Ok(meta) = fs::symlink_metadata(&cursor) else {
-            if let Some(local) = cache {
-                local.remove_source_stamp(&cursor);
+        let meta = match fs::symlink_metadata(&cursor) {
+            Ok(meta) => meta,
+            Err(err) if is_missing_error(&err) => {
+                if let Some(local) = cache {
+                    local.remove_source_stamp(&leaf);
+                }
+                return Ok(FileObservation::Missing);
             }
-            return Ok(FileObservation::Missing);
+            Err(err) => return Err(err).with_context(|| format!("stat {}", cursor.display())),
         };
         if is_symlink_or_reparse(&meta) {
             if let Some(local) = cache {
-                local.remove_source_stamp(&cursor);
+                local.remove_source_stamp(&leaf);
             }
             let target = fs::read_link(&cursor)?;
             return Ok(FileObservation::Symlink {
@@ -70,7 +73,7 @@ pub(crate) fn observe_file_with_cache(
     };
     if !meta.is_file() {
         if let Some(local) = cache {
-            local.remove_source_stamp(&cursor);
+            local.remove_source_stamp(&leaf);
         }
         return Ok(if meta.is_dir() {
             FileObservation::Directory
@@ -78,24 +81,15 @@ pub(crate) fn observe_file_with_cache(
             FileObservation::Missing
         });
     }
-    if let Some(local) = cache
-        && let Some(obs) = local.lookup_source_stamp(&cursor, &meta)
-    {
-        return Ok(obs);
-    }
-    let (sha256, _size) = sha256_file(&cursor)?;
-    stats.files_hashed += 1;
-    let executable = is_executable(&meta);
-    if let Some(local) = cache {
-        local.record_source_stamp(&cursor, &meta, &sha256, executable);
-    }
-    Ok(FileObservation::File { sha256, executable })
+    observe_regular_file(&leaf, &meta, cache, stats)
 }
 
 /// Observes a single host file path by following symlinks so `/bin/cp` hashes its real target.
 pub fn observe_host_file(path: &str, stats: &mut Stats) -> Result<FileObservation> {
-    let Ok(meta) = fs::metadata(path) else {
-        return Ok(FileObservation::Missing);
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if is_missing_error(&err) => return Ok(FileObservation::Missing),
+        Err(err) => return Err(err).with_context(|| format!("stat {path}")),
     };
     if meta.is_dir() {
         return Ok(FileObservation::Directory);
@@ -103,12 +97,7 @@ pub fn observe_host_file(path: &str, stats: &mut Stats) -> Result<FileObservatio
     if !meta.is_file() {
         return Ok(FileObservation::Missing);
     }
-    let (sha256, _size) = sha256_file(Path::new(path))?;
-    stats.files_hashed += 1;
-    Ok(FileObservation::File {
-        sha256,
-        executable: is_executable(&meta),
-    })
+    observe_regular_file(Path::new(path), &meta, None, stats)
 }
 
 /// Returns true if `rel_path` falls under any built-in ignored directory (`.git`, `weld-out`, `buck-out`).
@@ -200,23 +189,48 @@ pub fn observe_dirs_batch(repo_root: &Path, packages: &[String]) -> Result<Vec<D
     Ok(observations)
 }
 
-fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>> {
-    let full = if package.is_empty() {
-        repo_root.to_path_buf()
-    } else {
-        let Ok(safe_dir) = check_no_symlinks(repo_root, package) else {
-            return Ok(None);
-        };
-        safe_dir
-    };
-    if !full.is_dir() {
-        return Ok(None);
+struct RawEntry {
+    name: String,
+    rel: String,
+    is_dir: bool,
+    is_file: bool,
+}
+
+fn observe_regular_file(
+    path: &Path,
+    meta: &Metadata,
+    cache: Option<&LocalCache>,
+    stats: &mut Stats,
+) -> Result<FileObservation> {
+    if let Some(local) = cache
+        && let Some(obs) = local.lookup_source_stamp(path, meta)
+    {
+        return Ok(obs);
     }
+    let (sha256, _size) = sha256_file(path)?;
+    stats.files_hashed += 1;
+    let executable = is_executable(meta);
+    if let Some(local) = cache {
+        local.record_source_stamp(path, meta, &sha256, executable);
+    }
+    Ok(FileObservation::File { sha256, executable })
+}
+
+fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>> {
+    let norm_package = normalize_package(package)?;
+    let Some(full) = check_dir_no_symlinks(repo_root, &norm_package)? else {
+        return Ok(None);
+    };
+    let entries = match fs::read_dir(&full) {
+        Ok(entries) => entries,
+        Err(err) if is_missing_error(&err) => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read_dir {}", full.display())),
+    };
     let mut raw_entries = Vec::new();
-    for entry in fs::read_dir(&full)? {
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        let rel = join_repo_rel(package, &name)?;
+        let rel = join_repo_rel(&norm_package, &name)?;
         if is_ignored_repo_path(&rel) {
             continue;
         }
@@ -229,6 +243,38 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
         });
     }
     Ok(Some(raw_entries))
+}
+
+fn check_dir_no_symlinks(repo_root: &Path, norm_package: &str) -> Result<Option<PathBuf>> {
+    if norm_package.is_empty() {
+        return match fs::metadata(repo_root) {
+            Ok(meta) if meta.is_dir() => Ok(Some(repo_root.to_path_buf())),
+            Ok(_) => Ok(None),
+            Err(err) if is_missing_error(&err) => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("stat {}", repo_root.display())),
+        };
+    }
+    let mut cursor = repo_root.to_path_buf();
+    let mut last_meta = None;
+    for part in norm_package.split('/') {
+        cursor.push(part);
+        let meta = match fs::symlink_metadata(&cursor) {
+            Ok(meta) => meta,
+            Err(err) if is_missing_error(&err) => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("stat {}", cursor.display())),
+        };
+        if is_symlink_or_reparse(&meta) {
+            return Ok(None);
+        }
+        last_meta = Some(meta);
+    }
+    Ok(last_meta
+        .is_some_and(|meta| meta.is_dir())
+        .then_some(cursor))
+}
+
+fn is_missing_error(err: &IoError) -> bool {
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn missing_dir() -> DirObservation {

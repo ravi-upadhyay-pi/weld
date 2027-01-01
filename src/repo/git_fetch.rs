@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -57,25 +58,25 @@ pub fn normalize_git_origin(raw: &str) -> String {
 
 /// Resolves the default cache root from environment variables across Unix and Windows.
 pub fn default_cache_dir() -> Result<PathBuf> {
-    if let Some(explicit) = non_empty_env("WELD_CACHE_DIR") {
+    if let Some(explicit) = non_empty_env_os("WELD_CACHE_DIR") {
         return Ok(PathBuf::from(explicit));
     }
-    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+    if let Some(xdg) = non_empty_env_os("XDG_CACHE_HOME") {
         return Ok(PathBuf::from(xdg).join("weld"));
     }
-    if let Some(home) = non_empty_env("HOME") {
+    if let Some(home) = non_empty_env_os("HOME") {
         return Ok(PathBuf::from(home).join(".cache").join("weld"));
     }
-    if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
+    if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
         return Ok(PathBuf::from(local_app_data).join("weld"));
     }
-    if let Some(user_profile) = non_empty_env("USERPROFILE") {
+    if let Some(user_profile) = non_empty_env_os("USERPROFILE") {
         return Ok(PathBuf::from(user_profile).join(".cache").join("weld"));
     }
-    if let Some(scratch) = non_empty_env("WELD_SCRATCH_PATH") {
+    if let Some(scratch) = non_empty_env_os("WELD_SCRATCH_PATH") {
         return temp_fallback_cache_dir(PathBuf::from(scratch));
     }
-    if let Some(tmp_dir) = non_empty_env("TMPDIR") {
+    if let Some(tmp_dir) = non_empty_env_os("TMPDIR") {
         return temp_fallback_cache_dir(PathBuf::from(tmp_dir));
     }
     temp_fallback_cache_dir(env::temp_dir())
@@ -147,6 +148,9 @@ impl GitCache {
         }
         let origin_hash = sha256_bytes(normalize_git_origin(url).as_bytes());
         let _lock = self.lock_mirror(&origin_hash)?;
+        if dest.is_dir() {
+            return Ok(dest);
+        }
         let mirror = self.ensure_bare_mirror_unlocked(url, &origin_hash, offline)?;
         if !mirror_has_commit(&mirror, rev) {
             if offline {
@@ -213,8 +217,8 @@ fn git_command() -> Command {
     cmd
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name).ok().filter(|value| !value.is_empty())
+fn non_empty_env_os(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|value| !value.is_empty())
 }
 
 fn temp_fallback_cache_dir(base: PathBuf) -> Result<PathBuf> {
@@ -353,6 +357,7 @@ fn extract_archive(mirror: &Path, rev: &str, dest: &Path) -> Result<()> {
         });
         let mut archive = Archive::new(stdout);
         let result = archive.unpack(dest);
+        drop(archive);
         if result.is_err() {
             let _ = child.kill();
         }
@@ -360,12 +365,19 @@ fn extract_archive(mirror: &Path, rev: &str, dest: &Path) -> Result<()> {
         (result, err_bytes)
     });
     let status = child.wait().context("wait for git archive")?;
-    if let Err(err) = unpack_result {
-        return Err(err).with_context(|| format!("unpack archive for '{rev}'"));
-    }
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        bail!("git archive failed for '{rev}': {}", stderr_text.trim());
+        let detail = stderr_text.trim();
+        if let Err(err) = unpack_result {
+            if detail.is_empty() {
+                return Err(err).with_context(|| format!("unpack archive for '{rev}'"));
+            }
+            bail!("git archive failed for '{rev}': {detail} (unpack error: {err})");
+        }
+        bail!("git archive failed for '{rev}': {detail}");
+    }
+    if let Err(err) = unpack_result {
+        return Err(err).with_context(|| format!("unpack archive for '{rev}'"));
     }
     Ok(())
 }

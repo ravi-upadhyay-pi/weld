@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fs;
+use std::fs::Metadata;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -25,6 +26,7 @@ use crate::repo::git_fetch::normalize_git_origin;
 use crate::repo::manifest::ParsedManifest;
 use crate::repo::manifest::PathOverride;
 use crate::repo::manifest::RepoManifest;
+use crate::repo::manifest::WorkspaceManifest;
 use crate::repo::manifest::parse_manifest;
 
 pub use crate::fs_util::FileStamp;
@@ -162,41 +164,39 @@ pub fn find_repo_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
 
 /// Parses `path` as a unified `WELD` manifest, propagating I/O and Starlark errors.
 pub fn classify_manifest(path: &Path) -> Result<ParsedManifest> {
-    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    parse_manifest(&content).with_context(|| format!("parse {}", path.display()))
+    load_required_file(path, parse_manifest)
 }
 
 /// Walks upward from `start_dir` to locate the nearest directory containing a workspace `WELD` manifest.
 pub fn find_workspace_manifest(start_dir: &Path) -> Result<Option<PathBuf>> {
-    let mut cursor = start_dir;
-    loop {
-        let candidate = cursor.join(MANIFEST_FILE);
-        if candidate.is_file()
-            && matches!(classify_manifest(&candidate)?, ParsedManifest::Workspace(_))
-        {
-            return Ok(Some(canonicalize_clean(cursor)?));
-        }
-        let Some(parent) = cursor.parent() else {
-            return Ok(None);
-        };
-        cursor = parent;
-    }
+    Ok(find_workspace_manifest_inner(start_dir, None)?.map(|(dir, _)| dir))
 }
 
 pub(super) fn find_workspace_manifest_tracked(
     start_dir: &Path,
     stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<(PathBuf, WorkspaceManifest)>> {
+    find_workspace_manifest_inner(start_dir, Some(stamped))
+}
+
+fn find_workspace_manifest_inner(
+    start_dir: &Path,
+    mut stamped: Option<&mut Vec<(PathBuf, Option<FileStamp>)>>,
+) -> Result<Option<(PathBuf, WorkspaceManifest)>> {
     let mut cursor = start_dir;
     loop {
         let candidate = cursor.join(MANIFEST_FILE);
-        let stamp = FileStamp::from_path(&candidate);
-        let found = stamp.is_some()
-            && candidate.is_file()
-            && matches!(classify_manifest(&candidate)?, ParsedManifest::Workspace(_));
-        stamped.push((candidate, stamp));
-        if found {
-            return Ok(Some(canonicalize_clean(cursor)?));
+        let is_file = match stamped.as_deref_mut() {
+            Some(out) => {
+                let meta = fs::metadata(&candidate).ok();
+                let exists = meta.as_ref().is_some_and(Metadata::is_file);
+                out.push((candidate.clone(), meta.as_ref().map(FileStamp::from_meta)));
+                exists
+            }
+            None => candidate.is_file(),
+        };
+        if is_file && let ParsedManifest::Workspace(ws) = classify_manifest(&candidate)? {
+            return Ok(Some((canonicalize_clean(cursor)?, ws)));
         }
         let Some(parent) = cursor.parent() else {
             return Ok(None);

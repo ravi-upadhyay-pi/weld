@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::BufWriter;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -9,7 +10,6 @@ use std::process::Stdio;
 use std::thread;
 
 use anyhow::Result;
-
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -25,7 +25,6 @@ pub(crate) const VCS_KIND_GIT: &str = "git";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GitBaseline {
     pub(crate) git_head: Option<String>,
-    pub(crate) is_shallow: bool,
     pub(crate) git_prefix: String,
     pub(crate) dirty_paths: BTreeSet<String>,
     pub(crate) untracked_paths: BTreeSet<String>,
@@ -56,19 +55,22 @@ pub(crate) fn encode_git_baseline(
     }
 }
 
+/// Returns the subset of `paths` ignored by Git according to `.gitignore`, info/exclude, and index state.
+pub fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+    filter_git_ignored_impl(repo_root, paths, false)
+}
+
+/// Returns the subset of `paths` matching `.gitignore`/exclude rules even if already tracked in the index.
+pub fn filter_git_ignored_rules(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
+    filter_git_ignored_impl(repo_root, paths, true)
+}
+
 pub(super) struct GitSnapshot {
     pub(super) head: String,
-    pub(super) is_shallow: bool,
     pub(super) prefix: String,
     pub(super) dirty_paths: BTreeSet<String>,
     pub(super) untracked_paths: BTreeSet<String>,
     pub(super) ignore_rules_digest: Option<String>,
-}
-
-enum MappedGitPath {
-    InRepo(String),
-    Outside,
-    Invalid,
 }
 
 pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
@@ -80,7 +82,6 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
         repo_root,
         &[
             "rev-parse",
-            "--is-shallow-repository",
             "--show-prefix",
             "--git-path",
             "info/exclude",
@@ -89,7 +90,7 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
         ],
     )?;
     let lines: Vec<&str> = rev_raw.lines().collect();
-    let [shallow_raw, prefix_raw, exclude_path, head_raw] = lines.as_slice() else {
+    let [prefix_raw, exclude_path, head_raw] = lines.as_slice() else {
         return None;
     };
     let prefix = normalize_git_prefix(prefix_raw)?;
@@ -118,7 +119,6 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
     promote_dir_and_gitlink_paths(repo_root, &mut dirty_paths, &mut untracked_paths);
     Some(GitSnapshot {
         head: head_raw.trim().to_string(),
-        is_shallow: shallow_raw.trim() == "true",
         prefix,
         dirty_paths,
         untracked_paths,
@@ -188,16 +188,6 @@ pub(super) fn compute_git_candidates(
     Ok(Some(paths))
 }
 
-/// Returns the subset of `paths` ignored by Git according to `.gitignore`, info/exclude, and index state.
-pub fn filter_git_ignored(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
-    filter_git_ignored_impl(repo_root, paths, false)
-}
-
-/// Returns the subset of `paths` matching `.gitignore`/exclude rules even if already tracked in the index.
-pub fn filter_git_ignored_rules(repo_root: &Path, paths: &[String]) -> BTreeSet<String> {
-    filter_git_ignored_impl(repo_root, paths, true)
-}
-
 /// Resolves and stamps `.git/info/exclude` and global `core.excludesFile` for watcher invalidation.
 pub(super) fn ignore_config_stamps(repo_root: &Path) -> Vec<(PathBuf, Option<FileStamp>)> {
     if !has_git_context(repo_root) {
@@ -205,12 +195,7 @@ pub(super) fn ignore_config_stamps(repo_root: &Path) -> Vec<(PathBuf, Option<Fil
     }
     let exclude_path = run_git_stdout(repo_root, &["rev-parse", "--git-path", "info/exclude"])
         .and_then(|raw| resolve_repo_path(repo_root, &raw));
-    let global_path = run_git_stdout(
-        repo_root,
-        &["config", "--path", "--get", "core.excludesFile"],
-    )
-    .map(|raw| resolve_repo_path(repo_root, &raw))
-    .unwrap_or_else(default_global_excludes_path);
+    let global_path = resolve_global_excludes_path(repo_root);
     [exclude_path, global_path]
         .into_iter()
         .flatten()
@@ -219,53 +204,6 @@ pub(super) fn ignore_config_stamps(repo_root: &Path) -> Vec<(PathBuf, Option<Fil
             (path, stamp)
         })
         .collect()
-}
-
-fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -> BTreeSet<String> {
-    if paths.is_empty() || !has_git_context(repo_root) {
-        return BTreeSet::new();
-    }
-    let args: &[&str] = if no_index {
-        &["check-ignore", "--no-index", "-z", "--stdin"]
-    } else {
-        &["check-ignore", "-z", "--stdin"]
-    };
-    let Ok(mut child) = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return BTreeSet::new();
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        return BTreeSet::new();
-    };
-    let output = thread::scope(|scope| {
-        scope.spawn(move || {
-            for path in paths {
-                if stdin.write_all(path.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
-                    break;
-                }
-            }
-        });
-        child.wait_with_output().ok()
-    });
-    let Some(output) = output.filter(|out| out.status.success()) else {
-        return BTreeSet::new();
-    };
-    String::from_utf8(output.stdout)
-        .map(|stdout| {
-            stdout
-                .split('\0')
-                .filter(|entry| !entry.is_empty())
-                .filter_map(|entry| normalize_rel_path(entry).ok())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 pub(super) fn build_baseline(
@@ -277,7 +215,6 @@ pub(super) fn build_baseline(
     let git_state = match git {
         Some(snap) => GitBaseline {
             git_head: Some(snap.head.clone()),
-            is_shallow: snap.is_shallow,
             git_prefix: snap.prefix.clone(),
             dirty_paths: snap.dirty_paths.clone(),
             untracked_paths: snap.untracked_paths.clone(),
@@ -323,6 +260,61 @@ pub(super) fn parse_porcelain_z(
     Some((dirty, untracked))
 }
 
+enum MappedGitPath {
+    InRepo(String),
+    Outside,
+    Invalid,
+}
+
+fn filter_git_ignored_impl(repo_root: &Path, paths: &[String], no_index: bool) -> BTreeSet<String> {
+    if paths.is_empty() || !has_git_context(repo_root) {
+        return BTreeSet::new();
+    }
+    let args: &[&str] = if no_index {
+        &["check-ignore", "--no-index", "-z", "--stdin"]
+    } else {
+        &["check-ignore", "-z", "--stdin"]
+    };
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeSet::new();
+    };
+    let Some(stdin) = child.stdin.take() else {
+        return BTreeSet::new();
+    };
+    let output = thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut writer = BufWriter::new(stdin);
+            for path in paths {
+                if writer.write_all(path.as_bytes()).is_err() || writer.write_all(b"\0").is_err() {
+                    break;
+                }
+            }
+            let _ = writer.flush();
+        });
+        child.wait_with_output().ok()
+    });
+    let Some(output) = output.filter(|out| out.status.success()) else {
+        return BTreeSet::new();
+    };
+    String::from_utf8(output.stdout)
+        .map(|stdout| {
+            stdout
+                .split('\0')
+                .filter(|entry| !entry.is_empty())
+                .filter_map(|entry| normalize_rel_path(entry).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn commit_exists(repo_root: &Path, rev: &str) -> bool {
     Command::new("git")
         .arg("-C")
@@ -356,12 +348,20 @@ fn promote_dir_and_gitlink_paths(
     dirty: &mut BTreeSet<String>,
     untracked: &mut BTreeSet<String>,
 ) {
-    let missing: Vec<String> = dirty
-        .iter()
-        .chain(untracked.iter())
-        .filter(|path| !path.ends_with('/') && fs::symlink_metadata(repo_root.join(path)).is_err())
-        .cloned()
-        .collect();
+    let mut missing = Vec::new();
+    let mut dirs = BTreeSet::new();
+    for path in dirty.iter().chain(untracked.iter()) {
+        if path.ends_with('/') {
+            continue;
+        }
+        match fs::symlink_metadata(repo_root.join(path)) {
+            Ok(meta) if meta.is_dir() => {
+                dirs.insert(path.clone());
+            }
+            Ok(_) => {}
+            Err(_) => missing.push(path.clone()),
+        }
+    }
     let gitlinks = if missing.is_empty() {
         BTreeSet::new()
     } else {
@@ -371,10 +371,7 @@ fn promote_dir_and_gitlink_paths(
         *set = set
             .iter()
             .map(|path| {
-                let is_dir_or_link = path.ends_with('/')
-                    || gitlinks.contains(path)
-                    || fs::symlink_metadata(repo_root.join(path)).is_ok_and(|meta| meta.is_dir());
-                if is_dir_or_link && !path.ends_with('/') {
+                if !path.ends_with('/') && (dirs.contains(path) || gitlinks.contains(path)) {
                     format!("{path}/")
                 } else {
                     path.clone()
@@ -461,20 +458,26 @@ fn insert_mapped_path(
     }
 }
 
-fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<String> {
-    let global_path = run_git_stdout(
+fn resolve_global_excludes_path(repo_root: &Path) -> Option<PathBuf> {
+    run_git_stdout(
         repo_root,
         &["config", "--path", "--get", "core.excludesFile"],
     )
     .map(|raw| resolve_repo_path(repo_root, &raw))
-    .unwrap_or_else(default_global_excludes_path);
+    .unwrap_or_else(default_global_excludes_path)
+}
+
+fn compute_ignore_rules_digest(repo_root: &Path, exclude_path: &str) -> Option<String> {
     let mut payload = Vec::new();
     let slots = [
         (
             b"info/exclude".as_slice(),
             resolve_repo_path(repo_root, exclude_path),
         ),
-        (b"global_excludes".as_slice(), global_path),
+        (
+            b"global_excludes".as_slice(),
+            resolve_global_excludes_path(repo_root),
+        ),
     ];
     for (slot, path) in slots {
         payload.extend_from_slice(slot);

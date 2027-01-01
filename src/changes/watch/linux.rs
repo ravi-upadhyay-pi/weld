@@ -3,6 +3,7 @@ use std::ffi::CStr;
 use std::ffi::CString;
 use std::fs;
 use std::io::Error as IoError;
+use std::io::ErrorKind;
 use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -15,6 +16,9 @@ use std::thread::JoinHandle;
 
 use anyhow::Result;
 use anyhow::bail;
+use libc::EAGAIN;
+use libc::EINTR;
+use libc::EWOULDBLOCK;
 use libc::IN_ATTRIB;
 use libc::IN_CLOEXEC;
 use libc::IN_CLOSE_WRITE;
@@ -183,13 +187,22 @@ impl WatcherCore {
         }
         self.wd_to_rel.insert(wd, rel.to_string());
         self.rel_to_wd.insert(rel.to_string(), wd);
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(());
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let raw_name = entry.file_name();
+            let name = raw_name.to_string_lossy();
             if record_entries && name == ".gitignore" {
                 mark_dirty_overflow(&mut self.dirty.lock());
+                return Ok(());
             }
             let Ok(entry_rel) = join_repo_rel(rel, &name) else {
                 continue;
@@ -212,7 +225,17 @@ impl WatcherCore {
         loop {
             let read =
                 unsafe { libc::read(self.fd, buffer.as_mut_ptr().cast::<c_void>(), buffer.len()) };
-            if read <= 0 {
+            if read == 0 {
+                break;
+            }
+            if read < 0 {
+                let err_code = IoError::last_os_error().raw_os_error();
+                if err_code == Some(EINTR) {
+                    continue;
+                }
+                if err_code != Some(EAGAIN) && err_code != Some(EWOULDBLOCK) {
+                    mark_dirty_overflow(&mut self.dirty.lock());
+                }
                 break;
             }
             self.process_buffer(&buffer[..read as usize]);
@@ -227,70 +250,81 @@ impl WatcherCore {
             let header =
                 unsafe { (bytes.as_ptr().add(offset) as *const inotify_event).read_unaligned() };
             offset += header_size;
-            let name_len = header.len as usize;
-            let name_end = (offset + name_len).min(bytes.len());
+            let name_end = (offset + header.len as usize).min(bytes.len());
             let name_bytes = &bytes[offset..name_end];
             offset = name_end;
-            if header.mask & IN_Q_OVERFLOW != 0 {
-                mark_dirty_overflow(&mut self.dirty.lock());
-                continue;
-            }
-            let Some(dir_rel) = self.wd_to_rel.get(&header.wd).cloned() else {
-                continue;
-            };
-            let entry_name = CStr::from_bytes_until_nul(name_bytes)
-                .ok()
-                .and_then(|c| c.to_str().ok())
-                .filter(|s| !s.is_empty());
-            if header.mask & IN_DELETE_SELF != 0 {
-                self.wd_to_rel.remove(&header.wd);
-                if self.rel_to_wd.get(&dir_rel) == Some(&header.wd) {
-                    self.rel_to_wd.remove(&dir_rel);
-                }
+            self.process_event(header, name_bytes);
+        }
+    }
+
+    fn process_event(&mut self, header: inotify_event, name_bytes: &[u8]) {
+        if header.mask & IN_Q_OVERFLOW != 0 {
+            mark_dirty_overflow(&mut self.dirty.lock());
+            return;
+        }
+        if !self.wd_to_rel.contains_key(&header.wd) {
+            return;
+        }
+        if header.mask & IN_DELETE_SELF != 0 {
+            if let Some(dir_rel) = self.remove_watch(header.wd) {
                 if dir_rel.is_empty() {
                     mark_dirty_overflow(&mut self.dirty.lock());
                 } else {
                     self.record_path(&dir_rel);
                 }
-                continue;
             }
-            if header.mask & (IN_MOVE_SELF | IN_IGNORED) != 0 {
-                self.wd_to_rel.remove(&header.wd);
-                if self.rel_to_wd.get(&dir_rel) == Some(&header.wd) {
-                    self.rel_to_wd.remove(&dir_rel);
-                }
-                mark_dirty_overflow(&mut self.dirty.lock());
-                continue;
-            }
-            let Some(name) = entry_name else {
-                continue;
-            };
-            let Ok(rel_path) = join_repo_rel(&dir_rel, name) else {
-                continue;
-            };
-            if is_ignored_repo_path(&rel_path) {
-                continue;
-            }
-            if name == ".gitignore" {
-                mark_dirty_overflow(&mut self.dirty.lock());
-                continue;
-            }
-            self.record_path(&rel_path);
-            if header.mask & IN_ISDIR != 0 {
-                if header.mask & (IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE) != 0 {
-                    mark_dirty_overflow(&mut self.dirty.lock());
-                }
-                if header.mask & IN_CREATE != 0 {
-                    if let Some(old_wd) = self.rel_to_wd.remove(&rel_path) {
-                        self.wd_to_rel.remove(&old_wd);
-                    }
-                    let full = self.repo_root.join(&rel_path);
-                    if self.register_tree(&full, &rel_path, true).is_err() {
-                        mark_dirty_overflow(&mut self.dirty.lock());
-                    }
-                }
-            }
+            return;
         }
+        if header.mask & (IN_MOVE_SELF | IN_IGNORED) != 0 {
+            self.remove_watch(header.wd);
+            mark_dirty_overflow(&mut self.dirty.lock());
+            return;
+        }
+        let Some(name) = CStr::from_bytes_until_nul(name_bytes)
+            .ok()
+            .and_then(|c| c.to_str().ok())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(dir_rel) = self.wd_to_rel.get(&header.wd) else {
+            return;
+        };
+        let Ok(rel_path) = join_repo_rel(dir_rel, name) else {
+            return;
+        };
+        if is_ignored_repo_path(&rel_path) {
+            return;
+        }
+        if name == ".gitignore" {
+            mark_dirty_overflow(&mut self.dirty.lock());
+            return;
+        }
+        self.record_path(&rel_path);
+        if header.mask & IN_ISDIR == 0 {
+            return;
+        }
+        if header.mask & (IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE) != 0 {
+            mark_dirty_overflow(&mut self.dirty.lock());
+        }
+        if header.mask & IN_CREATE == 0 {
+            return;
+        }
+        if let Some(old_wd) = self.rel_to_wd.remove(&rel_path) {
+            self.wd_to_rel.remove(&old_wd);
+        }
+        let full = self.repo_root.join(&rel_path);
+        if self.register_tree(&full, &rel_path, true).is_err() {
+            mark_dirty_overflow(&mut self.dirty.lock());
+        }
+    }
+
+    fn remove_watch(&mut self, wd: c_int) -> Option<String> {
+        let dir_rel = self.wd_to_rel.remove(&wd)?;
+        if self.rel_to_wd.get(&dir_rel) == Some(&wd) {
+            self.rel_to_wd.remove(&dir_rel);
+        }
+        Some(dir_rel)
     }
 
     fn record_path(&self, rel_path: &str) {

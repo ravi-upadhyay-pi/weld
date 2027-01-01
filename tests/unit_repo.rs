@@ -16,6 +16,7 @@ use super::ResolveOptions;
 use super::find_workspace_manifest;
 use super::git_fetch::GitCache;
 use super::git_fetch::normalize_git_origin;
+use super::inspect_workspace;
 use super::load_effective_ui_mode;
 use super::manifest::DepSpec;
 use super::manifest::LOCK_VERSION;
@@ -1069,4 +1070,110 @@ fn find_workspace_manifest_invalid_starlark_returns_error() {
 
     // Assert: syntax errors propagate instead of being silently ignored.
     assert!(result.is_err());
+}
+
+#[test]
+fn parse_config_supports_i64_values_beyond_i32() {
+    // Arrange: repo() and config() documents with integers exceeding i32::MAX.
+    let repo_doc = r#"repo(name = "big", config = {"limits": {"max_bytes": 5000000000}})"#;
+    let local_doc = r#"config(limits = {"min_bytes": -5000000000})"#;
+
+    // Act: parse both manifest documents.
+    let repo = parse_repo_manifest(repo_doc).unwrap();
+    let local = parse_local_config(local_doc).unwrap();
+
+    // Assert: full 64-bit integer values are preserved as decimal strings.
+    assert_eq!(repo.config["limits"]["max_bytes"], "5000000000");
+    assert_eq!(local.config["limits"]["min_bytes"], "-5000000000");
+}
+
+#[test]
+fn parse_manifest_rejects_empty_remote_cache_address() {
+    // Arrange: cache() declarations with empty and whitespace-only endpoints.
+    let empty_repo = r#"repo(name = "app", remote_cache = cache(""))"#;
+    let blank_local = r#"cache("   ")"#;
+
+    // Act: attempt to parse both manifests.
+    let repo_res = parse_repo_manifest(empty_repo);
+    let local_res = parse_local_config(blank_local);
+
+    // Assert: empty endpoints fail at manifest parse time.
+    assert!(repo_res.is_err());
+    assert!(local_res.is_err());
+}
+
+#[test]
+fn resolve_root_override_depending_on_alias_origin_detects_cycle() {
+    // Arrange: root overrides a Git dep URL with a local repo that itself depends on that Git URL.
+    let tmp = TempDir::new().unwrap();
+    let lib_url = "https://example.invalid/lib.git";
+    let rev = "0".repeat(40);
+    let local_lib = tmp.path().join("local_lib");
+    fs::create_dir_all(&local_lib).unwrap();
+    fs::write(
+        local_lib.join("WELD"),
+        format!(
+            "repo(name = \"local_lib\")\ngit_dep(\"self_ref\", \"{lib_url}\", rev = \"{rev}\")\n"
+        ),
+    )
+    .unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("WELD"),
+        format!("repo(name = \"root\")\ngit_dep(\"lib\", \"{lib_url}\", rev = \"{rev}\")\n"),
+    )
+    .unwrap();
+    let resolver = DefaultRepoResolver::new(GitCache::new(tmp.path().join("cache")));
+    let options = ResolveOptions {
+        overrides: BTreeMap::from([("lib".to_string(), local_lib)]),
+        ..ResolveOptions::default()
+    };
+
+    // Act: attempt to resolve the overridden cyclic graph.
+    let err = resolver.resolve(&root, &options).unwrap_err().to_string();
+
+    // Assert: cycle through the root override's Git alias is rejected explicitly.
+    assert!(err.contains("cycle detected"), "unexpected: {err}");
+}
+
+#[test]
+fn inspect_workspace_shared_member_and_repo_reports_name_and_conflicts() {
+    // Arrange: workspace where `app` appears in both `members` and `repos`, conflicting with `lib`.
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path();
+    let app = ws.join("app");
+    let lib = ws.join("lib");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(
+        ws.join("WELD"),
+        "workspace(members = [\"app\", \"lib\"], repos = {\"app_alias\": \"app\"})\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("WELD"),
+        format!(
+            "repo(name = \"app\")\ngit_dep(\"dep\", \"https://example.invalid/dep.git\", rev = \"{}\")\n",
+            "a".repeat(40)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        lib.join("WELD"),
+        format!(
+            "repo(name = \"lib\")\ngit_dep(\"dep\", \"https://example.invalid/dep.git\", rev = \"{}\")\n",
+            "b".repeat(40)
+        ),
+    )
+    .unwrap();
+
+    // Act: inspect the workspace manifest.
+    let report = inspect_workspace(ws).unwrap();
+
+    // Assert: repo_name is preserved for the shared entry and the pin conflict is reported once.
+    assert_eq!(report.repos.len(), 1);
+    assert_eq!(report.repos[0].repo_name.as_deref(), Some("app"));
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].pins.len(), 2);
 }

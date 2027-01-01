@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::fs;
+use std::fs::Metadata;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -44,7 +46,6 @@ use crate::repo::manifest::parse_local_config;
 use crate::repo::manifest::parse_lock_file;
 use crate::repo::manifest::parse_repo_manifest;
 use crate::repo::manifest::parse_user_config;
-use crate::repo::manifest::parse_workspace_manifest;
 use crate::repo::resolve_relative_dir;
 
 /// Resolves effective `storage(...)` settings layering `WELD`, optional `config.weld`, and `.weld.local`.
@@ -52,15 +53,9 @@ pub fn load_effective_storage_config(
     repo_root: &Path,
     user_config_path: Option<&Path>,
 ) -> Result<ResolvedStorageConfig> {
-    let mut storage =
-        load_optional_path(&repo_root.join(MANIFEST_FILE), parse_repo_manifest)?.storage;
-    if let Some(path) = user_config_path {
-        storage.merge(&load_optional_path(path, parse_user_config)?.storage);
-    }
-    storage.merge(
-        &load_optional_path(&repo_root.join(LOCAL_CONFIG_FILE), parse_local_config)?.storage,
-    );
-    Ok(storage.resolve())
+    Ok(load_effective_manifest(Some(repo_root), user_config_path)?
+        .storage
+        .resolve())
 }
 
 /// Resolves effective `ui(mode = ...)` layering `WELD`, optional `config.weld`, and `.weld.local`.
@@ -68,22 +63,7 @@ pub fn load_effective_ui_mode(
     repo_root: Option<&Path>,
     user_config_path: Option<&Path>,
 ) -> Result<Option<UiMode>> {
-    let mut ui = match repo_root {
-        Some(root) => load_optional_path(&root.join(MANIFEST_FILE), parse_repo_manifest)?.ui,
-        None => None,
-    };
-    if let Some(path) = user_config_path
-        && let Some(user_ui) = load_optional_path(path, parse_user_config)?.ui
-    {
-        ui = Some(user_ui);
-    }
-    if let Some(root) = repo_root
-        && let Some(local_ui) =
-            load_optional_path(&root.join(LOCAL_CONFIG_FILE), parse_local_config)?.ui
-    {
-        ui = Some(local_ui);
-    }
-    Ok(ui)
+    Ok(load_effective_manifest(repo_root, user_config_path)?.ui)
 }
 
 /// Default filesystem + Git repository resolver implementing diamond unification and overrides.
@@ -113,18 +93,12 @@ impl DefaultRepoResolver {
             parse_repo_manifest,
             &mut stamped,
         )?;
-        let workspace_dir_opt = match canonical_root.parent() {
+        let workspace_opt = match canonical_root.parent() {
             Some(parent) => find_workspace_manifest_tracked(parent, &mut stamped)?,
             None => None,
         };
-        let (workspace_dir, workspace) = match workspace_dir_opt {
-            Some(dir) => {
-                let manifest =
-                    load_required_file(&dir.join(MANIFEST_FILE), parse_workspace_manifest)?;
-                (dir, manifest)
-            }
-            None => (canonical_root.clone(), WorkspaceManifest::default()),
-        };
+        let (workspace_dir, workspace) =
+            workspace_opt.unwrap_or_else(|| (canonical_root.clone(), WorkspaceManifest::default()));
         if let Some(path) = options.user_config_path.as_deref() {
             let user_cfg = load_optional_path_tracked(path, parse_user_config, &mut stamped)?;
             merge_local_config(&mut root_manifest, &user_cfg);
@@ -192,6 +166,26 @@ impl RepoResolver for DefaultRepoResolver {
     fn resolve(&self, root_dir: &Path, options: &ResolveOptions) -> Result<RepoGraph> {
         Ok(self.resolve_tracked(root_dir, options)?.0)
     }
+}
+
+fn load_effective_manifest(
+    repo_root: Option<&Path>,
+    user_config_path: Option<&Path>,
+) -> Result<RepoManifest> {
+    let mut manifest = match repo_root {
+        Some(root) => load_optional_path(&root.join(MANIFEST_FILE), parse_repo_manifest)?,
+        None => RepoManifest::default(),
+    };
+    if let Some(path) = user_config_path {
+        merge_local_config(&mut manifest, &load_optional_path(path, parse_user_config)?);
+    }
+    if let Some(root) = repo_root {
+        merge_local_config(
+            &mut manifest,
+            &load_optional_path(&root.join(LOCAL_CONFIG_FILE), parse_local_config)?,
+        );
+    }
+    Ok(manifest)
 }
 
 struct ResolverState<'a> {
@@ -280,6 +274,7 @@ impl ResolverState<'_> {
             };
         self.check_not_cyclic(&resolved.origin)?;
         if let Some(existing_id) = self.origin_to_id.get(&resolved.origin).cloned() {
+            self.check_existing_not_active(&existing_id, &resolved.origin)?;
             self.verify_unified_rev(&existing_id, &resolved)?;
             if let Some(alias_origin) = resolved.alias_origin {
                 self.origin_to_id.insert(alias_origin, existing_id.clone());
@@ -372,6 +367,7 @@ impl ResolverState<'_> {
         let origin = canonical_origin_with_subdir(&base_origin, subdir)?;
         self.check_not_cyclic(&origin)?;
         if let Some(existing_id) = self.origin_to_id.get(&origin).cloned() {
+            self.check_existing_not_active(&existing_id, &origin)?;
             if let Some(pinned) = pinned_rev {
                 self.verify_existing_rev(&existing_id, &origin, pinned)?;
             }
@@ -521,6 +517,17 @@ impl ResolverState<'_> {
 
     fn check_not_cyclic(&self, origin: &str) -> Result<()> {
         if self.active_stack.iter().any(|item| item == origin) {
+            bail!(
+                "repository dependency cycle detected: {}",
+                format_cycle(&self.active_stack, &origin.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    fn check_existing_not_active(&self, existing_id: &RepoId, origin: &str) -> Result<()> {
+        // `origin_to_id` may contain a root override's Git alias before `resolve_entry` finishes.
+        if !self.repos.contains_key(existing_id) {
             bail!(
                 "repository dependency cycle detected: {}",
                 format_cycle(&self.active_stack, &origin.to_string())
@@ -761,9 +768,9 @@ fn load_optional_path_tracked<T: Default>(
     parse: fn(&str) -> Result<T>,
     stamped: &mut Vec<(PathBuf, Option<FileStamp>)>,
 ) -> Result<T> {
-    let stamp = FileStamp::from_path(path);
-    let exists = stamp.is_some() && path.is_file();
-    stamped.push((path.to_path_buf(), stamp));
+    let meta = fs::metadata(path).ok();
+    let exists = meta.as_ref().is_some_and(Metadata::is_file);
+    stamped.push((path.to_path_buf(), meta.as_ref().map(FileStamp::from_meta)));
     if !exists {
         return Ok(T::default());
     }

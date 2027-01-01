@@ -4,11 +4,13 @@ pub mod watch;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Result;
+use dashmap::DashMap;
 
 use crate::cache::local::LocalCache;
 use crate::changes::git::GitBaseline;
@@ -122,19 +124,34 @@ pub trait ChangeSource: Send + Sync {
 #[derive(Default, Clone)]
 pub struct DefaultChangeSource {
     stamp_cache: Option<Arc<LocalCache>>,
+    canonical_roots: Arc<DashMap<PathBuf, PathBuf>>,
 }
 
 impl DefaultChangeSource {
     /// Creates a change source without persistent file stat stamps.
     pub fn new() -> Self {
-        Self { stamp_cache: None }
+        Self::default()
     }
 
-    /// Creates a change source reusing `stamp_cache` to skip re-hashing unchanged non-Git files.
+    /// Creates a change source reusing `stamp_cache` to skip re-hashing unchanged files.
     pub fn with_stamp_cache(stamp_cache: Arc<LocalCache>) -> Self {
         Self {
             stamp_cache: Some(stamp_cache),
+            canonical_roots: Arc::new(DashMap::new()),
         }
+    }
+
+    fn canonical_root_for(&self, repo_root: &Path) -> PathBuf {
+        if self.stamp_cache.is_none() {
+            return repo_root.to_path_buf();
+        }
+        if let Some(cached) = self.canonical_roots.get(repo_root) {
+            return cached.value().clone();
+        }
+        let resolved = canonicalize_clean(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        self.canonical_roots
+            .insert(repo_root.to_path_buf(), resolved.clone());
+        resolved
     }
 }
 
@@ -168,16 +185,7 @@ pub fn record_ignored_inputs_delta(
     if git_state.git_head.is_none() {
         return;
     }
-    let ignored = filter_git_ignored(repo_root, paths);
-    let mut changed = false;
-    for path in paths {
-        if ignored.contains(path) {
-            changed |= git_state.ignored_inputs.insert(path.clone());
-        } else {
-            changed |= git_state.ignored_inputs.remove(path);
-        }
-    }
-    if changed {
+    if update_ignored_inputs(&mut git_state.ignored_inputs, repo_root, paths) {
         store.set_baseline(
             repo_id.clone(),
             encode_git_baseline(
@@ -187,33 +195,6 @@ pub fn record_ignored_inputs_delta(
             ),
         );
     }
-}
-
-/// Refreshes `GitBaseline::ignored_inputs` from all observed `SourceFile` nodes for `repo_id`.
-pub fn refresh_ignored_inputs(
-    repo_id: &RepoId,
-    repo_root: &Path,
-    store: &dyn GraphStore,
-) -> Result<()> {
-    let Some(baseline) = store.get_baseline(repo_id) else {
-        return Ok(());
-    };
-    let Some(mut git_state) = decode_git_baseline(&baseline) else {
-        return Ok(());
-    };
-    if git_state.git_head.is_none() {
-        return Ok(());
-    }
-    git_state.ignored_inputs = collect_ignored_source_inputs(repo_id, repo_root, store)?;
-    store.set_baseline(
-        repo_id.clone(),
-        encode_git_baseline(
-            &baseline.repo_root,
-            baseline.checkout_rev.as_deref(),
-            &git_state,
-        ),
-    );
-    Ok(())
 }
 
 impl ChangeSource for DefaultChangeSource {
@@ -238,53 +219,47 @@ impl ChangeSource for DefaultChangeSource {
             });
         }
         let git = inspect_git(repo_root);
-        let (outcome, ignored) = match saved.as_ref() {
-            None => (
+        let (outcome, ignored) = if saved.is_none() {
+            let ignored = if git.is_some() {
+                collect_ignored_source_inputs(repo_id, repo_root, store)?
+            } else {
+                BTreeSet::new()
+            };
+            (
                 ReconcileOutcome {
                     mode: "cold",
                     changed_keys: Vec::new(),
                 },
-                if git.is_some() {
-                    collect_ignored_source_inputs(repo_id, repo_root, store)?
-                } else {
-                    BTreeSet::new()
-                },
-            ),
-            Some(saved_baseline) => match decode_git_baseline(saved_baseline) {
-                Some(saved_git) => {
-                    let candidates = match git.as_ref() {
-                        Some(snap) => compute_git_candidates(repo_root, &saved_git, snap)?,
-                        None => None,
-                    };
-                    match candidates {
-                        Some(paths) => reconcile_git_delta(
-                            repo_id,
-                            repo_root,
-                            git.is_some(),
-                            saved_git,
-                            paths,
-                            store,
-                            stats,
-                        )?,
-                        None => reconcile_rehash_fallback(
-                            repo_id,
-                            repo_root,
-                            git.is_some(),
-                            self.stamp_cache.as_deref(),
-                            store,
-                            stats,
-                        )?,
-                    }
+                ignored,
+            )
+        } else {
+            let saved_git = saved.as_ref().and_then(decode_git_baseline);
+            let candidates = match (saved_git.as_ref(), git.as_ref()) {
+                (Some(baseline_git), Some(snap)) => {
+                    compute_git_candidates(repo_root, baseline_git, snap)?
                 }
-                None => reconcile_rehash_fallback(
+                _ => None,
+            };
+            match (saved_git, candidates) {
+                (Some(baseline_git), Some(paths)) => reconcile_git_delta(
+                    repo_id,
+                    repo_root,
+                    self,
+                    baseline_git,
+                    paths,
+                    store,
+                    stats,
+                )?,
+                _ => reconcile_rehash_fallback(
                     repo_id,
                     repo_root,
                     git.is_some(),
+                    &self.canonical_root_for(repo_root),
                     self.stamp_cache.as_deref(),
                     store,
                     stats,
                 )?,
-            },
+            }
         };
         store.set_baseline(
             repo_id.clone(),
@@ -299,10 +274,7 @@ impl ChangeSource for DefaultChangeSource {
         rel_path: &str,
         stats: &mut Stats,
     ) -> Result<FileObservation> {
-        let canonical_root = match self.stamp_cache.as_deref() {
-            Some(_) => canonicalize_clean(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
-            None => repo_root.to_path_buf(),
-        };
+        let canonical_root = self.canonical_root_for(repo_root);
         observe_file_with_cache(
             &canonical_root,
             rel_path,
@@ -342,10 +314,109 @@ impl ChangeSource for DefaultChangeSource {
     }
 }
 
+pub(crate) fn update_ignored_inputs(
+    ignored_inputs: &mut BTreeSet<String>,
+    repo_root: &Path,
+    paths: &[String],
+) -> bool {
+    let ignored = filter_git_ignored(repo_root, paths);
+    let mut changed = false;
+    for path in paths {
+        if ignored.contains(path) {
+            changed |= ignored_inputs.insert(path.clone());
+        } else {
+            changed |= ignored_inputs.remove(path);
+        }
+    }
+    changed
+}
+
+pub(crate) fn recheck_candidate_paths(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    change_source: &dyn ChangeSource,
+    store: &dyn GraphStore,
+    paths: &BTreeSet<String>,
+    stats: &mut Stats,
+) -> Result<Vec<Vec<u8>>> {
+    let mut changed = Vec::new();
+    let mut dirs_to_check = BTreeSet::new();
+    let mut check_repo_packages = false;
+    for path in paths {
+        let key = Key::SourceFile {
+            repo: repo_id.clone(),
+            path: path.clone(),
+        };
+        let encoded = key.encode();
+        let has_node = store.get_node_state(&encoded)?.is_some();
+        if !has_node && is_ignored_repo_path(path) {
+            continue;
+        }
+        if affects_repo_packages(path) {
+            check_repo_packages = true;
+            insert_ancestor_dirs(path, &mut dirs_to_check);
+        }
+        if !has_node {
+            insert_ancestor_dirs(path, &mut dirs_to_check);
+            continue;
+        }
+        let value = Value::SourceFile(change_source.observe_file(repo_root, path, stats)?);
+        if store.update_observation_if_changed(&key, value)?.is_some() {
+            changed.push(encoded);
+            insert_ancestor_dirs(path, &mut dirs_to_check);
+        }
+    }
+    changed.extend(recheck_dirs_and_packages(
+        repo_id,
+        repo_root,
+        store,
+        &dirs_to_check,
+        check_repo_packages,
+    )?);
+    Ok(changed)
+}
+
+pub(crate) fn recheck_dirs_and_packages(
+    repo_id: &RepoId,
+    repo_root: &Path,
+    store: &dyn GraphStore,
+    dirs: &BTreeSet<String>,
+    check_repo_packages: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let mut existing_dirs = Vec::new();
+    let mut packages = Vec::new();
+    for dir in dirs {
+        let key = Key::PackageDir {
+            repo: repo_id.clone(),
+            pkg: dir.clone(),
+        };
+        let encoded = key.encode();
+        if store.get_node_state(&encoded)?.is_some() {
+            existing_dirs.push((key, encoded));
+            packages.push(dir.clone());
+        }
+    }
+    recheck_existing_dirs_and_packages(
+        repo_id,
+        repo_root,
+        store,
+        existing_dirs,
+        packages,
+        check_repo_packages,
+    )
+}
+
+pub(crate) fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {
+    let mut current = parent_rel_dir(path);
+    while dirs.insert(current.clone()) && !current.is_empty() {
+        current = parent_rel_dir(&current);
+    }
+}
+
 fn reconcile_git_delta(
     repo_id: &RepoId,
     repo_root: &Path,
-    has_git: bool,
+    change_source: &dyn ChangeSource,
     saved: GitBaseline,
     mut paths: BTreeSet<String>,
     store: &dyn GraphStore,
@@ -363,23 +434,12 @@ fn reconcile_git_delta(
     }
     stats.git_delta_paths += paths.len() as u64;
     stats.dirty_rechecked_paths += saved.dirty_paths.union(&saved.untracked_paths).count() as u64;
-    let mut changed = recheck_candidate_paths(repo_id, repo_root, store, &paths, stats)?;
+    let mut changed =
+        recheck_candidate_paths(repo_id, repo_root, change_source, store, &paths, stats)?;
     // Ignore rules digest and `.gitignore` files are unchanged on the delta path; check only `paths`.
     let mut ignored_inputs = saved.ignored_inputs.clone();
-    if has_git {
-        let delta_list: Vec<String> = paths.iter().cloned().collect();
-        let now_ignored = filter_git_ignored(repo_root, &delta_list);
-        for path in &paths {
-            if now_ignored.contains(path) {
-                ignored_inputs.insert(path.clone());
-            } else {
-                ignored_inputs.remove(path);
-            }
-        }
-    } else {
-        ignored_inputs.clear();
-    }
-    if ignored_inputs != saved.ignored_inputs {
+    let delta_list: Vec<String> = paths.iter().cloned().collect();
+    if update_ignored_inputs(&mut ignored_inputs, repo_root, &delta_list) {
         // Tracked/ignored transitions change directory visibility without changing file bytes.
         let mut dirs = BTreeSet::new();
         let mut check_packages = false;
@@ -408,12 +468,19 @@ fn reconcile_rehash_fallback(
     repo_id: &RepoId,
     repo_root: &Path,
     has_git: bool,
+    canonical_root: &Path,
     stamp_cache: Option<&LocalCache>,
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(ReconcileOutcome, BTreeSet<String>)> {
-    let (changed, observed_files) =
-        rehash_all_observations(repo_id, repo_root, stamp_cache, store, stats)?;
+    let (changed, observed_files) = rehash_all_observations(
+        repo_id,
+        repo_root,
+        canonical_root,
+        stamp_cache,
+        store,
+        stats,
+    )?;
     let ignored_inputs = if has_git {
         filter_git_ignored(repo_root, &observed_files)
     } else {
@@ -428,61 +495,14 @@ fn reconcile_rehash_fallback(
     ))
 }
 
-pub(crate) fn recheck_candidate_paths(
-    repo_id: &RepoId,
-    repo_root: &Path,
-    store: &dyn GraphStore,
-    paths: &BTreeSet<String>,
-    stats: &mut Stats,
-) -> Result<Vec<Vec<u8>>> {
-    let mut changed = Vec::new();
-    let mut dirs_to_check = BTreeSet::new();
-    let mut check_repo_packages = false;
-    for path in paths {
-        let key = Key::SourceFile {
-            repo: repo_id.clone(),
-            path: path.clone(),
-        };
-        let encoded = key.encode();
-        let has_node = store.get_node_state(&encoded)?.is_some();
-        if !has_node && is_ignored_repo_path(path) {
-            continue;
-        }
-        if affects_repo_packages(path) {
-            check_repo_packages = true;
-            insert_ancestor_dirs(path, &mut dirs_to_check);
-        }
-        if !has_node {
-            insert_ancestor_dirs(path, &mut dirs_to_check);
-            continue;
-        }
-        let value = Value::SourceFile(observe_file(repo_root, path, stats)?);
-        if store.update_observation_if_changed(&key, value)?.is_some() {
-            changed.push(encoded);
-            insert_ancestor_dirs(path, &mut dirs_to_check);
-        }
-    }
-    changed.extend(recheck_dirs_and_packages(
-        repo_id,
-        repo_root,
-        store,
-        &dirs_to_check,
-        check_repo_packages,
-    )?);
-    Ok(changed)
-}
-
 fn rehash_all_observations(
     repo_id: &RepoId,
     repo_root: &Path,
+    canonical_root: &Path,
     stamp_cache: Option<&LocalCache>,
     store: &dyn GraphStore,
     stats: &mut Stats,
 ) -> Result<(Vec<Vec<u8>>, Vec<String>)> {
-    let canonical_root = match stamp_cache {
-        Some(_) => canonicalize_clean(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
-        None => repo_root.to_path_buf(),
-    };
     let mut changed = Vec::new();
     let mut observed_files = Vec::new();
     for encoded in store.list_keys_by_kind(KeyKind::SourceFile)? {
@@ -498,7 +518,7 @@ fn rehash_all_observations(
             path: path.clone(),
         };
         let value = Value::SourceFile(observe_file_with_cache(
-            &canonical_root,
+            canonical_root,
             &path,
             stamp_cache,
             stats,
@@ -507,40 +527,35 @@ fn rehash_all_observations(
             changed.push(encoded);
         }
     }
-    let mut dirs = BTreeSet::new();
+    let mut existing_dirs = Vec::new();
+    let mut packages = Vec::new();
     for encoded in store.list_keys_by_kind(KeyKind::PackageDir)? {
         if let Ok(Key::PackageDir { repo, pkg }) = Key::decode(&encoded)
             && repo == *repo_id
         {
-            dirs.insert(pkg);
+            packages.push(pkg.clone());
+            existing_dirs.push((Key::PackageDir { repo, pkg }, encoded));
         }
     }
-    changed.extend(recheck_dirs_and_packages(
-        repo_id, repo_root, store, &dirs, true,
+    changed.extend(recheck_existing_dirs_and_packages(
+        repo_id,
+        repo_root,
+        store,
+        existing_dirs,
+        packages,
+        true,
     )?);
     Ok((changed, observed_files))
 }
 
-pub(crate) fn recheck_dirs_and_packages(
+fn recheck_existing_dirs_and_packages(
     repo_id: &RepoId,
     repo_root: &Path,
     store: &dyn GraphStore,
-    dirs: &BTreeSet<String>,
+    existing_dirs: Vec<(Key, Vec<u8>)>,
+    packages: Vec<String>,
     check_repo_packages: bool,
 ) -> Result<Vec<Vec<u8>>> {
-    let mut existing_dirs = Vec::new();
-    let mut packages = Vec::new();
-    for dir in dirs {
-        let key = Key::PackageDir {
-            repo: repo_id.clone(),
-            pkg: dir.clone(),
-        };
-        let encoded = key.encode();
-        if store.get_node_state(&encoded)?.is_some() {
-            existing_dirs.push((key, encoded));
-            packages.push(dir.clone());
-        }
-    }
     let mut changed = Vec::new();
     if !packages.is_empty() {
         for ((key, encoded), obs) in existing_dirs
@@ -598,13 +613,6 @@ fn affects_repo_packages(path: &str) -> bool {
         || path
             .rsplit_once('/')
             .is_some_and(|(_, name)| name == MANIFEST_FILE)
-}
-
-pub(crate) fn insert_ancestor_dirs(path: &str, dirs: &mut BTreeSet<String>) {
-    let mut current = parent_rel_dir(path);
-    while dirs.insert(current.clone()) && !current.is_empty() {
-        current = parent_rel_dir(&current);
-    }
 }
 
 #[cfg(test)]

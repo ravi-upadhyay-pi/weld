@@ -126,31 +126,17 @@ pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
     let mut scanned: BTreeMap<PathBuf, (String, RepoManifest)> = BTreeMap::new();
     for member in &ws.members {
         let member_dir = resolve_relative_dir(&root, member);
-        if member_dir.join(MANIFEST_FILE).is_file() {
-            let canonical = canonicalize_clean(&member_dir)?;
-            let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
-            let owner = if manifest.name.is_empty() {
-                member.clone()
-            } else {
-                manifest.name.clone()
-            };
-            scanned.entry(canonical).or_insert((owner, manifest));
-        }
+        scan_workspace_repo(&member_dir, member, &mut scanned)?;
     }
     let mut repos = Vec::with_capacity(ws.repos.len());
     for (name, entry) in &ws.repos {
         let resolved = resolve_override_path(&root, entry)?;
         let exists = resolved.is_dir();
-        let mut repo_name = None;
-        if exists && resolved.join(MANIFEST_FILE).is_file() {
-            let canonical = canonicalize_clean(&resolved)?;
-            let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
-            if !manifest.name.is_empty() {
-                repo_name = Some(manifest.name.clone());
-            }
-            let owner = repo_name.clone().unwrap_or_else(|| name.clone());
-            scanned.entry(canonical).or_insert((owner, manifest));
-        }
+        let repo_name = if exists {
+            scan_workspace_repo(&resolved, name, &mut scanned)?
+        } else {
+            None
+        };
         repos.push(WorkspaceRepoStatus {
             name: name.clone(),
             path: resolved.to_string_lossy().to_string(),
@@ -167,47 +153,70 @@ pub fn inspect_workspace(dir: &Path) -> Result<WorkspaceStatusReport> {
     })
 }
 
+fn scan_workspace_repo(
+    dir: &Path,
+    fallback_owner: &str,
+    scanned: &mut BTreeMap<PathBuf, (String, RepoManifest)>,
+) -> Result<Option<String>> {
+    if !dir.join(MANIFEST_FILE).is_file() {
+        return Ok(None);
+    }
+    let canonical = canonicalize_clean(dir)?;
+    if let Some((_, existing)) = scanned.get(&canonical) {
+        return Ok((!existing.name.is_empty()).then(|| existing.name.clone()));
+    }
+    let manifest = load_required_file(&canonical.join(MANIFEST_FILE), parse_repo_manifest)?;
+    let repo_name = (!manifest.name.is_empty()).then(|| manifest.name.clone());
+    let owner = repo_name
+        .clone()
+        .unwrap_or_else(|| fallback_owner.to_string());
+    scanned.insert(canonical, (owner, manifest));
+    Ok(repo_name)
+}
+
 fn collect_pin_conflicts(
     scanned: &BTreeMap<PathBuf, (String, RepoManifest)>,
 ) -> Result<Vec<DepConflict>> {
     let mut pins_by_origin: BTreeMap<String, Vec<ConflictPin>> = BTreeMap::new();
     for (owner, manifest) in scanned.values() {
         for (dep_name, spec) in &manifest.deps {
-            if let DepSpec::Git {
+            let DepSpec::Git {
                 url,
                 rev: Some(rev),
                 subdir,
                 ..
             } = spec
-            {
-                let canonical_origin = canonical_origin_with_subdir(url, subdir.as_deref())?;
-                pins_by_origin
-                    .entry(canonical_origin)
-                    .or_default()
-                    .push(ConflictPin {
-                        owner: owner.clone(),
-                        dep_name: dep_name.clone(),
-                        rev: rev.clone(),
-                    });
-            }
+            else {
+                continue;
+            };
+            let canonical_origin = canonical_origin_with_subdir(url, subdir.as_deref())?;
+            pins_by_origin
+                .entry(canonical_origin)
+                .or_default()
+                .push(ConflictPin {
+                    owner: owner.clone(),
+                    dep_name: dep_name.clone(),
+                    rev: rev.clone(),
+                });
         }
     }
     let mut conflicts = Vec::new();
     for (canonical_origin, mut pins) in pins_by_origin {
         let distinct_revs: BTreeSet<&str> = pins.iter().map(|pin| pin.rev.as_str()).collect();
-        if distinct_revs.len() > 1 {
-            pins.sort_by(|left, right| {
-                (&left.owner, &left.dep_name, &left.rev).cmp(&(
-                    &right.owner,
-                    &right.dep_name,
-                    &right.rev,
-                ))
-            });
-            conflicts.push(DepConflict {
-                canonical_origin,
-                pins,
-            });
+        if distinct_revs.len() <= 1 {
+            continue;
         }
+        pins.sort_by(|left, right| {
+            (&left.owner, &left.dep_name, &left.rev).cmp(&(
+                &right.owner,
+                &right.dep_name,
+                &right.rev,
+            ))
+        });
+        conflicts.push(DepConflict {
+            canonical_origin,
+            pins,
+        });
     }
     Ok(conflicts)
 }

@@ -41,7 +41,6 @@ use super::observe_host_file;
 use super::parse_porcelain_z;
 use super::reconcile_repo;
 use super::record_ignored_inputs_delta;
-use super::refresh_ignored_inputs;
 use crate::cache::local::LocalCache;
 use crate::model::Baseline;
 use crate::model::FileObservation;
@@ -321,7 +320,7 @@ fn reconcile_repo_already_gitignored_input_detects_later_edit() {
         let mut stats = Stats::default();
         reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
         let k = record_source_file(&repo, &store, "local.cfg");
-        refresh_ignored_inputs(&RepoId::root(), &repo, &store).unwrap();
+        record_ignored_inputs_delta(&RepoId::root(), &repo, &["local.cfg".to_string()], &store);
         store.commit().unwrap();
         k
     };
@@ -1134,4 +1133,217 @@ fn watch_change_source_notifies_on_file_edit_and_overflow_with_debounce() {
     assert_eq!(edited.mode, "watcher_delta");
     assert!(edited.changed_keys.contains(&a_key));
     assert_eq!(overflow_status, WatchWaitStatus::Changed);
+}
+
+#[test]
+fn observe_dir_unnormalized_package_filters_gitignored_and_supports_dot() {
+    // Arrange: git repo with ignored file inside `pkg/` and a root `BUILD` file.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("BUILD"), "").unwrap();
+    fs::write(repo.join(".gitignore"), "pkg/ignored.log\n").unwrap();
+    fs::create_dir_all(repo.join("pkg")).unwrap();
+    fs::write(repo.join("pkg/keep.txt"), "ok").unwrap();
+    fs::write(repo.join("pkg/ignored.log"), "skip").unwrap();
+    commit_all(&repo, "init");
+
+    // Act: observe using unnormalized `"pkg/"`, `"./pkg"`, and `"."` package strings.
+    let trailing = observe_dir(&repo, "pkg/").unwrap();
+    let dotted = observe_dir(&repo, "./pkg").unwrap();
+    let root = observe_dir(&repo, ".").unwrap();
+
+    // Assert: gitignore filtering still excludes `ignored.log` and `"."` observes repo root.
+    assert_eq!(
+        trailing
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["keep.txt"]
+    );
+    assert_eq!(dotted, trailing);
+    assert!(root.exists);
+    assert!(root.has_build_file);
+}
+
+#[test]
+fn observe_dir_traversal_package_returns_error() {
+    // Arrange: an empty temporary repository root.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+
+    // Act: observe escaping and absolute package paths.
+    let traversal = observe_dir(&repo, "../escape");
+    let absolute = observe_dir(&repo, "/abs");
+
+    // Assert: invalid package paths fail explicitly instead of reporting a missing directory.
+    assert!(traversal.is_err());
+    assert!(absolute.is_err());
+}
+
+#[test]
+fn observe_file_with_cache_missing_intermediate_removes_leaf_stamp() {
+    // Arrange: repo with `sub/leaf.txt` cached in `LocalCache::source_stamps`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let leaf = sub.join("leaf.txt");
+    fs::write(&leaf, "v1").unwrap();
+    let cache = LocalCache::open(&repo.join("weld-out")).unwrap();
+    let mut stats = Stats::default();
+    let _ =
+        super::observe::observe_file_with_cache(&repo, "sub/leaf.txt", Some(&cache), &mut stats)
+            .unwrap();
+    let saved_meta = fs::metadata(&leaf).unwrap();
+    assert!(cache.lookup_source_stamp(&leaf, &saved_meta).is_some());
+
+    // Act: remove intermediate directory `sub/` and re-observe `sub/leaf.txt`.
+    fs::remove_dir_all(&sub).unwrap();
+    let missing =
+        super::observe::observe_file_with_cache(&repo, "sub/leaf.txt", Some(&cache), &mut stats)
+            .unwrap();
+
+    // Assert: observation is Missing and the stale leaf source stamp was evicted.
+    assert!(matches!(missing, FileObservation::Missing));
+    assert!(cache.lookup_source_stamp(&leaf, &saved_meta).is_none());
+}
+
+#[test]
+fn reconcile_git_delta_reuses_stamp_cache_for_unchanged_dirty_file() {
+    // Arrange: git repo with one dirty tracked file and a warm stat stamp cache.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "v1").unwrap();
+    commit_all(&repo, "init");
+    let out_dir = repo.join("weld-out");
+    let db_path = out_dir.join("graph.db");
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let cache = Arc::new(LocalCache::open(&out_dir).unwrap());
+    let source = DefaultChangeSource::with_stamp_cache(cache);
+    let mut init_stats = Stats::default();
+    let _ = super::ChangeSource::reconcile_repo(
+        &source,
+        &RepoId::root(),
+        &repo,
+        None,
+        &store,
+        &mut init_stats,
+    )
+    .unwrap();
+    let obs = source
+        .observe_file(&repo, "a.txt", &mut init_stats)
+        .unwrap();
+    let key = Key::SourceFile {
+        repo: RepoId::root(),
+        path: "a.txt".to_string(),
+    };
+    store
+        .update_observation_if_changed(&key, Value::SourceFile(obs))
+        .unwrap();
+    fs::write(repo.join("a.txt"), "v2").unwrap();
+    let mut first_dirty_stats = Stats::default();
+    let first = super::ChangeSource::reconcile_repo(
+        &source,
+        &RepoId::root(),
+        &repo,
+        None,
+        &store,
+        &mut first_dirty_stats,
+    )
+    .unwrap();
+
+    // Act: reconcile again while `a.txt` remains dirty with identical contents.
+    let mut second_dirty_stats = Stats::default();
+    let second = super::ChangeSource::reconcile_repo(
+        &source,
+        &RepoId::root(),
+        &repo,
+        None,
+        &store,
+        &mut second_dirty_stats,
+    )
+    .unwrap();
+
+    // Assert: first dirty reconcile hashes once; second git_delta reuses the cached stamp.
+    assert_eq!(first.mode, "git_delta");
+    assert_eq!(first_dirty_stats.files_hashed, 1);
+    assert_eq!(second.mode, "git_delta");
+    assert_eq!(second_dirty_stats.files_hashed, 0);
+    assert!(second.changed_keys.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_non_git_overflow_does_not_leave_pending_dirty() {
+    // Arrange: non-git repo watched by WatchChangeSource.
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db_path = root.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &root.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+    let _ = record_source_file(&root, &store, "missing.txt");
+
+    // Act: write more than 512 files so delta tracking exceeds MAX_TRACKED_DIRTY_PATHS if tracked.
+    for idx in 0..520 {
+        fs::write(root.join(format!("f_{idx}.txt")), "x").unwrap();
+    }
+    let delta = watcher
+        .reconcile_repo(&RepoId::root(), &root, None, &store, &mut stats)
+        .unwrap();
+    let baseline = store.get_baseline(&RepoId::root()).unwrap();
+    let git_state = decode_git_baseline(&baseline).unwrap();
+    let wait_status = watcher.wait_for_changes(
+        Duration::from_millis(10),
+        Duration::from_millis(60),
+        &AtomicBool::new(false),
+    );
+
+    // Assert: non-git dirty_paths stays empty and wait_for_changes does not spuriously wake.
+    assert!(matches!(delta.mode, "watcher_delta" | "rehash_fallback"));
+    assert!(git_state.dirty_paths.is_empty());
+    assert_eq!(wait_status, WatchWaitStatus::Timeout);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_unwatched_repo_does_not_spin_active_watcher() {
+    // Arrange: one valid watched repo and one repo whose watcher startup fails (missing directory).
+    let dir = tempdir().unwrap();
+    let good_root = dir.path().join("good");
+    fs::create_dir_all(&good_root).unwrap();
+    let good_root = good_root.canonicalize().unwrap();
+    let missing_root = dir.path().join("does-not-exist");
+    let db_path = good_root.join("weld-out/graph.db");
+    let store = GraphSession::open(&db_path, &good_root.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &good_root, None, &store, &mut stats)
+        .unwrap();
+    let _ = watcher
+        .reconcile_repo(
+            &RepoId("broken".to_string()),
+            &missing_root,
+            None,
+            &store,
+            &mut stats,
+        )
+        .unwrap();
+
+    // Act: wait for changes with no edits in the healthy watched repo.
+    let status = watcher.wait_for_changes(
+        Duration::from_millis(10),
+        Duration::from_millis(60),
+        &AtomicBool::new(false),
+    );
+
+    // Assert: overflow flag on the unwatched repo does not spin wait_for_changes.
+    assert_eq!(status, WatchWaitStatus::Timeout);
 }

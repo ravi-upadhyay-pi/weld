@@ -27,7 +27,6 @@ use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueLike;
 use starlark::values::dict::DictRef;
-use starlark::values::list::ListRef;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 
@@ -40,6 +39,8 @@ use crate::model::parse_persistence_policy;
 use crate::model::parse_sandbox_mode;
 use crate::model::parse_ui_mode;
 use crate::model::parse_watcher_mode;
+use crate::starlark::builtins::unpack_string_list;
+use crate::starlark::conv_attr::unpack_i64;
 use crate::starlark::impl_simple_alloc;
 
 pub const LOCK_VERSION: u32 = 1;
@@ -195,30 +196,14 @@ pub fn parse_manifest(input: &str) -> Result<ParsedManifest> {
         );
     }
     if has_repo {
-        return Ok(ParsedManifest::Repo(state.manifest.into_inner()));
+        let mut manifest = state.manifest.into_inner();
+        state.settings.into_inner().apply_to_manifest(&mut manifest);
+        return Ok(ParsedManifest::Repo(manifest));
     }
     if has_workspace {
         return Ok(ParsedManifest::Workspace(state.workspace.into_inner()));
     }
     Ok(ParsedManifest::Empty)
-}
-
-fn manifest_globals() -> &'static Globals {
-    static GLOBALS: OnceLock<Globals> = OnceLock::new();
-    GLOBALS.get_or_init(|| {
-        GlobalsBuilder::standard()
-            .with(register_manifest_globals)
-            .build()
-    })
-}
-
-fn local_globals() -> &'static Globals {
-    static GLOBALS: OnceLock<Globals> = OnceLock::new();
-    GLOBALS.get_or_init(|| {
-        GlobalsBuilder::standard()
-            .with(register_local_globals)
-            .build()
-    })
 }
 
 /// Parses a repository `WELD` manifest, rejecting workspace-only manifests.
@@ -247,14 +232,18 @@ pub fn parse_workspace_manifest(input: &str) -> Result<WorkspaceManifest> {
 pub fn parse_local_config(input: &str) -> Result<LocalConfig> {
     let state = LocalEvalState::for_local();
     eval_manifest(LOCAL_CONFIG_FILE, input, local_globals(), &state)?;
-    Ok(state.config.into_inner())
+    let mut config = state.config.into_inner();
+    state.settings.into_inner().apply_to_local(&mut config);
+    Ok(config)
 }
 
 /// Parses a declarative Starlark user `config.weld` document (disallows `local_repo()`).
 pub fn parse_user_config(input: &str) -> Result<LocalConfig> {
     let state = LocalEvalState::for_user();
     eval_manifest(USER_CONFIG_FILE, input, local_globals(), &state)?;
-    Ok(state.config.into_inner())
+    let mut config = state.config.into_inner();
+    state.settings.into_inner().apply_to_local(&mut config);
+    Ok(config)
 }
 
 /// Resolves the global user configuration path (`WELD_CONFIG`, XDG, `HOME`, `APPDATA`, or `USERPROFILE`).
@@ -341,6 +330,36 @@ impl<'v> StarlarkValue<'v> for RemoteCacheValue {}
 
 impl_simple_alloc!(RemoteCacheValue);
 
+#[derive(Default)]
+struct CommonSettings {
+    persistence: Option<PersistencePolicy>,
+    watcher: Option<WatcherMode>,
+    storage: StorageConfig,
+    sandbox: Option<SandboxMode>,
+    build_materialize: Option<bool>,
+    ui: Option<UiMode>,
+}
+
+impl CommonSettings {
+    fn apply_to_manifest(self, manifest: &mut RepoManifest) {
+        manifest.persistence = self.persistence;
+        manifest.watcher = self.watcher;
+        manifest.storage = self.storage;
+        manifest.sandbox = self.sandbox;
+        manifest.build_materialize = self.build_materialize;
+        manifest.ui = self.ui;
+    }
+
+    fn apply_to_local(self, config: &mut LocalConfig) {
+        config.persistence = self.persistence;
+        config.watcher = self.watcher;
+        config.storage = self.storage;
+        config.sandbox = self.sandbox;
+        config.build_materialize = self.build_materialize;
+        config.ui = self.ui;
+    }
+}
+
 #[derive(Default, ProvidesStaticType)]
 struct ManifestEvalState {
     repo_called: RefCell<bool>,
@@ -349,6 +368,7 @@ struct ManifestEvalState {
     has_workspace_decls: RefCell<bool>,
     manifest: RefCell<RepoManifest>,
     workspace: RefCell<WorkspaceManifest>,
+    settings: RefCell<CommonSettings>,
 }
 
 #[derive(ProvidesStaticType)]
@@ -357,6 +377,7 @@ struct LocalEvalState {
     allow_local_repo: bool,
     cache_called: RefCell<bool>,
     config: RefCell<LocalConfig>,
+    settings: RefCell<CommonSettings>,
 }
 
 impl LocalEvalState {
@@ -366,6 +387,7 @@ impl LocalEvalState {
             allow_local_repo: true,
             cache_called: RefCell::new(false),
             config: RefCell::new(LocalConfig::default()),
+            settings: RefCell::new(CommonSettings::default()),
         }
     }
 
@@ -375,8 +397,29 @@ impl LocalEvalState {
             allow_local_repo: false,
             cache_called: RefCell::new(false),
             config: RefCell::new(LocalConfig::default()),
+            settings: RefCell::new(CommonSettings::default()),
         }
     }
+}
+
+fn manifest_globals() -> &'static Globals {
+    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    GLOBALS.get_or_init(|| {
+        GlobalsBuilder::standard()
+            .with(register_common_settings_globals)
+            .with(register_manifest_globals)
+            .build()
+    })
+}
+
+fn local_globals() -> &'static Globals {
+    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    GLOBALS.get_or_init(|| {
+        GlobalsBuilder::standard()
+            .with(register_common_settings_globals)
+            .with(register_local_globals)
+            .build()
+    })
 }
 
 fn manifest_dialect() -> Dialect {
@@ -417,6 +460,89 @@ fn require_state<'v, 'a, 'e, S: ProvidesStaticType<'e> + 'e>(
         .ok_or_else(|| starlark::Error::new_other(anyhow!("missing manifest evaluator state")))
 }
 
+fn with_common_settings<R>(
+    eval: &Evaluator<'_, '_, '_>,
+    update: impl FnOnce(&mut CommonSettings) -> R,
+) -> starlark::Result<R> {
+    let extra = eval
+        .extra
+        .ok_or_else(|| starlark::Error::new_other(anyhow!("missing manifest evaluator state")))?;
+    if let Some(state) = extra.downcast_ref::<ManifestEvalState>() {
+        *state.has_repo_decls.borrow_mut() = true;
+        return Ok(update(&mut state.settings.borrow_mut()));
+    }
+    if let Some(state) = extra.downcast_ref::<LocalEvalState>() {
+        return Ok(update(&mut state.settings.borrow_mut()));
+    }
+    Err(starlark::Error::new_other(anyhow!(
+        "unexpected manifest evaluator state"
+    )))
+}
+
+#[starlark_module]
+fn register_common_settings_globals(builder: &mut GlobalsBuilder) {
+    fn persistence<'v>(
+        mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let parsed = parse_persistence_policy(mode).map_err(starlark::Error::new_other)?;
+        with_common_settings(eval, |settings| settings.persistence = Some(parsed))?;
+        Ok(NoneOr::None)
+    }
+
+    fn watcher<'v>(
+        mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let parsed = parse_watcher_mode(mode).map_err(starlark::Error::new_other)?;
+        with_common_settings(eval, |settings| settings.watcher = Some(parsed))?;
+        Ok(NoneOr::None)
+    }
+
+    fn storage<'v>(
+        #[starlark(default = NoneOr::None)] stale_cas_days: NoneOr<i32>,
+        #[starlark(default = NoneOr::None)] prune_cas_on_graph_prune: NoneOr<bool>,
+        #[starlark(default = NoneOr::None)] daemon_max_nodes: NoneOr<i32>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let overlay =
+            parse_storage_overlay(stale_cas_days, prune_cas_on_graph_prune, daemon_max_nodes)
+                .map_err(starlark::Error::new_other)?;
+        with_common_settings(eval, |settings| settings.storage.merge(&overlay))?;
+        Ok(NoneOr::None)
+    }
+
+    fn sandbox<'v>(
+        #[starlark(default = "auto")] mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let parsed = parse_sandbox_mode(mode).map_err(starlark::Error::new_other)?;
+        with_common_settings(eval, |settings| settings.sandbox = Some(parsed))?;
+        Ok(NoneOr::None)
+    }
+
+    fn build<'v>(
+        #[starlark(default = NoneOr::None)] materialize: NoneOr<bool>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        with_common_settings(eval, |settings| {
+            if let NoneOr::Other(value) = materialize {
+                settings.build_materialize = Some(value);
+            }
+        })?;
+        Ok(NoneOr::None)
+    }
+
+    fn ui<'v>(
+        #[starlark(default = "auto")] mode: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let parsed = parse_ui_mode(mode).map_err(starlark::Error::new_other)?;
+        with_common_settings(eval, |settings| settings.ui = Some(parsed))?;
+        Ok(NoneOr::None)
+    }
+}
+
 #[starlark_module]
 fn register_manifest_globals(builder: &mut GlobalsBuilder) {
     fn cache(
@@ -443,7 +569,7 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
             )));
         }
         let parsed_toolchains =
-            unpack_opt_string_list(toolchains, "toolchains").map_err(starlark::Error::new_other)?;
+            unpack_string_list(toolchains, "toolchains").map_err(starlark::Error::new_other)?;
         let parsed_config = match config {
             NoneOr::None => BTreeMap::new(),
             NoneOr::Other(val) => unpack_config_dict(val).map_err(starlark::Error::new_other)?,
@@ -546,7 +672,7 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
             )));
         }
         let parsed_members =
-            unpack_opt_string_list(members, "members").map_err(starlark::Error::new_other)?;
+            unpack_string_list(members, "members").map_err(starlark::Error::new_other)?;
         let parsed_repos = match repos {
             NoneOr::None => BTreeMap::new(),
             NoneOr::Other(val) => unpack_repo_overrides(val).map_err(starlark::Error::new_other)?,
@@ -580,77 +706,6 @@ fn register_manifest_globals(builder: &mut GlobalsBuilder) {
             },
         )
         .map_err(starlark::Error::new_other)?;
-        Ok(NoneOr::None)
-    }
-
-    fn persistence<'v>(
-        mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<ManifestEvalState>(eval)?;
-        let parsed = parse_persistence_policy(mode).map_err(starlark::Error::new_other)?;
-        *state.has_repo_decls.borrow_mut() = true;
-        state.manifest.borrow_mut().persistence = Some(parsed);
-        Ok(NoneOr::None)
-    }
-
-    fn watcher<'v>(
-        mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<ManifestEvalState>(eval)?;
-        let parsed = parse_watcher_mode(mode).map_err(starlark::Error::new_other)?;
-        *state.has_repo_decls.borrow_mut() = true;
-        state.manifest.borrow_mut().watcher = Some(parsed);
-        Ok(NoneOr::None)
-    }
-
-    fn storage<'v>(
-        #[starlark(default = NoneOr::None)] stale_cas_days: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] prune_cas_on_graph_prune: NoneOr<bool>,
-        #[starlark(default = NoneOr::None)] daemon_max_nodes: NoneOr<i32>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<ManifestEvalState>(eval)?;
-        let overlay =
-            parse_storage_overlay(stale_cas_days, prune_cas_on_graph_prune, daemon_max_nodes)
-                .map_err(starlark::Error::new_other)?;
-        *state.has_repo_decls.borrow_mut() = true;
-        state.manifest.borrow_mut().storage.merge(&overlay);
-        Ok(NoneOr::None)
-    }
-
-    fn sandbox<'v>(
-        #[starlark(default = "auto")] mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<ManifestEvalState>(eval)?;
-        let parsed = parse_sandbox_mode(mode).map_err(starlark::Error::new_other)?;
-        *state.has_repo_decls.borrow_mut() = true;
-        state.manifest.borrow_mut().sandbox = Some(parsed);
-        Ok(NoneOr::None)
-    }
-
-    fn build<'v>(
-        #[starlark(default = NoneOr::None)] materialize: NoneOr<bool>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<ManifestEvalState>(eval)?;
-        *state.has_repo_decls.borrow_mut() = true;
-        if let NoneOr::Other(value) = materialize {
-            state.manifest.borrow_mut().build_materialize = Some(value);
-        }
-        Ok(NoneOr::None)
-    }
-
-    fn ui<'v>(
-        #[starlark(default = "auto")] mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<ManifestEvalState>(eval)?;
-        let parsed = parse_ui_mode(mode).map_err(starlark::Error::new_other)?;
-        *state.has_repo_decls.borrow_mut() = true;
-        state.manifest.borrow_mut().ui = Some(parsed);
         Ok(NoneOr::None)
     }
 }
@@ -718,71 +773,6 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
         }
         Ok(NoneOr::None)
     }
-
-    fn persistence<'v>(
-        mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<LocalEvalState>(eval)?;
-        let parsed = parse_persistence_policy(mode).map_err(starlark::Error::new_other)?;
-        state.config.borrow_mut().persistence = Some(parsed);
-        Ok(NoneOr::None)
-    }
-
-    fn watcher<'v>(
-        mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<LocalEvalState>(eval)?;
-        let parsed = parse_watcher_mode(mode).map_err(starlark::Error::new_other)?;
-        state.config.borrow_mut().watcher = Some(parsed);
-        Ok(NoneOr::None)
-    }
-
-    fn storage<'v>(
-        #[starlark(default = NoneOr::None)] stale_cas_days: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] prune_cas_on_graph_prune: NoneOr<bool>,
-        #[starlark(default = NoneOr::None)] daemon_max_nodes: NoneOr<i32>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<LocalEvalState>(eval)?;
-        let overlay =
-            parse_storage_overlay(stale_cas_days, prune_cas_on_graph_prune, daemon_max_nodes)
-                .map_err(starlark::Error::new_other)?;
-        state.config.borrow_mut().storage.merge(&overlay);
-        Ok(NoneOr::None)
-    }
-
-    fn sandbox<'v>(
-        #[starlark(default = "auto")] mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<LocalEvalState>(eval)?;
-        let parsed = parse_sandbox_mode(mode).map_err(starlark::Error::new_other)?;
-        state.config.borrow_mut().sandbox = Some(parsed);
-        Ok(NoneOr::None)
-    }
-
-    fn build<'v>(
-        #[starlark(default = NoneOr::None)] materialize: NoneOr<bool>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<LocalEvalState>(eval)?;
-        if let NoneOr::Other(value) = materialize {
-            state.config.borrow_mut().build_materialize = Some(value);
-        }
-        Ok(NoneOr::None)
-    }
-
-    fn ui<'v>(
-        #[starlark(default = "auto")] mode: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let state = require_state::<LocalEvalState>(eval)?;
-        let parsed = parse_ui_mode(mode).map_err(starlark::Error::new_other)?;
-        state.config.borrow_mut().ui = Some(parsed);
-        Ok(NoneOr::None)
-    }
 }
 
 fn non_empty_os(env_lookup: &impl Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
@@ -828,6 +818,9 @@ fn none_or_to_opt<T>(value: NoneOr<T>) -> Option<T> {
 }
 
 fn build_remote_cache(address: &str, upload: bool, tls: NoneOr<bool>) -> Result<RemoteCacheConfig> {
+    if address.trim().is_empty() {
+        bail!("cache address cannot be empty");
+    }
     let default_tls = address.starts_with("https://") || address.starts_with("grpcs://");
     Ok(RemoteCacheConfig {
         address: address.to_string(),
@@ -864,21 +857,6 @@ fn insert_unique_override(
     }
     repos.insert(name.to_string(), entry);
     Ok(())
-}
-
-fn unpack_opt_string_list(value: NoneOr<Value<'_>>, field: &str) -> Result<Vec<String>> {
-    let NoneOr::Other(raw) = value else {
-        return Ok(Vec::new());
-    };
-    let list =
-        ListRef::from_value(raw).ok_or_else(|| anyhow!("'{field}' must be a list of strings"))?;
-    list.iter()
-        .map(|item| {
-            item.unpack_str()
-                .map(ToString::to_string)
-                .ok_or_else(|| anyhow!("'{field}' elements must be strings"))
-        })
-        .collect()
 }
 
 fn unpack_branch_policy(alias: &str, value: Value<'_>) -> Result<BranchPolicy> {
@@ -983,7 +961,7 @@ fn scalar_to_string(section: &str, key: &str, value: Value<'_>) -> Result<String
     if let Some(flag) = value.unpack_bool() {
         return Ok(flag.to_string());
     }
-    if let Some(num) = value.unpack_i32() {
+    if let Some(num) = unpack_i64(value) {
         return Ok(num.to_string());
     }
     bail!("config.{section}.{key} must be a string, int, or bool")
