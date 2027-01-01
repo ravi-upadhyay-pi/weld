@@ -1,109 +1,125 @@
 # Weld
 
-Weld is a native, content-addressed build system written in Rust. Like Bazel and Buck2, it builds, tests, runs, and queries dependency graphs hermetically — without a JVM.
-
-It supports the full daily workflow out of the box: incremental `build`, `test`, and `run`; `uquery`, `cquery`, and `aquery`; a resident daemon with native file watching; `--watch` mode; remote caching; and action sandboxing. On Linux 5.13+, actions run inside a pure-Rust Landlock sandbox with no root and no containers. Each action can read only its declared inputs, staging directory, and core read-only system roots — blocking undeclared reads of `$HOME`, sibling repos, and the rest of your repository.
-
----
+Weld is a build system written in Rust. You declare repositories in `WELD`,
+define targets in Starlark `BUILD` files, and use the `weld` CLI to build,
+test, run, or inspect those targets. Actions run locally. Weld can share their
+results through a remote cache.
 
 ## Why Weld
 
-- **Persisted build graph & CI-first incremental builds:** Daemon-only engines lose their graph on restart or on fresh CI runners. Weld saves the graph alongside its Git commit, so cold processes and fresh CI runners verify only what changed.
-- **Batched incremental tests (`ctx.actions.map`):** Traditional build tools re-run whole test files or pay startup cost per test. Weld caches verdicts per test case and runs only dirty cases together in one batch.
-- **Ultra-lean REAPI v2 caching for GitHub Actions:** Lazy downloads and automatic eviction recovery pair with [`setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) and [`reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) to cache a real Rust + npm web app in **~42 MiB** inside GitHub's free 10 GiB cache.
-- **Branch-tracked dependencies with reproducible locks:** Follow upstream repos by commit, stable branch, or declarative branch map (`dev -> dev`, fallback `main`). Builds stay pinned to `WELD.lock` until you run `weld update`.
-- **Monorepo ergonomics across separate Git repos:** Drop a `WELD` file in a parent folder (or use [`ww`](https://github.com/ravi-upadhyay-pi/weld-workspace)) to build across local checkouts, manage GitHub repos like folders, and create multi-repo worktrees.
-- **Light on disk and remote cache:** Frontier scoping keeps only your workspace outputs and the boundary artifacts consumed from upstream repos. Unused stale artifacts are reclaimed automatically.
-- **Global tool installs (`weld install`):** Install any runnable target into `~/.local/bin` from a local repo or Git URL — just like `cargo install` or `npm install -g`.
-- **Faster than Buck2 — locally and in CI:** Cold builds run **1.39×** faster locally (**1.4–4.5×** faster on cold CI), and warm daemon no-ops hit **`6 ms`** vs Buck2's `29 ms`.
+Weld saves the dependency graph separately from build outputs. A new process
+can reuse the graph to decide what changed, even if the output files are no
+longer on disk. In CI, you can restore the graph and fetch only the artifacts
+needed for the current build.
 
----
+The unit of reuse can be smaller than the unit of execution. For example,
+if three of twelve tests depend on a changed helper, a rule can ask Weld to
+reuse nine results and run the remaining three in a single process.
+
+For work spanning several Git repositories, you can replace a pinned dependency
+with a local checkout without editing the consuming repository's manifest.
 
 ## Quick start
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64`) are published under [`weld-latest`](https://github.com/ravi-upadhyay-pi/weld/releases/tag/weld-latest).
+Download `weld` from [weld-latest](https://github.com/ravi-upadhyay-pi/weld/releases/tag/weld-latest)
+and put it on `PATH`. Binaries are available for Linux (x86-64 and arm64),
+macOS (arm64), and Windows (x86-64). With Git installed, try the catalog in
+this repository:
 
-```console
-weld build //...
-weld test //...
-weld run //:app -- --help
-
-weld uquery 'deps(//:app)'
-weld cquery 'deps(//:app)'
-weld aquery 'kind("run", deps(//:app))'
-
-weld build --watch //...
-weld test --watch //...
-weld run --watch //:dev_server
-
-weld lock
-weld update
-weld install //:app
-weld install --git https://github.com/ravi-upadhyay-pi/weld-workspace.git //:ww
+```sh
+git clone https://github.com/ravi-upadhyay-pi/weld.git
+cd weld
+weld build //examples/catalog:index --show-outputs
+weld test //examples/catalog:check
+weld uquery 'deps(//examples/catalog:check)'
 ```
 
----
+In `//examples/catalog:index`, `examples/catalog` is the package directory
+and `index` is the target in its [BUILD file](examples/catalog/BUILD).
+The [catalog rule](examples/catalog/catalog.bzl) runs a Rust tool to sort and
+deduplicate the lines in `*.words`. The build prints the path to `index.txt`;
+`check` compares it with [expected.txt](examples/catalog/expected.txt).
 
-## 1. Persisted Build Graph & CI-First Execution
+Run the test again to reuse the result. On Linux or macOS, try
+`weld test --watch //examples/catalog:check`. Add a new word to
+`garden.words` and save. The check should fail until you undo the edit or
+update the expected output.
 
-Daemon-only engines (Bazel, Buck2) keep their dependency graph only in RAM. If the daemon exits — or whenever a fresh CI runner boots — they lose that graph and re-parse build files, re-analyze targets, and re-hash inputs from the bottom up.
+Use `uquery` for declared dependencies, `cquery` for dependencies after
+configuration, and `aquery` for actions. `//...` selects targets recursively
+from the repository root.
 
-Weld persists its build graph on disk together with the exact Git commit it was built at. Locally, a resident daemon (`inotify` on Linux, `FSEvents` on macOS) keeps hot graph nodes in RAM for millisecond no-ops. Even without a daemon, a fresh CLI process asks Git what changed since the saved commit, invalidates only the affected subgraph, and verifies requested targets top-down.
+## 1. Persisted build graph and CI
 
-In CI, restoring a compact compressed graph snapshot (~5–6 MiB) gives every fresh ephemeral runner the exact same VCS-driven invalidation as a warm local machine.
+Weld records the Git revision with the graph. It uses changed paths to mark
+computations for verification, then checks dependencies starting from the
+requested targets. If the saved commit is unavailable, as in a shallow clone,
+Weld rechecks recorded inputs instead of assuming nothing changed. On Linux
+and macOS, a daemon watches files and keeps graph nodes in memory. Use
+`weld --no-daemon build //...` to run without it.
 
-```console
-# Export and restore build graph state across ephemeral CI runners:
-weld state save graph.sqlite.gz
-weld state restore graph.sqlite.gz
+To reuse graph state across CI jobs:
 
-# Force one-shot VCS mode (no daemon) or explicit VCS reconciliation:
-weld --no-daemon build //...
-weld --watcher vcs build //...
-```
+1. After a build, run `weld state save graph.sqlite.gz` and publish the file
+   as a CI artifact.
+2. In a fresh checkout, download a **trusted** snapshot and run
+   `weld state restore graph.sqlite.gz` before the first build.
+3. Run the build or tests as usual. Without an artifact cache, Weld may need
+   to rebuild missing outputs.
 
-| Scenario (interactive SolidJS learning-games web app) | Wall time | Work done |
+Restore only snapshots from trusted jobs. Weld checks the database schema and
+integrity, not who produced the graph or whether its cached results are true.
+
+Reported wall times for a SolidJS application with a 6.3 MiB graph snapshot:
+
+| Scenario | Time | Work observed |
 |---|---:|---|
-| Warm no-op (resident daemon, OS watcher) | **`41 ms`** | 0 hashed, 0 build-file evals, 0 actions |
-| Warm no-op (fresh process, no daemon, persisted graph + Git delta) | **`67 – 169 ms`** | 0 hashed, 0 build-file evals, 0 actions (`//:site` / `//...`) |
-| Cold CI runner + restored `6.3 MiB` graph snapshot (0 edits) | **`0.71 – 1.70 s`** | 0 build-file evals, 0 target re-analyses |
-| Cold CI runner + restored snapshot (1-file PR edit) | **`5.26 – 7.50 s`** | 0 build-file evals, 1 file hashed, only edited bundle rebuilt |
+| No edits, resident daemon | 41 ms | No actions executed |
+| No edits, fresh process with local graph | 67–169 ms | No actions executed |
+| No edits, fresh CI runner with restored graph | 0.71–1.70 s | No build files evaluated or targets reanalyzed |
+| One file edited, fresh CI runner with restored graph | 5.26–7.50 s | One file hashed; affected bundle rebuilt |
 
----
+## 2. Batched incremental tests (`ctx.actions.map`)
 
-## 2. Batched Incremental Tests (`ctx.actions.map`)
+A rule can use `ctx.actions.map` to cache results by test case rather than by
+suite. The rule supplies discovery and execution commands. Discovery identifies
+cases and their fingerprints. The rule determines which source changes
+affect each case; Weld does not infer this from source code. If a test calls
+`parse()` through a helper, its fingerprint must cover both functions, not
+just the test body.
 
-Traditional build systems treat a test file as one atomic action. Edit one helper function, and every test in that file re-runs.
+Weld reuses matching passes and runs the remaining cases in **one batch** by
+default. A rule can cap `max_batch_size` or set `batch = False`. If a valid
+report contains both passes and failures, the target fails, but unchanged
+passes remain reusable. Failed cases run again on the next test.
 
-Languages with symbol-level dependency tracking (such as [Blood](https://github.com/ravi-upadhyay-pi/rules-blood)) know *exactly* which tests depend on an edited function. Splitting each test into a separate dynamic action (the best Buck2 can express) falls short because each dirty test runs in its own action and pays compiler, linker, or runtime startup every time. On fast unit tests, that per-test overhead is slower than running the whole file in one batch.
+Reported timings for a 12-case [Blood](https://github.com/ravi-upadhyay-pi/rules-blood)
+suite. The separate-runs column sums individual invocations, not parallel wall
+time.
 
-Weld adds **batched granular mapping (`ctx.actions.map`)**:
-1. Discover each test case and its exact upstream symbol dependencies.
-2. Reuse cached verdicts for untouched test cases immediately.
-3. Run **only** the dirty test cases together in **one single batch** (paying startup once).
-4. Merge the fresh verdicts back with cached verdicts into one clean per-target report.
-
-Measured on a 12-test Blood suite (`rules-blood`; unbatched column shows cumulative time across separate per-test invocations):
-
-| Suite & change | Monolithic (all 12 in 1 run) | Unbatched per-test (separate run per dirty test) | Weld `ctx.actions.map` (dirty cases in 1 batch) |
+| Workload | Run all 12 together | Run changed cases separately | Batch changed cases |
 |---|---:|---:|---:|
-| Fast unit tests — 1/12 dirty | `0.97 s` (12 run) | `0.96 s` (1 run) | **`1.50 s`** (1 run, 11 cached) |
-| Fast unit tests — 6/12 dirty | `0.97 s` (12 run) | `5.77 s` (**5.9× slower** than monolithic) | **`1.49 s`** (1 batch, startup paid once) |
-| Compute-heavy tests (~3.5 s/test) — 1/12 dirty | `7.95 s` (12 run) | `4.41 s` (1 run) | **`4.92 s`** (**1.6× faster** than monolithic) |
-| Compute-heavy tests (~3.5 s/test) — 3/12 dirty | `7.95 s` (12 run) | `13.23 s` (**1.7× slower** than monolithic) | **`4.96 s`** (**2.7× faster** than unbatched) |
-| Slow integration/browser tests (12 × 30 s) — 1/12 dirty | `6 min` (12 run) | `~31 s` (1 run) | **`~31 s`** (**~12× faster**, 11 cached in `0 ms`) |
+| Fast, 1 changed | 0.97 s | 0.96 s | 1.50 s |
+| Fast, 6 changed | 0.97 s | 5.77 s | 1.49 s |
+| Compute-heavy, 1 changed | 7.95 s | 4.41 s | 4.92 s |
+| Compute-heavy, 3 changed | 7.95 s | 13.23 s | 4.96 s |
 
-On trivial sub-second unit suites, `ctx.actions.map` pays a fixed ~0.5 s discovery/batch step, so monolithic execution is slightly faster; it still prevents the 5.9× unbatched blowup and pulls far ahead as soon as individual tests take seconds or minutes. On the real `rules-blood` test suite (`//tests:runner_tests`), a 1-line edit skips **30/31** compiled IR shards and runs only **1/14** test cases.
+For the fast suite, discovery cost more than running all the tests. For longer
+tests, skipping unchanged cases can matter more. **Estimate, not a measurement:**
+12 serial browser tests at 30 seconds each take six minutes. Running just one
+would take 30 seconds plus discovery and startup.
 
----
+## 3. REAPI v2 caching and GitHub Actions
 
-## 3. REAPI v2 Caching & Native GitHub Actions CI
+Use `--remote-cache host:port` to read from a REAPI v2 cache. Add
+`--remote-cache-upload` to publish results. Weld downloads cached outputs
+when a local action needs them or when you request the files. Use
+`weld build --no-materialize //...` to skip writing final outputs. If a
+cached blob has been evicted, Weld can rerun its producer.
 
-Weld speaks standard REAPI v2 (`--remote-cache`, `--remote-cache-upload`) with lazy downloads (Build-without-the-Bytes). Remote cache hits download only the bytes actually needed by a local action or final output (`--no-materialize` skips final output downloads too).
-
-If a remote artifact was evicted under LRU pressure, Weld does not fail the build. It transparently rebuilds only the missing producer. That lets remote caches like [`reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) skip eager startup validation probes (`0 ms` validation overhead) and keep GitHub Actions API calls minimal.
-
-Add one step to GitHub Actions via [`setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci):
+For GitHub Actions, add these steps after checkout using
+[setup-ci](https://github.com/ravi-upadhyay-pi/setup-ci) and
+[reapi-cache](https://github.com/ravi-upadhyay-pi/reapi-cache):
 
 ```yaml
 - uses: ravi-upadhyay-pi/setup-ci/weld@main
@@ -112,248 +128,268 @@ Add one step to GitHub Actions via [`setup-ci`](https://github.com/ravi-upadhyay
 - run: weld build //... && weld test //...
 ```
 
-### Real-world CI scale & GitHub's 10 GiB cap
+### Sizing the CI cache
 
-Measured on an interactive SolidJS learning-games web app (building the full Rolldown Rust bundler and SolidJS compiler plugin from source):
+The SolidJS application built Rolldown and its compiler plugin from source.
+The build included 437 Rust crates and 33 npm package targets. Its 997 targets
+produced 4.47 GiB of raw outputs across 2,386 actions.
 
-- **Scale:** **437** transitive Rust crates, **33** npm package targets, **135** TS/TSX/CSS source files, **557** media assets, **997** transitive targets, and **2,386** build actions (`4,578 MiB` / `4.47 GiB` raw outputs).
-- **Remote cache size (frontier upload):** **`41.84 MiB` zstd** (`108 MiB` raw, `737` blobs) — **20.8× smaller** than uploading all intermediates (`868.6 MiB` zstd, `31,113` blobs).
-- **GitHub Actions RPCs:** **1 compressed archive ("pack")** and **2 metadata calls** on cold upload; **2–9 metadata calls** on PR rebuilds (well below GitHub's 100/min rate limit).
-- **10 GiB cap capacity:** A full cold baseline uses `< 0.5%` of GitHub's 10 GiB repo limit. Each PR adds only a **`~7–50 KiB`** delta pack plus a **`~6 MiB`** graph snapshot, comfortably supporting hundreds of branches and thousands of PR runs with zero throttling.
-- **Chunk packing order:** `reapi-cache` groups blobs by package path alongside dedicated directory-tree chunks (`:trees`) and merges nearby reads into coalesced HTTP `Range:` requests. Benchmarked against topological and DFS post-order DAG packing on the same 997-target graph, package-path ordering needed **2× fewer range requests** and **3× fewer bytes** (`2.53 MiB` vs `7.62 MiB`) for warm-graph direct outputs while still hitting **97–99%** chunk utilization on full closures. It also keeps `reapi-cache` 100% standard REAPI v2 for Weld, Buck2, and Bazel.
+| What the build uploaded | Blobs | Compressed size |
+|---|---:|---:|
+| All intermediate and final outputs | 31,113 | 868.6 MiB |
+| Application outputs and the upstream artifacts they consume (the *frontier*) | 737 | 41.84 MiB |
 
----
+The smaller upload used about 0.4% of a 10 GiB repository cache budget.
+It took two GitHub cache metadata calls; PR rebuilds made two to nine.
+Those counts exclude data transfers. Graph snapshots, subsequent uploads,
+and other workflows share the budget, so these figures don't imply a fixed
+number of PRs per repository.
 
-## 4. Branch-Tracked Dependencies & `WELD.lock`
+## 4. Branch-tracked dependencies and `WELD.lock`
 
-External repositories do not need to be managed exclusively by manual commit hashes. In `WELD`, each `git_dep` can pin a commit, follow a stable release branch, or map your active Git branch dynamically to an upstream branch:
+In the repository's `WELD` file, use `rev` for a fixed commit, `branch` for
+one upstream branch, or `branches` to select a branch by the current Git
+branch of the root repository. Choose one selector per dependency.
 
 ```python
 repo(name = "my_app")
 
-# 1. Exact commit pin
-git_dep("third_party", "https://github.com/org/third-party.git", rev = "82713ab7...")
-
-# 2. Fixed branch (like tracking a stable release line)
-git_dep("rules_proto", "https://github.com/org/rules-proto.git", branch = "release")
-
-# 3. Declarative branch map (internal repos follow matching branches)
 git_dep(
-    "shared_ui",
-    "https://github.com/org/shared-ui.git",
-    branches = {
-        "dev": "dev",
-        "release": "release",
-        "*": "*",
-        "default": "main",
-    },
+    name = "shared_ui",
+    url = "https://github.com/alice/shared-ui.git",
+    branches = {"my-branch": "upstream-branch", "*": "*", "default": "main"},
 )
 ```
 
-Commit `WELD.lock` for reproducible builds across every developer and CI runner:
+**For branch-tracked dependencies, the lock takes precedence over branch
+selection.** Switching branches does not move an existing pin. When first
+locking `shared_ui` or explicitly updating it, Weld applies this policy:
 
-```console
-weld lock               # Lock newly added dependencies without bumping existing pins
-weld update             # Refresh all branch-tracked dependencies and rewrite WELD.lock
-weld update shared_ui   # Refresh only one named dependency
+| Local checkout | Upstream branch |
+|---|---|
+| `my-branch` | Only `upstream-branch`. If missing, resolution fails. There is no fallback. |
+| Any other named branch | Try the same name upstream. If absent, try `main`. |
+| Detached `HEAD` | Use `main` directly. |
+
+A network error is not a missing branch and does not trigger fallback.
+
+```sh
+weld lock              # Resolve new dependencies; keep existing branch pins.
+weld update shared_ui  # Refresh just this dependency.
+weld update            # Refresh all branch-tracked dependencies.
 weld build --locked //...
 ```
 
-Normal `weld build` and `weld test` runs stay pinned to `WELD.lock` until you explicitly run `weld update`.
+Review and commit `WELD.lock` with the manifest. Neither ordinary nor
+`--locked` builds fetch a branch tip when its lock entry is missing; run
+`weld lock` first. For a fixed `rev`, an ordinary build uses the manifest
+revision. `--locked` also accepts that revision without a lock entry but
+rejects a conflicting entry.
 
----
+## 5. Multi-repo workspaces (`WELD` + `ww`)
 
-## 5. Multi-Repo Workspaces (`WELD` + `ww`)
-
-Place a `WELD` file in a parent workspace directory with `local_repo(...)` overrides to get a monorepo experience across separate Git repositories. Add a dependency repo to the workspace, and every downstream repo builds and tests against your local checkout immediately. Remove it, and downstream repos fall back cleanly to their remote pins.
-
-[`weld-workspace` (`ww`)](https://github.com/ravi-upadhyay-pi/weld-workspace) manages the full workspace lifecycle:
-
-```console
-# Install ww globally from Git in one command:
-weld install --git https://github.com/ravi-upadhyay-pi/weld-workspace.git //:ww
-
-# Create a workspace with GitHub, branch, template, and GitButler defaults:
-ww init my-ws --but --owner alice --main-branch main --ws-branch dev --template repo-template
-cd my-ws
-
-# Add repos — clones, checks out ws_branch, and wires WELD overrides:
-ww add shared-ui
-ww add my-app
-ww status                        # Unified view: branches, dirty files, GitButler stacks, [weld:...] overrides
-
-# Create, rename, or delete GitHub repos like folders in a monorepo:
-ww gh add new-service            # Copies local or GitHub template ({{REPO_NAME}}, {{OWNER}}, {{MAIN_BRANCH}})
-ww gh rename new-service core-api
-ww gh remove core-api --yes
-
-# Linked multi-repo worktrees (full or sparse) sharing Git object storage:
-ww worktree new feat-auth --repos my-app
-cd ../feat-auth
-ww worktree add shared-ui        # Attach another repo on demand inside the worktree
-cd ../my-ws
-ww worktree list
-ww worktree remove feat-auth
-
-# Remove a repo when done — downstream repos fall back cleanly to their remote pin:
-ww remove shared-ui
-```
-
----
-
-## 6. Light on Disk & Remote Cache (Frontier Retention)
-
-Think of a Java service depending on `log4j`, or a web app depending on a Rust bundler like Rolldown. Your app needs only the final `log4j.jar` or `rolldown` binary — never the hundreds of intermediate `.class`, `.rlib`, or IR files used to compile that upstream dependency.
-
-- **Remote cache (`upload_scope = "frontier"`, default):** Weld uploads only your mutable workspace outputs and the direct boundary artifacts consumed from immutable external repos.
-- **Local disk (`storage(cas_retention = "frontier")`, opt-in):** Applies the same boundary pruning to `weld-out/` automatically after builds (default is `"all"`). On the 437-crate learning-games web app, `weld-out/` drops from **`3.56 GiB` to `268 MiB` (`13.6×` smaller)** while keeping **`67 ms`** one-shot no-ops and **`3.1 s`** incremental app rebuilds with zero Rust recompiles.
-- **Automatic stale cleanup:** Because Weld always verifies top-down, artifacts untouched across all branches for weeks can be deleted safely. The resident daemon automatically sweeps cached artifacts untouched for 14 days (configurable via `storage(stale_cas_days = ...)`), or you can prune explicitly at any time:
-
-```console
-weld clean --stale        # Sweep cached artifacts older than stale_cas_days (default: 14 days)
-weld clean --stale 0      # Prune unreferenced artifacts (and non-frontier intermediates when cas_retention = "frontier")
-weld clean                # Remove weld-out/ completely
-```
-
----
-
-## 7. Global Tool Installs (`weld install`)
-
-`weld install` installs any runnable target (`RunInfo`) onto your machine — like `cargo install` or `npm install -g` — from a local repository or directly from a Git URL:
-
-```console
-weld install //:my_cli
-weld install --name ww --force //:weld_workspace
-weld install --git https://github.com/org/tools.git --rev v1.2.0 --subdir cli //:tool
-
-weld install --list
-weld uninstall my_cli
-```
-
-- **Single-file binaries** (Rust, C/C++, Blood executables) install atomically into `~/.local/bin` (configurable via `install(bin_dir = ...)` or `--bin-dir`).
-- **Multi-file tools** (Node.js CLIs, scripts with runtime data or fixed arguments) install as content-addressed bundles with a self-contained launcher wrapper.
-- Installed tools are independent of `weld-out/` and keep working after `weld clean` or deleting the source checkout.
-
----
-
-## 8. Supported Languages & Third-Party Packages
-
-Weld already builds real Rust, C/C++, TypeScript/SolidJS web apps, Protobuf, and Blood repositories with hermetic third-party package workflows:
-
-| Ecosystem | Repositories | Third-party dependency workflow |
-|---|---|---|
-| **Rust & Cargo** | [`third-party`](https://github.com/ravi-upadhyay-pi/third-party) | Hermetic Rust toolchain + **475** pinned Cargo crate targets (436 crates) generated from `rust/crates.toml` via `weld run //rust/sync:sync -- add <crate> <ver>` (zero crate sources checked in) |
-| **TypeScript / SolidJS Web Apps & npm** | [`rules-rolldown`](https://github.com/ravi-upadhyay-pi/rules-rolldown), [`rolldown-plugin-solid`](https://github.com/ravi-upadhyay-pi/rolldown-plugin-solid), [`third-party-npm`](https://github.com/ravi-upadhyay-pi/third-party-npm) | Full Rolldown bundler + SolidJS + headless Chrome tests; versioned npm targets generated via `weld run @rules_rolldown//:npm -- add <package> --dir npm` (zero `node_modules` checked in) |
-| **C/C++, Zig & Node.js** | [`third-party`](https://github.com/ravi-upadhyay-pi/third-party) | System C/C++ toolchain (`//:cxx`), pinned Zig + `wasm-ld`, and standalone Node.js LTS |
-| **Protobuf** | [`rules-proto`](https://github.com/ravi-upadhyay-pi/rules-proto), [`third-party-proto`](https://github.com/ravi-upadhyay-pi/third-party-proto) | Strict unused-dependency checking across `.proto` targets |
-| **Blood** | [`rules-blood`](https://github.com/ravi-upadhyay-pi/rules-blood), [`rules-blood-proto`](https://github.com/ravi-upadhyay-pi/rules-blood-proto) | Sharded LLVM IR compilation (`dynamic_output`) + symbol-level batched incremental tests (`ctx.actions.map`) |
-
-Example `BUILD` targets using shared Cargo and npm dependencies:
+To test `my-app` against a sibling checkout of `shared-ui`, put this `WELD`
+file in their parent directory, separate from each repository's manifest:
 
 ```python
-# Rust binary using Cargo crates from @third_party
-load("@third_party//rust_rules:defs.bzl", "rust_binary")
-
-rust_binary(
-    name = "server",
-    srcs = ["src/main.rs"],
-    deps = [
-        "@third_party//rust/anyhow/1.0.105:anyhow",
-        "@third_party//rust/serde/1.0.230:serde",
-    ],
-)
-
-# TypeScript / SolidJS web app using npm packages from @third_party_npm
-load("@rules_rolldown//:defs.bzl", "rolldown_bundle", "rolldown_lib")
-
-rolldown_lib(
-    name = "web",
-    srcs = ["app/index.tsx"],
-    platforms = ["browser"],
-    deps = [
-        "@third_party_npm//npm/solid-js/2.0.6:solid-js",
-        "@third_party_npm//npm/scopes/solidjs/web/2.0.6:web",
-    ],
-)
-
-rolldown_bundle(
-    name = "site",
-    entry = ":web",
-)
+workspace(members = ["my-app", "shared-ui"])
+local_repo("shared_ui", "shared-ui")
 ```
 
----
+Run builds from `my-app` or a subdirectory. Weld searches upward for the
+repository root (`WELD` or `.git`), skipping workspace-only manifests. It
+then looks above that root for the nearest workspace `WELD`.
 
-## 9. Benchmarks vs. Buck2 (and Why Weld Is Faster)
+`members` lists directories for `weld workspace status`; membership alone
+does not redirect dependencies. `local_repo` maps the `shared_ui` dependency
+to a workspace-relative path **before** Git revision selection. Remove the
+override to use the remote pin again.
 
-| Workload | Buck2 | Weld | Speedup |
-|---|---:|---:|---|
-| SolidJS web app (437 Rust crates) — local cold build | `129.2 s` | **`92.7 s`** | **1.39× faster** |
-| SolidJS web app — warm no-op (no daemon / cold daemon) | `2.34 s` | **`169 ms`** | **13.8× faster** |
-| `rules-rolldown` — warm no-op (resident daemon) | `29 ms` | **`6 ms`** | **4.8× faster** |
-| `rolldown-plugin-solid` — cold GitHub Actions CI (0 cache) | `9m 13s – 11m 18s` | **`1m 56s – 2m 28s`** | **~4.5× faster** |
-| SolidJS web app + Chrome tests — cold GitHub Actions CI | `5m 43s – 8m 34s` | **`2m 31s – 3m 32s`** | **~2.3–2.4× faster** |
-| `rules-rolldown` (48 tests + Chrome) — cold GitHub Actions CI | `9m 41s – 14m 20s` | **`4m 10s`** | **~2.3–3.4× faster** |
-| `rules-blood` — cold GitHub Actions CI | `2m 24s – 3m 23s` | **`1m 47s – 2m 18s`** | **~1.4–1.5× faster** |
-| `reapi-cache` (macOS 15 arm64) — cold GitHub Actions CI | `46m 15s` | **`11m 43s`** | **3.9× faster** |
+Alternatively, [weld-workspace (`ww`)](https://github.com/ravi-upadhyay-pi/weld-workspace)
+can manage the checkouts and parent `WELD` file. Start a new workspace:
 
-### Why Weld wins on both cold and incremental runs
+```sh
+weld install --git https://github.com/ravi-upadhyay-pi/weld-workspace.git //:ww
+ww init my-ws --owner alice --main-branch main --ws-branch dev
+cd my-ws
+```
 
-- **Single-pass streaming archive extraction:** Archives (`.tar.gz`, `.tar.zst`, `.zip`) stream directly into content-addressed storage in one pass, skipping the unpack -> walk -> rehash -> delete double-I/O cycle.
-- **In-memory builtin actions:** Roughly half of build actions (flag files, JSON specs, symlink/merged directories, copies) execute directly in memory without spawning a sandbox or hitting the action cache.
-- **Critical-path scheduling:** Weld schedules actions in reverse-topological critical-path order using recorded action durations, launching heavy compilations and link steps first instead of FIFO order.
-- **Fast output checks & granular `.bzl` invalidation:** Re-verifying 50–100 MB output binaries takes ~2 µs instead of full re-hashing, and per-export `.bzl` tracking ensures comment or helper edits never re-evaluate unrelated targets.
-- **Lazy remote downloads + frontier caching:** Cold-cache rebuilds fetch only the blobs actually read (`6.77 MiB` vs `4.47 GiB` raw outputs on a cold-graph warm-cache rebuild — **676× less data**).
+`ww init` writes the workspace `WELD` and saves your defaults in
+`weld-workspace.toml`. Here is an example with additional GitHub settings:
 
----
+```toml
+vcs = "git"
+main_branch = "main"
+ws_branch = "dev"
 
-## 10. Where Weld Can Be Even Better
+[gh]
+owner = "alice"
+visibility = "private"
+protocol = "ssh"
+license = "Apache-2.0"
+template = "repo-template"
+host = "github.com"
+```
 
-Weld delivers strong speed and hermeticity without day-to-day friction, and there are clear paths to push even further:
+`ww add` resolves short names using the owner, host, and protocol. When
+`ws_branch` is set, it tracks the matching remote branch or creates a local
+branch from `main_branch` or `HEAD`. A linked worktree stays detached if that
+branch is already checked out elsewhere. Replace `alice` and the repository
+names with your own.
 
-- **Eliminating host `/etc` and `/bin` from the sandbox:** Today, Linux Landlock grants read-only access to standard system roots (`/usr`, `/lib`, `/bin`, `/etc`) so dynamic loaders, TLS certificates, and `/bin/sh` work on any Linux host with zero setup. Moving to Linux user+mount namespaces with a minimal pinned sysroot (or static musl/Zig toolchains with bundled CA certs) can remove host `/bin` and `/etc` dependencies completely without hurting speed.
-- **OS-enforced sandboxing on macOS and Windows:** Adding macOS Seatbelt / Endpoint Security and Windows AppContainer / Job Object isolation will bring Linux's kernel-level filesystem enforcement to every platform.
-- **Single-file workspace config:** Merging `ww`'s `weld-workspace.toml` settings directly into `WELD` (or shipping workspace commands directly on top of Weld) will leave every repository and workspace with a single configuration format.
-- **Broader language & IDE ecosystem:** First-class Go and Python rules, plus built-in `rust-analyzer`, `compile_commands.json`, and TypeScript IDE project sync.
+```sh
+ww add my-app
+ww add shared-ui
+ww status
+ww worktree new feat-auth --repos my-app
+ww worktree list
+```
 
----
+`ww worktree new` creates a sibling workspace sharing Git object storage.
+From `../feat-auth`, run `ww worktree add shared-ui` to attach the other
+repository. From the primary workspace, `ww worktree remove feat-auth`
+removes the linked worktrees.
 
-## 11. When NOT to Use Weld
+- `ww remove shared-ui` removes the **local checkout and override**. It
+  checks for unsaved or unpushed work and leaves the remote repository intact.
+- `ww gh add` and `ww gh rename` create and rename GitHub repositories.
+  **`ww gh remove shared-ui --yes` deletes the remote GitHub repository**
+  as well as the local checkout and override. Only `ww gh` commands need `gh`.
 
-Consider Bazel, Buck2, or a language-native tool instead if you need:
+## 6. Disk and remote cache usage (frontier retention)
 
-- **Remote Build Execution (RBE):** Weld supports remote *caching* (REAPI v2), not distributed remote *execution*. All actions execute locally.
-- **Kernel sandboxing on macOS or Windows today:** Linux 5.13+ enforces filesystem isolation via Landlock; macOS and Windows currently isolate actions in per-action staging directories without OS-level read blocking.
-- **Drop-in Bazel or Buck2 rule compatibility:** Weld implements a lean Starlark dialect rather than the Bazel Central Registry or Buck2's prelude. Existing `BUILD`/`BUCK` rule sets require thin Weld rules.
-- **Windows daemon or `--watch`:** Windows supports one-shot builds, tests, installs, and CI snapshots (via NTFS junctions and hardlinks), while the resident daemon and `--watch` are Linux/macOS-only today.
-- **Turnkey IDE sync and mature community:** Weld is early-stage (`0.x`) without built-in IDE project generators yet. Weld also assumes trusted repositories and trusted CI graph snapshots.
+If your app uses a bundler built in an external repository, it needs the
+bundler executable, not every object file used to link it. The *frontier*
+keeps outputs from mutable repositories (the root and local checkouts) and
+outputs they consume directly from immutable repositories (Git dependencies
+resolved to a revision).
 
----
+- **Remote:** uploads default to `frontier`. Use
+  `--remote-cache-upload-scope all` to include intermediate results.
+- **Local:** retention defaults to `all`. Set `storage(cas_retention = "frontier")`
+  to prune external intermediates when a command that executed actions flushes
+  graph state. A no-op does not trigger this pruning. Missing files may need
+  to be downloaded or rebuilt.
 
-## Configuration & Self-Hosting
+In the SolidJS example, frontier retention reduced `weld-out/` from 3.56 GiB
+to 268 MiB. Separately, the idle daemon sweeps stale entries after 14 days
+by default. To reclaim space manually:
 
-Configuration precedence: `CLI flags` > `.weld.local` (repo-local, untracked) > `~/.config/weld/config.weld` (user global; override or disable with `WELD_CONFIG=""`) > `WELD` (repo manifest) > defaults.
+```sh
+weld clean --stale    # Use the configured age threshold (default: 14 days).
+weld clean --stale 0  # Prune unreferenced entries without an age delay.
+weld clean            # Delete weld-out/, including the local graph.
+```
+
+## 7. Global tool installs (`weld install`)
+
+Install a runnable target from a checkout or Git. The target must provide
+`RunInfo`. For example, from this repository:
+
+```sh
+weld install --name catalog-tool //examples/catalog:catalog_tool
+weld install --list
+weld uninstall catalog-tool
+```
+
+To install from Git without a local checkout:
+
+```sh
+weld install --git https://github.com/ravi-upadhyay-pi/weld-workspace.git //:ww
+```
+
+Use `--rev` for a commit, tag, or branch and `--subdir` for a repository
+nested inside the checkout. Weld installs single binaries directly and
+uses a launcher and bundle for tools with
+runtime files or fixed arguments. Both survive `weld clean`.
+
+Add the installation directory to `PATH`. It defaults to `~/.local/bin` on
+Unix and `%LOCALAPPDATA%\weld\bin` on Windows. Override it with `--bin-dir`
+or `install(bin_dir = ...)` in your user or local configuration.
+
+## 8. Supported languages and third-party packages
+
+Language rules and package definitions live in external repositories. The
+[catalog BUILD file](examples/catalog/BUILD) shows how to load `rust_binary`
+from the `third_party` dependency pinned in [WELD](WELD).
+
+| Ecosystem | Rules and packages |
+|---|---|
+| Rust | [third-party](https://github.com/ravi-upadhyay-pi/third-party) provides the toolchain and Cargo targets generated from `rust/crates.toml`. |
+| TypeScript and SolidJS | [rules-rolldown](https://github.com/ravi-upadhyay-pi/rules-rolldown), [rolldown-plugin-solid](https://github.com/ravi-upadhyay-pi/rolldown-plugin-solid), and [third-party-npm](https://github.com/ravi-upadhyay-pi/third-party-npm) provide bundling and versioned npm targets. |
+| C/C++, Zig, and Node.js | [third-party](https://github.com/ravi-upadhyay-pi/third-party) exposes the system C/C++ toolchain, Zig, `wasm-ld`, and Node.js. |
+| Protobuf | [rules-proto](https://github.com/ravi-upadhyay-pi/rules-proto) and [third-party-proto](https://github.com/ravi-upadhyay-pi/third-party-proto) provide rules and dependencies. |
+| Blood | [rules-blood](https://github.com/ravi-upadhyay-pi/rules-blood) and [rules-blood-proto](https://github.com/ravi-upadhyay-pi/rules-blood-proto) support sharded compilation and mapped tests. |
+
+## 9. Benchmarks vs. Buck2
+
+These are reported timings for specific workloads, not expected speedups for
+other projects. A warm no-op requests an unchanged target after a successful
+build. The fresh-process comparison starts Weld without a daemon and Buck2
+with a cold daemon. The cold CI timings do not establish that runner hardware,
+cache state, or work performed were identical across jobs.
+
+| Workload | Buck2 | Weld |
+|---|---:|---:|
+| SolidJS app, 437 Rust crates, cold local build | 129.2 s | 92.7 s |
+| SolidJS app, warm no-op, fresh process | 2.34 s | 169 ms |
+| `rules-rolldown`, warm no-op, resident daemon | 29 ms | 6 ms |
+| `rolldown-plugin-solid`, cold GitHub Actions | 9m 13s–11m 18s | 1m 56s–2m 28s |
+| SolidJS app and Chrome tests, cold GitHub Actions | 5m 43s–8m 34s | 2m 31s–3m 32s |
+| `rules-rolldown`, 48 tests and Chrome, cold GitHub Actions | 9m 41s–14m 20s | 4m 10s |
+| `rules-blood`, cold GitHub Actions | 2m 24s–3m 23s | 1m 47s–2m 18s |
+| `reapi-cache`, macOS 15 arm64, cold GitHub Actions | 46m 15s | 11m 43s |
+
+### Interpreting the results
+
+Graph reuse matters on repeat builds. Cold builds instead depend on work such
+as extracting archives, scheduling compilation and linking, and moving data.
+These end-to-end measurements do not isolate the contribution of each factor.
+
+## 10. Areas for improvement
+
+Potential improvements include reducing the Linux sandbox's dependence on
+host system directories, enforcing filesystem isolation on macOS and Windows,
+and consolidating workspace configuration. Other gaps include first-party
+Go and Python rules and IDE project generation.
+
+## 11. When not to use Weld
+
+Consider another tool if you need:
+
+- **Remote execution.** The remote service caches results; workers do not
+  execute actions remotely.
+- **Isolation from untrusted code.** Use trusted repositories and snapshots.
+  On Linux, `sandbox(mode = "auto")` uses Landlock when available and allows
+  reads from system directories such as `/usr` and `/etc`. If Landlock is
+  unavailable, actions use staging directories without OS-enforced read
+  restrictions, as on macOS and Windows.
+- **Existing Bazel or Buck2 rules without changes.** Weld uses Starlark but
+  has its own rule APIs.
+- **A Windows daemon or watch mode.** Use one-shot commands on Windows.
+
+## Configuration and self-hosting
+
+For settings available at multiple levels, precedence is CLI flags, then
+`.weld.local`, user configuration, repository `WELD`, and built-in defaults.
+Keep `.weld.local` out of version control. Set `WELD_CONFIG` to a custom user
+configuration path or to an empty string to disable user configuration.
 
 Example `~/.config/weld/config.weld`:
 
 ```python
-storage(
-    stale_cas_days = 14,       # Auto-sweep cached artifacts untouched for 14 days
-    cas_retention = "frontier", # Prune immutable external intermediates from local weld-out/
-    daemon_max_nodes = 50000,  # Cap hot graph nodes kept in daemon RAM
-)
+storage(stale_cas_days = 14, cas_retention = "frontier", daemon_max_nodes = 50000)
 sandbox(mode = "auto")
 build(materialize = True)
-install(bin_dir = "~/.local/bin")
 ui(mode = "auto")
 ```
 
-Weld builds and tests itself across Linux, macOS, and Windows:
+To build and test Weld itself, run these commands from the repository root
+with an existing `weld` binary on `PATH`:
 
-```console
+```sh
 weld build //:weld --show-outputs
 weld test //...
-weld test //examples/catalog:check
 ```
 
-See [DESIGN.md](DESIGN.md) for architecture and graph invariants.
+See [DESIGN.md](DESIGN.md) for the graph model and correctness checks.
