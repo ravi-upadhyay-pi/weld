@@ -386,3 +386,29 @@ test "dispatch_dynamic_projection_reuses_unmodified_shard_after_input_edit" {
         assert std.sys.Fs.read_text("${warm.outputs[0]}/a")? == "cc"
     }
 }
+
+test "dispatch_validates_build_and_runs_test_provider_only_for_tests" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("weld-validation")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text("$root/BUILD", """
+            repo("app")
+            test_rule check() {
+                let data = ctx.actions.write(out: "data", content: "ok")
+                return [
+                    DefaultInfo { outputs: [data] },
+                    RunInfo { args: ["/bin/cat", data] },
+                    TestInfo { command: ["/bin/grep", "ok", data], run_from_project_root: true },
+                    ValidationInfo { command: ["/bin/grep", "ok", data] },
+                ]
+            }
+            check(name: "check")
+            """)?
+        let build = successful_report(session_args(root, "build", ":check"))?
+        let report = successful_report(session_args(root, "test", "//..."))?
+        assert build.tests.is_empty() && build.stats.actions_executed == 2
+        assert report.tests.len() == 1 && report.tests[0].passed
+        assert report.stats.actions_executed == 1 && report.stats.cache_local_hits == 2
+    }
+}

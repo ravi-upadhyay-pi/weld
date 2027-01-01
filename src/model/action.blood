@@ -94,6 +94,7 @@ pub struct ActionSpec {
     pub local_only: bool = false
     pub strict: bool = false
     pub hidden: Vec<ArtifactId> = []
+    pub validation: bool = false
 }
 
 @derive(std.Json)

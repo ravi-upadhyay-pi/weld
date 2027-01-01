@@ -163,8 +163,8 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, owner: weld.model.label.Co
         if graph.query && result.compatible {
             graph.declarations.insert(label.clone(), Declaration { kind: target.call.name, deps: target.deps })
         }
+        if target.is_test || (result.providers.any { pair => pair.0 == "TestInfo" }) { let _ = graph.plan.tests.insert(owner.clone()) }
         graph.plan.targets.insert(owner.clone(), move result)
-        if target.is_test { let _ = graph.plan.tests.insert(owner.clone()) }
         let _ = graph.active.remove(owner)
         return
     }

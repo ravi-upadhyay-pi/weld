@@ -17,6 +17,31 @@ pub fn analyze(owner: weld.model.label.ConfiguredLabel, call: weld.lang.eval.Cal
         result.actions.push(move action)
     }
     collect(mut result, evaluated.value)?
+    for (kind, provider) in result.providers {
+        if kind != "TestInfo" && kind != "ValidationInfo" { continue }
+        let .Map(fields) = provider else { fail weld.error.msg("expected $kind record") }
+        let attrs = Args { fields: fields.clone() }
+        if kind == "TestInfo" && (result.actions.any { action => action.kind is .Map { .. } }) { continue }
+        if kind == "ValidationInfo" && attrs.get("command") is .Null {
+            let .List(validations) = attrs.get("validations") else { fail weld.error.msg("expected validation artifacts or command") }
+            for validation in validations {
+                if !(validation is .Artifact(_)) { fail weld.error.msg("expected validation artifact") }
+            }
+            // Validation producers are part of the rule, even if not default outputs.
+            continue
+        }
+        let cmd = attrs.get("command")
+        let fields: Vec<(str, weld.model.provider.ProviderValue)> = [("cmd", cmd), ("category", .Str(kind.clone()))]
+        for key in ["env", "timeout_ms", "hidden", "cwd", "local_only"] {
+            let value = attrs.get(key)
+            if !(value is .Null) { fields.push((key.clone(), value)) }
+        }
+        if attrs.flag("run_from_project_root")? && !(attrs.get("cwd") is .Null) { fail weld.error.msg("project-root command cannot set cwd") }
+        let declaration = weld.lang.eval.Call { name: "ctx.actions.run", args: fields, span: call.span }
+        let action = lower(owner, result.actions.len().to_u32(), declaration, module, deps)?
+        action.validation = kind == "ValidationInfo"
+        result.actions.push(action)
+    }
     result
 }
 

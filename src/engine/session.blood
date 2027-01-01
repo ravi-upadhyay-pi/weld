@@ -70,7 +70,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
         for step in wave.view_of() {
             let target = plan.targets.get_view(step.owner) ?? fail weld.error.msg("unknown owner ${step.owner.format()}")
             let spec = target.actions[step.index.to_u64()]
-            if plan.tests.contains(step.owner) && spec.outputs.is_empty() && (options.command != "test" || !labels.contains(step.owner.target)) { continue }
+            if plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty() && (options.command != "test" || !labels.contains(step.owner.target)) { continue }
             session.prepare(mut db, roots, step, spec, target, options, plan, mut batch)?
         }
         let results = weld.engine.scheduler.run(batch.jobs, options.globals.jobs)?
@@ -129,7 +129,7 @@ priv fn validate_tests(plan: weld.engine.plan.Plan, labels: Vec<weld.model.label
         if !plan.tests.contains(owner) { fail weld.error.msg("${label.format()} is not a test") }
         let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown test ${label.format()}")
         let runnable = for action in target.actions {
-            if !action.outputs.is_empty() { continue }
+            if action.validation || !action.outputs.is_empty() { continue }
             if action.kind is .Map { .. } { break true }
             if action.kind is .Run { .. } {
                 if !options.case_filter.is_empty() || !options.filter.is_empty() { fail weld.error.msg("case filters require mapped tests: ${label.format()}") }
@@ -247,7 +247,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
     let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read action: $e") }
     let digest = fingerprint(key, spec, inputs, false)
-    let is_test = plan.tests.contains(step.owner) && spec.outputs.is_empty()
+    let is_test = plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty()
     let pending = Pending {
         key: key.clone(), old, edges, digest: digest.clone(), started: std.sys.Clock.now(),
         upload: s.upload && !spec.local_only && s.frontier.contains(key),
