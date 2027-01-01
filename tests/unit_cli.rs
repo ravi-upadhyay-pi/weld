@@ -643,6 +643,7 @@ fn render_stream_discipline_keeps_summaries_on_stderr_and_data_on_stdout() {
         materialized: Vec::new(),
         test_reports: Vec::new(),
         clean_report: None,
+        install_report: None,
         run_exit_code: None,
         stats: Stats {
             baseline_mode: "watcher_clean".to_string(),
@@ -667,6 +668,7 @@ fn render_stream_discipline_keeps_summaries_on_stderr_and_data_on_stdout() {
         materialized: Vec::new(),
         test_reports: Vec::new(),
         clean_report: None,
+        install_report: None,
         run_exit_code: None,
         stats: Stats::default(),
     };
@@ -914,6 +916,7 @@ fn write_command_output_agent_multiple_truncated_failures_preserves_all_logs() {
             ],
         }],
         clean_report: None,
+        install_report: None,
         run_exit_code: None,
         stats: Stats::default(),
     };

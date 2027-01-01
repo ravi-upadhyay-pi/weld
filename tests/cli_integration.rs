@@ -3147,3 +3147,532 @@ genrule(
         "{cli_auto_json}"
     );
 }
+
+fn run_weld_install(
+    repo: Option<&Path>,
+    install_dir: &Path,
+    cache_dir: &Path,
+    args: &[&str],
+) -> (Output, Value) {
+    let (subcommand, rest) = args.split_first().expect("non-empty weld args");
+    let mut cmd = Command::new(weld_bin());
+    cmd.arg(subcommand).arg("--json");
+    if let Some(root) = repo {
+        cmd.arg("--repo").arg(root);
+    }
+    let output = cmd
+        .env("WELD_CONFIG", "")
+        .env("WELD_NO_DAEMON", "1")
+        .env("WELD_INSTALL_DIR", install_dir)
+        .env("WELD_CACHE_DIR", cache_dir)
+        .args(rest)
+        .output()
+        .expect("spawn weld");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid json stdout ({err}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output, json)
+}
+
+fn write_sh_tool_rule(repo: &Path) {
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"def _sh_tool_impl(ctx):
+    out = ctx.actions.declare_output(ctx.attrs.name)
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf '#!/bin/sh\necho %s \"$@\"\n' \"$(cat \"$1\")\" > \"$2\" && chmod +x \"$2\"", "--", ctx.attrs.ver, out.as_output()],
+        category = "GenTool",
+    )
+    return [DefaultInfo(default_output = out), RunInfo(args = cmd_args(out))]
+
+sh_tool = rule(impl = _sh_tool_impl, attrs = {"ver": attrs.source()})
+"#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_single_file_binary_survives_weld_clean_and_repo_deletion() {
+    // Arrange: build a repo containing a single-file executable rule.
+    let repo_dir = create_weld_repo();
+    let repo = repo_dir.path();
+    let env_dir = tempdir().unwrap();
+    let install_dir = env_dir.path().join("installs");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    write_file(&repo.join("ver.txt"), "solo-v1");
+    write_sh_tool_rule(repo);
+    write_file(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"sh_tool\")\nsh_tool(name = \"solo\", ver = \"ver.txt\")\n",
+    );
+
+    // Act: install //:solo, run weld clean, delete the repo, and execute the installed binary.
+    let (res, json) = run_weld_install(
+        Some(repo),
+        &install_dir,
+        &cache_dir,
+        &["install", "//:solo", "--bin-dir", bin_dir.to_str().unwrap()],
+    );
+    let (clean_res, clean_json) =
+        run_weld_install(Some(repo), &install_dir, &cache_dir, &["clean"]);
+    drop(repo_dir);
+    let installed_bin = bin_dir.join("solo");
+    let run_out = Command::new(&installed_bin)
+        .arg("hello")
+        .current_dir(env_dir.path())
+        .output()
+        .expect("run installed solo");
+
+    // Assert: Mode A copy works independently of weld-out and the source repository.
+    assert!(res.status.success(), "{json}");
+    assert!(clean_res.status.success(), "{clean_json}");
+    assert_eq!(json["install_report"]["installs"][0]["kind"], "file");
+    assert!(run_out.status.success(), "{run_out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "solo-v1 hello"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_multi_file_bundle_with_fixed_args_hidden_data_and_ext_repo_survives_repo_deletion() {
+    // Arrange: root repo and external repo with a tool using fixed args, root data, hidden data, and @ext source.
+    let ext_dir = create_weld_repo();
+    write_file(&ext_dir.path().join("ext.txt"), "from-ext");
+    write_file(
+        &ext_dir.path().join("BUILD"),
+        "export_file(name = \"ext_data\", src = \"ext.txt\", visibility = [\"PUBLIC\"])\n",
+    );
+    let repo_dir = create_weld_repo();
+    let repo = repo_dir.path();
+    let env_dir = tempdir().unwrap();
+    let install_dir = env_dir.path().join("installs");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    write_file(
+        &repo.join("WELD"),
+        &format!(
+            "repo(name = \"app\")\nlocal_dep(\"ext\", \"{}\")\n",
+            ext_dir.path().to_string_lossy().replace('\\', "\\\\")
+        ),
+    );
+    write_file(&repo.join("data.txt"), "from-root");
+    write_file(&repo.join("hidden.txt"), "from-hidden");
+    write_file(
+        &repo.join("tool.sh"),
+        "#!/bin/sh\nFLAG=\"$1\"\nDATA=\"$2\"\nEXT=\"$3\"\nshift 3\nHIDDEN=\"$(dirname \"$DATA\")/hidden.txt\"\nprintf '%s|%s|%s|%s|%s\\n' \"$FLAG\" \"$(cat \"$DATA\")\" \"$(cat \"$EXT\")\" \"$(cat \"$HIDDEN\")\" \"$*\"\n",
+    );
+    let mut perms = fs::metadata(repo.join("tool.sh")).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(repo.join("tool.sh"), perms).unwrap();
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"def _bundle_impl(ctx):
+    args = cmd_args(
+        ctx.attrs.script,
+        "--mode=bundle",
+        ctx.attrs.data,
+        ctx.attrs.ext_data,
+        hidden = [ctx.attrs.hidden_file],
+    )
+    return [DefaultInfo(default_output = ctx.attrs.script), RunInfo(args = args)]
+
+bundle_tool = rule(
+    impl = _bundle_impl,
+    attrs = {
+        "script": attrs.source(),
+        "data": attrs.source(),
+        "ext_data": attrs.source(),
+        "hidden_file": attrs.source(),
+    },
+)
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"load(":defs.bzl", "bundle_tool")
+bundle_tool(
+    name = "bundler",
+    script = "tool.sh",
+    data = "data.txt",
+    ext_data = "@ext//:ext_data",
+    hidden_file = "hidden.txt",
+)
+"#,
+    );
+
+    // Act: install the bundle, delete both repos, and execute the launcher from a clean cwd.
+    let (res, json) = run_weld_install(
+        Some(repo),
+        &install_dir,
+        &cache_dir,
+        &[
+            "install",
+            "//:bundler",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(res.status.success(), "{json}");
+    drop(repo_dir);
+    drop(ext_dir);
+    let run_out = Command::new(bin_dir.join("bundler"))
+        .arg("extra-arg")
+        .current_dir(env_dir.path())
+        .output()
+        .expect("run installed bundler");
+
+    // Assert: launcher runs self-contained with fixed args, hidden data, external source, and forwarded args.
+    assert_eq!(json["install_report"]["installs"][0]["kind"], "bundle");
+    assert!(run_out.status.success(), "{run_out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "--mode=bundle|from-root|from-ext|from-hidden|extra-arg"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_target_without_run_info_or_failing_validation_preserves_previous_install() {
+    // Arrange: repo with a valid runnable tool, a non-runnable file target, and a failing-validation tool.
+    let repo_dir = create_weld_repo();
+    let repo = repo_dir.path();
+    let env_dir = tempdir().unwrap();
+    let install_dir = env_dir.path().join("installs");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    write_file(&repo.join("ver.txt"), "good-v1");
+    write_file(&repo.join("plain.txt"), "not runnable");
+    write_file(
+        &repo.join("defs.bzl"),
+        r#"def _tool_impl(ctx):
+    out = ctx.actions.declare_output(ctx.attrs.name)
+    ctx.actions.run(
+        ["/bin/sh", "-c", "printf '#!/bin/sh\necho %s\n' \"$(cat \"$1\")\" > \"$2\" && chmod +x \"$2\"", "--", ctx.attrs.ver, out.as_output()],
+        category = "GenTool",
+    )
+    providers = [DefaultInfo(default_output = out), RunInfo(args = cmd_args(out))]
+    if ctx.attrs.fail_val:
+        val = ctx.actions.declare_output("val.txt")
+        ctx.actions.run(["/bin/sh", "-c", "echo bad >&2; exit 1", "--", val.as_output()], category = "Val")
+        providers.append(ValidationInfo(validations = [ValidationSpec(name = "check", validation_result = val)]))
+    return providers
+
+tool = rule(
+    impl = _tool_impl,
+    attrs = {"ver": attrs.source(), "fail_val": attrs.bool(default = False)},
+)
+"#,
+    );
+    write_file(
+        &repo.join("BUILD"),
+        r#"load(":defs.bzl", "tool")
+tool(name = "app", ver = "ver.txt")
+tool(name = "bad_val", ver = "ver.txt", fail_val = True)
+export_file(name = "plain", src = "plain.txt")
+"#,
+    );
+
+    // Act: install //:app, then attempt to overwrite with non-runnable and failing-validation targets.
+    let (ok_res, ok_json) = run_weld_install(
+        Some(repo),
+        &install_dir,
+        &cache_dir,
+        &["install", "//:app", "--bin-dir", bin_dir.to_str().unwrap()],
+    );
+    let (no_run_res, no_run_json) = run_weld_install(
+        Some(repo),
+        &install_dir,
+        &cache_dir,
+        &[
+            "install",
+            "//:plain",
+            "--name",
+            "app",
+            "--force",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ],
+    );
+    let (bad_val_res, bad_val_json) = run_weld_install(
+        Some(repo),
+        &install_dir,
+        &cache_dir,
+        &[
+            "install",
+            "//:bad_val",
+            "--name",
+            "app",
+            "--force",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ],
+    );
+    let run_out = Command::new(bin_dir.join("app")).output().unwrap();
+
+    // Assert: both invalid installs fail and leave the previous good installation intact.
+    assert!(ok_res.status.success(), "{ok_json}");
+    assert!(!no_run_res.status.success(), "{no_run_json}");
+    assert!(!bad_val_res.status.success(), "{bad_val_json}");
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "good-v1");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_name_override_list_json_and_uninstall_roundtrip() {
+    // Arrange: repo with a runnable tool target.
+    let repo_dir = create_weld_repo();
+    let repo = repo_dir.path();
+    let env_dir = tempdir().unwrap();
+    let install_dir = env_dir.path().join("installs");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    write_file(&repo.join("ver.txt"), "named-v1");
+    write_sh_tool_rule(repo);
+    write_file(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"sh_tool\")\nsh_tool(name = \"orig\", ver = \"ver.txt\")\n",
+    );
+
+    // Act: install with --name, list in --json mode, uninstall, and list again.
+    let (inst_res, inst_json) = run_weld_install(
+        Some(repo),
+        &install_dir,
+        &cache_dir,
+        &[
+            "install",
+            "//:orig",
+            "--name",
+            "custom-cli",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+        ],
+    );
+    let exists_after_install = bin_dir.join("custom-cli").exists();
+    let (list_res, list_json) =
+        run_weld_install(None, &install_dir, &cache_dir, &["install", "--list"]);
+    let (uninst_res, uninst_json) =
+        run_weld_install(None, &install_dir, &cache_dir, &["uninstall", "custom-cli"]);
+    let (list_after_res, list_after_json) =
+        run_weld_install(None, &install_dir, &cache_dir, &["install", "--list"]);
+
+    // Assert: list reflects install and uninstall removes the binary and manifest entry.
+    assert!(inst_res.status.success(), "{inst_json}");
+    assert!(exists_after_install);
+    assert!(list_res.status.success(), "{list_json}");
+    assert_eq!(
+        list_json["install_report"]["installs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        list_json["install_report"]["installs"][0]["name"],
+        "custom-cli"
+    );
+    assert!(uninst_res.status.success(), "{uninst_json}");
+    assert_eq!(uninst_json["install_report"]["removed"], "custom-cli");
+    assert!(!bin_dir.join("custom-cli").exists());
+    assert!(list_after_res.status.success(), "{list_after_json}");
+    assert_eq!(
+        list_after_json["install_report"]["installs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_from_git_url_rev_and_subdir_leaves_checkout_clean() {
+    // Arrange: git repo containing a weld repo under tools/ tagged v1.0, followed by a v2 commit on main.
+    let remote_dir = tempdir().unwrap();
+    let remote = remote_dir.path();
+    let env_dir = tempdir().unwrap();
+    let install_dir = env_dir.path().join("installs");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    init_git_repo(remote);
+    write_file(&remote.join("tools/WELD"), "repo(name = \"tools\")\n");
+    write_file(&remote.join("tools/ver.txt"), "git-v1");
+    write_sh_tool_rule(&remote.join("tools"));
+    write_file(
+        &remote.join("tools/BUILD"),
+        "load(\":defs.bzl\", \"sh_tool\")\nsh_tool(name = \"greeter\", ver = \"ver.txt\")\n",
+    );
+    git_commit_all(remote, "v1");
+    let v1_sha = String::from_utf8(
+        Command::new("git")
+            .args(["-C", remote.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    git_cmd(remote, &["tag", "-a", "v1.0", "-m", "release v1.0"]);
+    write_file(&remote.join("tools/ver.txt"), "git-v2");
+    git_commit_all(remote, "v2");
+
+    // Act: install v1.0 from the tools subdir without any local repo context.
+    let (res, json) = run_weld_install(
+        None,
+        &install_dir,
+        &cache_dir,
+        &[
+            "install",
+            "--git",
+            remote.to_str().unwrap(),
+            "--rev",
+            "v1.0",
+            "--subdir",
+            "tools",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "//:greeter",
+        ],
+    );
+    let run_out = Command::new(bin_dir.join("greeter")).output().unwrap();
+    let checkout_out_dir = cache_dir
+        .join("checkouts")
+        .join(&v1_sha)
+        .join("tools")
+        .join("weld-out");
+
+    // Assert: v1.0 was installed cleanly and the immutable checkout has no weld-out directory.
+    assert!(res.status.success(), "{json}");
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "git-v1");
+    assert_eq!(
+        json["install_report"]["installs"][0]["source"]["kind"],
+        "git"
+    );
+    assert_eq!(
+        json["install_report"]["installs"][0]["source"]["rev"],
+        v1_sha
+    );
+    assert_eq!(
+        json["install_report"]["installs"][0]["source"]["subdir"],
+        "tools"
+    );
+    assert!(!checkout_out_dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_path_hint_emitted_only_when_bin_dir_missing_from_path() {
+    // Arrange: repo with a simple runnable tool.
+    let repo_dir = create_weld_repo();
+    let repo = repo_dir.path();
+    let env_dir = tempdir().unwrap();
+    let install_dir = env_dir.path().join("installs");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    write_file(&repo.join("ver.txt"), "hint-v1");
+    write_sh_tool_rule(repo);
+    write_file(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"sh_tool\")\nsh_tool(name = \"hinter\", ver = \"ver.txt\")\n",
+    );
+    let run_with_path = |path_env: &str, extra: &[&str]| {
+        Command::new(weld_bin())
+            .args(["install", "--repo"])
+            .arg(repo)
+            .args(["//:hinter", "--bin-dir"])
+            .arg(&bin_dir)
+            .args(extra)
+            .env("WELD_CONFIG", "")
+            .env("WELD_NO_DAEMON", "1")
+            .env("WELD_INSTALL_DIR", &install_dir)
+            .env("WELD_CACHE_DIR", &cache_dir)
+            .env("PATH", path_env)
+            .output()
+            .expect("spawn weld install")
+    };
+    let with_bin = format!("{}:/usr/bin:/bin", bin_dir.display());
+
+    // Act: run with PATH missing bin_dir, PATH including bin_dir, --json, and --ui quiet.
+    let missing = run_with_path("/usr/bin:/bin", &["--ui", "agent"]);
+    let present = run_with_path(&with_bin, &["--ui", "agent"]);
+    let json_mode = run_with_path("/usr/bin:/bin", &["--json"]);
+    let quiet_mode = run_with_path("/usr/bin:/bin", &["--ui", "quiet"]);
+
+    // Assert: PATH hint appears only when bin_dir is absent and output mode is neither json nor quiet.
+    assert!(missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("is not on PATH"));
+    assert!(present.status.success());
+    assert!(!String::from_utf8_lossy(&present.stderr).contains("is not on PATH"));
+    assert!(json_mode.status.success());
+    assert!(!String::from_utf8_lossy(&json_mode.stderr).contains("is not on PATH"));
+    assert!(quiet_mode.status.success());
+    assert!(!String::from_utf8_lossy(&quiet_mode.stderr).contains("is not on PATH"));
+}
+
+#[cfg(unix)]
+#[test]
+fn install_local_via_daemon_respects_xdg_data_home_and_rebuilds_incrementally() {
+    // Arrange: git repo run via daemon with isolated XDG_DATA_HOME and no WELD_INSTALL_DIR.
+    let repo_dir = create_git_weld_repo();
+    let repo = repo_dir.path();
+    let _guard = DaemonGuard(repo.to_path_buf());
+    let env_dir = tempdir().unwrap();
+    let xdg_data = env_dir.path().join("xdg-data");
+    let cache_dir = env_dir.path().join("cache");
+    let bin_dir = env_dir.path().join("bin");
+    write_file(&repo.join("ver.txt"), "daemon-v1");
+    write_sh_tool_rule(repo);
+    write_file(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"sh_tool\")\nsh_tool(name = \"dtool\", ver = \"ver.txt\")\n",
+    );
+    git_commit_all(repo, "init");
+    let run_daemon_install = || {
+        let output = Command::new(weld_bin())
+            .args(["install", "--repo"])
+            .arg(repo)
+            .args(["--json", "//:dtool", "--bin-dir"])
+            .arg(&bin_dir)
+            .env_remove("WELD_INSTALL_DIR")
+            .env_remove("WELD_NO_DAEMON")
+            .env("WELD_CONFIG", "")
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("WELD_CACHE_DIR", &cache_dir)
+            .output()
+            .expect("spawn weld install via daemon");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+            panic!(
+                "invalid json stdout ({err}):\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output, json)
+    };
+
+    // Act: install twice unchanged, then edit ver.txt and reinstall via daemon.
+    let (r1, j1) = run_daemon_install();
+    let (r2, j2) = run_daemon_install();
+    write_file(&repo.join("ver.txt"), "daemon-v2");
+    let (r3, j3) = run_daemon_install();
+    let out_v2 = Command::new(bin_dir.join("dtool")).output().unwrap();
+    let manifest_path = xdg_data.join("weld").join("installs").join("manifest.json");
+
+    // Assert: manifest lands under XDG_DATA_HOME, second install skips actions, and edit triggers incremental rebuild.
+    assert!(r1.status.success(), "{j1}");
+    assert_eq!(j1["install_report"]["upgraded"], false);
+    assert!(manifest_path.is_file());
+    assert!(r2.status.success(), "{j2}");
+    assert_eq!(j2["install_report"]["upgraded"], true);
+    assert_eq!(j2["stats"]["actions_executed"], 0);
+    assert!(r3.status.success(), "{j3}");
+    assert_eq!(j3["stats"]["actions_executed"], 1);
+    assert_eq!(String::from_utf8_lossy(&out_v2.stdout).trim(), "daemon-v2");
+}

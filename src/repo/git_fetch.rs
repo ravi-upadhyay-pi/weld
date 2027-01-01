@@ -106,33 +106,57 @@ impl GitCache {
         Ok(Self::new(default_cache_dir()?))
     }
 
+    /// Returns the root directory backing mirrors, checkouts, and scratch builds.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Resolves an exact remote branch ref to its commit SHA via `git ls-remote`.
     /// Returns `Ok(None)` when the remote responds cleanly without that branch.
     pub fn resolve_remote_ref(&self, url: &str, branch: &str) -> Result<Option<String>> {
         validate_branch_name(branch)?;
         let ref_spec = format!("refs/heads/{branch}");
-        let output = git_command()
-            .args(["ls-remote", "--", url, &ref_spec])
-            .output()
-            .context("spawn git ls-remote")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "git ls-remote failed for '{url}' ({branch}): {}",
-                stderr.trim()
-            );
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let Some(sha) = stdout.lines().find_map(|line| {
-            let mut cols = line.split_whitespace();
-            let candidate_sha = cols.next()?;
-            let ref_name = cols.next()?;
-            (ref_name == ref_spec).then_some(candidate_sha)
-        }) else {
+        let refs = ls_remote(url, &[&ref_spec], branch)?;
+        let Some(sha) = refs.get(&ref_spec) else {
             return Ok(None);
         };
         validate_commit_sha(sha)?;
-        Ok(Some(sha.to_string()))
+        Ok(Some(sha.clone()))
+    }
+
+    /// Resolves `rev` (commit SHA, tag with `^{}` peeling, branch, or `HEAD` when omitted) to a commit SHA.
+    pub fn resolve_git_rev(&self, url: &str, rev: Option<&str>, offline: bool) -> Result<String> {
+        let Some(raw) = rev else {
+            if offline {
+                bail!("cannot resolve HEAD for '{url}' in offline mode; pass --rev <sha>");
+            }
+            let refs = ls_remote(url, &["HEAD"], "HEAD")?;
+            let sha = refs
+                .get("HEAD")
+                .ok_or_else(|| anyhow!("HEAD not found in '{url}'"))?;
+            validate_commit_sha(sha)?;
+            return Ok(sha.clone());
+        };
+        if is_commit_sha(raw) {
+            return Ok(raw.to_string());
+        }
+        if offline {
+            bail!(
+                "cannot resolve git ref '{raw}' for '{url}' in offline mode; pass a full commit SHA"
+            );
+        }
+        validate_branch_name(raw)?;
+        let peeled_tag = format!("refs/tags/{raw}^{{}}");
+        let tag_ref = format!("refs/tags/{raw}");
+        let head_ref = format!("refs/heads/{raw}");
+        let refs = ls_remote(url, &[&peeled_tag, &tag_ref, &head_ref], raw)?;
+        let sha = refs
+            .get(&peeled_tag)
+            .or_else(|| refs.get(&tag_ref))
+            .or_else(|| refs.get(&head_ref))
+            .ok_or_else(|| anyhow!("git ref '{raw}' not found in '{url}'"))?;
+        validate_commit_sha(sha)?;
+        Ok(sha.clone())
     }
 
     /// Exports `rev` into an immutable directory under `<cache>/checkouts/<rev>`.
@@ -280,13 +304,39 @@ fn validate_branch_name(branch: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_commit_sha(rev: &str) -> Result<()> {
-    let valid_len = rev.len() == 40 || rev.len() == 64;
-    if !valid_len
-        || !rev
+fn ls_remote(url: &str, refs: &[&str], label: &str) -> Result<BTreeMap<String, String>> {
+    let output = git_command()
+        .args(["ls-remote", "--", url])
+        .args(refs)
+        .output()
+        .context("spawn git ls-remote")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "git ls-remote failed for '{url}' ({label}): {}",
+            stderr.trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut resolved = BTreeMap::new();
+    for line in stdout.lines() {
+        let mut cols = line.split_whitespace();
+        if let (Some(sha), Some(ref_name)) = (cols.next(), cols.next()) {
+            resolved.insert(ref_name.to_string(), sha.to_string());
+        }
+    }
+    Ok(resolved)
+}
+
+fn is_commit_sha(rev: &str) -> bool {
+    (rev.len() == 40 || rev.len() == 64)
+        && rev
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+}
+
+fn validate_commit_sha(rev: &str) -> Result<()> {
+    if !is_commit_sha(rev) {
         bail!("invalid commit SHA '{rev}': expected 40 or 64 lowercase hex characters");
     }
     Ok(())

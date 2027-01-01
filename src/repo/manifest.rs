@@ -150,6 +150,12 @@ impl Default for LockFile {
     }
 }
 
+/// User-local defaults for `weld install`, disallowed in repository `WELD` manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallConfig {
+    pub bin_dir: Option<String>,
+}
+
 /// Parsed optional gitignored `.weld.local` or user `config.weld`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalConfig {
@@ -162,6 +168,7 @@ pub struct LocalConfig {
     pub sandbox: Option<SandboxMode>,
     pub build_materialize: Option<bool>,
     pub ui: Option<UiMode>,
+    pub install: InstallConfig,
 }
 
 impl BranchPolicy {
@@ -734,6 +741,22 @@ fn register_local_globals(builder: &mut GlobalsBuilder) {
             let values =
                 unpack_config_section(&section, raw_fields).map_err(starlark::Error::new_other)?;
             cfg.config.entry(section).or_default().extend(values);
+        }
+        Ok(NoneOr::None)
+    }
+
+    fn install<'v>(
+        #[starlark(default = NoneOr::None)] bin_dir: NoneOr<String>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let state = require_state::<LocalEvalState>(eval)?;
+        if let NoneOr::Other(dir) = bin_dir {
+            if dir.trim().is_empty() {
+                return Err(starlark::Error::new_other(anyhow!(
+                    "install(bin_dir = ...) must not be empty"
+                )));
+            }
+            state.config.borrow_mut().install.bin_dir = Some(dir);
         }
         Ok(NoneOr::None)
     }

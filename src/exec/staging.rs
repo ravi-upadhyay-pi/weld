@@ -372,7 +372,7 @@ fn ensure_file_materialized(
     Ok(())
 }
 
-fn has_dir_prefix(rel: &str, dirs: &BTreeSet<String>, include_self: bool) -> bool {
+pub(crate) fn has_dir_prefix(rel: &str, dirs: &BTreeSet<String>, include_self: bool) -> bool {
     if include_self && dirs.contains(rel) {
         return true;
     }

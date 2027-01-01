@@ -18,6 +18,7 @@ use super::find_workspace_manifest;
 use super::git_fetch::GitCache;
 use super::git_fetch::normalize_git_origin;
 use super::inspect_workspace;
+use super::load_effective_install_config;
 use super::load_effective_ui_mode;
 use super::manifest::DepSpec;
 use super::manifest::LOCK_VERSION;
@@ -1291,4 +1292,76 @@ fn resolve_root_override_visited_transitively_stamps_manifest_once() {
 
     // Assert: the overridden manifest is read and stamped only once.
     assert_eq!(count, 1);
+}
+
+#[test]
+fn parse_manifest_install_rejected_in_weld_allowed_in_config_weld() {
+    // Arrange: prepare repo and user config snippets invoking install(bin_dir = ...).
+    let snippet = "install(bin_dir = \"~/my-bin\")\n";
+
+    // Act: parse the snippet as WELD vs config.weld vs .weld.local.
+    let weld_res = parse_repo_manifest(snippet);
+    let user_cfg = parse_user_config(snippet).unwrap();
+    let local_cfg = parse_local_config(snippet).unwrap();
+
+    // Assert: repo WELD rejects install(), while user and local configs accept it.
+    assert!(weld_res.is_err());
+    assert_eq!(user_cfg.install.bin_dir.as_deref(), Some("~/my-bin"));
+    assert_eq!(local_cfg.install.bin_dir.as_deref(), Some("~/my-bin"));
+}
+
+#[test]
+fn load_effective_install_config_local_overrides_user_config() {
+    // Arrange: write user config.weld and repo .weld.local with different bin_dir values.
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let user_cfg = tmp.path().join("config.weld");
+    fs::write(&user_cfg, "install(bin_dir = \"~/user-bin\")\n").unwrap();
+    fs::write(
+        repo.join(".weld.local"),
+        "install(bin_dir = \"~/local-bin\")\n",
+    )
+    .unwrap();
+
+    // Act: resolve effective install config with and without repo_root.
+    let user_only = load_effective_install_config(None, Some(&user_cfg)).unwrap();
+    let layered = load_effective_install_config(Some(&repo), Some(&user_cfg)).unwrap();
+
+    // Assert: local config overlays user config when repo_root is provided.
+    assert_eq!(user_only.bin_dir.as_deref(), Some("~/user-bin"));
+    assert_eq!(layered.bin_dir.as_deref(), Some("~/local-bin"));
+}
+
+#[test]
+fn resolve_git_rev_head_branch_annotated_tag_and_offline_sha() {
+    // Arrange: initialize a local Git repo with two commits, an annotated tag, and a branch.
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("remote");
+    let first_sha = init_git_repo(&remote, &[("a.txt", "v1")]);
+    run_git(&remote, &["tag", "-a", "v1.0", "-m", "release v1.0"]);
+    let tag_obj_sha = run_git(&remote, &["rev-parse", "refs/tags/v1.0"]);
+    assert_ne!(tag_obj_sha, first_sha);
+    fs::write(remote.join("a.txt"), "v2").unwrap();
+    run_git(&remote, &["add", "."]);
+    run_git(&remote, &["commit", "-q", "-m", "second"]);
+    let head_sha = run_git(&remote, &["rev-parse", "HEAD"]);
+    let cache = GitCache::new(tmp.path().join("cache"));
+    let url = remote.to_str().unwrap();
+
+    // Act: resolve HEAD, branch, annotated tag, offline SHA, and offline ref.
+    let resolved_head = cache.resolve_git_rev(url, None, false).unwrap();
+    let resolved_branch = cache.resolve_git_rev(url, Some("main"), false).unwrap();
+    let resolved_tag = cache.resolve_git_rev(url, Some("v1.0"), false).unwrap();
+    let resolved_offline_sha = cache.resolve_git_rev(url, Some(&first_sha), true).unwrap();
+    let offline_ref_err = cache.resolve_git_rev(url, Some("main"), true);
+    let offline_head_err = cache.resolve_git_rev(url, None, true);
+
+    // Assert: annotated tags peel to the commit SHA and offline mode accepts only full SHAs.
+    assert_eq!(resolved_head, head_sha);
+    assert_eq!(resolved_branch, head_sha);
+    assert_eq!(resolved_tag, first_sha);
+    assert_eq!(resolved_offline_sha, first_sha);
+    assert!(offline_ref_err.is_err());
+    assert!(offline_head_err.is_err());
 }

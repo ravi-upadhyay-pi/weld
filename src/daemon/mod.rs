@@ -139,6 +139,11 @@ pub(super) fn supports_daemon_command(command: &Command) -> bool {
         Command::Build { .. }
             | Command::Test { .. }
             | Command::Run { .. }
+            | Command::Install {
+                git: None,
+                list: false,
+                ..
+            }
             | Command::Uquery { .. }
             | Command::Cquery { .. }
             | Command::Aquery { .. }

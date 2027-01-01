@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod engine;
 pub mod exec;
 pub mod fs_util;
+pub mod install;
 pub mod model;
 pub mod repo;
 pub mod starlark;
@@ -50,8 +51,14 @@ use crate::cli::ui::resolve_ui_context;
 use crate::daemon::PreparedRun;
 use crate::fs_util::atomic_write_from;
 use crate::fs_util::canonicalize_clean;
+use crate::install::install_root_dir;
+use crate::install::is_dir_on_path;
+use crate::install::list_installs;
+use crate::install::uninstall_tool;
 use crate::model::BuiltOutput;
 use crate::model::CommandOutput;
+use crate::model::InstallReport;
+use crate::model::Stats;
 use crate::model::UiMode;
 use crate::repo::find_repo_root;
 use crate::repo::find_workspace_manifest;
@@ -80,14 +87,14 @@ fn main() -> ExitCode {
 fn run(parsed: &CliArgs) -> Result<ExitCode> {
     ensure!(
         parsed.stats_json.is_none() || supports_stats_json(&parsed.command),
-        "--stats-json requires build, test, run, uquery, cquery, or aquery"
+        "--stats-json requires build, test, run, install, uquery, cquery, or aquery"
     );
     let cwd = env::current_dir()?;
     if let Some(code) = try_run_early_command(parsed, &cwd)? {
         return Ok(code);
     }
     let repo_root = find_repo_root(parsed.repo_override.as_deref(), &cwd)?;
-    let (ui_ctx, progress, stream_events) = init_ui_and_progress(parsed, &repo_root)?;
+    let (ui_ctx, progress, stream_events) = init_ui_and_progress(parsed, Some(&repo_root))?;
     if watch::is_watch_command(&parsed.command) {
         return watch::run_watch_mode(parsed, &repo_root, &cwd, ui_ctx, stream_events, &progress);
     }
@@ -124,6 +131,7 @@ fn supports_stats_json(command: &Command) -> bool {
         Command::Build { .. }
             | Command::Test { .. }
             | Command::Run { .. }
+            | Command::Install { list: false, .. }
             | Command::Uquery { .. }
             | Command::Cquery { .. }
             | Command::Aquery { .. }
@@ -132,6 +140,46 @@ fn supports_stats_json(command: &Command) -> bool {
 
 fn try_run_early_command(parsed: &CliArgs, cwd: &Path) -> Result<Option<ExitCode>> {
     match &parsed.command {
+        Command::Install { list: true, .. } => {
+            let (ui_ctx, progress, _) = init_ui_and_progress(parsed, None)?;
+            let installs = list_installs(&install_root_dir()?)?;
+            let output = simple_install_output(
+                "install",
+                InstallReport {
+                    installs,
+                    upgraded: None,
+                    removed: None,
+                },
+            );
+            finalize_command_output(parsed, &output, ui_ctx, false, &progress, None)?;
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        Command::Install { git: Some(_), .. } => {
+            let (ui_ctx, progress, _) = init_ui_and_progress(parsed, None)?;
+            let guard = ProgressFinishGuard::start(&progress);
+            let output = engine::install_from_git(parsed, &progress)?;
+            drop(guard);
+            finalize_command_output(parsed, &output, ui_ctx, false, &progress, None)?;
+            Ok(Some(if output.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }))
+        }
+        Command::Uninstall { name } => {
+            let (ui_ctx, progress, _) = init_ui_and_progress(parsed, None)?;
+            uninstall_tool(&install_root_dir()?, name)?;
+            let output = simple_install_output(
+                "uninstall",
+                InstallReport {
+                    installs: Vec::new(),
+                    upgraded: None,
+                    removed: Some(name.clone()),
+                },
+            );
+            finalize_command_output(parsed, &output, ui_ctx, false, &progress, None)?;
+            Ok(Some(ExitCode::SUCCESS))
+        }
         Command::Repo(RepoCommand::Inspect { dir }) => {
             let target_dir =
                 resolve_inspect_dir(dir.as_deref(), parsed.repo_override.as_deref(), cwd)?;
@@ -206,14 +254,31 @@ fn print_state_path(path: &Path, json_out: bool) {
     }
 }
 
+fn simple_install_output(command: &str, report: InstallReport) -> CommandOutput {
+    CommandOutput {
+        command: command.to_string(),
+        ok: true,
+        error: None,
+        failure: None,
+        targets: Vec::new(),
+        aquery_actions: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: Vec::new(),
+        clean_report: None,
+        install_report: Some(report),
+        run_exit_code: None,
+        stats: Stats::default(),
+    }
+}
+
 fn init_ui_and_progress(
     parsed: &CliArgs,
-    repo_root: &Path,
+    repo_root: Option<&Path>,
 ) -> Result<(UiContext, ProgressReporter, bool)> {
     let config_ui = if parsed.json || parsed.ui.is_some() {
         None
     } else {
-        load_effective_ui_mode(Some(repo_root), user_config_path().as_deref())?
+        load_effective_ui_mode(repo_root, user_config_path().as_deref())?
     };
     let ui_ctx = resolve_ui_context(
         parsed.ui.map(UiMode::from),
@@ -246,7 +311,14 @@ fn run_via_daemon(
         return exec_prepared_run(parsed, cwd, decoded_output, run_exec);
     }
     if let Some(output) = decoded_output {
-        finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
+        finalize_command_output(
+            parsed,
+            &output,
+            ui_ctx,
+            show_outputs,
+            progress,
+            Some(repo_root),
+        )?;
     } else if let Some(err) = resp.error {
         emit_command_error(ui_ctx, progress, &err);
     }
@@ -278,7 +350,14 @@ fn run_direct(
     if let Some(run_exec) = run_exec {
         return exec_prepared_run(parsed, cwd, Some(output), run_exec);
     }
-    finalize_command_output(parsed, &output, ui_ctx, show_outputs, progress, repo_root)?;
+    finalize_command_output(
+        parsed,
+        &output,
+        ui_ctx,
+        show_outputs,
+        progress,
+        Some(repo_root),
+    )?;
     Ok(if output.ok {
         ExitCode::SUCCESS
     } else {
@@ -301,7 +380,7 @@ pub(crate) fn finalize_command_output(
     ui_ctx: UiContext,
     show_outputs: bool,
     progress: &ProgressReporter,
-    repo_root: &Path,
+    repo_root: Option<&Path>,
 ) -> Result<()> {
     if let Some(stats_path) = &parsed.stats_json {
         write_stats_json(stats_path, output)?;
@@ -318,9 +397,38 @@ pub(crate) fn finalize_command_output(
         ui_ctx,
         show_outputs,
         progress.error_reported(),
-        Some(repo_root),
+        repo_root,
     );
+    maybe_print_path_hint(output, ui_ctx);
     Ok(())
+}
+
+fn maybe_print_path_hint(output: &CommandOutput, ui_ctx: UiContext) {
+    if !output.ok
+        || output.command != "install"
+        || matches!(ui_ctx.mode, ResolvedUi::Json | ResolvedUi::Quiet)
+    {
+        return;
+    }
+    let Some(report) = &output.install_report else {
+        return;
+    };
+    if report.upgraded.is_none() {
+        return;
+    }
+    let Some(tool) = report.installs.first() else {
+        return;
+    };
+    let Some(bin_dir) = tool.bin_path.parent() else {
+        return;
+    };
+    if !is_dir_on_path(bin_dir) {
+        eprintln!(
+            "note: {} is not on PATH; add it to run '{}' directly",
+            bin_dir.display(),
+            tool.name
+        );
+    }
 }
 
 pub(crate) fn emit_command_error(ui_ctx: UiContext, progress: &ProgressReporter, err: &str) {

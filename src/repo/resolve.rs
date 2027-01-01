@@ -34,6 +34,7 @@ use crate::repo::git_fetch::normalize_git_origin;
 use crate::repo::load_required_file;
 use crate::repo::manifest::BranchPolicy;
 use crate::repo::manifest::DepSpec;
+use crate::repo::manifest::InstallConfig;
 use crate::repo::manifest::LOCAL_CONFIG_FILE;
 use crate::repo::manifest::LOCK_FILE_NAME;
 use crate::repo::manifest::LocalConfig;
@@ -68,6 +69,24 @@ pub fn load_effective_ui_mode(
     Ok(load_effective_manifest(repo_root, user_config_path, None)?
         .0
         .ui)
+}
+
+/// Resolves effective `install(bin_dir = ...)` layering optional `config.weld` and `.weld.local`.
+pub fn load_effective_install_config(
+    repo_root: Option<&Path>,
+    user_config_path: Option<&Path>,
+) -> Result<InstallConfig> {
+    let mut effective = match user_config_path {
+        Some(path) => load_optional_path(path, parse_user_config, None)?.install,
+        None => InstallConfig::default(),
+    };
+    if let Some(root) = repo_root {
+        let local = load_optional_path(&root.join(LOCAL_CONFIG_FILE), parse_local_config, None)?;
+        if local.install.bin_dir.is_some() {
+            effective.bin_dir = local.install.bin_dir;
+        }
+    }
+    Ok(effective)
 }
 
 /// Default filesystem + Git repository resolver implementing diamond unification and overrides.
@@ -753,7 +772,7 @@ fn resolve_within_root(
         .fold(checkout_root.to_path_buf(), |acc, seg| acc.join(seg)))
 }
 
-pub(super) fn apply_subdir(base_dir: &Path, subdir: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn apply_subdir(base_dir: &Path, subdir: Option<&str>) -> Result<PathBuf> {
     let Some(raw) = subdir else {
         return Ok(base_dir.to_path_buf());
     };

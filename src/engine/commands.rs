@@ -37,8 +37,15 @@ use crate::exec::local::render_cmd_args_with_tsets;
 use crate::fs_util::atomic_write_bytes;
 use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::remove_if_exists;
+use crate::install::InstallRequest;
+use crate::install::PreparedInstall;
+use crate::install::commit_install;
+use crate::install::install_root_dir;
+use crate::install::resolve_bin_dir;
+use crate::install::validate_install_name;
 use crate::model::ActionFailure;
 use crate::model::ArtifactId;
+use crate::model::ArtifactValue;
 use crate::model::CanonicalLabel;
 use crate::model::CanonicalProviderId;
 use crate::model::CasRetention;
@@ -47,22 +54,28 @@ use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::CommandOutput;
 use crate::model::ConfiguredLabel;
+use crate::model::InstallReport;
+use crate::model::InstallSource;
 use crate::model::Key;
 use crate::model::KeyKind;
 use crate::model::NodeRecord;
 use crate::model::NodeState;
+use crate::model::ProviderMap;
 use crate::model::ProviderValue;
 use crate::model::RepoId;
 use crate::model::SCHEMA_VERSION;
 use crate::model::SEMANTICS_VERSION;
 use crate::model::Stats;
 use crate::model::TSet;
+use crate::model::TSetNode;
 use crate::model::Value;
+use crate::model::label::normalize_rel_path;
 use crate::repo::DefaultRepoResolver;
 use crate::repo::RepoGraph;
 use crate::repo::RepoResolver;
 use crate::repo::ResolveOptions;
 use crate::repo::git_fetch::GitCache;
+use crate::repo::load_effective_install_config;
 use crate::repo::load_effective_storage_config;
 use crate::repo::manifest::LOCK_FILE_NAME;
 use crate::repo::manifest::LOCK_VERSION;
@@ -74,6 +87,23 @@ use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::store::collect_frontier_cas_refs_from_db;
 use crate::store::collect_live_cas_refs_from_db;
 use crate::store::lock_state;
+
+pub(super) struct InstallOptions<'a> {
+    pub target: &'a str,
+    pub source: InstallSource,
+    pub name: Option<&'a str>,
+    pub bin_dir: Option<&'a Path>,
+    pub force: bool,
+}
+
+struct ResolvedRunnable {
+    label: CanonicalLabel,
+    subtarget: Option<String>,
+    configured: ConfiguredLabel,
+    providers: ProviderMap,
+    cmd_spec: CmdArgsSpec,
+    watch_notify: bool,
+}
 
 impl CommandSession<'_> {
     pub(super) fn run_build(
@@ -235,15 +265,139 @@ impl CommandSession<'_> {
         run_args: &[String],
     ) -> Result<(PreparedRun, CommandOutput)> {
         let stack = CallStack::default();
+        let runnable = self.resolve_runnable_target(raw_target, current_pkg, "run", &stack)?;
+        let resolve_tset = |id: &str| self.resolve_tset(id);
+        let mut run_inputs = Vec::new();
+        collect_cmd_inputs_with_tsets(&runnable.cmd_spec, &resolve_tset, &mut run_inputs);
+        let mut default_ids = Vec::new();
+        collect_default_artifacts(&runnable.providers, &mut default_ids);
+        let mut prefetch_roots = run_inputs.clone();
+        self.collect_transitive_validation_artifacts(&runnable.configured, &mut prefetch_roots)?;
+        prefetch_roots.extend(default_ids.iter().cloned());
+        let already_built: BTreeSet<ArtifactId> = default_ids.into_iter().collect();
+        self.run_with_eviction_retry(|| {
+            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)
+        })?;
+        let materialized = self.run_with_eviction_retry(|| {
+            let (mut built, _) = self.build_target(
+                &runnable.configured,
+                runnable.subtarget.as_deref(),
+                true,
+                &stack,
+            )?;
+            let mut extra = self.materialize_artifact_list(
+                &runnable.label,
+                &run_inputs,
+                &already_built,
+                &stack,
+            )?;
+            built.append(&mut extra);
+            Ok(built)
+        })?;
+        let resolved_cmd = self
+            .rewrite_external_sources(&runnable.cmd_spec, None)?
+            .with_absolute();
+        let argv =
+            render_cmd_args_with_tsets(&resolved_cmd, &self.runtime.root_repo_dir, &resolve_tset)?;
+        let (program, fixed_args) = argv.split_first().ok_or_else(|| {
+            anyhow!(
+                "executable '{}' expanded to empty command",
+                runnable.label.canonical()
+            )
+        })?;
+        let prog_path = if Path::new(program).is_absolute() {
+            PathBuf::from(program)
+        } else {
+            self.runtime.root_repo_dir.join(program)
+        };
+        Ok((
+            PreparedRun {
+                program: prog_path.to_string_lossy().to_string(),
+                fixed_args: fixed_args.to_vec(),
+                run_args: run_args.to_vec(),
+                watch_notify: runnable.watch_notify,
+            },
+            CommandOutput {
+                targets: vec![runnable.label.canonical()],
+                materialized,
+                ..ok_output("run")
+            },
+        ))
+    }
+
+    /// Builds and installs a runnable target as either a standalone executable or self-contained bundle.
+    pub(super) fn run_install(
+        &self,
+        opts: &InstallOptions<'_>,
+        current_pkg: &str,
+    ) -> Result<CommandOutput> {
+        let stack = CallStack::default();
+        let runnable = self.resolve_runnable_target(opts.target, current_pkg, "install", &stack)?;
+        let install_name = match opts.name {
+            Some(explicit) => explicit.to_string(),
+            None => default_install_name(&runnable.label, runnable.subtarget.as_deref()),
+        };
+        validate_install_name(&install_name)?;
+        let config_repo = matches!(opts.source, InstallSource::Local { .. })
+            .then_some(self.runtime.root_repo_dir.as_path());
+        let install_cfg =
+            load_effective_install_config(config_repo, user_config_path().as_deref())?;
+        let bin_dir = resolve_bin_dir(opts.bin_dir, install_cfg.bin_dir.as_deref())?;
+        let install_root = install_root_dir()?;
+        let resolve_tset = |id: &str| self.resolve_tset(id);
+        let mut all_ids = Vec::new();
+        collect_cmd_inputs_with_tsets(&runnable.cmd_spec, &resolve_tset, &mut all_ids);
+        collect_default_artifacts(&runnable.providers, &mut all_ids);
+        let mut prefetch_roots = all_ids.clone();
+        self.collect_transitive_validation_artifacts(&runnable.configured, &mut prefetch_roots)?;
+        let resolved = self.run_with_eviction_retry(|| {
+            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)?;
+            self.enforce_validations_transitive(&runnable.configured, &stack)?;
+            self.collect_install_artifacts(&all_ids, &stack)
+        })?;
+        let target_display = format_target_display(&runnable.label, runnable.subtarget.as_deref());
+        let prepared =
+            classify_install(&runnable.cmd_spec, resolved, &resolve_tset, &target_display)?;
+        let (tool, upgraded) = commit_install(
+            &InstallRequest {
+                install_root: &install_root,
+                name: &install_name,
+                target: &target_display,
+                source: opts.source.clone(),
+                bin_dir: &bin_dir,
+                force: opts.force,
+            },
+            prepared,
+            self.cache.local(),
+            &resolve_tset,
+        )?;
+        Ok(CommandOutput {
+            targets: vec![target_display],
+            install_report: Some(InstallReport {
+                installs: vec![tool],
+                upgraded: Some(upgraded),
+                removed: None,
+            }),
+            ..ok_output("install")
+        })
+    }
+
+    fn resolve_runnable_target(
+        &self,
+        raw_target: &str,
+        current_pkg: &str,
+        command_label: &str,
+        stack: &CallStack,
+    ) -> Result<ResolvedRunnable> {
         let expanded = self.expand_patterns(
             slice::from_ref(&raw_target.to_string()),
             &self.repo_graph.root,
             current_pkg,
-            &stack,
+            stack,
         )?;
         if expanded.len() != 1 {
             bail!(
-                "weld run expects exactly 1 target, '{raw_target}' matched {}",
+                "weld {command_label} expects exactly 1 target, '{raw_target}' matched {}",
                 expanded.len()
             );
         }
@@ -252,7 +406,7 @@ impl CommandSession<'_> {
             target: label.clone(),
             config: self.target_config_id(),
         };
-        let (analysis, _) = self.demand_target_analysis(&configured, &stack)?;
+        let (analysis, _) = self.demand_target_analysis(&configured, stack)?;
         if analysis.incompatible {
             bail!(
                 "target '{}' is incompatible with the target platform",
@@ -269,6 +423,7 @@ impl CommandSession<'_> {
         let Some(ProviderValue::CmdArgs(cmd_spec)) = run_info.get("args") else {
             bail!("target '{}' has invalid RunInfo.args", label.canonical());
         };
+        let cmd_spec = cmd_spec.clone();
         let watch_notify = match run_info.get("watch_notify") {
             None | Some(ProviderValue::None) => false,
             Some(ProviderValue::Bool(value)) => *value,
@@ -277,55 +432,42 @@ impl CommandSession<'_> {
                 label.canonical()
             ),
         };
-        let resolve_tset = |id: &str| self.resolve_tset(id);
-        let mut run_inputs = Vec::new();
-        collect_cmd_inputs_with_tsets(cmd_spec, &resolve_tset, &mut run_inputs);
-        let mut default_ids = Vec::new();
-        collect_default_artifacts(&providers, &mut default_ids);
-        let mut prefetch_roots = run_inputs.clone();
-        self.collect_transitive_validation_artifacts(&configured, &mut prefetch_roots)?;
-        prefetch_roots.extend(default_ids.iter().cloned());
-        let already_built: BTreeSet<ArtifactId> = default_ids.into_iter().collect();
-        self.run_with_eviction_retry(|| {
-            self.prefetch_actions_for_artifacts(&prefetch_roots, &stack)
-        })?;
-        let materialized = self.run_with_eviction_retry(|| {
-            let (mut built, _) =
-                self.build_target(&configured, subtarget.as_deref(), true, &stack)?;
-            let mut extra =
-                self.materialize_artifact_list(&label, &run_inputs, &already_built, &stack)?;
-            built.append(&mut extra);
-            Ok(built)
-        })?;
-        let resolved_cmd = self
-            .rewrite_external_sources(cmd_spec, None)?
-            .with_absolute();
-        let argv =
-            render_cmd_args_with_tsets(&resolved_cmd, &self.runtime.root_repo_dir, &resolve_tset)?;
-        let (program, fixed_args) = argv.split_first().ok_or_else(|| {
-            anyhow!(
-                "executable '{}' expanded to empty command",
-                label.canonical()
-            )
-        })?;
-        let prog_path = if Path::new(program).is_absolute() {
-            PathBuf::from(program)
-        } else {
-            self.runtime.root_repo_dir.join(program)
-        };
-        Ok((
-            PreparedRun {
-                program: prog_path.to_string_lossy().to_string(),
-                fixed_args: fixed_args.to_vec(),
-                run_args: run_args.to_vec(),
-                watch_notify,
-            },
-            CommandOutput {
-                targets: vec![label.canonical()],
-                materialized,
-                ..ok_output("run")
-            },
-        ))
+        Ok(ResolvedRunnable {
+            label,
+            subtarget,
+            configured,
+            providers,
+            cmd_spec,
+            watch_notify,
+        })
+    }
+
+    fn collect_install_artifacts(
+        &self,
+        ids: &[ArtifactId],
+        stack: &CallStack,
+    ) -> Result<BTreeMap<ArtifactId, ArtifactValue>> {
+        let mut visited_written = BTreeSet::new();
+        let mut resolved = BTreeMap::new();
+        let mut sink = Vec::new();
+        for id in ids {
+            if !resolved.contains_key(id) {
+                sink.clear();
+                let value = self.resolve_artifact_value_deferred(id, stack, &mut sink)?;
+                resolved.insert(id.clone(), value);
+            }
+            sink.clear();
+            self.collect_transitive_written_inputs_deferred(
+                id,
+                stack,
+                &mut visited_written,
+                &mut sink,
+                &mut resolved,
+            )?;
+        }
+        let pairs: Vec<_> = resolved.iter().collect();
+        self.ensure_batch_local_or_recover(&pairs, true, stack)?;
+        Ok(resolved)
     }
 
     pub(super) fn run_uquery(&self, expr: &str, current_pkg: &str) -> Result<CommandOutput> {
@@ -769,11 +911,60 @@ pub(super) fn run_lock(repo_root: &Path, args: &CliArgs, start: Instant) -> Resu
     })
 }
 
+fn classify_install(
+    cmd_spec: &CmdArgsSpec,
+    resolved: BTreeMap<ArtifactId, ArtifactValue>,
+    resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
+    target_display: &str,
+) -> Result<PreparedInstall> {
+    let probe_root = Path::new("__WELD_INSTALL_PROBE__");
+    let argv_probe = cmd_spec
+        .with_absolute()
+        .render_args(Some(probe_root), resolve_tset)?;
+    if argv_probe.is_empty() {
+        bail!("executable '{target_display}' expanded to empty command");
+    }
+    if argv_probe.len() == 1
+        && resolved.len() == 1
+        && let Some((only_id, ArtifactValue::File { digest, executable })) = resolved.iter().next()
+        && (!cfg!(unix) || *executable)
+    {
+        let rel_path = normalize_rel_path(&only_id.canonical_rel_path())?;
+        if Path::new(&argv_probe[0]) == probe_root.join(&rel_path) {
+            return Ok(PreparedInstall::File {
+                rel_path,
+                digest: digest.clone(),
+                executable: *executable,
+            });
+        }
+    }
+    Ok(PreparedInstall::Bundle {
+        cmd_spec: cmd_spec.clone(),
+        artifacts: resolved,
+    })
+}
+
+fn default_install_name(label: &CanonicalLabel, subtarget: Option<&str>) -> String {
+    subtarget
+        .and_then(|sub| sub.rsplit('/').find(|seg| !seg.is_empty()))
+        .unwrap_or(&label.name)
+        .to_string()
+}
+
+fn format_target_display(label: &CanonicalLabel, subtarget: Option<&str>) -> String {
+    match subtarget {
+        Some(sub) => format!("{}[{sub}]", label.canonical()),
+        None => label.canonical(),
+    }
+}
+
 pub(crate) fn command_name(cmd: &Command) -> &'static str {
     match cmd {
         Command::Build { .. } => "build",
         Command::Test { .. } => "test",
         Command::Run { .. } => "run",
+        Command::Install { .. } => "install",
+        Command::Uninstall { .. } => "uninstall",
         Command::Uquery { .. } => "uquery",
         Command::Cquery { .. } => "cquery",
         Command::Aquery { .. } => "aquery",
@@ -788,8 +979,17 @@ pub(crate) fn command_name(cmd: &Command) -> &'static str {
 
 pub(crate) fn should_commit(cmd: &Command) -> bool {
     match cmd {
-        Command::Build { .. } | Command::Run { .. } | Command::Test { .. } => true,
-        Command::Uquery { .. }
+        Command::Build { .. }
+        | Command::Run { .. }
+        | Command::Test { .. }
+        | Command::Install {
+            git: None,
+            list: false,
+            ..
+        } => true,
+        Command::Install { .. }
+        | Command::Uninstall { .. }
+        | Command::Uquery { .. }
         | Command::Cquery { .. }
         | Command::Aquery { .. }
         | Command::Clean { .. }
@@ -849,6 +1049,7 @@ fn ok_output(command: &str) -> CommandOutput {
         materialized: Vec::new(),
         test_reports: Vec::new(),
         clean_report: None,
+        install_report: None,
         run_exit_code: None,
         stats: Stats::default(),
     }

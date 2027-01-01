@@ -358,7 +358,7 @@ mod unix {
                 ctx.ui_ctx,
                 show_outputs,
                 ctx.progress,
-                ctx.repo_root,
+                Some(ctx.repo_root),
             )?;
             return Ok(output
                 .error

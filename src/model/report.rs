@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -160,6 +161,54 @@ pub struct CleanReport {
     pub bytes_removed: u64,
 }
 
+/// Storage layout used by an installed tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallKind {
+    File,
+    Bundle,
+}
+
+/// Repository origin recorded for an installed tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstallSource {
+    Local {
+        repo_root: PathBuf,
+    },
+    Git {
+        url: String,
+        rev: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subdir: Option<String>,
+    },
+}
+
+/// Manifest record describing one installed tool binary or launcher bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstalledTool {
+    pub name: String,
+    pub kind: InstallKind,
+    pub bin_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_dir: Option<PathBuf>,
+    pub target: String,
+    pub source: InstallSource,
+    pub digest: String,
+    pub installed_at_unix_secs: u64,
+}
+
+/// Structured summary emitted by `weld install`, `weld install --list`, and `weld uninstall`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallReport {
+    pub installs: Vec<InstalledTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<String>,
+}
+
 /// Top-level JSON response emitted when `--json` is requested.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {
@@ -179,6 +228,8 @@ pub struct CommandOutput {
     pub test_reports: Vec<TargetTestReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_report: Option<CleanReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_report: Option<InstallReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_exit_code: Option<i32>,
     pub stats: Stats,

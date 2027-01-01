@@ -33,6 +33,7 @@ use dashmap::DashSet;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use starlark::environment::FrozenModule;
+use tempfile::TempDir;
 
 use crate::cache::LayeredCache;
 use crate::cache::RemoteCache;
@@ -49,6 +50,7 @@ use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::daemon::PreparedRun;
 use crate::engine::analysis::config_eval::ResolvedToolchainRegistry;
+use crate::engine::commands::InstallOptions;
 use crate::engine::commands::collect_immutable_repos;
 use crate::engine::commands::command_name;
 use crate::engine::commands::failed_output_from_error;
@@ -75,6 +77,7 @@ use crate::model::ConfiguredLabel;
 use crate::model::DEFAULT_DAEMON_MAX_NODES;
 use crate::model::Digest;
 use crate::model::FileObservation;
+use crate::model::InstallSource;
 use crate::model::Key;
 use crate::model::KeyKind;
 use crate::model::NodeRecord;
@@ -89,12 +92,14 @@ use crate::model::TSetNode;
 use crate::model::Value;
 use crate::model::WatcherMode;
 use crate::model::label::infer_current_package;
+use crate::model::label::normalize_rel_path;
 use crate::model::resolve_watcher_mode;
 use crate::repo::DefaultRepoResolver;
 use crate::repo::RepoGraph;
 use crate::repo::ResolveOptions;
 use crate::repo::find_repo_root;
 use crate::repo::git_fetch::GitCache;
+use crate::repo::resolve::apply_subdir;
 use crate::repo::user_config_path;
 use crate::store::GraphSession;
 use crate::store::GraphStore;
@@ -310,6 +315,45 @@ fn prepare_run_on_runtime_with_policy(
     )
 }
 
+/// Builds and installs a target from a remote Git URL using an isolated temporary `out_dir`.
+pub fn install_from_git(args: &CliArgs, progress: &ProgressReporter) -> Result<CommandOutput> {
+    let start = Instant::now();
+    let Command::Install {
+        target: Some(_),
+        git: Some(url),
+        rev,
+        subdir,
+        list: false,
+        ..
+    } = &args.command
+    else {
+        bail!("install_from_git requires weld install --git <URL> <TARGET>");
+    };
+    let git_cache = GitCache::default_location()?;
+    let resolved_rev = git_cache.resolve_git_rev(url, rev.as_deref(), args.offline)?;
+    let checkout_root = git_cache.checkout_rev(url, &resolved_rev, args.offline)?;
+    let repo_root = apply_subdir(&checkout_root, subdir.as_deref())?;
+    let normalized_subdir = subdir.as_deref().map(normalize_rel_path).transpose()?;
+    let build_root = git_cache.root().join("install-build");
+    fs::create_dir_all(&build_root)?;
+    let temp_out = TempDir::new_in(&build_root)?;
+    let runtime =
+        WorkspaceRuntime::open_with_out_dir(&repo_root, temp_out.path(), false, args.jobs)?;
+    execute_on_runtime_with_install_source(
+        &runtime,
+        args,
+        &repo_root,
+        progress,
+        start,
+        false,
+        Some(InstallSource::Git {
+            url: url.clone(),
+            rev: resolved_rev,
+            subdir: normalized_subdir,
+        }),
+    )
+}
+
 fn execute_on_runtime_with_policy(
     runtime: &WorkspaceRuntime,
     args: &CliArgs,
@@ -317,6 +361,18 @@ fn execute_on_runtime_with_policy(
     progress: &ProgressReporter,
     start: Instant,
     force_persist: bool,
+) -> Result<CommandOutput> {
+    execute_on_runtime_with_install_source(runtime, args, cwd, progress, start, force_persist, None)
+}
+
+fn execute_on_runtime_with_install_source(
+    runtime: &WorkspaceRuntime,
+    args: &CliArgs,
+    cwd: &Path,
+    progress: &ProgressReporter,
+    start: Instant,
+    force_persist: bool,
+    install_source_override: Option<InstallSource>,
 ) -> Result<CommandOutput> {
     if let Command::Clean { stale: Some(stale) } = &args.command {
         progress.set_phase(BuildPhase::Resolving);
@@ -387,10 +443,34 @@ fn execute_on_runtime_with_policy(
                     args: run_args,
                     ..
                 } => session.run_executable(target, current_pkg, run_args, cwd)?,
+                Command::Install {
+                    target: Some(target),
+                    name,
+                    bin_dir,
+                    force,
+                    list: false,
+                    ..
+                } => {
+                    let source = install_source_override.unwrap_or_else(|| InstallSource::Local {
+                        repo_root: runtime.root_repo_dir.clone(),
+                    });
+                    session.run_install(
+                        &InstallOptions {
+                            target,
+                            source,
+                            name: name.as_deref(),
+                            bin_dir: bin_dir.as_deref(),
+                            force: *force,
+                        },
+                        current_pkg,
+                    )?
+                }
                 Command::Uquery { expr } => session.run_uquery(expr, current_pkg)?,
                 Command::Cquery { expr } => session.run_cquery(expr, current_pkg)?,
                 Command::Aquery { expr } => session.run_aquery(expr, current_pkg)?,
-                Command::Clean { .. }
+                Command::Install { .. }
+                | Command::Uninstall { .. }
+                | Command::Clean { .. }
                 | Command::Lock
                 | Command::Repo(_)
                 | Command::Workspace(_)
@@ -502,19 +582,31 @@ impl WorkspaceRuntime {
     pub fn open(repo_root: &Path, use_watcher: bool, jobs: Option<usize>) -> Result<Self> {
         let canonical_root = canonicalize_clean(repo_root)?;
         let out_dir = canonical_root.join("weld-out");
+        Self::open_with_out_dir(&canonical_root, &out_dir, use_watcher, jobs)
+    }
+
+    /// Opens long-lived runtime state for `repo_root`, placing graph/cache/exec outputs inside `out_dir`.
+    pub fn open_with_out_dir(
+        repo_root: &Path,
+        out_dir: &Path,
+        use_watcher: bool,
+        jobs: Option<usize>,
+    ) -> Result<Self> {
+        let canonical_root = canonicalize_clean(repo_root)?;
         let store: Arc<dyn GraphStore> = Arc::new(GraphSession::open(
             &out_dir.join("graph.db"),
             &canonical_root.to_string_lossy(),
         )?);
-        let local_cache = Arc::new(LocalCache::open(&out_dir)?);
+        let local_cache = Arc::new(LocalCache::open(out_dir)?);
         let fallback = DefaultChangeSource::with_stamp_cache(Arc::clone(&local_cache));
         let change_source: Arc<dyn ChangeSource> = if use_watcher {
             Arc::new(WatchChangeSource::with_fallback(Arc::new(fallback)))
         } else {
             Arc::new(fallback)
         };
-        Self::with_components(
+        Self::with_components_in_out_dir(
             canonical_root,
+            out_dir.to_path_buf(),
             store,
             LayeredCache::from_shared_local(local_cache, None, false),
             change_source,
@@ -534,6 +626,28 @@ impl WorkspaceRuntime {
     ) -> Result<Self> {
         let canonical_root = canonicalize_clean(&root_repo_dir).unwrap_or(root_repo_dir);
         let out_dir = canonical_root.join("weld-out");
+        Self::with_components_in_out_dir(
+            canonical_root,
+            out_dir,
+            store,
+            cache,
+            change_source,
+            persistence_trigger,
+            jobs,
+        )
+    }
+
+    /// Constructs a runtime from pluggable components with an explicit output directory.
+    pub fn with_components_in_out_dir(
+        root_repo_dir: PathBuf,
+        out_dir: PathBuf,
+        store: Arc<dyn GraphStore>,
+        cache: LayeredCache,
+        change_source: Arc<dyn ChangeSource>,
+        persistence_trigger: Arc<dyn PersistenceTrigger>,
+        jobs: Option<usize>,
+    ) -> Result<Self> {
+        let canonical_root = canonicalize_clean(&root_repo_dir).unwrap_or(root_repo_dir);
         let exec_tmp_root = out_dir.join("exec");
         fs::create_dir_all(&exec_tmp_root)?;
         let (local_cache, remote, allow_upload) = cache.into_parts();

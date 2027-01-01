@@ -137,6 +137,41 @@ pub enum Command {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Build and install a runnable target into a bin directory.
+    Install {
+        /// Target label to build and install (required unless `--list` is set).
+        #[arg(required_unless_present = "list", value_name = "TARGET")]
+        target: Option<String>,
+        /// Fetch and install from a remote Git repository URL.
+        #[arg(long, value_name = "URL")]
+        git: Option<String>,
+        /// Git commit SHA, tag, or branch to install (requires `--git`).
+        #[arg(long, value_name = "REV", requires = "git")]
+        rev: Option<String>,
+        /// Subdirectory inside the Git repository containing the target repo (requires `--git`).
+        #[arg(long, value_name = "PATH", requires = "git")]
+        subdir: Option<String>,
+        /// Override the installed binary name.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Override the destination bin directory.
+        #[arg(long = "bin-dir", value_name = "DIR")]
+        bin_dir: Option<PathBuf>,
+        /// Replace an existing unmanaged file or conflicting installed tool.
+        #[arg(long)]
+        force: bool,
+        /// List installed tools from the install manifest.
+        #[arg(
+            long,
+            conflicts_with_all = ["target", "git", "rev", "subdir", "name", "bin_dir", "force"]
+        )]
+        list: bool,
+    },
+    /// Remove a previously installed tool and its bundle directory.
+    Uninstall {
+        /// Installed tool name to remove.
+        name: String,
+    },
     /// Query declared targets and dependencies (`deps`, `rdeps`, `kind`, `set`).
     Uquery { expr: String },
     /// Query configured targets and resolved dependencies (respects `select()` and skips incompatible targets).

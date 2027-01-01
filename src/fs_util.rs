@@ -119,6 +119,40 @@ pub fn user_cache_base_dir() -> Option<PathBuf> {
         .map(|profile| PathBuf::from(profile).join(".cache").join("weld"))
 }
 
+/// Resolves the platform user data base directory (`$XDG_DATA_HOME/weld`, `$HOME/.local/share/weld`,
+/// `%LOCALAPPDATA%\weld`, or `%USERPROFILE%\.local\share\weld`).
+pub(crate) fn user_data_base_dir() -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = non_empty_env_os("XDG_DATA_HOME") {
+            return Some(PathBuf::from(xdg).join("weld"));
+        }
+        if let Some(home) = non_empty_env_os("HOME") {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("weld"),
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
+            return Some(PathBuf::from(local_app_data).join("weld"));
+        }
+        if let Some(profile) = non_empty_env_os("USERPROFILE") {
+            return Some(
+                PathBuf::from(profile)
+                    .join(".local")
+                    .join("share")
+                    .join("weld"),
+            );
+        }
+    }
+    None
+}
+
 /// Lightweight filesystem stamp used to validate cached manifests, ignore files, and outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStamp {

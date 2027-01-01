@@ -18,6 +18,7 @@ use crate::fs_util::atomic_write_bytes;
 use crate::model::ActionFailure;
 use crate::model::CleanReport;
 use crate::model::CommandOutput;
+use crate::model::InstallKind;
 use crate::model::TestOutcome;
 use crate::repo::RepoInspectReport;
 use crate::repo::WorkspaceStatusReport;
@@ -191,6 +192,26 @@ fn write_data_stdout(output: &CommandOutput, show_outputs: bool, out: &mut impl 
         for built in &output.materialized {
             let _ = writeln!(out, "{} {}", built.label, built.path);
         }
+        return;
+    }
+    if output.command == "install"
+        && output.ok
+        && let Some(report) = &output.install_report
+        && report.upgraded.is_none()
+    {
+        for tool in &report.installs {
+            let kind = match tool.kind {
+                InstallKind::File => "file",
+                InstallKind::Bundle => "bundle",
+            };
+            let _ = writeln!(
+                out,
+                "{}\t{kind}\t{}\t{}",
+                tool.name,
+                tool.bin_path.display(),
+                tool.target
+            );
+        }
     }
 }
 
@@ -236,10 +257,61 @@ fn write_interactive(
                 output.targets.len()
             );
         }
+        "install" | "uninstall" => {
+            write_install_or_uninstall(output, ctx, false, err);
+        }
         other => {
             write_clean_or_lock(other, output.clean_report, err);
         }
     }
+}
+
+fn write_install_or_uninstall(
+    output: &CommandOutput,
+    ctx: UiContext,
+    agent: bool,
+    err: &mut impl Write,
+) {
+    let Some(report) = &output.install_report else {
+        return;
+    };
+    if let Some(removed) = &report.removed {
+        let msg = if agent {
+            format!("ok: uninstalled {removed}")
+        } else {
+            format!("{} {removed}", green_bold(ctx, "Uninstalled"))
+        };
+        let _ = writeln!(err, "{msg}");
+        return;
+    }
+    let Some(upgraded) = report.upgraded else {
+        if !agent && report.installs.is_empty() {
+            let _ = writeln!(err, "No tools installed");
+        }
+        return;
+    };
+    let Some(tool) = report.installs.first() else {
+        return;
+    };
+    let duration = format_duration(output.stats.duration_ms);
+    if agent {
+        let verb = if upgraded { "upgraded" } else { "installed" };
+        let _ = writeln!(
+            err,
+            "ok: {verb} {} -> {} in {duration}",
+            tool.name,
+            tool.bin_path.display()
+        );
+        return;
+    }
+    let verb = if upgraded { "Upgraded" } else { "Installed" };
+    let _ = writeln!(
+        err,
+        "{} {} -> {} in {duration}",
+        green_bold(ctx, verb),
+        tool.name,
+        tool.bin_path.display()
+    );
 }
 
 fn write_interactive_tests(
@@ -340,6 +412,9 @@ fn write_agent(
         }
         "lock" => {
             let _ = writeln!(err, "ok: lock");
+        }
+        "install" | "uninstall" => {
+            write_install_or_uninstall(output, ctx, true, err);
         }
         _ => {}
     }
@@ -450,6 +525,9 @@ fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &
                 output.stats.action_cache_local_hits,
                 output.stats.action_cache_remote_hits
             );
+        }
+        "install" | "uninstall" => {
+            write_install_or_uninstall(output, ctx, false, err);
         }
         other => {
             write_clean_or_lock(other, output.clean_report, err);
