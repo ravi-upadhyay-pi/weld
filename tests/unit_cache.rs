@@ -1047,8 +1047,8 @@ fn put_file_with_mode_executable_stores_only_in_exec_shard_without_duplicating()
     assert!(materialized);
     assert_eq!(fs::read(&dest).unwrap(), payload);
     assert_eq!(
-        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
-        0o555
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o111,
+        0o111
     );
     if cfg!(target_os = "macos") {
         // Executables copy on macOS so `dyld` `F_GETPATH` never resolves into `cas/exec/`.

@@ -390,6 +390,7 @@ fn extract_archive_zip_stored_deflate_empty_and_non_unix_mode() {
     assert!(zip64_err.is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn extract_archive_tar_xz_unpacks_via_xz_pipe() {
     // Arrange: build a tar.xz archive using the host xz command.
@@ -2069,6 +2070,7 @@ fn sandbox_off_allows_unsandboxed_action_execution() {
     assert_eq!(text, "repo-secret");
 }
 
+#[cfg(unix)]
 #[test]
 fn extract_archive_corrupt_xz_surfaces_xz_stderr_context() {
     // Arrange: write XZ magic followed by invalid payload bytes.

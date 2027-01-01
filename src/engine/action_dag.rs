@@ -338,7 +338,7 @@ impl CommandSession<'_> {
                         if guard.active == 0 {
                             return;
                         }
-                        condvar.wait(&mut guard);
+                        self.scheduler.while_parked(|| condvar.wait(&mut guard));
                     }
                 };
                 let active_guard = ActiveNodeGuard {

@@ -48,7 +48,7 @@ pub fn normalize_git_origin(raw: &str) -> String {
             let file_text = parsed
                 .to_file_path()
                 .map(|path| path.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|()| parsed.path().to_string());
+                .unwrap_or_else(|()| percent_decode_utf8(parsed.path()));
             return strip_git_suffix(&file_text).to_string();
         }
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -463,4 +463,32 @@ fn unpack_archive_safely<R: Read>(archive: &mut Archive<R>, dest: &Path, rev: &s
         }
     }
     validate_symlink_map(&symlinks)
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        decoded.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }

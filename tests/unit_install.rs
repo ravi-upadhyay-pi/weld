@@ -112,16 +112,20 @@ fn validate_install_name_valid_and_invalid_names_checks_rules() {
 
 #[test]
 fn resolve_bin_dir_cli_config_and_default_honors_precedence_and_tilde() {
-    // Arrange: provide fake home and local app data env vars.
+    // Arrange: provide fake home and local app data env vars using platform-native absolute paths.
+    #[cfg(windows)]
+    let (home, local_app, cli_bin) = ("C:/tmp/fake-home", "C:/tmp/fake-local", "C:/tmp/cli-bin");
+    #[cfg(not(windows))]
+    let (home, local_app, cli_bin) = ("/tmp/fake-home", "/tmp/fake-local", "/tmp/cli-bin");
     let env_lookup = |key: &str| match key {
-        "HOME" => Some(OsString::from("/tmp/fake-home")),
-        "LOCALAPPDATA" => Some(OsString::from("/tmp/fake-local")),
+        "HOME" => Some(OsString::from(home)),
+        "LOCALAPPDATA" => Some(OsString::from(local_app)),
         _ => None,
     };
 
     // Act: resolve bin_dir across CLI, tilde config, and default tiers.
     let from_cli = resolve_bin_dir_from(
-        Some(Path::new("/tmp/cli-bin")),
+        Some(Path::new(cli_bin)),
         Some("~/custom-bin"),
         &env_lookup,
     )
@@ -130,12 +134,12 @@ fn resolve_bin_dir_cli_config_and_default_honors_precedence_and_tilde() {
     let from_default = resolve_bin_dir_from(None, None, &env_lookup).unwrap();
 
     // Assert: CLI overrides config (with ~/ expansion) which overrides platform default.
-    assert_eq!(from_cli, PathBuf::from("/tmp/cli-bin"));
-    assert_eq!(from_cfg, PathBuf::from("/tmp/fake-home/custom-bin"));
+    assert_eq!(from_cli, PathBuf::from(cli_bin));
+    assert_eq!(from_cfg, PathBuf::from(home).join("custom-bin"));
     #[cfg(not(windows))]
-    assert_eq!(from_default, PathBuf::from("/tmp/fake-home/.local/bin"));
+    assert_eq!(from_default, PathBuf::from(home).join(".local/bin"));
     #[cfg(windows)]
-    assert_eq!(from_default, PathBuf::from("/tmp/fake-local/weld/bin"));
+    assert_eq!(from_default, PathBuf::from(local_app).join("weld/bin"));
 }
 
 #[test]

@@ -469,7 +469,7 @@ impl CommandSession<'_> {
         if !is_owner {
             let mut guard = slot.0.lock();
             while guard.is_none() {
-                slot.1.wait(&mut guard);
+                self.scheduler.while_parked(|| slot.1.wait(&mut guard));
             }
             return match guard.as_ref().expect("recovery slot populated") {
                 Ok(val) => Ok(Arc::clone(val)),

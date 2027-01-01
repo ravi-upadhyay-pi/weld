@@ -316,6 +316,7 @@ fn open_truncated_database_recovers_cold() {
         )
         .unwrap();
     first.commit().unwrap();
+    drop(first);
     let len = fs::metadata(&db_path).unwrap().len();
     let file = OpenOptions::new().write(true).open(&db_path).unwrap();
     file.set_len(len / 2).unwrap();

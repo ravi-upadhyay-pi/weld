@@ -529,14 +529,27 @@ fn check_install_destination(
         );
     }
     if let Some(existing) = manifest.installs.get(req.name) {
-        let same_binding = existing.source == req.source
-            && existing.target == req.target
-            && same_path_normalized(&existing.bin_path, bin_path);
+        let same_dir = existing
+            .bin_path
+            .parent()
+            .zip(bin_path.parent())
+            .is_some_and(|(a, b)| same_path_normalized(a, b));
+        let same_binding =
+            existing.source == req.source && existing.target == req.target && same_dir;
         if !same_binding && !req.force {
             bail!(
                 "tool '{}' is already installed from a different source, target, or path ({}); pass --force to replace it",
                 req.name,
                 existing.bin_path.display()
+            );
+        }
+        if !same_path_normalized(&existing.bin_path, bin_path)
+            && fs::symlink_metadata(bin_path).is_ok()
+            && !req.force
+        {
+            bail!(
+                "unmanaged file already exists at '{}'; pass --force to replace it",
+                bin_path.display()
             );
         }
         return Ok(());

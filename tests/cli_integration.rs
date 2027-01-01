@@ -131,6 +131,37 @@ fn write_file(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path).unwrap();
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path).unwrap();
+                std::os::unix::fs::symlink(target, &dst_path).unwrap();
+            }
+            #[cfg(not(unix))]
+            if src_path.is_dir() {
+                copy_dir_recursive(&src_path, &dst_path);
+            } else {
+                fs::copy(&src_path, &dst_path).unwrap();
+            }
+        } else if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).unwrap();
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+}
+
 fn create_weld_repo() -> TempDir {
     let dir = tempdir().unwrap();
     write_file(&dir.path().join("WELD"), "");
@@ -702,15 +733,7 @@ fn build_copied_snapshot_at_new_path_revalidates_and_reuses_unchanged_outputs() 
     );
     git_commit_all(repo_a, "initial");
     assert!(run_weld(repo_a, &["build", "//:app"]).0.status.success());
-    assert!(
-        Command::new("cp")
-            .args(["-a"])
-            .arg(repo_a.join("."))
-            .arg(repo_b)
-            .status()
-            .unwrap()
-            .success()
-    );
+    copy_dir_recursive(repo_a, repo_b);
 
     // Act: build in repo B without editing files.
     let (res, json) = run_weld(repo_b, &["build", "//:app"]);

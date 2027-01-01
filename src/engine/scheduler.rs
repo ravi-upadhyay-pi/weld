@@ -208,6 +208,15 @@ impl Scheduler {
         self.run_scoped_workers(&mut reserved, extra, worker);
     }
 
+    /// Temporarily yields this worker's concurrency permit while blocked waiting for other work.
+    pub fn while_parked<R>(&self, wait: impl FnOnce() -> R) -> R {
+        let _guard = self.in_worker_pool().then(|| {
+            self.active_workers.fetch_sub(1, Ordering::AcqRel);
+            ParkedWorkerGuard { scheduler: self }
+        });
+        wait()
+    }
+
     /// Evaluates independent `items` in parallel using dedicated scoped OS threads below `jobs`.
     /// Avoids work-stealing onto waiting stacks so slot owners can never deadlock on unrelated tasks.
     pub fn map_parallel<T, R, F>(&self, items: Vec<T>, func: F) -> Vec<Result<R>>
@@ -391,7 +400,7 @@ impl Scheduler {
         while guard.is_none() {
             #[cfg(test)]
             wait.slot.waiters.fetch_add(1, Ordering::AcqRel);
-            wait.slot.ready.wait(&mut guard);
+            self.while_parked(|| wait.slot.ready.wait(&mut guard));
         }
         match guard.as_ref().expect("slot resolved") {
             Ok(record) => Ok(record.clone()),
@@ -619,6 +628,16 @@ impl Drop for WorkerPermit<'_> {
                 .active_workers
                 .fetch_sub(self.count, Ordering::AcqRel);
         }
+    }
+}
+
+struct ParkedWorkerGuard<'a> {
+    scheduler: &'a Scheduler,
+}
+
+impl Drop for ParkedWorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.scheduler.active_workers.fetch_add(1, Ordering::AcqRel);
     }
 }
 

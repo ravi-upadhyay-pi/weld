@@ -768,7 +768,7 @@ config(build = {"profile": "release"}, extra = {"flag": "on"})
 fn user_config_precedence_cli_beats_local_beats_user_beats_manifest() {
     // Arrange: WELD, config.weld, .weld.local, and CLI override layering partial storage fields.
     let tmp = TempDir::new().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = crate::fs_util::canonicalize_clean(tmp.path()).unwrap();
     let root = base.join("app");
     let user_cfg_path = base.join("config.weld");
     let cli_dep = base.join("cli_dep");
