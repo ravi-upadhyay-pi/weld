@@ -8,7 +8,7 @@ Most graph-based build systems keep their dependency graph only in RAM — great
 
 - **Persistent graph, fast without a daemon:** Target analysis, action digests, and test verdicts live in `weld-out/graph.db`. A fresh CLI invocation or cold CI runner restores a compressed snapshot (~5 MiB), asks Git (or the OS watcher) what changed, and verifies only the affected subgraph in O(changed) time.
 - **Early cutoff at every boundary:** Edits to comments or unrelated exports inside `.bzl` rule files trigger zero target re-evaluations. When a build step emits identical output bytes, downstream actions stop immediately.
-- **Lazy remote caching with eviction recovery:** Over standard REAPI v2, Weld downloads only the bytes an action or final output actually needs (`--no-materialize` skips final output downloads too). If a remote blob was evicted under LRU pressure, Weld transparently rebuilds only the missing producer — allowing remote caches to skip eager metadata probes.
+- **Lazy remote caching with eviction recovery and frontier scoping:** Over standard REAPI v2, Weld downloads only the bytes an action or final output actually needs (`--no-materialize` skips final output downloads too). By default, remote uploads (`upload_scope = "frontier"`) and local CAS retention (`cas_retention = "frontier"`) focus on mutable workspace outputs and boundary tools rather than immutable external intermediates. If a remote blob was evicted under LRU pressure, Weld transparently rebuilds only the missing producer — allowing remote caches to skip eager metadata probes.
 - **Dynamic fan-out and batched incremental tests:** Rules can read an intermediate manifest to fan out per-shard compilation (`dynamic_output`), or split one test target into independently cached test cases executed in batches (`ctx.actions.map`).
 - **Default-on Linux sandboxing:** On Linux 5.13+, build actions run inside a pure-Rust Landlock sandbox (no root, no containers) allowing only the staging directory, declared inputs, and system/tool roots while blocking undeclared reads of the repository and `$HOME` (`--sandbox=off` to disable).
 - **Resident daemon and built-in `--watch`:** On Linux (`inotify`) and macOS (`FSEvents`), a background daemon keeps hot graph nodes in RAM (bounded by clock-sweep eviction back to SQLite) and powers `weld build --watch`, `weld test --watch`, and `weld run --watch` (restarting on changes, or streaming JSON-line notifications to persistent dev servers via `RunInfo(watch_notify = True)`).
@@ -30,6 +30,8 @@ Most graph-based build systems keep their dependency graph only in RAM — great
 weld build //...
 weld test //...
 weld run //:app -- --help
+weld install //:app
+weld install --git https://github.com/org/repo.git --rev main //:tool
 weld build --watch //...
 weld test --watch //...
 weld run --watch //:dev_server
@@ -50,7 +52,8 @@ Common flags and commands:
 - `--sandbox auto|off`: control Linux Landlock action sandboxing (default `auto`).
 - `--override REPO=PATH` / `-c SECTION.KEY=VALUE`: override a dependency with a local checkout or set a build config value.
 - `--ui auto|interactive|agent|ci|quiet`: choose stderr rendering (`WELD_UI`).
-- `--remote-cache HOST:PORT` / `--remote-cache-upload`: read/write REAPI v2 cache.
+- `--remote-cache HOST:PORT` / `--remote-cache-upload` / `--remote-cache-upload-scope frontier|all`: read/write REAPI v2 cache and choose frontier vs full upload scope.
+- `weld install [TARGET]` / `weld uninstall NAME`: install single-file executables directly or multi-file runtime bundles into `~/.local/bin` (configurable via `install(bin_dir = ...)` or `--bin-dir`), from local targets or `--git URL [--rev REV]`.
 - `--persistence always|on-demand|on-success`: control SQLite flush timing (`weld state flush` forces a flush).
 - `--watcher auto|os|vcs` / `--no-daemon`: select OS watcher vs Git delta reconciliation, or run one-shot (`WELD_NO_DAEMON=1`).
 - `--json` / `--stats-json FILE`: emit machine-readable output and incremental counters.
@@ -64,9 +67,10 @@ Common flags and commands:
 Example `~/.config/weld/config.weld`:
 
 ```python
-storage(stale_cas_days = 14, prune_cas_on_graph_prune = False, daemon_max_nodes = 50000)
+storage(stale_cas_days = 14, cas_retention = "frontier", daemon_max_nodes = 50000)
 sandbox(mode = "auto")
 build(materialize = True)
+install(bin_dir = "~/.local/bin")
 ui(mode = "auto")
 ```
 
