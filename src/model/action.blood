@@ -77,6 +77,7 @@ pub struct ActionSpec {
     pub kind: ActionKind
     pub outputs: Vec<DeclaredOutput>
     pub local_only: bool = false
+    pub strict: bool = false
 }
 
 @derive(std.Json)

@@ -197,7 +197,7 @@ priv fn validate(o: Options) fails { weld.error.WeldError } {
     if (o.command == "build" || o.command == "test") && o.args.is_empty() { fail weld.error.msg("${o.command} requires a target") }
     check_choice("ui", o.globals.ui, ["auto", "interactive", "agent", "ci", "quiet"])?
     check_choice("watcher", o.globals.watcher, ["auto", "os", "vcs"])?
-    check_choice("sandbox", o.globals.sandbox, ["auto", "off"])?
+    check_choice("sandbox", o.globals.sandbox, ["auto", "strict", "off"])?
     check_choice("persistence", o.globals.persistence, ["always", "on-demand", "on-success"])?
     check_choice("remote-cache-upload-scope", o.globals.upload_scope, ["frontier", "all"])?
     if !o.globals.stats_json.is_empty() {

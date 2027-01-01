@@ -1,8 +1,8 @@
 namespace weld.exec.sandbox
 
 /// Set the working directory, scratch paths and explicit environment without
-/// inheriting the host's PATH. This does not enforce filesystem isolation.
-pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+/// inheriting the host's PATH. Strict actions always launch through bubblewrap.
+pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, strict: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
     let dir = root.clone()
     if cwd is .Some(path) && path != "." && !path.is_empty() {
@@ -19,16 +19,54 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
         if name.is_empty() || name.contains("=") { fail weld.error.msg("invalid environment key '$name'") }
         vars.insert(name.clone(), std.text.join(render(entry.value, prefix, tsets)?, "\n"))
     }
-    let entries: Vec<str> = []
-    vars.for_each { key, value => entries.push("$key=$value") }
-    let cmd = std.sys.command(program(root, argv[0], vars.lookup("PATH") ?? "")?)
-    cmd.args = argv.slice(1, argv.len())
-    cmd.cwd = dir
-    cmd.env = .Some(entries)
+    let tool = program(root, argv[0], vars.lookup("PATH") ?? "")?
+    let cmd = if strict {
+        isolated(root, scratch, dir, tool, argv, vars)?
+    } else {
+        let entries: Vec<str> = []
+        vars.for_each { key, value => entries.push("$key=$value") }
+        let direct = std.sys.command(tool)
+        direct.args = argv.slice(1, argv.len())
+        direct.cwd = dir
+        direct.env = .Some(entries)
+        direct
+    }
     if timeout_ms is .Some(ms) {
         if ms > std.u64.MAX / 1000000 { fail weld.error.msg("action timeout too large") }
         cmd.timeout_ns = ms * 1000000
     }
+    cmd
+}
+
+// Keep action environment variables out of the host launcher's process.
+priv fn isolated(root: str, scratch: str, dir: str, tool: str, argv: Vec<str>, vars: Map<str, str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let launcher = "/usr/bin/bwrap"
+    if !(std.os.target() is .Linux) || !executable(launcher) {
+        fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
+    }
+    let cmd = std.sys.command(launcher)
+    cmd.env = .Some([])
+    cmd.args = ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for path in ["/bin", "/lib", "/lib64", "/usr/bin", "/usr/lib", "/usr/lib64", "/etc/ld.so.cache"] {
+        cmd.args.push("--ro-bind-try")
+        cmd.args.push(path.clone())
+        cmd.args.push(path.clone())
+    }
+    for path in [root.clone(), scratch.clone()] {
+        cmd.args.push("--bind")
+        cmd.args.push(path.clone())
+        cmd.args.push(path.clone())
+    }
+    cmd.args.push("--chdir")
+    cmd.args.push(dir.clone())
+    vars.for_each { key, value =>
+        cmd.args.push("--setenv")
+        cmd.args.push(key.clone())
+        cmd.args.push(value.clone())
+    }
+    cmd.args.push("--")
+    cmd.args.push(tool.clone())
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
     cmd
 }
 

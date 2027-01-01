@@ -17,7 +17,7 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = "${temp.path()}/root"
         weld.exec.staging.prepare(root, cas, inputs, owner, spec.outputs)?
-        let command = weld.exec.sandbox.command(root, "${temp.path()}/tmp", cmd, env, cwd, timeout_ms, tsets)?
+        let command = weld.exec.sandbox.command(root, "${temp.path()}/tmp", cmd, env, cwd, timeout_ms, tsets, spec.strict)?
         let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
         result.stdout = out.stdout.clone()
         result.stderr = out.stderr.clone()

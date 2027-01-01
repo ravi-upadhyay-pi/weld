@@ -30,3 +30,38 @@ test "render deduplicates transitive set nodes in preorder" {
 
     assert args == ["first", "src"]
 }
+
+test "strict_missing_launcher_refuses_process" {
+    provide { std.sys.MemFs } {
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/true")] }
+        let result = try command("/work", "/scratch", cmd, [], .None, .None, Map.new(), true)
+        assert result is .Err(e) && weld.error.format_error(e).contains("/usr/bin/bwrap")
+    }
+}
+
+test "strict_isolates_parent_and_child_or_refuses_launch" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return }
+        let temp = std.r#test.TempDir.with_prefix("weld-isolation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.make_dir_all("$root/private")?
+        std.sys.write_text("$root/private/input", "private")?
+        let script = """
+            test ! -r '$root/private/input' || exit 22
+            /bin/sh -c 'echo invalid > "$root/private/escaped"' && exit 23
+            echo done > result
+            """
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(script)] }
+        let isolated = command("$root/work", "$root/scratch", cmd, [], .None, .None, Map.new(), true)?
+        assert isolated.program == "/usr/bin/bwrap" && isolated.env == .Some([])
+        let result = std.sys.Process.run_status(isolated)?
+        assert !std.sys.Fs.exists("$root/private/escaped")?
+        if result.status == .Code(0) { assert std.sys.Fs.read_text("$root/work/result")? == "done\n" }
+        else {
+            // Restricted Linux builders may disallow user namespaces.
+            assert (result.stderr.contains("namespace") || result.stderr.contains("Operation not permitted")) && !std.sys.Fs.exists("$root/work/result")?
+        }
+    }
+}
