@@ -158,7 +158,6 @@ pub fn stage_inputs_with_writable_cwd(
 pub fn prepare_output_dirs(
     exec_root: &Path,
     owner: &ConfiguredLabel,
-    _action_idx: u32,
     outputs: &[DeclaredOutput],
 ) -> Result<()> {
     let output_root = exec_root.join(canonical_output_prefix(owner));
@@ -177,7 +176,6 @@ pub fn prepare_output_dirs(
 pub fn capture_outputs(
     exec_root: &Path,
     owner: &ConfiguredLabel,
-    _action_idx: u32,
     outputs: &[DeclaredOutput],
     cache: &LayeredCache,
 ) -> Result<BTreeMap<String, ArtifactValue>> {
@@ -205,7 +203,6 @@ pub fn capture_outputs(
 pub fn materialize_outputs(
     repo_root: &Path,
     owner: &ConfiguredLabel,
-    _action_idx: u32,
     outputs: &BTreeMap<String, ArtifactValue>,
     cache: &LayeredCache,
     stats: &mut Stats,
@@ -293,31 +290,50 @@ pub fn prune_stale_outputs(
     Ok(())
 }
 
-/// Returns the canonical path of a declared output inside `root`.
-pub fn declared_output_path(
-    root: &Path,
-    owner: &ConfiguredLabel,
-    _action_idx: u32,
-    output: &DeclaredOutput,
-) -> Result<PathBuf> {
-    Ok(root
-        .join(canonical_output_prefix(owner))
-        .join(normalize_rel_path(&output.short_path)?))
-}
-
 /// Rejects any symlink component strictly between `target` and `stop_at`.
 pub fn check_no_redirected_ancestors(target: &Path, stop_at: &Path) -> Result<()> {
-    for ancestor in target.ancestors().skip(1).take_while(|p| *p != stop_at) {
-        if let Ok(meta) = fs::symlink_metadata(ancestor)
-            && is_symlink_or_reparse(&meta)
-        {
-            bail!(
-                "output directory ancestor is a symlink: {}",
-                ancestor.display()
-            );
+    let rel = target.strip_prefix(stop_at).map_err(|_| {
+        anyhow!(
+            "output path '{}' is outside root '{}'",
+            target.display(),
+            stop_at.display()
+        )
+    })?;
+    let mut cursor = stop_at.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    for comp in parent.components() {
+        cursor.push(comp);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if is_symlink_or_reparse(&meta) => {
+                bail!(
+                    "output directory ancestor is a symlink: {}",
+                    cursor.display()
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(err).with_context(|| format!("stat ancestor {}", cursor.display()));
+            }
         }
     }
     Ok(())
+}
+
+pub(crate) fn has_dir_prefix(rel: &str, dirs: &BTreeSet<String>, include_self: bool) -> bool {
+    if include_self && dirs.contains(rel) {
+        return true;
+    }
+    let mut cursor = rel;
+    while let Some((parent, _)) = cursor.rsplit_once('/') {
+        if dirs.contains(parent) {
+            return true;
+        }
+        cursor = parent;
+    }
+    false
 }
 
 fn create_short_tmp_dir(fallback_parent: &Path) -> Result<(Option<TempDir>, PathBuf)> {
@@ -372,20 +388,6 @@ fn ensure_file_materialized(
     Ok(())
 }
 
-pub(crate) fn has_dir_prefix(rel: &str, dirs: &BTreeSet<String>, include_self: bool) -> bool {
-    if include_self && dirs.contains(rel) {
-        return true;
-    }
-    let mut cursor = rel;
-    while let Some((parent, _)) = cursor.rsplit_once('/') {
-        if dirs.contains(parent) {
-            return true;
-        }
-        cursor = parent;
-    }
-    false
-}
-
 fn is_same_or_within(path: &str, dir: &str) -> bool {
     path == dir
         || path
@@ -405,11 +407,14 @@ fn rel_slash_path(root: &Path, path: &Path) -> Result<String> {
 }
 
 fn read_link_utf8(path: &Path) -> Result<String> {
-    let target = fs::read_link(path)?;
-    target
+    let raw = fs::read_link(path)?
         .to_str()
         .map(ToString::to_string)
-        .ok_or_else(|| anyhow!("non-UTF-8 symlink target at {}", path.display()))
+        .ok_or_else(|| anyhow!("non-UTF-8 symlink target at {}", path.display()))?;
+    #[cfg(windows)]
+    return Ok(raw.replace('\\', "/"));
+    #[cfg(not(windows))]
+    Ok(raw)
 }
 
 fn capture_directory_within(
@@ -535,7 +540,6 @@ fn materialize_dir_output(
             continue;
         }
         let target_path = resolve_output_entry_path(dest, &rel)?;
-        ensure_parent_dir(&target_path)?;
         ensure_file_materialized(
             cache,
             &entry.digest,

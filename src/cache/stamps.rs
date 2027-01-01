@@ -4,9 +4,9 @@ use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -60,7 +60,10 @@ impl BlobStamp {
         let dev_ino = (0, 0);
         Self {
             size: meta.len(),
-            mtime: meta.modified().ok(),
+            mtime: meta
+                .modified()
+                .ok()
+                .filter(|mtime| mtime.duration_since(UNIX_EPOCH).is_ok()),
             #[cfg(unix)]
             ctime,
             dev_ino,
@@ -113,24 +116,18 @@ impl LocalCache {
         canonical_path: &Path,
         meta: &Metadata,
     ) -> Option<FileObservation> {
-        if self.force_verify {
-            return None;
-        }
         let key = canonical_path.to_string_lossy();
         self.lookup_cached_stamp(
-            &self.stamp_tables().source_stamps,
+            |tables| &tables.source_stamps,
             &key,
             BlobStamp::from_meta(meta),
         )
     }
 
     pub(crate) fn record_source_stamp(&self, canonical_path: &Path, meta: &Metadata, sha256: &str) {
-        if self.force_verify {
-            return;
-        }
         let key = canonical_path.to_string_lossy();
         self.record_cached_file(
-            &self.stamp_tables().source_stamps,
+            |tables| &tables.source_stamps,
             &key,
             BlobStamp::from_meta(meta),
             sha256,
@@ -138,24 +135,16 @@ impl LocalCache {
     }
 
     pub(crate) fn remove_source_stamp(&self, canonical_path: &Path) {
-        if self.force_verify || (self.stamps.get().is_none() && !self.stamps_path.is_file()) {
-            return;
-        }
         let key = canonical_path.to_string_lossy();
         self.remove_cached_file(|tables| &tables.source_stamps, key.as_ref());
     }
 
     pub(super) fn stamp_tables(&self) -> &StampTables {
         self.stamps.get_or_init(|| {
-            let (verified_blobs, host_stamps, source_stamps) = if self.force_verify {
-                (DashMap::new(), DashMap::new(), DashMap::new())
+            if self.force_verify {
+                StampTables::default()
             } else {
                 load_verified_stamps(&self.cas_dir, &self.stamps_path)
-            };
-            StampTables {
-                verified_blobs,
-                host_stamps,
-                source_stamps,
             }
         })
     }
@@ -167,14 +156,14 @@ impl LocalCache {
 
     fn lookup_cached_stamp(
         &self,
-        table: &DashMap<String, CachedFileStamp>,
+        select: fn(&StampTables) -> &DashMap<String, CachedFileStamp>,
         key: &str,
         stamp: BlobStamp,
     ) -> Option<FileObservation> {
         if self.force_verify || stamp.mtime.is_none() {
             return None;
         }
-        let cached = table.get(key)?;
+        let cached = select(self.stamp_tables()).get(key)?;
         if cached.stamp != stamp {
             return None;
         }
@@ -186,7 +175,7 @@ impl LocalCache {
 
     fn record_cached_file(
         &self,
-        table: &DashMap<String, CachedFileStamp>,
+        select: fn(&StampTables) -> &DashMap<String, CachedFileStamp>,
         key: &str,
         stamp: BlobStamp,
         sha256: &str,
@@ -194,7 +183,7 @@ impl LocalCache {
         if self.force_verify {
             return;
         }
-        table.insert(
+        select(self.stamp_tables()).insert(
             key.to_string(),
             CachedFileStamp {
                 stamp,
@@ -246,18 +235,15 @@ pub fn observe_host_file_with_cache(
     }
     let stamp = BlobStamp::from_meta(&meta);
     if let Some(local) = cache
-        && !local.force_verify
-        && let Some(obs) = local.lookup_cached_stamp(&local.stamp_tables().host_stamps, path, stamp)
+        && let Some(obs) = local.lookup_cached_stamp(|tables| &tables.host_stamps, path, stamp)
     {
         return Ok(obs);
     }
     let (sha256, _size) = sha256_file(Path::new(path))?;
     stats.files_hashed += 1;
     let executable = stamp.executable;
-    if let Some(local) = cache
-        && !local.force_verify
-    {
-        local.record_cached_file(&local.stamp_tables().host_stamps, path, stamp, &sha256);
+    if let Some(local) = cache {
+        local.record_cached_file(|tables| &tables.host_stamps, path, stamp, &sha256);
     }
     Ok(FileObservation::File { sha256, executable })
 }
@@ -271,40 +257,36 @@ fn sorted_file_stamps(table: &DashMap<String, CachedFileStamp>) -> Vec<(String, 
     entries
 }
 
-fn load_verified_stamps(
-    cas_dir: &Path,
-    stamps_path: &Path,
-) -> (
-    DashMap<PathBuf, BlobStamp>,
-    DashMap<String, CachedFileStamp>,
-    DashMap<String, CachedFileStamp>,
-) {
+fn load_verified_stamps(cas_dir: &Path, stamps_path: &Path) -> StampTables {
     let Ok(bytes) = fs::read(stamps_path) else {
-        return (DashMap::new(), DashMap::new(), DashMap::new());
+        return StampTables::default();
     };
     let Ok(persisted) = postcard::from_bytes::<PersistedStamps>(&bytes) else {
-        return (DashMap::new(), DashMap::new(), DashMap::new());
+        return StampTables::default();
     };
     if persisted.version != STAMP_CACHE_VERSION {
-        return (DashMap::new(), DashMap::new(), DashMap::new());
+        return StampTables::default();
     }
-    let blobs = DashMap::with_capacity(persisted.entries.len());
-    let hosts = DashMap::with_capacity(persisted.host_entries.len());
-    let sources = DashMap::with_capacity(persisted.source_entries.len());
+    let verified_blobs = DashMap::with_capacity(persisted.entries.len());
+    let host_stamps = DashMap::with_capacity(persisted.host_entries.len());
+    let source_stamps = DashMap::with_capacity(persisted.source_entries.len());
     for (rel, stamp) in persisted.entries {
         let Ok(norm) = normalize_rel_path(&rel) else {
             continue;
         };
-        let full_path = norm
-            .split('/')
-            .fold(cas_dir.to_path_buf(), |path, part| path.join(part));
-        blobs.insert(full_path, stamp);
+        let mut full_path = cas_dir.to_path_buf();
+        full_path.extend(norm.split('/'));
+        verified_blobs.insert(full_path, stamp);
     }
     for (path, entry) in persisted.host_entries {
-        hosts.insert(path, entry);
+        host_stamps.insert(path, entry);
     }
     for (path, entry) in persisted.source_entries {
-        sources.insert(path, entry);
+        source_stamps.insert(path, entry);
     }
-    (blobs, hosts, sources)
+    StampTables {
+        verified_blobs,
+        host_stamps,
+        source_stamps,
+    }
 }

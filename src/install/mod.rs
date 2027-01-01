@@ -9,10 +9,7 @@ use std::io;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -23,6 +20,7 @@ use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
+use tempfile::Builder;
 
 use crate::cache::local::LocalCache;
 use crate::exec::staging::has_dir_prefix;
@@ -55,7 +53,6 @@ const BUNDLES_DIR: &str = "bundles";
 const MAX_INSTALL_NAME_LEN: usize = 128;
 const BUNDLE_DIGEST_PREFIX_LEN: usize = 12;
 const SENTINEL_BUNDLE_ROOT: &str = "__WELD_INSTALL_ROOT__";
-static BUNDLE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persisted manifest tracking all tools installed under an install root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,12 +99,7 @@ pub struct InstallRequest<'a> {
 
 /// Resolves the root directory holding `manifest.json`, `.lock`, and immutable bundles.
 pub fn install_root_dir() -> Result<PathBuf> {
-    if let Some(explicit) = non_empty_env_os("WELD_INSTALL_DIR") {
-        return Ok(PathBuf::from(explicit));
-    }
-    user_data_base_dir()
-        .map(|base| base.join("installs"))
-        .ok_or_else(|| anyhow!("cannot determine install directory: set WELD_INSTALL_DIR or HOME"))
+    install_root_dir_from(&|name| non_empty_env_os(name))
 }
 
 /// Resolves the destination bin directory with precedence CLI `--bin-dir` > config `install(bin_dir)` > platform default.
@@ -118,44 +110,21 @@ pub fn resolve_bin_dir(
     resolve_bin_dir_from(cli_bin_dir, config_bin_dir, &|name| non_empty_env_os(name))
 }
 
-fn resolve_bin_dir_from(
-    cli_bin_dir: Option<&Path>,
-    config_bin_dir: Option<&str>,
-    env_lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Result<PathBuf> {
-    let raw = if let Some(cli_dir) = cli_bin_dir {
-        if cli_dir.as_os_str().is_empty() {
-            bail!("--bin-dir must not be empty");
-        }
-        cli_dir.to_path_buf()
-    } else if let Some(cfg_dir) = config_bin_dir {
-        if cfg_dir.trim().is_empty() {
-            bail!("install(bin_dir = ...) must not be empty");
-        }
-        expand_tilde_from(cfg_dir, env_lookup)?
-    } else {
-        default_bin_dir_from(env_lookup)?
-    };
-    if raw.is_absolute() {
-        return Ok(raw);
-    }
-    Ok(env::current_dir()?.join(raw))
-}
-
-/// Validates an installed executable name against path separators, traversal, whitespace, and leading flags.
+/// Validates an installed executable name against path separators, reserved characters, traversal, whitespace, and leading flags.
 pub fn validate_install_name(name: &str) -> Result<()> {
     let invalid = name.is_empty()
         || name.chars().count() > MAX_INSTALL_NAME_LEN
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
         || name.contains("..")
-        || name.chars().any(char::is_whitespace)
         || name.starts_with('.')
-        || name.starts_with('-');
+        || name.starts_with('-')
+        || name.chars().any(|ch| {
+            ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        });
     if invalid {
         bail!(
-            "invalid install name '{name}': must be 1-{MAX_INSTALL_NAME_LEN} chars with no path separators, '..', whitespace, NUL, or leading '.'/'-'"
+            "invalid install name '{name}': must be 1-{MAX_INSTALL_NAME_LEN} chars with no path separators, reserved characters (<>:\"/\\|?*), control chars, '..', whitespace, or leading '.'/'-'"
         );
     }
     Ok(())
@@ -169,13 +138,6 @@ pub fn is_dir_on_path(dir: &Path) -> bool {
     is_dir_on_path_value(dir, &raw_path)
 }
 
-fn is_dir_on_path_value(dir: &Path, raw_path: &OsString) -> bool {
-    let target = normalized_abs_path(dir);
-    env::split_paths(raw_path)
-        .filter(|entry| !entry.as_os_str().is_empty())
-        .any(|entry| normalized_abs_path(&entry) == target)
-}
-
 /// Atomically installs a prepared tool binary or bundle under the exclusive install root lock.
 /// Returns the recorded `InstalledTool` and `true` when replacing a previously installed entry.
 pub fn commit_install(
@@ -185,9 +147,11 @@ pub fn commit_install(
     resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
 ) -> Result<(InstalledTool, bool)> {
     validate_install_name(req.name)?;
-    let _lock = lock_install_root(req.install_root)?;
-    let mut manifest = load_manifest(req.install_root)?;
-    let bin_path = req.bin_dir.join(target_bin_file_name(req.name, &prepared));
+    let install_root = absolutize_path(req.install_root.to_path_buf())?;
+    let bin_dir = absolutize_path(req.bin_dir.to_path_buf())?;
+    let _lock = lock_install_root(&install_root)?;
+    let mut manifest = load_manifest(&install_root)?;
+    let bin_path = bin_dir.join(target_bin_file_name(req.name, &prepared));
     check_install_destination(&manifest, req, &bin_path)?;
     let previous = manifest.installs.get(req.name).cloned();
     let (kind, bundle_dir, digest) = match prepared {
@@ -202,7 +166,7 @@ pub fn commit_install(
             artifacts,
         } => {
             let (dir, digest) = install_bundle(
-                req.install_root,
+                &install_root,
                 req.name,
                 &bin_path,
                 &cmd_spec,
@@ -224,7 +188,7 @@ pub fn commit_install(
         installed_at_unix_secs: unix_timestamp_secs(),
     };
     manifest.installs.insert(req.name.to_string(), tool.clone());
-    save_manifest(req.install_root, &manifest)?;
+    save_manifest(&install_root, &manifest)?;
     if let Some(old) = previous.as_ref() {
         cleanup_replaced_install(old, &bin_path, bundle_dir.as_deref())?;
     }
@@ -253,6 +217,50 @@ pub fn uninstall_tool(install_root: &Path, name: &str) -> Result<InstalledTool> 
     }
     save_manifest(install_root, &manifest)?;
     Ok(removed)
+}
+
+fn install_root_dir_from(env_lookup: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    if let Some(explicit) = env_lookup("WELD_INSTALL_DIR").filter(|val| !val.is_empty()) {
+        return absolutize_path(PathBuf::from(explicit));
+    }
+    user_data_base_dir()
+        .map(|base| base.join("installs"))
+        .ok_or_else(|| anyhow!("cannot determine install directory: set WELD_INSTALL_DIR or HOME"))
+}
+
+fn resolve_bin_dir_from(
+    cli_bin_dir: Option<&Path>,
+    config_bin_dir: Option<&str>,
+    env_lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf> {
+    let raw = if let Some(cli_dir) = cli_bin_dir {
+        if cli_dir.as_os_str().is_empty() {
+            bail!("--bin-dir must not be empty");
+        }
+        cli_dir.to_path_buf()
+    } else if let Some(cfg_dir) = config_bin_dir {
+        if cfg_dir.trim().is_empty() {
+            bail!("install(bin_dir = ...) must not be empty");
+        }
+        expand_tilde_from(cfg_dir, env_lookup)?
+    } else {
+        default_bin_dir_from(env_lookup)?
+    };
+    absolutize_path(raw)
+}
+
+fn is_dir_on_path_value(dir: &Path, raw_path: &OsString) -> bool {
+    let target = normalized_abs_path(dir);
+    env::split_paths(raw_path)
+        .filter(|entry| !entry.as_os_str().is_empty())
+        .any(|entry| normalized_abs_path(&entry) == target)
+}
+
+fn absolutize_path(path: PathBuf) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    Ok(env::current_dir()?.join(path))
 }
 
 fn install_single_file(
@@ -323,28 +331,25 @@ fn stage_bundle_atomic(
         .parent()
         .ok_or_else(|| anyhow!("bundle path '{}' has no parent", bundle_dir.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
-    let seq = BUNDLE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = parent.join(format!(".tmp-{}-{seq}", process::id()));
-    remove_if_exists(&tmp_dir)?;
-    fs::create_dir_all(&tmp_dir).with_context(|| format!("create dir {}", tmp_dir.display()))?;
-    let mut cleanup = TempDirCleanup {
-        path: &tmp_dir,
-        armed: true,
-    };
-    stage_bundle_artifacts(&tmp_dir, artifacts, cache)?;
-    if let Err(err) = fs::rename(&tmp_dir, bundle_dir) {
+    let tmp = Builder::new()
+        .prefix(".tmp-")
+        .tempdir_in(parent)
+        .with_context(|| format!("create temp dir in {}", parent.display()))?;
+    stage_bundle_artifacts(tmp.path(), artifacts, cache)?;
+    let staged = tmp.keep();
+    if let Err(err) = fs::rename(&staged, bundle_dir) {
+        let _ = remove_if_exists(&staged);
         if bundle_dir.is_dir() {
             return Ok(());
         }
         return Err(err).with_context(|| {
             format!(
                 "install bundle {} -> {}",
-                tmp_dir.display(),
+                staged.display(),
                 bundle_dir.display()
             )
         });
     }
-    cleanup.armed = false;
     Ok(())
 }
 
@@ -554,7 +559,7 @@ fn cleanup_replaced_install(
         remove_if_exists(&old.bin_path)?;
     }
     if let Some(old_bundle) = &old.bundle_dir
-        && new_bundle_dir != Some(old_bundle.as_path())
+        && !new_bundle_dir.is_some_and(|new_bundle| same_path_normalized(old_bundle, new_bundle))
     {
         remove_bundle_and_empty_parent(old_bundle)?;
     }
@@ -647,8 +652,8 @@ fn home_dir_from(env_lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathB
     #[cfg(windows)]
     {
         env_lookup("USERPROFILE")
-            .or_else(|| env_lookup("HOME"))
             .filter(|val| !val.is_empty())
+            .or_else(|| env_lookup("HOME").filter(|val| !val.is_empty()))
             .map(PathBuf::from)
     }
     #[cfg(not(windows))]
@@ -692,19 +697,6 @@ fn unix_timestamp_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-struct TempDirCleanup<'a> {
-    path: &'a Path,
-    armed: bool,
-}
-
-impl Drop for TempDirCleanup<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = remove_if_exists(self.path);
-        }
-    }
 }
 
 #[cfg(test)]

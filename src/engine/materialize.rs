@@ -124,24 +124,8 @@ impl CommandSession<'_> {
         skip_materialized: &BTreeSet<ArtifactId>,
         stack: &CallStack,
     ) -> Result<Vec<BuiltOutput>> {
-        let mut visited_written = BTreeSet::new();
-        let mut resolved_map = BTreeMap::new();
         let mut sink = Vec::new();
-        for id in ids {
-            if !resolved_map.contains_key(id) {
-                sink.clear();
-                let val = self.resolve_artifact_value_deferred(id, stack, &mut sink)?;
-                resolved_map.insert(id.clone(), val);
-            }
-            sink.clear();
-            self.collect_transitive_written_inputs_deferred(
-                id,
-                stack,
-                &mut visited_written,
-                &mut sink,
-                &mut resolved_map,
-            )?;
-        }
+        let mut resolved_map = self.resolve_inputs_deferred(ids.to_vec(), stack, &mut sink)?;
         resolved_map.retain(|id, _| !skip_materialized.contains(id));
         let (mut out, action_groups) =
             self.group_resolved_artifacts(display_label, resolved_map, stack)?;
@@ -338,11 +322,10 @@ impl CommandSession<'_> {
         out: &mut Vec<BuiltOutput>,
     ) -> Result<()> {
         let mut stats_delta = Stats::default();
-        for ((owner, action_idx), outputs) in action_groups {
+        for ((owner, _action_idx), outputs) in action_groups {
             let mut built = materialize_outputs(
                 &self.runtime.root_repo_dir,
                 &owner,
-                action_idx,
                 &outputs,
                 &self.cache,
                 &mut stats_delta,
@@ -449,12 +432,13 @@ impl CommandSession<'_> {
             }
             .into());
         };
-        let compared = if sub_path.is_empty() {
-            new_val.clone()
+        let matches = if sub_path.is_empty() {
+            new_val.semantic_eq(value)
         } else {
-            project_tree_subpath(new_val, sub_path)?
+            project_tree_subpath(new_val, sub_path)
+                .is_ok_and(|projected| projected.semantic_eq(value))
         };
-        if !compared.semantic_eq(value) {
+        if !matches {
             return Err(EvictionDigestChanged {
                 producer_key: encoded,
                 rel_path: entry_rel_path(short_path, sub_path),
@@ -612,16 +596,20 @@ pub(super) fn project_tree_subpath(value: &ArtifactValue, sub_path: &str) -> Res
         });
     }
     let prefix = format!("{norm}/");
+    let start = manifest
+        .entries
+        .partition_point(|entry| entry.rel_path.as_str() < prefix.as_str());
     let mut entries = Vec::new();
-    for entry in manifest.entries.iter() {
-        if let Some(tail) = entry.rel_path.strip_prefix(&prefix) {
-            entries.push(TreeEntry {
-                rel_path: tail.to_string(),
-                digest: entry.digest.clone(),
-                executable: entry.executable,
-                symlink_target: entry.symlink_target.clone(),
-            });
-        }
+    for entry in &manifest.entries[start..] {
+        let Some(tail) = entry.rel_path.strip_prefix(&prefix) else {
+            break;
+        };
+        entries.push(TreeEntry {
+            rel_path: tail.to_string(),
+            digest: entry.digest.clone(),
+            executable: entry.executable,
+            symlink_target: entry.symlink_target.clone(),
+        });
     }
     if entries.is_empty() {
         bail!("subpath '{norm}' not found in directory artifact");

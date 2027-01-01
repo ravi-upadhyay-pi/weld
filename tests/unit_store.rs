@@ -1466,7 +1466,9 @@ fn graph_session_clock_eviction_caps_clean_nodes_preserves_dirty_and_reloads_fro
         .promote_node_valid(&promoted_key, run_1 + 1)
         .unwrap();
     let suspect_key = clean_keys[1].clone();
-    session.mark_single_suspect(&suspect_key).unwrap();
+    session
+        .mark_single_suspect(&suspect_key, &mut None)
+        .unwrap();
     session.set_max_cached_nodes(8);
 
     // Act: trigger clock eviction on begin_run, reload evicted clean entries, then commit pinned writes.
@@ -2362,4 +2364,48 @@ fn collect_frontier_cas_refs_keeps_mutable_and_projected_boundary_evicting_immut
     assert!(refs.actions.contains(&boundary_digest));
     assert!(!refs.actions.contains(&internal_digest));
     assert!(store.get_node(&internal_key.encode()).unwrap().is_some());
+}
+
+#[test]
+fn mark_downstream_suspect_cte_skips_valueless_failed_node() {
+    // Arrange: persist n1 (Failed, value=None) -> n0 (Valid), then reopen so n1 is uncached.
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("graph.db");
+    let root = dir.path().to_string_lossy().to_string();
+    let first = GraphSession::open(&db_path, &root).unwrap();
+    let run_id = first.run_id();
+    first
+        .put_node(
+            valid_node(b"n0".to_vec(), KeyKind::SourceFile, 1, run_id),
+            Some(Arc::from([])),
+        )
+        .unwrap();
+    first
+        .put_node(
+            NodeRecord {
+                key: b"n1".to_vec(),
+                kind: KeyKind::ActionExec,
+                state: NodeState::Failed,
+                value_rev: 2,
+                value: None,
+                error: Some("boom".to_string()),
+                updated_run_id: run_id,
+            },
+            Some(Arc::from([Edge {
+                dep_key: b"n0".to_vec(),
+                ordinal: 0,
+                observed_rev: 1,
+            }])),
+        )
+        .unwrap();
+    first.commit().unwrap();
+
+    // Act: reopen with empty dirty_edge_keys (CTE path) and mark downstream of n0 suspect.
+    let second = GraphSession::open(&db_path, &root).unwrap();
+    let marked = second.mark_downstream_suspect(&[b"n0".to_vec()]).unwrap();
+    let state = second.get_node_state(b"n1").unwrap();
+
+    // Assert: valueless Failed row is omitted by the CTE and reports None from get_node_state.
+    assert_eq!(marked, 0);
+    assert_eq!(state, None);
 }

@@ -10,7 +10,6 @@ use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
-use serde_json::json;
 
 use crate::config::PlatformSpec;
 use crate::exec::canonical_cmd_args;
@@ -229,21 +228,34 @@ pub fn verdict_from_batch_entry(
 }
 
 /// Precomputed case-invariant digest state shared across all cases of one mapped test execution.
-pub struct PreparedMapDigest<'a> {
-    map_name: &'a str,
-    run_cmd: JsonValue,
-    env: BTreeMap<&'a str, JsonValue>,
-    uncovered_inputs: BTreeMap<String, JsonValue>,
-    platform: &'a PlatformSpec,
+pub struct PreparedMapDigest {
+    invariant_digest: String,
     by_path: BTreeMap<String, JsonValue>,
 }
 
-impl<'a> PreparedMapDigest<'a> {
-    /// Precomputes the case-invariant fields and input lookup map for `spec`.
+#[derive(Serialize)]
+struct InvariantDigestPayload<'a> {
+    map_name: &'a str,
+    run_cmd: JsonValue,
+    env: BTreeMap<&'a str, JsonValue>,
+    uncovered_inputs: BTreeMap<&'a str, &'a JsonValue>,
+    platform: &'a PlatformSpec,
+}
+
+#[derive(Serialize)]
+struct CaseDigestPayload<'a> {
+    invariant_digest: &'a str,
+    case_id: &'a str,
+    fingerprint: &'a str,
+    case_inputs: Vec<(&'a str, &'a JsonValue)>,
+}
+
+impl PreparedMapDigest {
+    /// Precomputes and hashes the case-invariant fields and input lookup map for `spec`.
     pub fn new(
-        spec: &'a MapSpec,
-        inputs: &'a BTreeMap<ArtifactId, ArtifactValue>,
-        platform: &'a PlatformSpec,
+        spec: &MapSpec,
+        inputs: &BTreeMap<ArtifactId, ArtifactValue>,
+        platform: &PlatformSpec,
         resolve_tset: &impl Fn(&str) -> Option<Arc<TSetNode>>,
     ) -> Result<Self> {
         let covered: BTreeSet<&ArtifactId> = spec.fingerprint_covered_inputs.iter().collect();
@@ -255,22 +267,29 @@ impl<'a> PreparedMapDigest<'a> {
                 );
             }
         }
-        let mut uncovered_inputs = BTreeMap::new();
         let mut by_path = BTreeMap::new();
+        let mut uncovered_keys = Vec::new();
         for (id, val) in inputs {
             let rel = id.canonical_rel_path();
-            let summary = val.digest_summary();
             if !covered.contains(id) {
-                uncovered_inputs.insert(rel.clone(), summary.clone());
+                uncovered_keys.push(rel.clone());
             }
-            by_path.insert(rel, summary);
+            by_path.insert(rel, val.digest_summary());
         }
-        Ok(Self {
+        let uncovered_inputs: BTreeMap<&str, &JsonValue> = uncovered_keys
+            .iter()
+            .map(|rel| (rel.as_str(), &by_path[rel.as_str()]))
+            .collect();
+        let invariant_payload = InvariantDigestPayload {
             map_name: &spec.map_name,
             run_cmd: canonical_cmd_args(&spec.run_cmd, resolve_tset),
             env: canonical_cmd_env(&spec.env, resolve_tset),
             uncovered_inputs,
             platform,
+        };
+        let invariant_digest = sha256_bytes(&serde_json::to_vec(&invariant_payload)?);
+        Ok(Self {
+            invariant_digest,
             by_path,
         })
     }
@@ -290,16 +309,12 @@ impl<'a> PreparedMapDigest<'a> {
             };
             case_inputs.push((rel, summary));
         }
-        let payload = json!({
-            "map_name": self.map_name,
-            "run_cmd": self.run_cmd,
-            "env": self.env,
-            "case_id": case.id,
-            "fingerprint": case.fingerprint,
-            "case_inputs": case_inputs,
-            "uncovered_inputs": self.uncovered_inputs,
-            "platform": self.platform,
-        });
+        let payload = CaseDigestPayload {
+            invariant_digest: &self.invariant_digest,
+            case_id: &case.id,
+            fingerprint: &case.fingerprint,
+            case_inputs,
+        };
         Ok(sha256_bytes(&serde_json::to_vec(&payload)?))
     }
 }

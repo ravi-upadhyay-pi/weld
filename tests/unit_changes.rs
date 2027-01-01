@@ -1,5 +1,7 @@
 #[cfg(unix)]
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
 use std::fs;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -10,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1060,8 +1063,9 @@ fn reconcile_non_git_repo_unchanged_files_skips_rehash_via_stat_stamp() {
     )
     .unwrap();
 
-    // Assert: rehash fallback hits persisted stat stamp and avoids re-hashing unchanged files.
-    assert_eq!(warm_init_stats.files_hashed, 1);
+    // Assert: first reconcile populates stat stamp and subsequent reconciles skip re-hashing.
+    assert_eq!(cold_stats.files_hashed, 1);
+    assert_eq!(warm_init_stats.files_hashed, 0);
     assert_eq!(outcome.mode, "rehash_fallback");
     assert_eq!(second_stats.files_hashed, 0);
     assert!(outcome.changed_keys.is_empty());
@@ -1495,4 +1499,172 @@ fn watch_change_source_checkout_rev_roundtrip_triggers_full_rescan() {
     assert_ne!(outcome.mode, "watcher_clean");
     let baseline = store.get_baseline(&RepoId::root()).unwrap();
     assert_eq!(baseline.checkout_rev, None);
+}
+
+fn setup_repo_with_gitlink(repo: &Path, gitlink_name: &str) -> (PathBuf, Vec<u8>) {
+    init_git_repo(repo);
+    let sub = repo.join(gitlink_name);
+    fs::create_dir_all(&sub).unwrap();
+    init_git_repo(&sub);
+    fs::write(sub.join("data.txt"), "v1").unwrap();
+    commit_all(&sub, "sub init");
+    run_git(
+        repo,
+        &[
+            "--literal-pathspecs",
+            "-c",
+            "advice.addEmbeddedRepo=false",
+            "add",
+            "--",
+            gitlink_name,
+        ],
+    );
+    run_git(repo, &["commit", "-q", "-m", "add gitlink"]);
+    let db_path = repo.join("weld-out/state/graph.db");
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let mut stats = Stats::default();
+    reconcile_repo(&RepoId::root(), repo, None, &store, &mut stats).unwrap();
+    let key = record_source_file(repo, &store, &format!("{gitlink_name}/data.txt"));
+    store.commit().unwrap();
+    (db_path, key)
+}
+
+#[test]
+fn reconcile_repo_gitlink_replaced_by_file_falls_back_to_rehash() {
+    // Arrange: tracked gitlink `vendor/` with persisted `vendor/data.txt`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    let (db_path, key) = setup_repo_with_gitlink(&repo, "vendor");
+    let vendor = repo.join("vendor");
+    fs::remove_dir_all(&vendor).unwrap();
+    fs::write(&vendor, "now a regular file").unwrap();
+
+    // Act: reconcile after gitlink `T` typechange to a regular file.
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let mut stats = Stats::default();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+
+    // Assert: gitlink promotion triggers rehash fallback and invalidates `vendor/data.txt`.
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert_eq!(outcome.changed_keys, vec![key]);
+}
+
+#[test]
+fn reconcile_repo_gitlink_staged_delete_and_untracked_file_falls_back_to_rehash() {
+    // Arrange: tracked gitlink `vendor/` staged for deletion and replaced by an untracked file.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    let (db_path, key) = setup_repo_with_gitlink(&repo, "vendor");
+    let vendor = repo.join("vendor");
+    run_git(&repo, &["rm", "-q", "-f", "--cached", "vendor"]);
+    fs::remove_dir_all(&vendor).unwrap();
+    fs::write(&vendor, "untracked replacement").unwrap();
+
+    // Act: reconcile after staged `D` + untracked file at the former gitlink path.
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let mut stats = Stats::default();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+
+    // Assert: gitlink promotion triggers rehash fallback and invalidates `vendor/data.txt`.
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert_eq!(outcome.changed_keys, vec![key]);
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_repo_gitlink_with_pathspec_magic_name_falls_back_to_rehash() {
+    // Arrange: tracked gitlink whose name begins with Git pathspec magic `:(exclude)sub`.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    let (db_path, key) = setup_repo_with_gitlink(&repo, ":(exclude)sub");
+    let sub = repo.join(":(exclude)sub");
+    fs::remove_dir_all(&sub).unwrap();
+    fs::write(&sub, "replacement file").unwrap();
+
+    // Act: reconcile after replacing the pathspec-magic gitlink with a regular file.
+    let store = GraphSession::open(&db_path, &repo.to_string_lossy()).unwrap();
+    let mut stats = Stats::default();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+
+    // Assert: `--literal-pathspecs` preserves gitlink detection and invalidates `:(exclude)sub/data.txt`.
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert_eq!(outcome.changed_keys, vec![key]);
+}
+
+#[test]
+fn reconcile_repo_missing_baseline_with_existing_observation_rehashes_instead_of_cold() {
+    // Arrange: persisted `a.txt` observation with no saved baseline in the store.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("a.txt"), "v1").unwrap();
+    commit_all(&repo, "init");
+    let store =
+        GraphSession::open(&repo.join("weld-out/graph.db"), &repo.to_string_lossy()).unwrap();
+    let a_key = record_source_file(&repo, &store, "a.txt");
+    fs::write(repo.join("a.txt"), "v2").unwrap();
+
+    // Act: reconcile without a saved baseline.
+    let mut stats = Stats::default();
+    let outcome = reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats).unwrap();
+
+    // Assert: pre-existing observations are rehashed instead of silently sealed as cold.
+    assert_eq!(outcome.mode, "rehash_fallback");
+    assert_eq!(outcome.changed_keys, vec![a_key]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_wait_for_changes_max_duration_does_not_panic() {
+    // Arrange: watched repo and a cancel flag tripped by a background thread.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    let store =
+        GraphSession::open(&repo.join("weld-out/graph.db"), &repo.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        cancel_worker.store(true, Ordering::Release);
+    });
+
+    // Act: wait with `Duration::MAX` for both debounce and timeout.
+    let status = watcher.wait_for_changes(Duration::MAX, Duration::MAX, &cancel);
+    stopper.join().unwrap();
+
+    // Assert: checked deadline arithmetic avoids panic and honors cancellation.
+    assert_eq!(status, WatchWaitStatus::Cancelled);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_change_source_new_subdir_with_non_utf8_entry_overflows_to_rehash() {
+    // Arrange: watched non-git repo with a persisted `a.txt` observation.
+    let dir = tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    fs::write(repo.join("a.txt"), "v1").unwrap();
+    let store =
+        GraphSession::open(&repo.join("weld-out/graph.db"), &repo.to_string_lossy()).unwrap();
+    let watcher = super::WatchChangeSource::new();
+    let mut stats = Stats::default();
+    let _ = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
+        .unwrap();
+    let _ = record_source_file(&repo, &store, "a.txt");
+    let subdir = repo.join("sub");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(subdir.join(OsStr::from_bytes(b"bad-\xff.txt")), "x").unwrap();
+
+    // Act: reconcile after creating a subdirectory containing a non-UTF-8 filename.
+    let outcome = watcher
+        .reconcile_repo(&RepoId::root(), &repo, None, &store, &mut stats)
+        .unwrap();
+
+    // Assert: non-UTF-8 entry in a new subdirectory overflows instead of mangling with U+FFFD.
+    assert_eq!(outcome.mode, "rehash_fallback");
 }

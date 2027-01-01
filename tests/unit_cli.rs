@@ -266,10 +266,10 @@ fn ui_flag_parses_all_modes_and_rejects_legacy_progress() {
 
     // Assert: --ui parses every variant and --progress is rejected.
     assert_eq!(default_cli.ui, None);
-    assert_eq!(interactive_cli.ui, Some(UiArg::Interactive));
-    assert_eq!(agent_cli.ui, Some(UiArg::Agent));
-    assert_eq!(ci_cli.ui, Some(UiArg::Ci));
-    assert_eq!(quiet_cli.ui, Some(UiArg::Quiet));
+    assert_eq!(interactive_cli.ui, Some(UiMode::Interactive));
+    assert_eq!(agent_cli.ui, Some(UiMode::Agent));
+    assert_eq!(ci_cli.ui, Some(UiMode::Ci));
+    assert_eq!(quiet_cli.ui, Some(UiMode::Quiet));
     assert!(legacy_err.is_err());
 }
 
@@ -751,8 +751,8 @@ fn persistence_watcher_and_state_flush_parse_flags() {
     let flush_ok = matches!(flush_cli.command, Command::State(StateCommand::Flush));
 
     // Assert: flags and subcommand map directly to expected enum variants.
-    assert_eq!(build_cli.persistence, Some(PersistenceArg::OnDemand));
-    assert_eq!(build_cli.watcher, Some(WatcherArg::Vcs));
+    assert_eq!(build_cli.persistence, Some(PersistencePolicy::OnDemand));
+    assert_eq!(build_cli.watcher, Some(WatcherMode::Vcs));
     assert!(flush_ok);
 }
 
@@ -1062,4 +1062,71 @@ fn write_repo_inspect_and_workspace_status_target_explicit_writer() {
         String::from_utf8(ws_buf).unwrap(),
         "Workspace: /tmp/ws\n  members: app\n"
     );
+}
+
+#[test]
+fn write_command_output_quiet_failed_test_prints_diagnostics() {
+    // Arrange: failed test output with one passing target and one failing case.
+    let output = CommandOutput {
+        command: "test".to_string(),
+        ok: false,
+        error: None,
+        failure: None,
+        targets: vec!["//:ok_test".to_string(), "//:bad_test".to_string()],
+        aquery_actions: Vec::new(),
+        materialized: Vec::new(),
+        test_reports: vec![
+            TargetTestReport {
+                label: "//:ok_test".to_string(),
+                passed: true,
+                cases: vec![TestCaseReport {
+                    id: "pass_case".to_string(),
+                    outcome: TestOutcome::Pass,
+                    cached: false,
+                    diagnostics: String::new(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                    origin_run_id: 1,
+                }],
+            },
+            TargetTestReport {
+                label: "//:bad_test".to_string(),
+                passed: false,
+                cases: vec![TestCaseReport {
+                    id: "fail_case".to_string(),
+                    outcome: TestOutcome::Fail,
+                    cached: false,
+                    diagnostics: "expected 1 got 2".to_string(),
+                    stdout: String::new(),
+                    stderr: "assertion failed\n".to_string(),
+                    duration_ms: 2,
+                    origin_run_id: 1,
+                }],
+            },
+        ],
+        clean_report: None,
+        install_report: None,
+        run_exit_code: None,
+        stats: Stats::default(),
+    };
+    let quiet = UiContext {
+        mode: ResolvedUi::Quiet,
+        color: false,
+        github_actions: false,
+        term_width: 80,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    // Act: render the failed test result in Quiet mode.
+    write_command_output(&output, quiet, false, false, None, &mut out, &mut err);
+
+    // Assert: failing test diagnostics appear on stderr while stdout stays empty and passing targets are omitted.
+    let err_text = String::from_utf8(err).unwrap();
+    assert!(out.is_empty());
+    assert!(!err_text.contains("//:ok_test"));
+    assert!(err_text.contains("FAIL //:bad_test"));
+    assert!(err_text.contains("[FAIL] fail_case"));
+    assert!(err_text.contains("expected 1 got 2"));
+    assert!(err_text.contains("assertion failed"));
 }

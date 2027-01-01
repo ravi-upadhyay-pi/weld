@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,6 +26,10 @@ pub fn normalize_declared_action_indices(
         for (short_path, idx) in &dyn_spec.output_action_indices {
             owner_idx.insert(short_path.clone(), *idx);
         }
+    }
+    if owner_idx.is_empty() {
+        retain_reachable_tset_nodes(tset_nodes, |roots| analysis.collect_tset_ids(roots));
+        return;
     }
     let rewrite = |id: &mut ArtifactId| rewrite_artifact_owner_idx(id, current_owner, &owner_idx);
     let id_remap = normalize_tset_nodes(tset_nodes, &rewrite);
@@ -69,6 +72,14 @@ pub fn normalize_dynamic_tset_nodes(
     current_owner: &ConfiguredLabel,
 ) {
     let owner_idx = collect_action_output_indices(actions);
+    if owner_idx.is_empty() {
+        retain_reachable_tset_nodes(tset_nodes, |roots| {
+            for action in actions.iter() {
+                action.kind.collect_tset_ids(roots);
+            }
+        });
+        return;
+    }
     let rewrite = |id: &mut ArtifactId| rewrite_artifact_owner_idx(id, current_owner, &owner_idx);
     let id_remap = normalize_tset_nodes(tset_nodes, &rewrite);
     for action in actions.iter_mut() {
@@ -81,8 +92,8 @@ pub fn normalize_dynamic_tset_nodes(
     });
 }
 
-fn collect_action_output_indices(actions: &[ActionSpec]) -> BTreeMap<String, u32> {
-    let mut owner_idx = BTreeMap::new();
+fn collect_action_output_indices(actions: &[ActionSpec]) -> HashMap<String, u32> {
+    let mut owner_idx = HashMap::new();
     for action in actions {
         for output in &action.outputs {
             owner_idx.insert(output.short_path.clone(), action.idx);
@@ -94,8 +105,8 @@ fn collect_action_output_indices(actions: &[ActionSpec]) -> BTreeMap<String, u32
 fn normalize_tset_nodes(
     tset_nodes: &mut [(String, Arc<TSetNode>)],
     rewrite: &impl Fn(&mut ArtifactId) -> bool,
-) -> BTreeMap<String, String> {
-    let mut id_remap: BTreeMap<String, String> = BTreeMap::new();
+) -> HashMap<String, String> {
+    let mut id_remap: HashMap<String, String> = HashMap::new();
     for (old_id, node_arc) in tset_nodes.iter_mut() {
         let updated = Arc::make_mut(node_arc);
         let mut changed = false;
@@ -128,7 +139,7 @@ fn normalize_tset_nodes(
 fn rewrite_action_artifacts(
     kind: &mut ActionKind,
     rewrite: &impl Fn(&mut ArtifactId) -> bool,
-    id_remap: &BTreeMap<String, String>,
+    id_remap: &HashMap<String, String>,
 ) {
     match kind {
         ActionKind::Run { cmd, env, cwd, .. } => {
@@ -177,7 +188,7 @@ fn rewrite_action_artifacts(
 fn rewrite_provider_artifacts(
     value: &mut ProviderValue,
     rewrite: &impl Fn(&mut ArtifactId) -> bool,
-    id_remap: &BTreeMap<String, String>,
+    id_remap: &HashMap<String, String>,
 ) -> bool {
     let mut changed = false;
     match value {
@@ -206,7 +217,7 @@ fn rewrite_provider_artifacts(
 fn rewrite_cmd_artifacts(
     spec: &mut CmdArgsSpec,
     rewrite: &impl Fn(&mut ArtifactId) -> bool,
-    id_remap: &BTreeMap<String, String>,
+    id_remap: &HashMap<String, String>,
 ) -> bool {
     let mut changed = false;
     for part in &mut spec.parts {
@@ -233,7 +244,7 @@ fn rewrite_cmd_artifacts(
 fn rewrite_artifact_owner_idx(
     id: &mut ArtifactId,
     current_owner: &ConfiguredLabel,
-    owner_idx: &BTreeMap<String, u32>,
+    owner_idx: &HashMap<String, u32>,
 ) -> bool {
     match id {
         ArtifactId::Declared {
@@ -258,7 +269,7 @@ fn rewrite_artifact_owner_idx(
     }
 }
 
-fn remap_tset_id(id: &mut String, id_remap: &BTreeMap<String, String>) -> bool {
+fn remap_tset_id(id: &mut String, id_remap: &HashMap<String, String>) -> bool {
     let Some(new_id) = id_remap.get(id.as_str()) else {
         return false;
     };

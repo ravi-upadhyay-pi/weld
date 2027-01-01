@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 
 use crate::cache::local::LocalCache;
 use crate::cache::observe_host_file_with_cache;
@@ -22,7 +23,6 @@ use crate::model::FileObservation;
 use crate::model::MANIFEST_FILE;
 use crate::model::Stats;
 use crate::model::label::is_ignored_repo_entry;
-use crate::model::label::join_repo_rel;
 use crate::model::label::normalize_package;
 use crate::model::label::normalize_rel_path;
 
@@ -231,11 +231,10 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
         let Some((is_dir, is_file)) = entry_kind(&entry)? else {
             continue;
         };
-        let rel = if name.contains('\\') {
-            join_repo_rel(&norm_package, &name)?
-        } else {
-            format_child_rel(&norm_package, &name)
-        };
+        if name.contains('\\') {
+            bail!("invalid relative path '{name}'");
+        }
+        let rel = format_child_rel(&norm_package, &name);
         raw_entries.push(RawEntry {
             rel,
             name,
@@ -247,7 +246,13 @@ fn read_raw_dir(repo_root: &Path, package: &str) -> Result<Option<Vec<RawEntry>>
 }
 
 fn entry_kind(entry: &DirEntry) -> Result<Option<(bool, bool)>> {
-    let file_type = entry.file_type()?;
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        Err(err) if is_missing_error(&err) => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("file_type {}", entry.path().display()));
+        }
+    };
     #[cfg(windows)]
     if file_type.is_dir() || file_type.is_file() {
         let meta = match fs::symlink_metadata(entry.path()) {

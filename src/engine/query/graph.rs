@@ -78,37 +78,18 @@ pub(super) fn bfs_rdeps<N: Ord + Clone>(
     if max_depth == Some(0) {
         return Ok(targets.intersection(universe).cloned().collect());
     }
-    let mut reverse: BTreeMap<N, Vec<N>> = BTreeMap::new();
+    let mut reverse: BTreeMap<N, BTreeSet<N>> = BTreeMap::new();
     let _ = bfs_deps(universe, None, |node| {
         let deps = direct_deps(node)?;
         for dep in &deps {
-            reverse.entry(dep.clone()).or_default().push(node.clone());
+            reverse.entry(dep.clone()).or_default().insert(node.clone());
         }
         Ok(deps)
     })?;
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for target in targets {
-        if visited.insert(target.clone()) {
-            queue.push_back((target.clone(), 0usize));
-        }
-    }
-    let mut matched = BTreeSet::new();
-    while let Some((node, depth)) = queue.pop_front() {
-        if universe.contains(&node) {
-            matched.insert(node.clone());
-        }
-        if max_depth.is_some_and(|limit| depth >= limit) {
-            continue;
-        }
-        if let Some(consumers) = reverse.get(&node) {
-            for consumer in consumers {
-                if visited.insert(consumer.clone()) {
-                    queue.push_back((consumer.clone(), depth + 1));
-                }
-            }
-        }
-    }
+    let mut matched = bfs_deps(targets, max_depth, |node| {
+        Ok(reverse.remove(node).unwrap_or_default())
+    })?;
+    matched.retain(|node| universe.contains(node));
     Ok(matched)
 }
 
@@ -273,6 +254,8 @@ fn index_target_actions(
             }
             input_paths.push(id.canonical_rel_path());
         }
+        dep_keys.sort_unstable();
+        dep_keys.dedup();
         input_paths.sort_unstable();
         input_paths.dedup();
         let outputs: Vec<String> = action

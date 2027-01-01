@@ -120,7 +120,7 @@ pub(crate) fn encode_message_field(out: &mut Vec<u8>, field: u32, msg: &[u8]) {
     out.extend_from_slice(msg);
 }
 
-fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -130,4 +130,13 @@ fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
         }
         out.push(byte | 0x80);
     }
+}
+
+pub(crate) fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
 }

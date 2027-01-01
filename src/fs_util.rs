@@ -106,51 +106,13 @@ pub fn non_empty_env_os(name: &str) -> Option<OsString> {
 /// Resolves the platform user cache base directory (`$XDG_CACHE_HOME/weld`, `$HOME/.cache/weld`,
 /// `%LOCALAPPDATA%\weld`, or `%USERPROFILE%\.cache\weld`).
 pub fn user_cache_base_dir() -> Option<PathBuf> {
-    if let Some(xdg) = non_empty_env_os("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(xdg).join("weld"));
-    }
-    if let Some(home) = non_empty_env_os("HOME") {
-        return Some(PathBuf::from(home).join(".cache").join("weld"));
-    }
-    if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
-        return Some(PathBuf::from(local_app_data).join("weld"));
-    }
-    non_empty_env_os("USERPROFILE")
-        .map(|profile| PathBuf::from(profile).join(".cache").join("weld"))
+    user_base_dir("XDG_CACHE_HOME", &[".cache"])
 }
 
 /// Resolves the platform user data base directory (`$XDG_DATA_HOME/weld`, `$HOME/.local/share/weld`,
 /// `%LOCALAPPDATA%\weld`, or `%USERPROFILE%\.local\share\weld`).
 pub(crate) fn user_data_base_dir() -> Option<PathBuf> {
-    #[cfg(not(windows))]
-    {
-        if let Some(xdg) = non_empty_env_os("XDG_DATA_HOME") {
-            return Some(PathBuf::from(xdg).join("weld"));
-        }
-        if let Some(home) = non_empty_env_os("HOME") {
-            return Some(
-                PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("weld"),
-            );
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
-            return Some(PathBuf::from(local_app_data).join("weld"));
-        }
-        if let Some(profile) = non_empty_env_os("USERPROFILE") {
-            return Some(
-                PathBuf::from(profile)
-                    .join(".local")
-                    .join("share")
-                    .join("weld"),
-            );
-        }
-    }
-    None
+    user_base_dir("XDG_DATA_HOME", &[".local", "share"])
 }
 
 /// Lightweight filesystem stamp used to validate cached manifests, ignore files, and outputs.
@@ -506,23 +468,26 @@ pub fn link_or_copy_file(src: &Path, dest: &Path, executable: bool) -> Result<()
     if !src_meta.is_file() {
         bail!("source is not a regular file: {}", src.display());
     }
-    if src == dest {
-        return Ok(());
-    }
-    if let Ok(dest_meta) = fs::symlink_metadata(dest)
-        && (is_same_inode_and_mode(&src_meta, &dest_meta, executable)
-            || is_same_windows_file(src, dest, &dest_meta)
-            || is_same_path(src, dest))
-    {
-        return Ok(());
-    }
-    let parent = require_parent(dest)?;
-    fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
     // Skip hardlinking if modes differ so we never mutate an immutable source inode.
     #[cfg(unix)]
     let mode_matches = is_executable(&src_meta) == executable;
     #[cfg(not(unix))]
     let mode_matches = true;
+    if src == dest && mode_matches {
+        return Ok(());
+    }
+    if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+        #[cfg(unix)]
+        let already_linked = is_same_inode_and_mode(&src_meta, &dest_meta, executable);
+        #[cfg(not(unix))]
+        let already_linked = mode_matches
+            && (is_same_windows_file(src, dest, &dest_meta) || is_same_path(src, dest));
+        if already_linked {
+            return Ok(());
+        }
+    }
+    let parent = require_parent(dest)?;
+    fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
     if mode_matches && try_hard_link_atomic(src, dest, parent)? {
         return Ok(());
     }
@@ -694,6 +659,92 @@ pub(crate) fn atomic_write_from(
 }
 
 #[cfg(unix)]
+pub(crate) fn is_same_inode_and_mode(
+    src_meta: &Metadata,
+    dest_meta: &Metadata,
+    executable: bool,
+) -> bool {
+    dest_meta.is_file()
+        && dest_meta.dev() == src_meta.dev()
+        && dest_meta.ino() == src_meta.ino()
+        && is_executable(dest_meta) == executable
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_same_inode_and_mode(
+    _src_meta: &Metadata,
+    _dest_meta: &Metadata,
+    _executable: bool,
+) -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn is_same_windows_file(src: &Path, dest: &Path, dest_meta: &Metadata) -> bool {
+    if !dest_meta.is_file() {
+        return false;
+    }
+    let (Ok(src_file), Ok(dest_file)) = (File::open(src), File::open(dest)) else {
+        return false;
+    };
+    let (Some(src_id), Some(dest_id)) = (windows_file_id(&src_file), windows_file_id(&dest_file))
+    else {
+        return false;
+    };
+    src_id == dest_id
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn is_same_windows_file(_src: &Path, _dest: &Path, _dest_meta: &Metadata) -> bool {
+    false
+}
+
+/// Returns the parent directory of `path`, normalizing empty relative parents to `.`.
+pub(crate) fn require_parent(path: &Path) -> Result<&Path> {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(parent) => Ok(parent),
+        None => Err(anyhow!("path has no parent directory: {}", path.display())),
+    }
+}
+
+/// Treats `ErrorKind::NotFound` as `Ok(())` and attaches `action` context to other I/O errors.
+pub(crate) fn ignore_not_found(result: io::Result<()>, action: &str, path: &Path) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("{action} {}", path.display())),
+    }
+}
+
+fn user_base_dir(xdg_var: &str, fallback_segments: &[&str]) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = non_empty_env_os(xdg_var) {
+            return Some(PathBuf::from(xdg).join("weld"));
+        }
+        if let Some(home) = non_empty_env_os("HOME") {
+            let mut path = PathBuf::from(home);
+            path.extend(fallback_segments);
+            return Some(path.join("weld"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = xdg_var;
+        if let Some(local_app_data) = non_empty_env_os("LOCALAPPDATA") {
+            return Some(PathBuf::from(local_app_data).join("weld"));
+        }
+        if let Some(profile) = non_empty_env_os("USERPROFILE") {
+            let mut path = PathBuf::from(profile);
+            path.extend(fallback_segments);
+            return Some(path.join("weld"));
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn verify_private_cache_dir(dir: &Path, meta: &Metadata, uid: u32) -> Result<()> {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         bail!("temp cache dir {} is not a real directory", dir.display());
@@ -734,7 +785,7 @@ fn is_non_empty_seg(seg: &&str) -> bool {
     !seg.is_empty()
 }
 
-fn match_segment(pat: &str, text: &str) -> bool {
+pub(crate) fn match_segment(pat: &str, text: &str) -> bool {
     if pat.is_ascii() && text.is_ascii() {
         return match_segment_ascii(pat.as_bytes(), text.as_bytes());
     }
@@ -869,47 +920,6 @@ fn rename_over_dest(tmp_path: &Path, dest: &Path) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
-pub(crate) fn is_same_inode_and_mode(
-    src_meta: &Metadata,
-    dest_meta: &Metadata,
-    executable: bool,
-) -> bool {
-    dest_meta.is_file()
-        && dest_meta.dev() == src_meta.dev()
-        && dest_meta.ino() == src_meta.ino()
-        && is_executable(dest_meta) == executable
-}
-
-#[cfg(not(unix))]
-pub(crate) fn is_same_inode_and_mode(
-    _src_meta: &Metadata,
-    _dest_meta: &Metadata,
-    _executable: bool,
-) -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn is_same_windows_file(src: &Path, dest: &Path, dest_meta: &Metadata) -> bool {
-    if !dest_meta.is_file() {
-        return false;
-    }
-    let (Ok(src_file), Ok(dest_file)) = (File::open(src), File::open(dest)) else {
-        return false;
-    };
-    let (Some(src_id), Some(dest_id)) = (windows_file_id(&src_file), windows_file_id(&dest_file))
-    else {
-        return false;
-    };
-    src_id == dest_id
-}
-
-#[cfg(not(windows))]
-fn is_same_windows_file(_src: &Path, _dest: &Path, _dest_meta: &Metadata) -> bool {
-    false
-}
-
 #[cfg(windows)]
 fn windows_file_id(file: &File) -> Option<(u32, u32, u32)> {
     let mut info: ByHandleFileInformation = unsafe { mem::zeroed() };
@@ -922,6 +932,7 @@ fn windows_file_id(file: &File) -> Option<(u32, u32, u32)> {
     ))
 }
 
+#[cfg(not(unix))]
 fn is_same_path(src: &Path, dest: &Path) -> bool {
     if src == dest {
         return true;
@@ -957,22 +968,6 @@ fn stream_file(path: &Path, mut on_chunk: impl FnMut(&[u8])) -> Result<u64> {
         }
         on_chunk(&buffer[..count]);
         total += count as u64;
-    }
-}
-
-fn require_parent(path: &Path) -> Result<&Path> {
-    match path.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
-        Some(parent) => Ok(parent),
-        None => Err(anyhow!("path has no parent directory: {}", path.display())),
-    }
-}
-
-fn ignore_not_found(result: io::Result<()>, action: &str, path: &Path) -> Result<()> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).with_context(|| format!("{action} {}", path.display())),
     }
 }
 

@@ -23,12 +23,12 @@ use crate::cache::local::LocalCache;
 use crate::model::ActionResultValue;
 use crate::model::Digest;
 use crate::model::TreeManifest;
+use crate::model::artifact::GEN_OUTPUT_PREFIX;
+use crate::model::artifact::strip_canonical_output_prefix;
 
 pub use crate::cache::gc::SweepStats;
 pub use crate::cache::gc::TMP_STALE_ZERO_AGE;
 pub use crate::cache::stamps::observe_host_file_with_cache;
-
-const GEN_OUTPUT_PREFIX: &str = "weld-out/gen/";
 
 /// Origin layer that satisfied an action-cache lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,14 +162,17 @@ impl LayeredCache {
         if let Some(existing) = self.local.existing_tree_dir(&manifest.tree_digest.sha256)? {
             return Ok(existing);
         }
-        if self.remote.is_some() {
-            self.ensure_digests_fetched(
-                manifest
+        if let Some(remote) = &self.remote {
+            self.fetch_missing_with(remote.as_ref(), |add| {
+                for entry in manifest
                     .entries
                     .iter()
                     .filter(|entry| entry.symlink_target.is_none())
-                    .map(|entry| &entry.digest),
-            )?;
+                {
+                    add(&entry.digest)?;
+                }
+                Ok(())
+            })?;
         }
         self.local.materialize_tree(manifest)
     }
@@ -220,7 +223,7 @@ impl LayeredCache {
         expected_short_paths: &[String],
     ) -> Result<Option<(ActionResultValue, CacheHitSource)>> {
         if let Some(local_result) = self.local.get_action_result(action_digest)?
-            && (self.remote.is_some() || self.ensure_outputs_local(&local_result)?)
+            && (self.remote.is_some() || self.all_outputs_local(&local_result)?)
         {
             return Ok(Some((local_result, CacheHitSource::Local)));
         }
@@ -260,31 +263,32 @@ impl LayeredCache {
 
     /// Fetches any deduplicated digests missing from local CAS via one batched remote request.
     pub(crate) fn prefetch_missing_local(&self, digests: &[Digest]) -> Result<()> {
-        if self.remote.is_some() && !digests.is_empty() {
-            self.ensure_digests_fetched(digests)?;
+        if let Some(remote) = &self.remote
+            && !digests.is_empty()
+        {
+            self.fetch_missing_with(remote.as_ref(), |add| {
+                for digest in digests {
+                    add(digest)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
 
-    fn ensure_digests_fetched<'a>(
+    fn fetch_missing_with<'a>(
         &self,
-        digests: impl IntoIterator<Item = &'a Digest>,
+        remote: &dyn RemoteCache,
+        visit: impl FnOnce(&mut dyn FnMut(&'a Digest) -> Result<()>) -> Result<()>,
     ) -> Result<bool> {
-        let Some(remote) = &self.remote else {
-            for digest in digests {
-                if !self.local.contains_blob(digest)? {
-                    return Ok(false);
-                }
-            }
-            return Ok(true);
-        };
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<&'a str> = BTreeSet::new();
         let mut missing = Vec::new();
-        for digest in digests {
+        visit(&mut |digest: &'a Digest| {
             if seen.insert(digest.sha256.as_str()) && !self.local.contains_blob(digest)? {
                 missing.push(digest.clone());
             }
-        }
+            Ok(())
+        })?;
         if missing.is_empty() {
             return Ok(true);
         }
@@ -293,15 +297,16 @@ impl LayeredCache {
 
     fn all_outputs_local(&self, result: &ActionResultValue) -> Result<bool> {
         for value in result.outputs.values() {
-            let mut found_all = true;
-            value.try_for_each_file_digest::<Error>(|digest| {
-                if found_all && !self.local.contains_blob(digest)? {
-                    found_all = false;
+            match value.try_for_each_file_digest::<Option<Error>>(|digest| {
+                match self.local.contains_blob(digest) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(None),
+                    Err(err) => Err(Some(err)),
                 }
-                Ok(())
-            })?;
-            if !found_all {
-                return Ok(false);
+            }) {
+                Ok(()) => {}
+                Err(None) => return Ok(false),
+                Err(Some(err)) => return Err(err),
             }
         }
         Ok(true)
@@ -311,20 +316,12 @@ impl LayeredCache {
         let Some(remote) = &self.remote else {
             return self.all_outputs_local(result);
         };
-        let mut seen = BTreeSet::new();
-        let mut missing = Vec::new();
-        for value in result.outputs.values() {
-            value.try_for_each_file_digest::<Error>(|digest| {
-                if seen.insert(digest.sha256.as_str()) && !self.local.contains_blob(digest)? {
-                    missing.push(digest.clone());
-                }
-                Ok(())
-            })?;
-        }
-        if missing.is_empty() {
-            return Ok(true);
-        }
-        remote.batch_download_to_local(&missing, &self.local)
+        self.fetch_missing_with(remote.as_ref(), |add| {
+            for value in result.outputs.values() {
+                value.try_for_each_file_digest(|digest| add(digest))?;
+            }
+            Ok(())
+        })
     }
 
     fn upload_action_result_if_allowed(
@@ -493,20 +490,6 @@ fn remap_remote_outputs(
         outputs,
         duration_ms: result.duration_ms,
     }
-}
-
-fn strip_canonical_output_prefix(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix(GEN_OUTPUT_PREFIX)?;
-    let mut parts = rest.splitn(4, '/');
-    let _cfg = parts.next()?;
-    let _repo_hash = parts.next()?;
-    let depth: usize = parts.next()?.parse().ok()?;
-    let mut tail = parts.next()?;
-    for _ in 0..depth.max(1) + 1 {
-        let (_, after) = tail.split_once('/')?;
-        tail = after;
-    }
-    (!tail.is_empty()).then_some(tail)
 }
 
 #[cfg(test)]

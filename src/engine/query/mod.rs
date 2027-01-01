@@ -22,6 +22,7 @@ use crate::engine::query::graph::expand_compatible_targets;
 use crate::engine::query::parser::QueryExpr;
 use crate::engine::query::parser::parse_query;
 use crate::engine::scheduler::CallStack;
+use crate::fs_util::match_segment;
 use crate::model::AqueryAction;
 use crate::model::CanonicalLabel;
 use crate::model::ConfiguredLabel;
@@ -215,26 +216,8 @@ where
 
 fn eval_aquery_expr(ctx: &mut AqueryEvalCtx<'_, '_>, expr: &QueryExpr) -> Result<AqueryValue> {
     match expr {
-        QueryExpr::Pattern(_) | QueryExpr::Set(_) => {
-            let patterns = match expr {
-                QueryExpr::Pattern(pattern) => slice::from_ref(pattern),
-                QueryExpr::Set(items) => items.as_slice(),
-                _ => unreachable!(),
-            };
-            let targets = expand_compatible_targets(
-                ctx.session,
-                patterns,
-                ctx.current_repo,
-                ctx.current_pkg,
-                ctx.stack,
-            )?;
-            Ok(AqueryValue::Actions(collect_target_actions(
-                ctx.session,
-                &targets,
-                ctx.stack,
-                &mut ctx.index,
-            )?))
-        }
+        QueryExpr::Pattern(pattern) => eval_aquery_patterns(ctx, slice::from_ref(pattern)),
+        QueryExpr::Set(items) => eval_aquery_patterns(ctx, items.as_slice()),
         QueryExpr::Deps(inner, max_depth) => {
             let roots = expect_actions(eval_aquery_expr(ctx, inner)?, "deps")?;
             Ok(AqueryValue::Actions(bfs_deps(&roots, *max_depth, |key| {
@@ -264,20 +247,33 @@ fn eval_aquery_expr(ctx: &mut AqueryEvalCtx<'_, '_>, expr: &QueryExpr) -> Result
                 .collect();
             Ok(AqueryValue::Actions(matched))
         }
-        QueryExpr::Inputs(inner) | QueryExpr::Outputs(inner) => {
-            let path_kind = if matches!(expr, QueryExpr::Inputs(_)) {
-                PathKind::Inputs
-            } else {
-                PathKind::Outputs
-            };
-            eval_aquery_paths(ctx, inner, path_kind)
-        }
+        QueryExpr::Inputs(inner) => eval_aquery_paths(ctx, inner, PathKind::Inputs),
+        QueryExpr::Outputs(inner) => eval_aquery_paths(ctx, inner, PathKind::Outputs),
         QueryExpr::Union(left, right)
         | QueryExpr::Diff(left, right)
         | QueryExpr::Intersect(left, right) => {
             combine_aquery_exprs(ctx, set_op_of(expr), left, right)
         }
     }
+}
+
+fn eval_aquery_patterns(
+    ctx: &mut AqueryEvalCtx<'_, '_>,
+    patterns: &[String],
+) -> Result<AqueryValue> {
+    let targets = expand_compatible_targets(
+        ctx.session,
+        patterns,
+        ctx.current_repo,
+        ctx.current_pkg,
+        ctx.stack,
+    )?;
+    Ok(AqueryValue::Actions(collect_target_actions(
+        ctx.session,
+        &targets,
+        ctx.stack,
+        &mut ctx.index,
+    )?))
 }
 
 fn eval_aquery_paths(
@@ -355,35 +351,10 @@ fn apply_set_op<T: Ord>(op: SetOp, mut a: BTreeSet<T>, mut b: BTreeSet<T>) -> BT
 }
 
 fn matches_kind(pattern: &str, value: &str) -> bool {
-    value.contains(pattern) || wildcard_matches(pattern, value)
-}
-
-fn wildcard_matches(pattern: &str, value: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let val: Vec<char> = value.chars().collect();
-    let (mut p_idx, mut v_idx) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-    while v_idx < val.len() {
-        if p_idx < pat.len() && (pat[p_idx] == '?' || pat[p_idx] == val[v_idx]) {
-            p_idx += 1;
-            v_idx += 1;
-        } else if p_idx < pat.len() && pat[p_idx] == '*' {
-            star_idx = Some(p_idx);
-            match_idx = v_idx;
-            p_idx += 1;
-        } else if let Some(star) = star_idx {
-            p_idx = star + 1;
-            match_idx += 1;
-            v_idx = match_idx;
-        } else {
-            return false;
-        }
+    if value.contains(pattern) {
+        return true;
     }
-    while p_idx < pat.len() && pat[p_idx] == '*' {
-        p_idx += 1;
-    }
-    p_idx == pat.len()
+    pattern.contains(['*', '?']) && match_segment(pattern, value)
 }
 
 fn expect_actions(value: AqueryValue, func: &str) -> Result<BTreeSet<ActionKey>> {

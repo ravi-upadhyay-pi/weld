@@ -95,34 +95,6 @@ impl<'a, 'v> PreparedExpandInputs<'a, 'v> {
     }
 }
 
-/// Expands `$(SRCS)`, `$(OUTS)`, `$(OUT ...)`, `$(location ...)`, and `$(exe ...)` macros,
-/// including inline occurrences within larger string tokens.
-#[allow(clippy::too_many_arguments)]
-pub fn expand_command_value<'v>(
-    owner: &CanonicalLabel,
-    collector: &AnalysisCollector,
-    host: &dyn EvalHost,
-    cmd: Value<'v>,
-    srcs: Value<'v>,
-    deps: Value<'v>,
-    tools: Value<'v>,
-    outs: Value<'v>,
-    ordered_outs: Value<'v>,
-    allow_leading_label: bool,
-) -> Result<CmdArgsSpec> {
-    PreparedExpandInputs::new(
-        owner,
-        collector,
-        host,
-        srcs,
-        deps,
-        tools,
-        outs,
-        ordered_outs,
-    )
-    .expand(cmd, allow_leading_label, true)
-}
-
 fn expand_single_token(
     ctx: &PreparedExpandInputs<'_, '_>,
     allow_leading_label: bool,
@@ -149,8 +121,8 @@ fn expand_single_token(
         out.push(CmdArgPart::Literal(token.to_string()));
         return Ok(());
     }
-    if let Some((macro_name, arg)) = parse_whole_macro(token) {
-        expand_macro_token(ctx, macro_name, arg, out)?;
+    if let Some((kind, arg)) = parse_whole_macro(token) {
+        out.push(expand_macro_token(ctx, kind, arg)?);
         return Ok(());
     }
     let mut inline_parts = Vec::new();
@@ -166,6 +138,13 @@ fn expand_single_token(
             break;
         };
         let body = &after_open[..end];
+        if let Some(nested) = body.find("$(") {
+            inline_parts.push(CmdArgPart::Literal(
+                rest[start..start + 2 + nested].to_string(),
+            ));
+            rest = &after_open[nested..];
+            continue;
+        }
         expand_inline_macro_body(ctx, body, &mut inline_parts)?;
         rest = &after_open[end + 1..];
     }
@@ -178,6 +157,12 @@ fn expand_single_token(
         ..CmdArgsSpec::default()
     }));
     Ok(())
+}
+
+enum MacroKind {
+    Out,
+    Location,
+    Exe,
 }
 
 fn expand_inline_macro_body(
@@ -193,15 +178,12 @@ fn expand_inline_macro_body(
         out.push(space_joined_artifacts(&ctx.out_list, true));
         return Ok(());
     }
-    if let Some((macro_name, arg)) = body.split_once(' ') {
-        let mut expanded = Vec::new();
-        expand_macro_token(ctx, macro_name, arg.trim(), &mut expanded)?;
-        for part in expanded {
-            out.push(match part {
-                CmdArgPart::Nested(_) => space_joined_part(vec![part]),
-                other => other,
-            });
-        }
+    if let Some((kind, arg)) = parse_macro_body(body) {
+        let part = expand_macro_token(ctx, kind, arg)?;
+        out.push(match part {
+            CmdArgPart::Nested(_) => space_joined_part(vec![part]),
+            other => other,
+        });
         return Ok(());
     }
     out.push(CmdArgPart::Literal(format!("$({body})")));
@@ -236,12 +218,11 @@ fn space_joined_part(parts: Vec<CmdArgPart>) -> CmdArgPart {
 
 fn expand_macro_token(
     ctx: &PreparedExpandInputs<'_, '_>,
-    macro_name: &str,
+    kind: MacroKind,
     arg: &str,
-    out: &mut Vec<CmdArgPart>,
-) -> Result<()> {
-    match macro_name {
-        "OUT" => {
+) -> Result<CmdArgPart> {
+    match kind {
+        MacroKind::Out => {
             let art = ctx
                 .out_dict
                 .as_ref()
@@ -252,21 +233,10 @@ fn expand_macro_token(
                 })
                 .and_then(|v| v.downcast_ref::<StarlarkArtifact>())
                 .ok_or_else(|| anyhow!("unknown output '{arg}' in $(OUT {arg})"))?;
-            out.push(CmdArgPart::Output(art.id.clone()));
-            Ok(())
+            Ok(CmdArgPart::Output(art.id.clone()))
         }
-        "location" => {
-            out.push(resolve_exe_or_location(ctx, arg, false)?);
-            Ok(())
-        }
-        "exe" => {
-            out.push(resolve_exe_or_location(ctx, arg, true)?);
-            Ok(())
-        }
-        _ => {
-            out.push(CmdArgPart::Literal(format!("$({macro_name} {arg})")));
-            Ok(())
-        }
+        MacroKind::Location => resolve_exe_or_location(ctx, arg, false),
+        MacroKind::Exe => resolve_exe_or_location(ctx, arg, true),
     }
 }
 
@@ -341,20 +311,10 @@ fn collect_hidden_inputs<'v>(
     tools: &[Value<'v>],
 ) -> Vec<ArtifactId> {
     let mut hidden = Vec::new();
-    for src in srcs {
-        if let Some(art) = src.downcast_ref::<StarlarkArtifact>() {
+    for item in srcs.iter().chain(deps).chain(tools) {
+        if let Some(art) = item.downcast_ref::<StarlarkArtifact>() {
             hidden.push(art.id.clone());
-        }
-    }
-    for dep in deps {
-        if let Some(dep_val) = dep.downcast_ref::<StarlarkDep>() {
-            append_dep_default_outputs(dep_val, &mut hidden);
-        }
-    }
-    for tool in tools {
-        if let Some(art) = tool.downcast_ref::<StarlarkArtifact>() {
-            hidden.push(art.id.clone());
-        } else if let Some(dep) = tool.downcast_ref::<StarlarkDep>() {
+        } else if let Some(dep) = item.downcast_ref::<StarlarkDep>() {
             append_dep_default_outputs(dep, &mut hidden);
         }
     }
@@ -395,17 +355,27 @@ fn first_dep_output(dep: &StarlarkDep) -> Result<ArtifactId> {
     )
 }
 
-fn parse_whole_macro(token: &str) -> Option<(&str, &str)> {
+fn parse_whole_macro(token: &str) -> Option<(MacroKind, &str)> {
     let inner = token.strip_prefix("$(")?.strip_suffix(')')?;
     if inner.contains(')') || inner.contains("$(") {
         return None;
     }
-    let (name, arg) = inner.split_once(' ')?;
+    parse_macro_body(inner)
+}
+
+fn parse_macro_body(body: &str) -> Option<(MacroKind, &str)> {
+    let (name, arg) = body.split_once(' ')?;
     let trimmed = arg.trim();
-    if !matches!(name, "OUT" | "location" | "exe") || trimmed.is_empty() {
+    if trimmed.is_empty() {
         return None;
     }
-    Some((name, trimmed))
+    let kind = match name {
+        "OUT" => MacroKind::Out,
+        "location" => MacroKind::Location,
+        "exe" => MacroKind::Exe,
+        _ => return None,
+    };
+    Some((kind, trimmed))
 }
 
 fn unpack_cmd_tokens<'v>(cmd: Value<'v>) -> Result<Vec<&'v str>> {

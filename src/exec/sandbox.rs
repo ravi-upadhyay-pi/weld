@@ -186,30 +186,18 @@ impl SandboxPolicy {
             );
         }
         let blocked = BlockedPaths::from_env_and_roots(ctx.workspace_roots);
+        let mut ro_builder = RoPolicyBuilder {
+            blocked: &blocked,
+            ro_paths: &mut policy.ro_paths,
+            seen_rw: &seen_rw,
+            seen_ro: &mut seen_ro,
+        };
         for dir in SYSTEM_RO_DIRS {
-            add_system_ro_dir(
-                Path::new(dir),
-                &blocked,
-                &mut policy.ro_paths,
-                &seen_rw,
-                &mut seen_ro,
-            );
+            ro_builder.add_system_ro_dir(Path::new(dir));
         }
-        allow_program_paths(
-            program,
-            &blocked,
-            &mut policy.ro_paths,
-            &seen_rw,
-            &mut seen_ro,
-        );
-        allow_argv_paths(args, &blocked, &mut policy.ro_paths, &seen_rw, &mut seen_ro);
-        allow_env_paths(
-            env_map,
-            &blocked,
-            &mut policy.ro_paths,
-            &seen_rw,
-            &mut seen_ro,
-        );
+        ro_builder.allow_program_paths(program);
+        ro_builder.allow_argv_paths(args);
+        ro_builder.allow_env_paths(env_map);
         policy
     }
 }
@@ -252,7 +240,14 @@ impl PreparedSandbox {
         // even if `PreparedSandbox` is dropped before `spawn()`, and `FD_CLOEXEC` closes it on `execve`.
         unsafe {
             cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd.as_raw_fd(), 0u32) != 0 {
@@ -335,43 +330,139 @@ fn push_if_nested_target(targets: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
-fn add_system_ro_dir(
-    dir: &Path,
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) {
-    let Ok(resolved) = canonicalize_clean(dir) else {
-        return;
-    };
-    if blocked.blocks_self(dir) || blocked.blocks_self(&resolved) {
-        return;
+struct RoPolicyBuilder<'a> {
+    blocked: &'a BlockedPaths,
+    ro_paths: &'a mut Vec<PathBuf>,
+    seen_rw: &'a HashSet<PathBuf>,
+    seen_ro: &'a mut HashSet<PathBuf>,
+}
+
+impl RoPolicyBuilder<'_> {
+    fn add_system_ro_dir(&mut self, dir: &Path) {
+        let Ok(resolved) = canonicalize_clean(dir) else {
+            return;
+        };
+        if self.blocked.blocks_self(dir) || self.blocked.blocks_self(&resolved) {
+            return;
+        }
+        let nested_blocked: Vec<&Path> = self
+            .blocked
+            .nested_targets
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|target| target.starts_with(&resolved))
+            .collect();
+        if nested_blocked.is_empty() {
+            push_unique_ro(self.ro_paths, self.seen_rw, self.seen_ro, dir.to_path_buf());
+            return;
+        }
+        self.expand_dir_excluding(&resolved, &nested_blocked);
     }
-    let nested_blocked: Vec<&Path> = blocked
-        .nested_targets
-        .iter()
-        .map(PathBuf::as_path)
-        .filter(|target| target.starts_with(&resolved))
-        .collect();
-    if nested_blocked.is_empty() {
-        push_unique_ro(ro_paths, seen_rw, seen_ro, dir.to_path_buf());
-        return;
+
+    fn expand_dir_excluding(&mut self, dir: &Path, blocked_targets: &[&Path]) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if blocked_targets.iter().any(|target| *target == child) {
+                continue;
+            }
+            let is_symlink = entry
+                .file_type()
+                .or_else(|_| fs::symlink_metadata(&child).map(|meta| meta.file_type()))
+                .is_ok_and(|file_type| file_type.is_symlink());
+            if is_symlink {
+                if !is_blocked_symlink(&child, blocked_targets, self.blocked) {
+                    push_unique_ro(self.ro_paths, self.seen_rw, self.seen_ro, child);
+                }
+                continue;
+            }
+            let descendants: Vec<&Path> = blocked_targets
+                .iter()
+                .copied()
+                .filter(|target| target.starts_with(&child))
+                .collect();
+            if descendants.is_empty() {
+                push_unique_ro(self.ro_paths, self.seen_rw, self.seen_ro, child);
+            } else {
+                self.expand_dir_excluding(&child, &descendants);
+            }
+        }
     }
-    if nested_blocked.iter().any(|target| *target == resolved) {
-        return;
+
+    fn allow_if_unblocked(&mut self, path: &Path) -> bool {
+        if !path.is_absolute() || self.blocked.blocks(path) {
+            return false;
+        }
+        push_unique_ro(
+            self.ro_paths,
+            self.seen_rw,
+            self.seen_ro,
+            path.to_path_buf(),
+        );
+        true
     }
-    expand_dir_excluding(
-        &resolved,
-        &nested_blocked,
-        blocked,
-        ro_paths,
-        seen_rw,
-        seen_ro,
-    );
+
+    fn allow_program_paths(&mut self, program: &Path) {
+        for_each_with_canonical(program, |path| self.allow_program_with_prefix(path));
+    }
+
+    fn allow_program_with_prefix(&mut self, program: &Path) {
+        self.allow_if_unblocked(program);
+        if let Some(parent) = program.parent()
+            && parent.file_name() == Some(OsStr::new("bin"))
+        {
+            self.allow_bin_dir_or_prefix(parent);
+        }
+    }
+
+    fn allow_bin_dir_or_prefix(&mut self, dir: &Path) {
+        if dir.file_name() == Some(OsStr::new("bin"))
+            && dir
+                .parent()
+                .is_some_and(|parent| self.allow_if_unblocked(parent))
+        {
+            return;
+        }
+        self.allow_if_unblocked(dir);
+    }
+
+    fn allow_argv_paths(&mut self, args: &[String]) {
+        for arg in args {
+            if is_abs_host_path(arg) {
+                self.allow_if_unblocked(Path::new(arg));
+                continue;
+            }
+            if arg.starts_with('-')
+                && let Some((_, rhs)) = arg.split_once('=')
+                && is_abs_host_path(rhs)
+            {
+                self.allow_if_unblocked(Path::new(rhs));
+            }
+        }
+    }
+
+    fn allow_env_paths(&mut self, env_map: &BTreeMap<String, String>) {
+        for (key, value) in env_map {
+            if key == "TMPDIR" || key == "WELD_SCRATCH_PATH" {
+                continue;
+            }
+            if key == "PATH" {
+                for dir in env::split_paths(value) {
+                    self.allow_bin_dir_or_prefix(&dir);
+                }
+                continue;
+            }
+            if is_abs_host_path(value) {
+                self.allow_if_unblocked(Path::new(value));
+            }
+        }
+    }
 }
 
 /// Expands `dir` into sibling read-only entries so nested blocked paths and symlinks to them stay excluded.
+#[cfg(test)]
 pub(super) fn expand_dir_excluding(
     dir: &Path,
     blocked_targets: &[&Path],
@@ -380,35 +471,13 @@ pub(super) fn expand_dir_excluding(
     seen_rw: &HashSet<PathBuf>,
     seen_ro: &mut HashSet<PathBuf>,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let mut builder = RoPolicyBuilder {
+        blocked,
+        ro_paths,
+        seen_rw,
+        seen_ro,
     };
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if blocked_targets.iter().any(|target| *target == child) {
-            continue;
-        }
-        let is_symlink = entry
-            .file_type()
-            .or_else(|_| fs::symlink_metadata(&child).map(|meta| meta.file_type()))
-            .is_ok_and(|file_type| file_type.is_symlink());
-        if is_symlink {
-            if !is_blocked_symlink(&child, blocked_targets, blocked) {
-                push_unique_ro(ro_paths, seen_rw, seen_ro, child);
-            }
-            continue;
-        }
-        let descendants: Vec<&Path> = blocked_targets
-            .iter()
-            .copied()
-            .filter(|target| target.starts_with(&child))
-            .collect();
-        if descendants.is_empty() {
-            push_unique_ro(ro_paths, seen_rw, seen_ro, child);
-        } else {
-            expand_dir_excluding(&child, &descendants, blocked, ro_paths, seen_rw, seen_ro);
-        }
-    }
+    builder.expand_dir_excluding(dir, blocked_targets);
 }
 
 fn is_blocked_symlink(child: &Path, blocked_targets: &[&Path], blocked: &BlockedPaths) -> bool {
@@ -439,111 +508,6 @@ fn push_unique_ro(
 ) {
     if !seen_rw.contains(&path) && seen_ro.insert(path.clone()) {
         target.push(path);
-    }
-}
-
-fn allow_if_unblocked(
-    path: &Path,
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) -> bool {
-    if !path.is_absolute() || blocked.blocks(path) {
-        return false;
-    }
-    push_unique_ro(ro_paths, seen_rw, seen_ro, path.to_path_buf());
-    true
-}
-
-fn allow_program_paths(
-    program: &Path,
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) {
-    allow_program_with_prefix(program, blocked, ro_paths, seen_rw, seen_ro);
-    if let Ok(canonical) = canonicalize_clean(program)
-        && canonical != program
-    {
-        allow_program_with_prefix(&canonical, blocked, ro_paths, seen_rw, seen_ro);
-    }
-}
-
-fn allow_program_with_prefix(
-    program: &Path,
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) {
-    allow_if_unblocked(program, blocked, ro_paths, seen_rw, seen_ro);
-    if let Some(parent) = program.parent()
-        && parent.file_name() == Some(OsStr::new("bin"))
-    {
-        allow_bin_dir_or_prefix(parent, blocked, ro_paths, seen_rw, seen_ro);
-    }
-}
-
-fn allow_bin_dir_or_prefix(
-    dir: &Path,
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) {
-    if dir.file_name() == Some(OsStr::new("bin"))
-        && dir
-            .parent()
-            .is_some_and(|parent| allow_if_unblocked(parent, blocked, ro_paths, seen_rw, seen_ro))
-    {
-        return;
-    }
-    allow_if_unblocked(dir, blocked, ro_paths, seen_rw, seen_ro);
-}
-
-fn allow_argv_paths(
-    args: &[String],
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) {
-    for arg in args {
-        if is_abs_host_path(arg) {
-            allow_if_unblocked(Path::new(arg), blocked, ro_paths, seen_rw, seen_ro);
-            continue;
-        }
-        if arg.starts_with('-')
-            && let Some((_, rhs)) = arg.split_once('=')
-            && is_abs_host_path(rhs)
-        {
-            allow_if_unblocked(Path::new(rhs), blocked, ro_paths, seen_rw, seen_ro);
-        }
-    }
-}
-
-fn allow_env_paths(
-    env_map: &BTreeMap<String, String>,
-    blocked: &BlockedPaths,
-    ro_paths: &mut Vec<PathBuf>,
-    seen_rw: &HashSet<PathBuf>,
-    seen_ro: &mut HashSet<PathBuf>,
-) {
-    for (key, value) in env_map {
-        if key == "TMPDIR" || key == "WELD_SCRATCH_PATH" {
-            continue;
-        }
-        if key == "PATH" {
-            for dir in env::split_paths(value) {
-                allow_bin_dir_or_prefix(&dir, blocked, ro_paths, seen_rw, seen_ro);
-            }
-            continue;
-        }
-        if is_abs_host_path(value) {
-            allow_if_unblocked(Path::new(value), blocked, ro_paths, seen_rw, seen_ro);
-        }
     }
 }
 

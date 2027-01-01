@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs;
@@ -28,7 +29,12 @@ use crate::model::RawAttrValue;
 use crate::model::RepoId;
 use crate::model::TraversalOrder;
 use crate::model::Visibility;
+use crate::starlark::conv_cmd_json::append_cmd_arg;
+use crate::starlark::conv_cmd_json::collect_hidden_artifacts;
+use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::conv_cmd_json::project_tset_json_with_inputs;
+use crate::starlark::conv_cmd_json::starlark_to_json;
+use crate::starlark::rule_types::FrozenFuncHolder;
 
 struct TestHost {
     config: HashMap<(String, String), String>,
@@ -2378,4 +2384,646 @@ fn glob_empty_include_skips_observer_calls() {
     // Assert: empty result is returned without observing any directory.
     assert!(res.files.is_empty());
     assert!(res.observed_dirs.is_empty());
+}
+
+#[test]
+fn bzl_exports_deferred_def_cmd_args_mutation_preserves_unrelated_exports() {
+    // Arrange: two .bzl versions changing a mutating call inside an uncalled def.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = r#"
+CONST = 1
+def builder():
+    return cmd_args().add("-Wall")
+def unrelated():
+    return CONST
+"#;
+    let src_v2 = r#"
+CONST = 1
+def builder():
+    return cmd_args().add("-Werror")
+def unrelated():
+    return CONST
+"#;
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both module versions.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: builder digest changes while uncalled deferred mutation leaves unrelated exports intact.
+    assert_ne!(d1.get("builder"), d2.get("builder"));
+    assert_eq!(d1.get("CONST"), d2.get("CONST"));
+    assert_eq!(d1.get("unrelated"), d2.get("unrelated"));
+}
+
+#[test]
+fn bzl_exports_deferred_def_called_at_init_invalidates_exports() {
+    // Arrange: two .bzl versions where module init invokes a def calling cmd_args().add().
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let src_v1 = r#"
+CONST = 1
+def builder():
+    return cmd_args().add("-Wall")
+X = builder()
+"#;
+    let src_v2 = r#"
+CONST = 1
+def builder():
+    return cmd_args().add("-Werror")
+X = builder()
+"#;
+    let (ast1, loads1) = parse_module("m.bzl", src_v1, &repo, "", true, &host).unwrap();
+    let (ast2, loads2) = parse_module("m.bzl", src_v2, &repo, "", true, &host).unwrap();
+
+    // Act: compute per-export digests for both module versions.
+    let d1 = extract_bzl_exports(&ast1, &loads1, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+    let d2 = extract_bzl_exports(&ast2, &loads2, &BTreeMap::new())
+        .finalize_digests(&[])
+        .unwrap();
+
+    // Assert: calling the mutating def at load time still invalidates CONST.
+    assert_ne!(d1.get("CONST"), d2.get("CONST"));
+}
+
+#[test]
+fn conv_attr_cyclic_containers_return_error() {
+    // Arrange: cyclic Starlark list and dict snippets.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let (list_ast, _) = parse_module(
+        "cycle_list.bzl",
+        r#"
+a = []
+a.append(a)
+"#,
+        &repo,
+        "",
+        true,
+        &host,
+    )
+    .unwrap();
+    let (dict_ast, _) = parse_module(
+        "cycle_dict.bzl",
+        r#"
+d = {}
+d["k"] = d
+"#,
+        &repo,
+        "",
+        true,
+        &host,
+    )
+    .unwrap();
+    let mut errors = Vec::new();
+
+    // Act: convert cyclic list and dict to RawAttrValue and ProviderValue.
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        eval.eval_module(list_ast, bzl_globals()).unwrap();
+        let list_val = module.get("a").unwrap();
+        errors.push(
+            conv_attr::starlark_to_raw_attr(list_val)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+        errors.push(
+            conv_attr::starlark_to_provider_value(list_val)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+    });
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        eval.eval_module(dict_ast, bzl_globals()).unwrap();
+        let dict_val = module.get("d").unwrap();
+        errors.push(
+            conv_attr::starlark_to_raw_attr(dict_val)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+        errors.push(
+            conv_attr::starlark_to_provider_value(dict_val)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+    });
+
+    // Assert: all four conversions report a cycle error instead of overflowing the stack.
+    assert_eq!(errors.len(), 4);
+    for err in errors {
+        assert!(err.contains("cyclic"), "{err}");
+    }
+}
+
+#[test]
+fn conv_attr_i64_overflow_reports_range_error() {
+    // Arrange: a Starlark integer outside the signed 64-bit range.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let (ast, _) = parse_module("big.bzl", "BIG = 1 << 64\n", &repo, "", true, &host).unwrap();
+    let mut errors = Vec::new();
+
+    // Act: convert the overflowing integer to RawAttrValue and ProviderValue.
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        eval.eval_module(ast, bzl_globals()).unwrap();
+        let big = module.get("BIG").unwrap();
+        errors.push(
+            conv_attr::starlark_to_raw_attr(big)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+        errors.push(
+            conv_attr::starlark_to_provider_value(big)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+    });
+
+    // Assert: both converters report an i64 range overflow rather than unsupported type.
+    for err in errors {
+        assert!(err.contains("exceeds i64 range"), "{err}");
+    }
+}
+
+#[test]
+fn conv_cmd_json_cyclic_containers_return_error_and_dag_succeeds() {
+    // Arrange: cyclic list, cyclic dict, and shared non-cyclic DAG list.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let (list_ast, _) = parse_module(
+        "cycle_list.bzl",
+        r#"
+a = []
+a.append(a)
+"#,
+        &repo,
+        "",
+        true,
+        &host,
+    )
+    .unwrap();
+    let (dict_ast, _) = parse_module(
+        "cycle_dict.bzl",
+        r#"
+d = {}
+d["k"] = d
+"#,
+        &repo,
+        "",
+        true,
+        &host,
+    )
+    .unwrap();
+    let (dag_ast, _) = parse_module(
+        "dag.bzl",
+        r#"
+leaf = [1]
+dag = [leaf, leaf]
+"#,
+        &repo,
+        "",
+        true,
+        &host,
+    )
+    .unwrap();
+    let mut errors = Vec::new();
+    let mut dag_json = None;
+
+    // Act: pass cyclic containers to JSON/cmd_args/hidden helpers and serialize the shared DAG.
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        eval.eval_module(list_ast, bzl_globals()).unwrap();
+        let list_val = module.get("a").unwrap();
+        errors.push(
+            starlark_to_json(list_val, None, &|_| None)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+        errors.push(
+            append_cmd_arg(list_val, &mut Vec::new())
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+        errors.push(
+            collect_hidden_artifacts(list_val, &mut CmdArgsSpec::default())
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+    });
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        eval.eval_module(dict_ast, bzl_globals()).unwrap();
+        let dict_val = module.get("d").unwrap();
+        errors.push(
+            starlark_to_json(dict_val, None, &|_| None)
+                .err()
+                .unwrap()
+                .to_string(),
+        );
+    });
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        eval.eval_module(dag_ast, bzl_globals()).unwrap();
+        let dag_val = module.get("dag").unwrap();
+        dag_json = Some(starlark_to_json(dag_val, None, &|_| None).unwrap());
+    });
+
+    // Assert: cyclic containers fail cleanly while the shared non-cyclic DAG encodes normally.
+    assert_eq!(errors.len(), 4);
+    for err in errors {
+        assert!(err.contains("cyclic"), "{err}");
+    }
+    assert_eq!(dag_json, Some(json!([[1], [1]])));
+}
+
+#[test]
+fn cmd_args_hidden_output_artifact_returns_error() {
+    // Arrange: a rule passing out.as_output() into cmd_args().hidden(...).
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    _ = cmd_args().hidden(out.as_output())
+    return [DefaultInfo()]
+r = rule(impl = _impl)
+"#;
+    let (ast, _) = parse_module("h.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "h.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        empty_attrs,
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: output artifacts are rejected from cmd_args.hidden.
+    assert!(
+        err.to_string().contains("does not accept output artifacts"),
+        "{err}"
+    );
+}
+
+#[test]
+fn actions_run_conflicting_output_dir_flags_returns_error() {
+    // Arrange: a rule declaring the same short_path with dir=False and dir=True in one actions.run.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+def _impl(ctx):
+    file_out = ctx.actions.declare_output("out", dir = False)
+    dir_out = ctx.actions.declare_output("out", dir = True)
+    ctx.actions.run(["tool", file_out.as_output(), dir_out.as_output()])
+    return [DefaultInfo()]
+r = rule(impl = _impl)
+"#;
+    let (ast, _) = parse_module("a.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "a.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo, "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let err = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        empty_attrs,
+        &host,
+    )
+    .err()
+    .unwrap();
+
+    // Assert: conflicting dir flags are rejected instead of silently deduplicated.
+    assert!(err.to_string().contains("conflicting dir flags"), "{err}");
+}
+
+#[test]
+fn analysis_ctx_dir_attr_lists_primary_attributes() {
+    // Arrange: a rule capturing dir(ctx) into a provider field.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+DirInfo = provider(fields = ["names"])
+def _impl(ctx):
+    return [DefaultInfo(), DirInfo(names = dir(ctx))]
+r = rule(impl = _impl)
+"#;
+    let (ast, _) = parse_module("d.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "d.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule implementation.
+    let out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        empty_attrs,
+        &host,
+    )
+    .unwrap();
+    let info_id = CanonicalProviderId {
+        repo,
+        bzl_path: "d.bzl".to_string(),
+        name: "DirInfo".to_string(),
+    };
+    let Some(ProviderValue::List(names)) =
+        out.analysis.providers.get(&info_id).unwrap().get("names")
+    else {
+        panic!("expected DirInfo.names list");
+    };
+
+    // Assert: dir(ctx) includes label, attrs, and actions.
+    for attr in ["label", "attrs", "actions"] {
+        assert!(
+            names.contains(&ProviderValue::Str(attr.to_string())),
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_visibility_external_repo_targeting_root_preserves_at() {
+    // Arrange: external repo "ext" declaring visibility targeting root repo "@//pkg:all".
+    struct RootAliasHost;
+    impl EvalHost for RootAliasHost {
+        fn resolve_repo_alias(&self, _from_repo: &RepoId, alias: &str) -> Result<RepoId> {
+            match alias {
+                "" => Ok(RepoId::root()),
+                other => bail!("unknown repo alias '@{other}'"),
+            }
+        }
+        fn read_config(&self, _section: &str, _key: &str) -> Option<String> {
+            None
+        }
+    }
+    let host = RootAliasHost;
+    let ext_repo = RepoId::parse("ext").unwrap();
+    let dir = tempdir().unwrap();
+    let build = r#"
+export_file(name = "lib", src = "a.txt", visibility = ["@//pkg:all"])
+"#;
+    let (ast, _) = parse_module("BUILD", build, &ext_repo, "sub", false, &host).unwrap();
+    let owner_label = CanonicalLabel::new(ext_repo.clone(), "sub", "lib").unwrap();
+    let root_caller = CanonicalLabel::new(RepoId::root(), "pkg", "app").unwrap();
+    let ext_caller = CanonicalLabel::new(ext_repo.clone(), "pkg", "app").unwrap();
+
+    // Act: evaluate the external repo BUILD file.
+    let out = eval_build_file(&ext_repo, "sub", dir.path(), ast, &HashMap::new(), &host).unwrap();
+    let vis = &out.targets.get("@ext//sub:lib").unwrap().visibility;
+
+    // Assert: leading '@' is preserved so root //pkg:all matches while @ext//pkg:all does not.
+    assert_eq!(*vis, Visibility::Patterns(vec!["@//pkg:all".to_string()]));
+    assert!(vis.is_visible_to(&root_caller, &owner_label));
+    assert!(!vis.is_visible_to(&ext_caller, &owner_label));
+}
+
+#[test]
+fn expand_nested_shell_substitution_expands_inner_macro() {
+    // Arrange: a rule expanding a nested $(dirname $(OUT out)) token.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+CmdInfo = provider(fields = ["cmd"])
+def _impl(ctx):
+    out = ctx.actions.declare_output("dir/file.txt")
+    spec = ctx._expand_cmd(
+        ["mkdir -p $(dirname $(OUT out))"],
+        srcs = [],
+        deps = [],
+        tools = [],
+        outs = {"out": out},
+        ordered_outs = [out],
+    )
+    return [DefaultInfo(), CmdInfo(cmd = spec)]
+r = rule(impl = _impl)
+"#;
+    let (ast, _) = parse_module("n.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "n.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+    let expected_out = ArtifactId::Declared {
+        owner: owner.clone(),
+        action_idx: 0,
+        short_path: "dir/file.txt".to_string(),
+        is_dir: false,
+    }
+    .canonical_rel_path();
+
+    // Act: evaluate the rule and render the expanded command.
+    let out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        empty_attrs,
+        &host,
+    )
+    .unwrap();
+    let cmd_id = CanonicalProviderId {
+        repo,
+        bzl_path: "n.bzl".to_string(),
+        name: "CmdInfo".to_string(),
+    };
+    let Some(ProviderValue::CmdArgs(spec)) =
+        out.analysis.providers.get(&cmd_id).unwrap().get("cmd")
+    else {
+        panic!("expected CmdArgs");
+    };
+    let rendered = spec.render_args(None, &|_| None).unwrap();
+
+    // Assert: inner $(OUT out) expands inside the outer shell substitution.
+    assert_eq!(
+        rendered,
+        vec![format!("mkdir -p $(dirname {expected_out})")]
+    );
+}
+
+#[test]
+fn expand_unknown_shell_sub_preserves_whitespace_and_empty_out() {
+    // Arrange: a rule expanding shell substitutions with extra spaces and an empty $(OUT ).
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let bzl = r#"
+CmdInfo = provider(fields = ["cmd"])
+def _impl(ctx):
+    spec = ctx._expand_cmd(
+        ["$(printf  '%s'  x)", "$(echo a )", "$(OUT )"],
+        srcs = [],
+        deps = [],
+        tools = [],
+        outs = {},
+        ordered_outs = [],
+    )
+    return [DefaultInfo(), CmdInfo(cmd = spec)]
+r = rule(impl = _impl)
+"#;
+    let (ast, _) = parse_module("w.bzl", bzl, &repo, "pkg", true, &host).unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "w.bzl", "pkg", ast, &HashMap::new(), &host).unwrap();
+    let owner = ConfiguredLabel {
+        target: CanonicalLabel::new(repo.clone(), "pkg", "t").unwrap(),
+        config: ConfigId("cfg".to_string()),
+    };
+
+    // Act: evaluate the rule and render the expanded command.
+    let out = eval_rule_impl(
+        &lookup_bzl_rule(&frozen, "r").unwrap(),
+        &owner,
+        Some(frozen),
+        empty_attrs,
+        &host,
+    )
+    .unwrap();
+    let cmd_id = CanonicalProviderId {
+        repo,
+        bzl_path: "w.bzl".to_string(),
+        name: "CmdInfo".to_string(),
+    };
+    let Some(ProviderValue::CmdArgs(spec)) =
+        out.analysis.providers.get(&cmd_id).unwrap().get("cmd")
+    else {
+        panic!("expected CmdArgs");
+    };
+    let rendered = spec.render_args(None, &|_| None).unwrap();
+
+    // Assert: unknown substitutions keep exact whitespace and empty $(OUT ) stays literal.
+    assert_eq!(
+        rendered,
+        vec!["$(printf  '%s'  x)", "$(echo a )", "$(OUT )"]
+    );
+}
+
+#[test]
+fn glob_excludes_subtree_prunes_excluded_dirs() {
+    // Arrange: matching files inside src, vendor, and node_modules directories.
+    let dir = tempdir().unwrap();
+    write_text(&dir.path().join("src/main.rs"), "fn main() {}");
+    write_text(&dir.path().join("vendor/dep.rs"), "fn dep() {}");
+    write_text(&dir.path().join("node_modules/pkg/index.rs"), "fn idx() {}");
+    let seen_dirs = RefCell::new(Vec::new());
+
+    // Act: run glob excluding vendor/** and node_modules/ while recording observed directories.
+    let res = glob::run_glob_with_observer(
+        dir.path(),
+        "",
+        &["**/*.rs".to_string()],
+        &["vendor/**".to_string(), "node_modules/".to_string()],
+        &|root, dirs| {
+            seen_dirs.borrow_mut().extend(dirs.iter().cloned());
+            crate::changes::observe_dirs_batch(root, dirs)
+        },
+    )
+    .unwrap();
+    let file_exclude_res = glob::run_glob(
+        dir.path(),
+        "",
+        &["**/*.rs".to_string()],
+        &["vendor".to_string()],
+    )
+    .unwrap();
+
+    // Assert: excluded subtrees are never observed while bare file excludes do not prune dirs.
+    assert_eq!(res.files, vec!["src/main.rs"]);
+    let observed = seen_dirs.into_inner();
+    assert!(
+        !observed.iter().any(|d| d.starts_with("vendor")),
+        "{observed:?}"
+    );
+    assert!(
+        !observed.iter().any(|d| d.starts_with("node_modules")),
+        "{observed:?}"
+    );
+    assert!(
+        file_exclude_res
+            .files
+            .contains(&"vendor/dep.rs".to_string())
+    );
+}
+
+#[test]
+fn is_host_env_tracked_ignores_path_case_insensitively() {
+    // Arrange: environment variable keys differing in case.
+    let path_upper = "PATH";
+    let path_mixed = "Path";
+    let custom = "CUSTOM_TOOL";
+
+    // Act: classify each key for host-file dependency tracking.
+    let upper_tracked = is_host_env_tracked(path_upper);
+    let mixed_tracked = is_host_env_tracked(path_mixed);
+    let custom_tracked = is_host_env_tracked(custom);
+
+    // Assert: PATH variants are untracked while custom keys remain tracked.
+    assert!(!upper_tracked);
+    assert!(!mixed_tracked);
+    assert!(custom_tracked);
+}
+
+#[test]
+fn rule_frozen_func_holder_keeps_owning_heap_alive() {
+    // Arrange: bind a frozen callable returning a frozen list literal from a separate module.
+    let host = TestHost::empty();
+    let repo = RepoId::root();
+    let (ast, _) = parse_module(
+        "ret.bzl",
+        r#"
+DATA = ["from_bzl"]
+def get_data():
+    return DATA
+"#,
+        &repo,
+        "",
+        true,
+        &host,
+    )
+    .unwrap();
+    let (frozen, _) = eval_bzl_module(&repo, "ret.bzl", "", ast, &HashMap::new(), &host).unwrap();
+    let holder = FrozenFuncHolder::default();
+    holder.bind(frozen.get("get_data").unwrap());
+    drop(frozen);
+    let mut observed = None;
+
+    // Act: call the holder, drop it while the returned value is still live, then read the value.
+    Module::with_temp_heap(|module| {
+        let mut eval = starlark::eval::Evaluator::new(&module);
+        let returned = holder.call(&mut eval, &[]).unwrap();
+        drop(eval);
+        drop(holder);
+        observed = Some(returned.to_str());
+    });
+
+    // Assert: the evaluator module heap kept the owning frozen heap alive.
+    assert_eq!(observed.as_deref(), Some("[\"from_bzl\"]"));
 }

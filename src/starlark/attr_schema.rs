@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use anyhow::Result;
 use anyhow::anyhow;
+use starlark::Error;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::Methods;
 use starlark::environment::MethodsBuilder;
@@ -159,8 +160,8 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<String>,
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        let items = unpack_string_list(NoneOr::Other(variants), "attrs.enum")
-            .map_err(starlark::Error::new_other)?;
+        let items =
+            unpack_string_list(NoneOr::Other(variants), "attrs.enum").map_err(Error::new_other)?;
         Ok(opt_attr(
             AttrKind::Enum(items),
             default.into_option().map(RawAttrValue::Str),
@@ -229,8 +230,11 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        let inner_kind = require_attr_kind(inner).map_err(starlark::Error::new_other)?;
-        container_attr(AttrKind::List(Box::new(inner_kind)), default, doc)
+        container_attr(
+            AttrKind::List(Box::new(require_attr_kind(inner)?)),
+            default,
+            doc,
+        )
     }
 
     fn dict(
@@ -240,10 +244,11 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        let key_kind = require_attr_kind(key).map_err(starlark::Error::new_other)?;
-        let val_kind = require_attr_kind(value).map_err(starlark::Error::new_other)?;
         container_attr(
-            AttrKind::Dict(Box::new(key_kind), Box::new(val_kind)),
+            AttrKind::Dict(
+                Box::new(require_attr_kind(key)?),
+                Box::new(require_attr_kind(value)?),
+            ),
             default,
             doc,
         )
@@ -255,8 +260,11 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        let inner_kind = require_attr_kind(inner).map_err(starlark::Error::new_other)?;
-        let mut spec = container_attr(AttrKind::Option(Box::new(inner_kind)), default, doc)?;
+        let mut spec = container_attr(
+            AttrKind::Option(Box::new(require_attr_kind(inner)?)),
+            default,
+            doc,
+        )?;
         spec.default.get_or_insert(RawAttrValue::None);
         Ok(spec)
     }
@@ -267,10 +275,11 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        let mut kinds = Vec::with_capacity(inners.items.len());
-        for inner in inners.items {
-            kinds.push(require_attr_kind(inner).map_err(starlark::Error::new_other)?);
-        }
+        let kinds = inners
+            .items
+            .into_iter()
+            .map(require_attr_kind)
+            .collect::<starlark::Result<Vec<_>>>()?;
         container_attr(AttrKind::OneOf(kinds), default, doc)
     }
 
@@ -292,8 +301,11 @@ fn attrs_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] default: NoneOr<Value<'_>>,
         #[starlark(default = NoneOr::None)] doc: NoneOr<String>,
     ) -> starlark::Result<AttrSpec> {
-        let inner_kind = require_attr_kind(inner).map_err(starlark::Error::new_other)?;
-        container_attr(AttrKind::NamedSet(Box::new(inner_kind)), default, doc)
+        container_attr(
+            AttrKind::NamedSet(Box::new(require_attr_kind(inner)?)),
+            default,
+            doc,
+        )
     }
 }
 
@@ -303,7 +315,7 @@ fn dep_attr(
     default: NoneOr<String>,
     doc: NoneOr<String>,
 ) -> starlark::Result<AttrSpec> {
-    let provs = unpack_provider_refs(providers).map_err(starlark::Error::new_other)?;
+    let provs = unpack_provider_refs(providers).map_err(Error::new_other)?;
     Ok(opt_attr(
         build_kind(provs),
         default.into_option().map(RawAttrValue::Str),
@@ -328,15 +340,20 @@ fn container_attr(
         .into_option()
         .map(starlark_to_raw_attr)
         .transpose()
-        .map_err(starlark::Error::new_other)?;
+        .map_err(Error::new_other)?;
     Ok(opt_attr(kind, val, doc))
 }
 
-fn require_attr_kind(value: Value<'_>) -> Result<AttrKind> {
+fn require_attr_kind(value: Value<'_>) -> starlark::Result<AttrKind> {
     value
         .downcast_ref::<AttrSpec>()
         .map(|spec| spec.kind.clone())
-        .ok_or_else(|| anyhow!("expected attrs.* specification, got '{}'", value.get_type()))
+        .ok_or_else(|| {
+            Error::new_other(anyhow!(
+                "expected attrs.* specification, got '{}'",
+                value.get_type()
+            ))
+        })
 }
 
 fn unpack_provider_refs(value: NoneOr<Value<'_>>) -> Result<Vec<ProviderRef>> {

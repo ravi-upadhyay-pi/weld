@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fs;
+use std::path::MAIN_SEPARATOR;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
@@ -33,7 +35,6 @@ use crate::engine::query::eval_cquery;
 use crate::engine::query::eval_uquery;
 use crate::engine::scheduler::CallStack;
 use crate::engine::testing::TestOptions;
-use crate::exec::local::render_cmd_args_with_tsets;
 use crate::fs_util::atomic_write_bytes;
 use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::remove_if_exists;
@@ -146,10 +147,7 @@ impl CommandSession<'_> {
                         }
                         return Ok(None);
                     }
-                    let display = match subtarget {
-                        Some(sub) => format!("{}[{sub}]", configured.target.canonical()),
-                        None => configured.target.canonical(),
-                    };
+                    let display = format_target_display(&configured.target, subtarget.as_deref());
                     Ok(Some((display, outputs)))
                 });
         let mut built_targets = Vec::new();
@@ -297,18 +295,18 @@ impl CommandSession<'_> {
         let resolved_cmd = self
             .rewrite_external_sources(&runnable.cmd_spec, None)?
             .with_absolute();
-        let argv =
-            render_cmd_args_with_tsets(&resolved_cmd, &self.runtime.root_repo_dir, &resolve_tset)?;
-        let (program, fixed_args) = argv.split_first().ok_or_else(|| {
-            anyhow!(
-                "executable '{}' expanded to empty command",
-                runnable.label.canonical()
-            )
-        })?;
-        let prog_path = if Path::new(program).is_absolute() {
-            PathBuf::from(program)
-        } else {
+        let argv = resolved_cmd.render_args(Some(&self.runtime.root_repo_dir), &resolve_tset)?;
+        let display_target = format_target_display(&runnable.label, runnable.subtarget.as_deref());
+        let (program, fixed_args) = argv
+            .split_first()
+            .ok_or_else(|| anyhow!("executable '{display_target}' expanded to empty command"))?;
+        // Keep bare PATH command names untouched so OS execution searches PATH instead of root_repo_dir.
+        let prog_path = if !Path::new(program).is_absolute()
+            && (program.contains(MAIN_SEPARATOR) || program.contains('/'))
+        {
             self.runtime.root_repo_dir.join(program)
+        } else {
+            PathBuf::from(program)
         };
         Ok((
             PreparedRun {
@@ -318,7 +316,7 @@ impl CommandSession<'_> {
                 watch_notify: runnable.watch_notify,
             },
             CommandOutput {
-                targets: vec![runnable.label.canonical()],
+                targets: vec![display_target],
                 materialized,
                 ..ok_output("run")
             },
@@ -447,24 +445,8 @@ impl CommandSession<'_> {
         ids: &[ArtifactId],
         stack: &CallStack,
     ) -> Result<BTreeMap<ArtifactId, ArtifactValue>> {
-        let mut visited_written = BTreeSet::new();
-        let mut resolved = BTreeMap::new();
         let mut sink = Vec::new();
-        for id in ids {
-            if !resolved.contains_key(id) {
-                sink.clear();
-                let value = self.resolve_artifact_value_deferred(id, stack, &mut sink)?;
-                resolved.insert(id.clone(), value);
-            }
-            sink.clear();
-            self.collect_transitive_written_inputs_deferred(
-                id,
-                stack,
-                &mut visited_written,
-                &mut sink,
-                &mut resolved,
-            )?;
-        }
+        let resolved = self.resolve_inputs_deferred(ids.to_vec(), stack, &mut sink)?;
         let pairs: Vec<_> = resolved.iter().collect();
         self.ensure_batch_local_or_recover(&pairs, true, stack)?;
         Ok(resolved)
@@ -662,18 +644,21 @@ impl CommandSession<'_> {
         spec: &CmdArgsSpec,
         inherited_absolute_suffix: Option<&str>,
     ) -> Result<CmdArgsSpec> {
-        // Apply inherited absolute_suffix here because Literal bypasses path transforms downstream.
-        let absolute_suffix = spec
-            .absolute_suffix
-            .as_deref()
-            .or(inherited_absolute_suffix);
+        // Apply composed absolute_suffix here because Literal bypasses path transforms downstream.
+        let absolute_suffix = match (spec.absolute_suffix.as_deref(), inherited_absolute_suffix) {
+            (Some(inner), Some(outer)) => Some(Cow::Owned(format!("{inner}{outer}"))),
+            (Some(inner), None) => Some(Cow::Borrowed(inner)),
+            (None, Some(outer)) => Some(Cow::Borrowed(outer)),
+            (None, None) => None,
+        };
+        let suffix_ref = absolute_suffix.as_deref();
         let mut parts = Vec::with_capacity(spec.parts.len());
         for part in &spec.parts {
             parts.push(match part {
                 CmdArgPart::Artifact(id) | CmdArgPart::Output(id) => {
                     match self.external_source_abs_path(id)? {
                         Some(mut abs) => {
-                            if let Some(suffix) = absolute_suffix {
+                            if let Some(suffix) = suffix_ref {
                                 abs.push_str(suffix);
                             }
                             CmdArgPart::Literal(abs)
@@ -682,7 +667,7 @@ impl CommandSession<'_> {
                     }
                 }
                 CmdArgPart::Nested(inner) => {
-                    CmdArgPart::Nested(self.rewrite_external_sources(inner, absolute_suffix)?)
+                    CmdArgPart::Nested(self.rewrite_external_sources(inner, suffix_ref)?)
                 }
                 CmdArgPart::TSetProjection {
                     root_id,
@@ -696,7 +681,7 @@ impl CommandSession<'_> {
                     for (_, node) in tset.traverse(*order, &|id| self.resolve_tset(id)) {
                         if let Some(projected) = node.args_projections.get(name) {
                             expanded.push(CmdArgPart::Nested(
-                                self.rewrite_external_sources(projected, absolute_suffix)?,
+                                self.rewrite_external_sources(projected, suffix_ref)?,
                             ));
                         }
                     }

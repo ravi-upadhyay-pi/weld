@@ -133,7 +133,7 @@ pub fn wait_for_changes_via_daemon(
     }
 }
 
-pub(super) fn supports_daemon_command(command: &Command) -> bool {
+fn supports_daemon_command(command: &Command) -> bool {
     matches!(
         command,
         Command::Build { .. }

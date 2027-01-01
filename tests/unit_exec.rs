@@ -36,6 +36,7 @@ use tar::EntryType;
 use tar::Header as TarHeader;
 use tempfile::tempdir;
 
+use super::ActionCachePolicy;
 use super::ActionContext;
 use super::ActionExecutor;
 use super::LocalExecutor;
@@ -731,7 +732,7 @@ fn staging_symlinks_directory_input_and_rejects_escape_and_redirected_ancestor()
     );
     fs::create_dir_all(out_path.parent().unwrap()).unwrap();
     fs::write(&out_path, b"captured").unwrap();
-    let captured = capture_outputs(&exec_root, &owner, 0, &[out_decl], &cache).unwrap();
+    let captured = capture_outputs(&exec_root, &owner, &[out_decl], &cache).unwrap();
     let esc_decl = DeclaredOutput {
         short_path: "esc/secret.txt".to_string(),
         is_dir: false,
@@ -747,12 +748,12 @@ fn staging_symlinks_directory_input_and_rejects_escape_and_redirected_ancestor()
     );
     fs::create_dir_all(esc_parent.parent().unwrap()).unwrap();
     symlink(&outside, &esc_parent).unwrap();
-    let escape_capture = capture_outputs(&exec_root, &owner, 1, &[esc_decl], &cache);
+    let escape_capture = capture_outputs(&exec_root, &owner, &[esc_decl], &cache);
     let repo_root = dir.path().join("repo");
     fs::create_dir_all(&repo_root).unwrap();
     symlink(&outside, repo_root.join("weld-out")).unwrap();
     let mut stats = Stats::default();
-    let redirected = materialize_outputs(&repo_root, &owner, 0, &captured, &cache, &mut stats);
+    let redirected = materialize_outputs(&repo_root, &owner, &captured, &cache, &mut stats);
 
     // Assert: directory input symlinked, normal capture ok, intermediate symlink escape and redirected ancestor rejected.
     assert!(staged_dir_meta.file_type().is_symlink());
@@ -1412,8 +1413,8 @@ fn materialize_outputs_rematerializing_dir_with_leaf_symlink_succeeds() {
 
     // Act: materialize the directory output twice into the same repository root.
     let repo_root = tmp.path().join("repo");
-    materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut stats).unwrap();
-    let second = materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut stats);
+    materialize_outputs(&repo_root, &owner, &outputs, &cache, &mut stats).unwrap();
+    let second = materialize_outputs(&repo_root, &owner, &outputs, &cache, &mut stats);
 
     // Assert: second materialization succeeds without flagging the existing leaf symlink.
     assert!(second.is_ok(), "{second:?}");
@@ -2429,7 +2430,7 @@ fn materialize_outputs_unnormalized_entry_normalizes_before_pruning() {
     let mut stats = Stats::default();
 
     // Act: materialize the output directory.
-    materialize_outputs(dir.path(), &owner, 0, &outputs, &cache, &mut stats).unwrap();
+    materialize_outputs(dir.path(), &owner, &outputs, &cache, &mut stats).unwrap();
 
     // Assert: matching normalized file is preserved without re-materializing and stale file is pruned.
     assert_eq!(stats.artifacts_materialized, 0);
@@ -2661,7 +2662,7 @@ fn capture_outputs_unsupported_entry_in_dir_returns_error() {
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
 
     // Act: attempt to capture the output directory containing the FIFO.
-    let result = capture_outputs(&exec_root, &owner, 0, &outputs, &cache);
+    let result = capture_outputs(&exec_root, &owner, &outputs, &cache);
 
     // Assert: unsupported entry types fail loudly instead of being skipped.
     let err = result.unwrap_err().to_string();
@@ -2693,7 +2694,7 @@ fn capture_outputs_non_utf8_filename_returns_error() {
     fs::write(out_dir.join(OsStr::from_bytes(b"\xff.txt")), b"data").unwrap();
 
     // Act: attempt to capture the directory containing a non-UTF-8 entry name.
-    let result = capture_outputs(&exec_root, &owner, 0, &outputs, &cache);
+    let result = capture_outputs(&exec_root, &owner, &outputs, &cache);
 
     // Assert: non-UTF-8 filenames fail loudly instead of lossily decoding.
     let err = result.unwrap_err().to_string();
@@ -2733,10 +2734,123 @@ fn materialize_outputs_unchanged_symlink_is_not_recounted() {
     let mut second_stats = Stats::default();
 
     // Act: materialize the directory output twice.
-    materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut first_stats).unwrap();
-    materialize_outputs(&repo_root, &owner, 0, &outputs, &cache, &mut second_stats).unwrap();
+    materialize_outputs(&repo_root, &owner, &outputs, &cache, &mut first_stats).unwrap();
+    materialize_outputs(&repo_root, &owner, &outputs, &cache, &mut second_stats).unwrap();
 
     // Assert: first run materializes both entries; second run skips the unchanged symlink.
     assert_eq!(first_stats.artifacts_materialized, 2);
     assert_eq!(second_stats.artifacts_materialized, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_subprocess_killed_by_signal_preserves_output_and_exit_code() {
+    // Arrange: command emitting stdout and stderr before sending itself SIGTERM.
+    let dir = tempdir().unwrap();
+    let exec_root = dir.path().join("exec");
+    let tmp_dir = dir.path().join("tmp");
+    fs::create_dir_all(&exec_root).unwrap();
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "echo before-sig; echo diag-err >&2; kill -TERM $$".to_string(),
+    ];
+
+    // Act: execute subprocess that terminates via SIGTERM.
+    let out = run_subprocess(&exec_root, &tmp_dir, &argv, &BTreeMap::new(), &exec_root).unwrap();
+
+    // Assert: exit code uses POSIX 128 + signal and captured streams remain intact.
+    assert_eq!(out.exit_code, 128 + 15);
+    assert!(out.stdout.contains("before-sig"), "stdout: {}", out.stdout);
+    assert!(out.stderr.contains("diag-err"), "stderr: {}", out.stderr);
+}
+
+#[test]
+fn extract_archive_zip64_entry_sentinel_returns_error() {
+    // Arrange: zip whose EOCD fits in 32-bit fields while its CD entry carries ZIP64 sentinels.
+    let dir = tempdir().unwrap();
+    let zip_path = dir.path().join("zip64_entry.zip");
+    let cache = LayeredCache::local_only(LocalCache::open(dir.path()).unwrap());
+    let name = b"a.txt";
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    cd.extend_from_slice(&20u16.to_le_bytes());
+    cd.extend_from_slice(&20u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&u32::MAX.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(name);
+    let mut bytes = Vec::new();
+    // Minimal 30-byte local file header (`PK\x03\x04`) so format detection recognizes ZIP.
+    bytes.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    bytes.resize(30, 0);
+    let cd_offset = bytes.len() as u32;
+    bytes.extend_from_slice(&cd);
+    bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&cd_offset.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    fs::write(&zip_path, bytes).unwrap();
+
+    // Act: attempt to extract the crafted zip archive.
+    let err = extract_archive_to_manifest(&zip_path, "", None, &cache)
+        .unwrap_err()
+        .to_string();
+
+    // Assert: per-entry ZIP64 sentinel is rejected explicitly.
+    assert!(err.contains("ZIP64"), "unexpected error: {err}");
+}
+
+#[test]
+fn action_cache_policy_for_kind_folds_run_flags() {
+    // Arrange: a local_only Run action, a no-upload Run action, and a Write action.
+    let local_only = ActionKind::Run {
+        cmd: CmdArgsSpec::default(),
+        env: BTreeMap::new(),
+        cwd: None,
+        local_only: true,
+        allow_cache_upload: true,
+    };
+    let no_upload = ActionKind::Run {
+        cmd: CmdArgsSpec::default(),
+        env: BTreeMap::new(),
+        cwd: None,
+        local_only: false,
+        allow_cache_upload: false,
+    };
+    let write = ActionKind::Write {
+        output_idx: 0,
+        content: WriteContent::Text("x".to_string()),
+        executable: false,
+        with_inputs: false,
+    };
+
+    // Act: derive ActionCachePolicy for each ActionKind.
+    let local_policy = ActionCachePolicy::for_kind(&local_only);
+    let no_upload_policy = ActionCachePolicy::for_kind(&no_upload);
+    let write_policy = ActionCachePolicy::for_kind(&write);
+
+    // Assert: local_only disables both caches; no_upload preserves lookup; pure Write skips both caches.
+    assert!(!local_policy.uses_local && !local_policy.uses_remote);
+    assert!(
+        no_upload_policy.uses_local
+            && no_upload_policy.uses_remote
+            && !no_upload_policy.allow_remote_upload
+    );
+    assert!(!write_policy.uses_local && !write_policy.uses_remote);
 }

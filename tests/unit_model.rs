@@ -34,6 +34,7 @@ use crate::model::Visibility;
 use crate::model::format_cycle;
 use crate::model::label::infer_current_package;
 use crate::model::label::scan_embedded_locations;
+use crate::model::validate_manifest_symlinks;
 
 fn sample_configured(repo: &str, pkg: &str, name: &str, cfg: &str) -> ConfiguredLabel {
     ConfiguredLabel {
@@ -537,6 +538,50 @@ fn tree_manifest_from_entries_non_canonical_paths_returns_error() {
     // Assert: every non-canonical entry is rejected before hashing.
     assert!(singles.iter().all(Result::is_err));
     assert!(colliding.is_err());
+}
+
+#[test]
+fn tree_manifest_from_entries_escaping_symlink_returns_error() {
+    // Arrange: manifest entry containing a relative symlink that escapes the tree root.
+    let entry = TreeEntry {
+        rel_path: "link".to_string(),
+        digest: Digest {
+            sha256: "aaa".to_string(),
+            size_bytes: 0,
+        },
+        executable: false,
+        symlink_target: Some("../sibling".to_string()),
+    };
+
+    // Act: construct a TreeManifest from the escaping symlink entry.
+    let result = TreeManifest::from_entries(vec![entry]);
+
+    // Assert: TreeManifest::from_entries enforces symlink containment.
+    assert!(result.is_err());
+}
+
+#[test]
+fn validate_manifest_symlinks_duplicate_normalized_path_returns_error() {
+    // Arrange: two symlink entries whose normalized relative paths collide, hiding an escape.
+    let symlink_entry = |rel: &str, target: &str| TreeEntry {
+        rel_path: rel.to_string(),
+        digest: Digest {
+            sha256: "aaa".to_string(),
+            size_bytes: 0,
+        },
+        executable: false,
+        symlink_target: Some(target.to_string()),
+    };
+    let entries = vec![
+        symlink_entry("a/b", "../../escape"),
+        symlink_entry("a/./b", "ok"),
+    ];
+
+    // Act: validate manifest symlinks directly.
+    let result = validate_manifest_symlinks(&entries);
+
+    // Assert: duplicate symlink entry is rejected instead of overwriting the escaping target.
+    assert!(result.is_err());
 }
 
 #[test]

@@ -11,7 +11,6 @@ use anyhow::Error;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use dashmap::DashMap;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
@@ -62,12 +61,16 @@ thread_local! {
     static IN_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+struct SlotState {
+    in_flight: HashMap<Vec<u8>, Arc<InFlightSlot>>,
+    wait_graph: HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>,
+}
+
 /// Parallel demand-driven DAG scheduler with single-flight deduplication and exact DICE verification.
 pub struct Scheduler {
     jobs: usize,
     active_workers: AtomicUsize,
-    in_flight: DashMap<Vec<u8>, Arc<InFlightSlot>>,
-    wait_graph: Mutex<HashMap<Vec<u8>, HashMap<Vec<u8>, usize>>>,
+    slots: Mutex<SlotState>,
 }
 
 /// Owned single-flight slot guard; publishes an error and wakes waiters if dropped before completing.
@@ -170,8 +173,10 @@ impl Scheduler {
         Self {
             jobs: jobs.max(1),
             active_workers: AtomicUsize::new(0),
-            in_flight: DashMap::new(),
-            wait_graph: Mutex::new(HashMap::new()),
+            slots: Mutex::new(SlotState {
+                in_flight: HashMap::new(),
+                wait_graph: HashMap::new(),
+            }),
         }
     }
 
@@ -339,19 +344,20 @@ impl Scheduler {
         stack: &[Vec<u8>],
     ) -> Result<SlotAcquire<'a>> {
         let caller = stack.last().cloned();
-        let mut wait_graph = self.wait_graph.lock();
-        if let Some(existing) = self.in_flight.get(encoded) {
+        let mut slots = self.slots.lock();
+        if let Some(existing) = slots.in_flight.get(encoded) {
+            let existing = existing.clone();
             if let Some(caller_key) = caller.as_deref() {
-                if creates_wait_cycle(&wait_graph, encoded, caller_key) {
+                if creates_wait_cycle(&slots.wait_graph, encoded, caller_key) {
                     bail!(
                         "dependency cycle detected: {}",
                         format_encoded_cycle(stack, encoded)
                     );
                 }
-                add_wait_edge(&mut wait_graph, caller_key, encoded);
+                add_wait_edge(&mut slots.wait_graph, caller_key, encoded);
             }
             return Ok(SlotAcquire::Wait(SlotWait {
-                slot: existing.clone(),
+                slot: existing,
                 _edge_guard: WaitEdgeGuard {
                     scheduler: self,
                     caller,
@@ -360,7 +366,7 @@ impl Scheduler {
             }));
         }
         if let Some(caller_key) = caller.as_deref() {
-            add_wait_edge(&mut wait_graph, caller_key, encoded);
+            add_wait_edge(&mut slots.wait_graph, caller_key, encoded);
         }
         let created = Arc::new(InFlightSlot {
             result: Mutex::new(None),
@@ -368,7 +374,7 @@ impl Scheduler {
             #[cfg(test)]
             waiters: AtomicUsize::new(0),
         });
-        self.in_flight.insert(encoded.to_vec(), created.clone());
+        slots.in_flight.insert(encoded.to_vec(), created.clone());
         Ok(SlotAcquire::Own(InFlightGuard {
             scheduler: self,
             key: encoded.to_vec(),
@@ -395,7 +401,9 @@ impl Scheduler {
 
     #[cfg(test)]
     pub(crate) fn waiter_count(&self, key: &Key) -> usize {
-        self.in_flight
+        self.slots
+            .lock()
+            .in_flight
             .get(&key.encode())
             .map_or(0, |slot| slot.waiters.load(Ordering::Acquire))
     }
@@ -479,9 +487,10 @@ impl Scheduler {
             match self.acquire_slot(encoded, &stack.stack)? {
                 SlotAcquire::Own(guard) => return Ok(OwnedOrDone::Owned(guard)),
                 SlotAcquire::Wait(wait) => {
-                    let record = self.wait_for_slot(wait, encoded)?;
+                    let result = self.wait_for_slot(wait, encoded);
+                    // On forced recompute, discard stale in-flight outcomes (including errors) and re-claim.
                     if !force_recompute {
-                        return Ok(OwnedOrDone::Done(record));
+                        return Ok(OwnedOrDone::Done(result?));
                     }
                 }
             }
@@ -489,14 +498,14 @@ impl Scheduler {
     }
 
     fn release_slot(&self, key: &[u8], caller: Option<&[u8]>) {
-        let mut wait_graph = self.wait_graph.lock();
-        self.in_flight.remove(key);
-        remove_wait_edge_locked(&mut wait_graph, caller, key);
+        let mut slots = self.slots.lock();
+        slots.in_flight.remove(key);
+        remove_wait_edge_locked(&mut slots.wait_graph, caller, key);
     }
 
     fn remove_wait_edge(&self, caller: Option<&[u8]>, target: &[u8]) {
-        let mut wait_graph = self.wait_graph.lock();
-        remove_wait_edge_locked(&mut wait_graph, caller, target);
+        let mut slots = self.slots.lock();
+        remove_wait_edge_locked(&mut slots.wait_graph, caller, target);
     }
 }
 

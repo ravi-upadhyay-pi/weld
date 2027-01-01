@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -101,16 +101,27 @@ impl LocalCache {
         }
         #[cfg(windows)]
         order_symlinks_after_targets(&mut pending_symlinks);
-        for (rel, target) in pending_symlinks {
-            create_tree_symlink(&staging_path, &rel, target)?;
+        #[cfg(not(windows))]
+        {
+            for (rel, target) in pending_symlinks {
+                create_tree_symlink(&staging_path, &rel, target)?;
+            }
+            set_tree_subdirs_readonly(&staging_path)?;
         }
-        set_tree_subdirs_readonly(&staging_path)?;
         // Mark the top-level directory read-only after rename because updating `..` on a
         // cross-directory rename (cas/tmp -> trees) fails with EACCES on 0555 directories.
         match fs::rename(&staging_path, &target_dir) {
             Ok(()) => {
-                staging_guard.disarm();
+                staging_guard.retarget(&target_dir);
+                #[cfg(windows)]
+                {
+                    for (rel, target) in pending_symlinks {
+                        create_tree_symlink(&target_dir, &rel, target)?;
+                    }
+                    set_tree_subdirs_readonly(&target_dir)?;
+                }
                 set_readonly_mode(&target_dir, true)?;
+                staging_guard.disarm();
                 Ok(target_dir)
             }
             Err(err) => {
@@ -184,6 +195,10 @@ impl LocalCache {
 struct StagingDirGuard(Option<PathBuf>);
 
 impl StagingDirGuard {
+    fn retarget(&mut self, path: &Path) {
+        self.0 = Some(path.to_path_buf());
+    }
+
     fn disarm(&mut self) {
         self.0 = None;
     }
@@ -210,8 +225,8 @@ fn create_tree_symlink(root: &Path, rel: &str, target: &str) -> Result<()> {
     create_symlink(target, &dest)
 }
 
-#[cfg(windows)]
-fn order_symlinks_after_targets<'a>(symlinks: &mut Vec<(String, &'a str)>) {
+#[cfg(any(windows, test))]
+pub(super) fn order_symlinks_after_targets<'a>(symlinks: &mut Vec<(String, &'a str)>) {
     let all: HashSet<String> = symlinks.iter().map(|(rel, _)| rel.clone()).collect();
     let mut resolved: HashSet<String> = HashSet::new();
     let mut pending = mem::take(symlinks);
@@ -222,7 +237,7 @@ fn order_symlinks_after_targets<'a>(symlinks: &mut Vec<(String, &'a str)>) {
         for (rel, target) in pending {
             let blocked = resolve_relative_link_key(&rel, target)
                 .as_deref()
-                .is_some_and(|key| all.contains(key) && !resolved.contains(key));
+                .is_some_and(|key| has_unresolved_target_prefix(key, &all, &resolved));
             if blocked {
                 next.push((rel, target));
             } else {
@@ -239,7 +254,25 @@ fn order_symlinks_after_targets<'a>(symlinks: &mut Vec<(String, &'a str)>) {
     *symlinks = ordered;
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+fn has_unresolved_target_prefix(
+    key: &str,
+    all: &HashSet<String>,
+    resolved: &HashSet<String>,
+) -> bool {
+    let mut cursor = key;
+    loop {
+        if all.contains(cursor) && !resolved.contains(cursor) {
+            return true;
+        }
+        let Some((prefix, _)) = cursor.rsplit_once('/') else {
+            return false;
+        };
+        cursor = prefix;
+    }
+}
+
+#[cfg(any(windows, test))]
 fn resolve_relative_link_key(rel: &str, target: &str) -> Option<String> {
     if target.starts_with('/') || target.contains(':') {
         return None;
@@ -262,8 +295,18 @@ fn resolve_relative_link_key(rel: &str, target: &str) -> Option<String> {
 fn set_tree_subdirs_readonly(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read tree dir {}", dir.display()))? {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_symlink() && file_type.is_dir() {
+        #[cfg(windows)]
+        let is_real_dir = {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            !is_symlink_or_reparse(&meta) && meta.is_dir()
+        };
+        #[cfg(not(windows))]
+        let is_real_dir = {
+            let file_type = entry.file_type()?;
+            !file_type.is_symlink() && file_type.is_dir()
+        };
+        if is_real_dir {
             set_tree_dirs_readonly(&entry.path())?;
         }
     }

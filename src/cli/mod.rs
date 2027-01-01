@@ -7,7 +7,6 @@ use std::str::FromStr;
 
 use clap::Parser;
 use clap::Subcommand;
-use clap::ValueEnum;
 
 use crate::model::CacheUploadScope;
 use crate::model::PersistencePolicy;
@@ -53,7 +52,7 @@ pub struct CliArgs {
     pub remote_cache_upload: bool,
     /// Control which executed actions upload results to the remote REAPI v2 cache (`frontier` or `all`).
     #[arg(long = "remote-cache-upload-scope", global = true, value_enum)]
-    pub remote_cache_upload_scope: Option<CacheUploadScopeArg>,
+    pub remote_cache_upload_scope: Option<CacheUploadScope>,
     /// Require `WELD.lock` to cover all external Git dependencies without updates.
     #[arg(long, global = true)]
     pub locked: bool,
@@ -68,16 +67,16 @@ pub struct CliArgs {
     pub json: bool,
     /// Control CLI progress, colors, and summary formatting on stderr.
     #[arg(long, global = true, value_enum)]
-    pub ui: Option<UiArg>,
+    pub ui: Option<UiMode>,
     /// Control when graph state and CAS stamps are flushed to SQLite.
     #[arg(long, global = true, value_enum)]
-    pub persistence: Option<PersistenceArg>,
+    pub persistence: Option<PersistencePolicy>,
     /// Select workspace change detection backend (`auto`, `os`, or `vcs`).
     #[arg(long, global = true, value_enum)]
-    pub watcher: Option<WatcherArg>,
+    pub watcher: Option<WatcherMode>,
     /// Control whether local action execution uses OS sandboxing (`auto` or `off`).
     #[arg(long, global = true, value_enum)]
-    pub sandbox: Option<SandboxArg>,
+    pub sandbox: Option<SandboxMode>,
     /// Write incremental build counters to a separate file.
     #[arg(long, global = true, value_name = "FILE")]
     pub stats_json: Option<PathBuf>,
@@ -265,96 +264,6 @@ impl FromStr for StaleCleanArg {
         raw.parse::<u32>().map(Self::Days).map_err(|_| {
             format!("invalid --stale value '{raw}': expected non-negative integer days")
         })
-    }
-}
-
-/// Controls which executed actions upload results to the remote REAPI v2 cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CacheUploadScopeArg {
-    Frontier,
-    All,
-}
-
-impl From<CacheUploadScopeArg> for CacheUploadScope {
-    fn from(value: CacheUploadScopeArg) -> Self {
-        match value {
-            CacheUploadScopeArg::Frontier => Self::Frontier,
-            CacheUploadScopeArg::All => Self::All,
-        }
-    }
-}
-
-/// Controls when dirty graph state and CAS stamps are persisted to SQLite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum PersistenceArg {
-    Always,
-    OnDemand,
-    OnSuccess,
-}
-
-impl From<PersistenceArg> for PersistencePolicy {
-    fn from(arg: PersistenceArg) -> Self {
-        match arg {
-            PersistenceArg::Always => Self::Always,
-            PersistenceArg::OnDemand => Self::OnDemand,
-            PersistenceArg::OnSuccess => Self::OnSuccess,
-        }
-    }
-}
-
-/// Selects OS filesystem watching vs Git delta reconciliation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum WatcherArg {
-    Auto,
-    Os,
-    Vcs,
-}
-
-impl From<WatcherArg> for WatcherMode {
-    fn from(arg: WatcherArg) -> Self {
-        match arg {
-            WatcherArg::Auto => Self::Auto,
-            WatcherArg::Os => Self::Os,
-            WatcherArg::Vcs => Self::Vcs,
-        }
-    }
-}
-
-/// Controls whether local action execution uses OS sandboxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum SandboxArg {
-    Auto,
-    Off,
-}
-
-impl From<SandboxArg> for SandboxMode {
-    fn from(arg: SandboxArg) -> Self {
-        match arg {
-            SandboxArg::Auto => Self::Auto,
-            SandboxArg::Off => Self::Off,
-        }
-    }
-}
-
-/// Controls CLI presentation style across terminals, AI agents, and CI environments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum UiArg {
-    Auto,
-    Interactive,
-    Agent,
-    Ci,
-    Quiet,
-}
-
-impl From<UiArg> for UiMode {
-    fn from(arg: UiArg) -> Self {
-        match arg {
-            UiArg::Auto => Self::Auto,
-            UiArg::Interactive => Self::Interactive,
-            UiArg::Agent => Self::Agent,
-            UiArg::Ci => Self::Ci,
-            UiArg::Quiet => Self::Quiet,
-        }
     }
 }
 

@@ -29,6 +29,7 @@ use parking_lot::RwLock;
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 
+use crate::fs_util::require_parent;
 use crate::model::ArtifactValue;
 use crate::model::Baseline;
 use crate::model::DEFAULT_DAEMON_MAX_NODES;
@@ -45,7 +46,6 @@ use crate::model::Value;
 use crate::store::pool::DbFingerprint;
 use crate::store::pool::PooledReader;
 use crate::store::pool::ReaderPool;
-use crate::store::pool::fingerprints_match;
 use crate::store::pool::read_db_fingerprint;
 use crate::store::prune::PruneOutcome;
 use crate::store::prune::collect_frontier_cas_refs;
@@ -57,7 +57,6 @@ use crate::store::schema::open_or_init_db;
 use crate::store::schema::open_read_conn;
 use crate::store::schema::open_write_conn;
 use crate::store::schema::read_meta_u64;
-use crate::store::schema::require_parent_dir;
 use crate::store::schema::write_meta;
 use crate::store::sqlite::RawNodeRow;
 use crate::store::sqlite::decode_value_blob;
@@ -184,25 +183,25 @@ pub struct GraphSession {
     last_fingerprint: Mutex<DbFingerprint>,
     node_ids: DashMap<Vec<u8>, i64>,
     nodes: DashMap<Vec<u8>, CachedEntry<NodeRecord>>,
-    dirty_node_keys: DashMap<Vec<u8>, ()>,
+    dirty_node_keys: DashSet<Vec<u8>>,
     dirty_promoted_keys: DashMap<Vec<u8>, u64>,
     edges: DashMap<Vec<u8>, CachedEntry<Arc<[Edge]>>>,
-    dirty_edge_keys: DashMap<Vec<u8>, ()>,
-    dirty_suspect_keys: DashMap<Vec<u8>, ()>,
+    dirty_edge_keys: DashSet<Vec<u8>>,
+    dirty_suspect_keys: DashSet<Vec<u8>>,
     pending_prune_seeds: DashSet<Vec<u8>>,
     tree_manifests: DashMap<String, CachedEntry<Arc<TreeManifest>>>,
-    dirty_tree_manifests: DashMap<String, ()>,
+    dirty_tree_manifests: DashSet<String>,
     tset_nodes: DashMap<String, CachedEntry<Arc<TSetNode>>>,
-    dirty_tset_nodes: DashMap<String, ()>,
+    dirty_tset_nodes: DashSet<String>,
     baselines: DashMap<RepoId, Baseline>,
-    dirty_baselines: DashMap<RepoId, ()>,
+    dirty_baselines: DashSet<RepoId>,
     counters: StoreCounters,
 }
 
 impl GraphSession {
     /// Opens an existing compatible WAL graph or initializes a fresh schema, then releases `graph.lock`.
     pub fn open(db_path: &Path, repo_root: &str) -> Result<Self> {
-        let state_dir = require_parent_dir(db_path)?.to_path_buf();
+        let state_dir = require_parent(db_path)?.to_path_buf();
         let mut opened = {
             let _lock = lock_state(&state_dir)?;
             open_or_init_db(db_path, repo_root)?
@@ -215,7 +214,7 @@ impl GraphSession {
         let pool_size = thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4);
-        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size, None);
+        let reader_pool = ReaderPool::new(db_path.to_path_buf(), pool_size);
         let baselines = DashMap::new();
         for (repo, baseline) in opened.baselines {
             baselines.insert(repo, baseline);
@@ -237,18 +236,18 @@ impl GraphSession {
             last_fingerprint: Mutex::new(initial_fp),
             node_ids: DashMap::new(),
             nodes: DashMap::new(),
-            dirty_node_keys: DashMap::new(),
+            dirty_node_keys: DashSet::new(),
             dirty_promoted_keys: DashMap::new(),
             edges: DashMap::new(),
-            dirty_edge_keys: DashMap::new(),
-            dirty_suspect_keys: DashMap::new(),
+            dirty_edge_keys: DashSet::new(),
+            dirty_suspect_keys: DashSet::new(),
             pending_prune_seeds: DashSet::new(),
             tree_manifests: DashMap::new(),
-            dirty_tree_manifests: DashMap::new(),
+            dirty_tree_manifests: DashSet::new(),
             tset_nodes: DashMap::new(),
-            dirty_tset_nodes: DashMap::new(),
+            dirty_tset_nodes: DashSet::new(),
             baselines,
-            dirty_baselines: DashMap::new(),
+            dirty_baselines: DashSet::new(),
             counters: StoreCounters::default(),
         })
     }
@@ -386,7 +385,7 @@ impl GraphSession {
             return true;
         };
         let mut last = self.last_fingerprint.lock();
-        let modified = !fingerprints_match(&last, &current);
+        let modified = *last != current;
         if !modified {
             *last = current;
         }
@@ -400,7 +399,7 @@ impl GraphSession {
 
     fn reload_from_disk_under_lock(&self) -> Result<u64> {
         let mut opened = open_or_init_db(&self.db_path, &self.repo_root)?;
-        self.reader_pool.reset(None);
+        self.reader_pool.reset();
         let fresh_monitor = opened
             .read_conn
             .take()
@@ -459,7 +458,7 @@ impl GraphSession {
         };
         let entry = self.nodes.entry(key).or_insert_with(|| {
             let mut record = loaded;
-            if self.dirty_suspect_keys.contains_key(&record.key) {
+            if self.dirty_suspect_keys.contains(&record.key) {
                 record.state = NodeState::Suspect;
             } else if let Some(run_id) = self.dirty_promoted_keys.get(&record.key) {
                 record.state = NodeState::Valid;
@@ -490,12 +489,12 @@ impl GraphSession {
             }
         }
         self.nodes.insert(key.clone(), CachedEntry::new(record));
-        self.dirty_node_keys.insert(key.clone(), ());
+        self.dirty_node_keys.insert(key.clone());
         self.dirty_promoted_keys.remove(&key);
         self.dirty_suspect_keys.remove(&key);
         if let Some(edge_list) = edges {
             self.edges.insert(key.clone(), CachedEntry::new(edge_list));
-            self.dirty_edge_keys.insert(key, ());
+            self.dirty_edge_keys.insert(key);
         }
         self.counters.nodes_written.fetch_add(1, Ordering::Relaxed);
         self.dirty.store(true, Ordering::Release);
@@ -503,7 +502,7 @@ impl GraphSession {
 
     fn promote_node_valid_unlocked(&self, key: &[u8], updated_run_id: u64) {
         // Record promotion before removing suspect so concurrent readers never observe neither set.
-        if !self.dirty_node_keys.contains_key(key) {
+        if !self.dirty_node_keys.contains(key) {
             self.dirty_promoted_keys
                 .insert(key.to_vec(), updated_run_id);
         }
@@ -524,13 +523,22 @@ impl GraphSession {
         match value {
             Value::ActionExec(res) => {
                 for val in res.outputs.values() {
-                    if let ArtifactValue::Directory { manifest } = val {
+                    if let ArtifactValue::Directory { manifest } = val
+                        && !self
+                            .tree_manifests
+                            .contains_key(&manifest.tree_digest.sha256)
+                    {
                         self.cache_tree_manifest(manifest.clone());
                     }
                 }
             }
             Value::ArtifactProjection(ArtifactValue::Directory { manifest }) => {
-                self.cache_tree_manifest(manifest.clone());
+                if !self
+                    .tree_manifests
+                    .contains_key(&manifest.tree_digest.sha256)
+                {
+                    self.cache_tree_manifest(manifest.clone());
+                }
             }
             _ => {}
         }
@@ -652,6 +660,7 @@ impl GraphSession {
         self.counters
             .reverse_edges_read
             .fetch_add(db_downstream.len() as u64, Ordering::Relaxed);
+        let mut reader = None;
         let mut marked = 0u64;
         for (id, key) in db_downstream {
             self.node_ids.insert(key.clone(), id);
@@ -659,11 +668,11 @@ impl GraphSession {
                 continue;
             }
             if skip_persisted_suspect {
-                // CTE already filters `state != Suspect`, avoiding N+1 `read_node_state` queries.
+                // CTE already filters `state != Suspect AND value_blob IS NOT NULL`, avoiding N+1 `read_node_state` queries.
                 if self.mark_known_non_suspect(&key) {
                     marked += 1;
                 }
-            } else if self.mark_single_suspect(&key)? {
+            } else if self.mark_single_suspect(&key, &mut reader)? {
                 marked += 1;
             }
         }
@@ -729,14 +738,18 @@ impl GraphSession {
             .unwrap_or_else(|| self.mark_suspect_in_overlay(key))
     }
 
-    fn mark_single_suspect(&self, key: &[u8]) -> Result<bool> {
+    fn mark_single_suspect<'s>(
+        &'s self,
+        key: &[u8],
+        reader: &mut Option<PooledReader<'s>>,
+    ) -> Result<bool> {
         if let Some(marked) = self.try_mark_cached_suspect(key) {
             return Ok(marked);
         }
-        let db_state = {
-            let reader = self.reader_pool.checkout()?;
-            read_node_state(reader.conn(), key)?
-        };
+        if self.dirty_suspect_keys.contains(key) {
+            return Ok(false);
+        }
+        let db_state = read_node_state(self.get_or_checkout(reader)?.conn(), key)?;
         if db_state.is_none()
             || (db_state == Some(NodeState::Suspect) && !self.dirty_promoted_keys.contains_key(key))
         {
@@ -753,13 +766,13 @@ impl GraphSession {
         }
         cached.value.state = NodeState::Suspect;
         self.dirty_promoted_keys.remove(key);
-        self.dirty_suspect_keys.insert(key.to_vec(), ());
+        self.dirty_suspect_keys.insert(key.to_vec());
         Some(true)
     }
 
     fn mark_suspect_in_overlay(&self, key: &[u8]) -> bool {
         self.dirty_promoted_keys.remove(key);
-        let newly_marked = self.dirty_suspect_keys.insert(key.to_vec(), ()).is_none();
+        let newly_marked = self.dirty_suspect_keys.insert(key.to_vec());
         if let Some(mut cached) = self.nodes.get_mut(key) {
             cached.touch();
             cached.value.state = NodeState::Suspect;
@@ -836,7 +849,7 @@ impl GraphSession {
             }
         }
         for entry in self.dirty_promoted_keys.iter() {
-            if self.dirty_node_keys.contains_key(entry.key()) {
+            if self.dirty_node_keys.contains(entry.key()) {
                 continue;
             }
             if let Some(id) =
@@ -888,8 +901,6 @@ impl GraphSession {
             self.nodes.remove(key);
             self.node_ids.remove(key);
             self.edges.remove(key);
-            self.dirty_promoted_keys.remove(key);
-            self.dirty_suspect_keys.remove(key);
         }
         for sha in &outcome.deleted_tree_shas {
             self.tree_manifests.remove(sha);
@@ -932,9 +943,9 @@ impl GraphSession {
     }
 
     fn is_node_pinned(&self, key: &[u8]) -> bool {
-        self.dirty_node_keys.contains_key(key)
+        self.dirty_node_keys.contains(key)
             || self.dirty_promoted_keys.contains_key(key)
-            || self.dirty_suspect_keys.contains_key(key)
+            || self.dirty_suspect_keys.contains(key)
     }
 
     fn evict_clean_if_over_cap_locked(&self) {
@@ -955,10 +966,10 @@ impl GraphSession {
         evict_clock_map(&self.nodes, max_nodes, |key| self.is_node_pinned(key));
         self.evict_edges_locked(max_nodes);
         evict_clock_map(&self.tree_manifests, tree_cap, |key| {
-            self.dirty_tree_manifests.contains_key(key)
+            self.dirty_tree_manifests.contains(key)
         });
         evict_clock_map(&self.tset_nodes, max_nodes, |key| {
-            self.dirty_tset_nodes.contains_key(key)
+            self.dirty_tset_nodes.contains(key)
         });
         if self.node_ids.len() > node_id_cap {
             self.node_ids
@@ -973,24 +984,21 @@ impl GraphSession {
         let target = max_nodes.saturating_mul(3) / 4;
         let mut to_evict = self.edges.len().saturating_sub(target);
         self.edges.retain(|key, _| {
-            if to_evict == 0
-                || self.dirty_edge_keys.contains_key(key)
-                || self.nodes.contains_key(key)
-            {
+            if to_evict == 0 || self.dirty_edge_keys.contains(key) || self.nodes.contains_key(key) {
                 return true;
             }
             to_evict -= 1;
             false
         });
         evict_clock_to_target(&self.edges, target, |key| {
-            self.dirty_edge_keys.contains_key(key)
+            self.dirty_edge_keys.contains(key)
         });
     }
 }
 
 fn insert_cached_if_absent<T: Send + Sync + 'static>(
     cache: &DashMap<String, CachedEntry<Arc<T>>>,
-    dirty: &DashMap<String, ()>,
+    dirty: &DashSet<String>,
     key: String,
     value: T,
 ) -> bool {
@@ -998,7 +1006,7 @@ fn insert_cached_if_absent<T: Send + Sync + 'static>(
         return false;
     }
     cache.insert(key.clone(), CachedEntry::new(Arc::new(value)));
-    dirty.insert(key, ());
+    dirty.insert(key);
     true
 }
 
@@ -1080,7 +1088,7 @@ impl GraphStore for GraphSession {
             cached.touch();
             return Ok(cached.value.value.is_some().then_some(cached.value.state));
         }
-        if self.dirty_suspect_keys.contains_key(key) {
+        if self.dirty_suspect_keys.contains(key) {
             return Ok(Some(NodeState::Suspect));
         }
         let reader = self.reader_pool.checkout()?;
@@ -1206,7 +1214,7 @@ impl GraphStore for GraphSession {
             .is_some_and(|existing| *existing == baseline);
         if !unchanged {
             self.baselines.insert(repo.clone(), baseline);
-            self.dirty_baselines.insert(repo, ());
+            self.dirty_baselines.insert(repo);
             self.dirty.store(true, Ordering::Release);
         }
     }
@@ -1234,9 +1242,12 @@ impl GraphStore for GraphSession {
                 &dirty_edge_snapshot,
                 &overlay_reverse,
             )?;
+            let mut reader = None;
             let mut count = 0u64;
             for key in affected {
-                if !seed_set.contains(key.as_slice()) && self.mark_single_suspect(&key)? {
+                if !seed_set.contains(key.as_slice())
+                    && self.mark_single_suspect(&key, &mut reader)?
+                {
                     count += 1;
                 }
             }

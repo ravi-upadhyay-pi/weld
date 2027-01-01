@@ -30,7 +30,8 @@ use crate::starlark::artifact::StarlarkLabel;
 use crate::starlark::cmd_args::CmdArgsValue;
 use crate::starlark::eval::require_eval_extra;
 use crate::starlark::expand::PreparedExpandInputs;
-use crate::starlark::expand::expand_command_value;
+
+const CTX_ATTRS: &[&str] = &["label", "attrs", "actions"];
 
 /// Unified Starlark `ctx` object passed to `rule(impl = ...)` and `dynamic_output` callbacks.
 #[derive(Debug, ProvidesStaticType, NoSerialize)]
@@ -75,7 +76,11 @@ impl<'v> StarlarkValue<'v> for StarlarkAnalysisCtx<'v> {
     }
 
     fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
-        matches!(attribute, "label" | "attrs" | "actions")
+        CTX_ATTRS.contains(&attribute)
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        CTX_ATTRS.iter().map(|name| (*name).to_string()).collect()
     }
 
     fn get_methods() -> Option<&'static Methods> {
@@ -117,18 +122,17 @@ fn ctx_methods(builder: &mut MethodsBuilder) {
     ) -> starlark::Result<Value<'v>> {
         let ctx = require_analysis_ctx(this)?;
         let extra = require_eval_extra(eval)?;
-        let spec = expand_command_value(
+        let spec = PreparedExpandInputs::new(
             &ctx.label.label,
             &ctx.collector,
             extra.host,
-            cmd,
             srcs,
             deps,
             tools,
             outs,
             ordered_outs,
-            true,
         )
+        .expand(cmd, true, true)
         .map_err(starlark::Error::new_other)?;
         Ok(eval.heap().alloc(CmdArgsValue::from_spec(spec)))
     }

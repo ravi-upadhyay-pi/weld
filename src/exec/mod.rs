@@ -16,6 +16,7 @@ use anyhow::Result;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 
+use crate::cache::CacheHitSource;
 use crate::cache::LayeredCache;
 use crate::config::PlatformSpec;
 use crate::exec::builtin_ops::execute_builtin_action_with_tsets;
@@ -36,6 +37,7 @@ use crate::model::ArtifactValue;
 use crate::model::CmdArgPart;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
+use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::SandboxMode;
 use crate::model::TSet;
@@ -57,6 +59,64 @@ pub struct ActionContext<'a> {
     pub offline: bool,
     pub sandbox_mode: SandboxMode,
     pub workspace_roots: &'a [PathBuf],
+}
+
+/// Resolved local and remote action-cache policy for an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionCachePolicy {
+    pub uses_local: bool,
+    pub uses_remote: bool,
+    pub allow_remote_upload: bool,
+}
+
+impl ActionCachePolicy {
+    /// Derives action-cache flags from `kind`, folding `local_only` and `allow_cache_upload`.
+    pub fn for_kind(kind: &ActionKind) -> Self {
+        let (local_only, allow_cache_upload) = match kind {
+            ActionKind::Run {
+                local_only,
+                allow_cache_upload,
+                ..
+            } => (*local_only, *allow_cache_upload),
+            _ => (false, true),
+        };
+        Self {
+            uses_local: kind.uses_local_action_cache() && !local_only,
+            uses_remote: kind.uses_remote_action_cache() && !local_only,
+            allow_remote_upload: allow_cache_upload,
+        }
+    }
+}
+
+/// Looks up a cached action result using the canonical local-or-remote cache policy.
+pub fn lookup_cached_action(
+    cache: &LayeredCache,
+    digest: &Digest,
+    owner: &ConfiguredLabel,
+    outputs: &[DeclaredOutput],
+    use_remote: bool,
+) -> Result<Option<(ActionResultValue, CacheHitSource)>> {
+    if use_remote {
+        let owner_prefix = canonical_output_prefix(owner);
+        let expected_short_paths: Vec<String> =
+            outputs.iter().map(|out| out.short_path.clone()).collect();
+        return cache.get_action_result_canonical(digest, &owner_prefix, &expected_short_paths);
+    }
+    Ok(cache
+        .get_action_result_local_only(digest)?
+        .map(|result| (result, CacheHitSource::Local)))
+}
+
+/// Stores an executed action result using canonical owner-prefix normalization.
+pub fn store_cached_action(
+    cache: &LayeredCache,
+    digest: &Digest,
+    owner: &ConfiguredLabel,
+    result: &ActionResultValue,
+    upload_remote: bool,
+) -> Result<()> {
+    let owner_prefix = canonical_output_prefix(owner);
+    cache.put_action_result_canonical(digest, &owner_prefix, result, upload_remote)
 }
 
 /// Boundary trait executing a declared action and returning its content-addressed result.
@@ -112,46 +172,30 @@ impl ActionExecutor for LocalExecutor {
     /// Callers with transitive sets must use `compute_action_digest_with_tsets` and `execute_uncached_with_tsets`.
     fn execute(&self, ctx: &ActionContext<'_>) -> Result<ActionResultValue> {
         let action_digest = compute_action_digest(ctx.action, ctx.inputs, ctx.platform)?;
-        let (local_only, allow_cache_upload) = match &ctx.action.kind {
-            ActionKind::Run {
-                local_only,
-                allow_cache_upload,
-                ..
-            } => (*local_only, *allow_cache_upload),
-            _ => (false, true),
-        };
-        let uses_local_cache = ctx.action.kind.uses_local_action_cache() && !local_only;
-        let uses_remote_cache = ctx.action.kind.uses_remote_action_cache() && !local_only;
-        if !uses_local_cache {
+        let policy = ActionCachePolicy::for_kind(&ctx.action.kind);
+        if !policy.uses_local {
             return self.execute_uncached(ctx, action_digest);
         }
         let digest_obj = Digest {
             sha256: action_digest.clone(),
             size_bytes: 0,
         };
-        let owner_prefix = canonical_output_prefix(ctx.owner);
-        let expected_short_paths: Vec<String> = ctx
-            .action
-            .outputs
-            .iter()
-            .map(|out| out.short_path.clone())
-            .collect();
-        let cached = if uses_remote_cache {
-            ctx.cache
-                .get_action_result_canonical(&digest_obj, &owner_prefix, &expected_short_paths)?
-                .map(|(result, _source)| result)
-        } else {
-            ctx.cache.get_action_result_local_only(&digest_obj)?
-        };
-        if let Some(hit) = cached {
+        if let Some((hit, _source)) = lookup_cached_action(
+            ctx.cache,
+            &digest_obj,
+            ctx.owner,
+            &ctx.action.outputs,
+            policy.uses_remote,
+        )? {
             return Ok(hit);
         }
         let result = self.execute_uncached(ctx, action_digest)?;
-        ctx.cache.put_action_result_canonical(
+        store_cached_action(
+            ctx.cache,
             &digest_obj,
-            &owner_prefix,
+            ctx.owner,
             &result,
-            uses_remote_cache && allow_cache_upload,
+            policy.uses_remote && policy.allow_remote_upload,
         )?;
         Ok(result)
     }
@@ -264,12 +308,7 @@ fn execute_run_action(
         None => ctx.exec_root.to_path_buf(),
     };
     stage_inputs_with_writable_cwd(ctx.exec_root, ctx.inputs, ctx.cache, cwd)?;
-    prepare_output_dirs(
-        ctx.exec_root,
-        ctx.owner,
-        ctx.action.idx,
-        &ctx.action.outputs,
-    )?;
+    prepare_output_dirs(ctx.exec_root, ctx.owner, &ctx.action.outputs)?;
     let sandbox = SandboxContext {
         mode: ctx.sandbox_mode,
         trees_root: Some(ctx.cache.local().trees_root()),
@@ -296,13 +335,7 @@ fn execute_run_action(
             duration_ms: outcome.duration_ms,
         }));
     }
-    capture_outputs(
-        ctx.exec_root,
-        ctx.owner,
-        ctx.action.idx,
-        &ctx.action.outputs,
-        ctx.cache,
-    )
+    capture_outputs(ctx.exec_root, ctx.owner, &ctx.action.outputs, ctx.cache)
 }
 
 fn canonical_action_kind(

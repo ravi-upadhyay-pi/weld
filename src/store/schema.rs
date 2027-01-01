@@ -3,7 +3,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -11,7 +10,6 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Error as AnyhowError;
 use anyhow::Result;
-use anyhow::anyhow;
 use rusqlite::Connection;
 use rusqlite::Error as RusqliteError;
 use rusqlite::ErrorCode;
@@ -19,6 +17,7 @@ use rusqlite::OpenFlags;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
 
+use crate::fs_util::ignore_not_found;
 use crate::model::Baseline;
 use crate::model::RepoId;
 use crate::model::SCHEMA_VERSION;
@@ -39,15 +38,6 @@ pub(crate) struct OpenedState {
     pub(crate) cold_start: bool,
     pub(crate) rehomed: bool,
     pub(crate) read_conn: Option<Connection>,
-}
-
-/// Returns the parent directory of `path`, normalizing empty relative parents to `.`.
-pub(crate) fn require_parent_dir(path: &Path) -> Result<&Path> {
-    match path.parent() {
-        Some(parent) if parent.as_os_str().is_empty() => Ok(Path::new(".")),
-        Some(parent) => Ok(parent),
-        None => Err(anyhow!("path has no parent directory: {}", path.display())),
-    }
 }
 
 /// Acquires an exclusive advisory lock guarding DB open, commit, and snapshot transfer.
@@ -118,7 +108,9 @@ pub(crate) fn has_compatible_schema(conn: &Connection) -> Result<bool> {
 
 /// Parses an unsigned integer entry from `meta`.
 pub(crate) fn read_meta_u64(conn: &Connection, key: &str) -> Result<Option<u64>> {
-    Ok(read_meta(conn, key)?.and_then(|v| v.parse::<u64>().ok()))
+    let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+    let raw: Option<String> = stmt.query_row(params![key], |r| r.get(0)).optional()?;
+    Ok(raw.and_then(|value| value.parse::<u64>().ok()))
 }
 
 /// Writes a key-value entry into `meta`.
@@ -134,7 +126,8 @@ pub(crate) fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()
 /// Removes stale SQLite `-journal`, `-wal`, and `-shm` sidecar files for `db_path`.
 pub(crate) fn remove_sidecar_files(db_path: &Path) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
-        remove_if_present(&sidecar_path(db_path, suffix), "remove sidecar")?;
+        let sidecar = sidecar_path(db_path, suffix);
+        ignore_not_found(fs::remove_file(&sidecar), "remove sidecar", &sidecar)?;
     }
     Ok(())
 }
@@ -221,14 +214,6 @@ fn parse_compatible_meta(meta: &BTreeMap<String, String>) -> Option<(u64, u64, &
         .map(String::as_str)
         .unwrap_or_default();
     Some((next_rev, run_id, saved_root))
-}
-
-fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-        r.get(0)
-    })
-    .optional()
-    .map_err(Into::into)
 }
 
 fn try_open_readonly_fast(db_path: &Path, repo_root: &str) -> Result<Option<OpenedState>> {
@@ -401,14 +386,6 @@ fn is_sqlite_corruption(err: &AnyhowError) -> bool {
 }
 
 fn remove_corrupt_db_files(db_path: &Path) -> Result<()> {
-    remove_if_present(db_path, "remove corrupt")?;
+    ignore_not_found(fs::remove_file(db_path), "remove corrupt", db_path)?;
     remove_sidecar_files(db_path)
-}
-
-fn remove_if_present(path: &Path, label: &str) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).with_context(|| format!("{label} {}", path.display())),
-    }
 }

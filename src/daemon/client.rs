@@ -54,6 +54,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const WATCH_POLL_TIMEOUT_MS: i32 = 200;
 const WATCH_RETRY_BACKOFF_MS: i32 = 200;
 
+enum RunAttemptError {
+    Retryable(Error),
+    Fatal(Error),
+}
+
 pub(super) fn handle_daemon_command(
     command: &DaemonCommand,
     repo_root: &Path,
@@ -115,11 +120,11 @@ pub(super) fn run_command_via_daemon(
         };
         match try_run_once(&sock_path, &req, progress) {
             Ok(resp) => return Ok(resp),
-            Err(err) if retries_left > 0 && is_retryable_daemon_error(&err) => {
+            Err(RunAttemptError::Retryable(_)) if retries_left > 0 => {
                 retries_left -= 1;
                 progress.reset();
             }
-            Err(err) => return Err(err),
+            Err(RunAttemptError::Retryable(err) | RunAttemptError::Fatal(err)) => return Err(err),
         }
     }
 }
@@ -129,22 +134,19 @@ pub(super) fn stop_if_running(repo_root: &Path) -> Result<()> {
         return Ok(());
     }
     let canonical = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let _ = stop_daemon_inner(&canonical)?;
+    stop_daemon_inner(&canonical)?;
     Ok(())
 }
 
 pub(super) fn flush_if_running(repo_root: &Path) -> Result<bool> {
-    let canonical = match fs::canonicalize(repo_root) {
-        Ok(path) => path,
-        Err(_) => return Ok(false),
+    let Ok(canonical) = fs::canonicalize(repo_root) else {
+        return Ok(false);
     };
     if !daemon_lock_held(&canonical) {
         return Ok(false);
     }
     let meta = read_meta(&meta_path(&canonical));
-    let Some(path) = resolve_socket_path(&canonical, meta.as_ref()) else {
-        return Ok(false);
-    };
+    let path = resolve_socket_path(&canonical, meta.as_ref());
     let Ok(mut stream) = UnixStream::connect(&path) else {
         return Ok(false);
     };
@@ -152,11 +154,9 @@ pub(super) fn flush_if_running(repo_root: &Path) -> Result<bool> {
     write_frame(&mut stream, &ClientRequest::Flush)?;
     match read_frame::<ServerFrame>(&mut stream)? {
         ServerFrame::Flushed(flushed) => Ok(flushed),
-        ServerFrame::Finished(resp) if !resp.ok => bail!(
-            "{}",
-            resp.error
-                .unwrap_or_else(|| "daemon flush failed".to_string())
-        ),
+        ServerFrame::Finished(resp) if !resp.ok => {
+            bail!("{}", resp.error.as_deref().unwrap_or("daemon flush failed"))
+        }
         _ => bail!("unexpected daemon flush response"),
     }
 }
@@ -226,11 +226,7 @@ fn try_wait_once(
             Ok(ServerFrame::WatchChanged) => return Ok(Some(DaemonWaitResult::Changed)),
             Ok(ServerFrame::Shutdown) => return Ok(None),
             Ok(ServerFrame::Finished(resp)) if !resp.ok => {
-                return Err(anyhow!(
-                    "{}",
-                    resp.error
-                        .unwrap_or_else(|| "daemon watch failed".to_string())
-                ));
+                bail!("{}", resp.error.as_deref().unwrap_or("daemon watch failed"));
             }
             Ok(ServerFrame::Event(_) | ServerFrame::Flushed(_) | ServerFrame::Finished(_)) => {}
             Err(err) if is_retryable_daemon_error(&err) => return Ok(None),
@@ -248,27 +244,40 @@ fn try_run_once(
     sock_path: &Path,
     req: &ClientRequest,
     progress: &ProgressReporter,
-) -> Result<CommandResponse> {
+) -> Result<CommandResponse, RunAttemptError> {
     let mut stream = UnixStream::connect(sock_path)
-        .with_context(|| format!("connect daemon socket {}", sock_path.display()))?;
-    write_frame(&mut stream, req)?;
+        .with_context(|| format!("connect daemon socket {}", sock_path.display()))
+        .map_err(classify_pre_execution_error)?;
+    write_frame(&mut stream, req).map_err(classify_pre_execution_error)?;
     let mut first_frame = true;
     loop {
-        let frame: ServerFrame = read_frame(&mut stream).map_err(|err| {
-            if first_frame {
-                err.context("read initial daemon response frame")
-            } else {
-                err
+        let frame: ServerFrame = match read_frame(&mut stream) {
+            Ok(frame) => frame,
+            Err(err) if first_frame => {
+                return Err(classify_pre_execution_error(
+                    err.context("read initial daemon response frame"),
+                ));
             }
-        })?;
+            Err(err) => return Err(RunAttemptError::Fatal(err)),
+        };
         first_frame = false;
         match frame {
             ServerFrame::Event(event) => progress.emit(event),
             ServerFrame::Finished(resp) => return Ok(resp),
             ServerFrame::Flushed(_) | ServerFrame::WatchChanged | ServerFrame::Shutdown => {
-                bail!("unexpected daemon control frame during command execution");
+                return Err(RunAttemptError::Fatal(anyhow!(
+                    "unexpected daemon control frame during command execution"
+                )));
             }
         }
+    }
+}
+
+fn classify_pre_execution_error(err: Error) -> RunAttemptError {
+    if is_retryable_daemon_error(&err) {
+        RunAttemptError::Retryable(err)
+    } else {
+        RunAttemptError::Fatal(err)
     }
 }
 
@@ -285,9 +294,9 @@ fn print_daemon_running(meta: &DaemonMeta, show_version: bool, json_out: bool) {
     }
 }
 
-fn resolve_socket_path(repo_root: &Path, meta: Option<&DaemonMeta>) -> Option<PathBuf> {
+fn resolve_socket_path(repo_root: &Path, meta: Option<&DaemonMeta>) -> PathBuf {
     meta.map(|item| PathBuf::from(&item.socket_path))
-        .or_else(|| socket_path(repo_root).ok())
+        .unwrap_or_else(|| socket_path(repo_root))
 }
 
 fn is_retryable_daemon_error(err: &Error) -> bool {
@@ -333,7 +342,7 @@ fn ensure_daemon(repo_root: &Path, expected: &DaemonMeta) -> Result<DaemonMeta> 
             Some(None) => {}
             None => bail!(
                 "timed out waiting for weld daemon at {}",
-                socket_display(repo_root)
+                socket_path(repo_root).display()
             ),
         }
     }
@@ -354,7 +363,7 @@ fn ensure_daemon(repo_root: &Path, expected: &DaemonMeta) -> Result<DaemonMeta> 
     .ok_or_else(|| {
         anyhow!(
             "timed out waiting for weld daemon at {}",
-            socket_display(repo_root)
+            socket_path(repo_root).display()
         )
     })
 }
@@ -373,12 +382,6 @@ fn poll_until<T>(
         }
         thread::sleep(POLL_INTERVAL);
     }
-}
-
-fn socket_display(repo_root: &Path) -> String {
-    socket_path(repo_root)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "<unknown>".to_string())
 }
 
 fn spawn_daemon(repo_root: &Path) -> Result<Child> {
@@ -421,15 +424,11 @@ fn stop_daemon_inner(repo_root: &Path) -> Result<bool> {
         return Ok(false);
     }
     let meta = read_meta(&meta_path(repo_root));
-    let stored_pid = meta
-        .as_ref()
-        .map(|item| item.pid)
-        .or_else(|| read_lock_pid(repo_root));
+    // Prefer `daemon.lock`'s PID because the lock holder writes it before replacing stale metadata.
+    let stored_pid = read_lock_pid(repo_root).or_else(|| meta.as_ref().map(|item| item.pid));
     let sock_path = resolve_socket_path(repo_root, meta.as_ref());
     let mut sent_stop = false;
-    if let Some(path) = &sock_path
-        && let Ok(mut stream) = UnixStream::connect(path)
-    {
+    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         if write_frame(&mut stream, &ClientRequest::Stop).is_ok() {
             let _ = read_frame::<ServerFrame>(&mut stream);
@@ -461,3 +460,7 @@ fn wait_for_daemon_unlock(repo_root: &Path, timeout: Duration) -> bool {
     poll_until(timeout, || Ok((!daemon_lock_held(repo_root)).then_some(())))
         .is_ok_and(|res| res.is_some())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit_daemon.rs"]
+mod tests;

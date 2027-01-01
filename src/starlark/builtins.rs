@@ -411,20 +411,6 @@ pub fn register_builtin_providers(builder: &mut GlobalsBuilder) {
     );
 }
 
-fn register_provider(
-    builder: &mut GlobalsBuilder,
-    id: CanonicalProviderId,
-    fields: &[(&str, Option<ProviderValue>)],
-) {
-    let name = id.name.clone();
-    let field_names: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
-    let defaults = fields
-        .iter()
-        .filter_map(|(field, default)| default.clone().map(|val| ((*field).to_string(), val)))
-        .collect();
-    builder.set(&name, ProviderType::builtin(id, &field_names, defaults));
-}
-
 pub(crate) fn unpack_string_list(value: NoneOr<Value<'_>>, context: &str) -> Result<Vec<String>> {
     let NoneOr::Other(raw) = value else {
         return Ok(Vec::new());
@@ -457,6 +443,20 @@ pub(crate) fn visit_str_dict<'v>(
         visit(key_str, val)?;
     }
     Ok(())
+}
+
+fn register_provider(
+    builder: &mut GlobalsBuilder,
+    id: CanonicalProviderId,
+    fields: &[(&str, Option<ProviderValue>)],
+) {
+    let name = id.name.clone();
+    let field_names: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
+    let defaults = fields
+        .iter()
+        .filter_map(|(field, default)| default.clone().map(|val| ((*field).to_string(), val)))
+        .collect();
+    builder.set(&name, ProviderType::builtin(id, &field_names, defaults));
 }
 
 fn unpack_projections<'v>(

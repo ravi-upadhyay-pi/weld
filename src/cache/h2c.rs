@@ -472,13 +472,14 @@ impl H2cConnection {
         let raw_len = frame.payload.len() as u32;
         self.unacked_conn = self.unacked_conn.saturating_add(raw_len);
         stream.unacked_stream = stream.unacked_stream.saturating_add(raw_len);
+        let ended = (frame.flags & FLAG_END_STREAM) != 0;
         let mut flushed = false;
         if self.unacked_conn >= RECV_WINDOW_REPLENISH_THRESHOLD {
             self.send_window_update(0, self.unacked_conn)?;
             self.unacked_conn = 0;
             flushed = true;
         }
-        if stream.unacked_stream >= RECV_WINDOW_REPLENISH_THRESHOLD {
+        if !ended && stream.unacked_stream >= RECV_WINDOW_REPLENISH_THRESHOLD {
             self.send_window_update(stream.stream_id, stream.unacked_stream)?;
             stream.unacked_stream = 0;
             flushed = true;
@@ -487,7 +488,7 @@ impl H2cConnection {
             self.writer.flush()?;
         }
         drain_grpc_messages(&mut stream.data_buf, on_msg)?;
-        if (frame.flags & FLAG_END_STREAM) != 0 {
+        if ended {
             stream.ended = true;
         }
         Ok(())
@@ -776,7 +777,7 @@ fn drain_grpc_messages(
             buf[offset + 3],
             buf[offset + 4],
         ]) as usize;
-        if buf.len() - offset < 5 + msg_len {
+        if buf.len() - offset - 5 < msg_len {
             break;
         }
         on_msg(&buf[offset + 5..offset + 5 + msg_len])?;

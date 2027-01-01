@@ -17,6 +17,7 @@ use starlark::environment::FrozenModule;
 use crate::config::ConfigContext;
 use crate::config::ConfigId;
 use crate::config::WELD_VIRTUAL_REPO;
+use crate::config::select::ConfigSettingSpec;
 use crate::config::select::resolve_attr_value;
 use crate::engine::CommandSession;
 use crate::engine::analysis::config_eval::collect_compat_labels;
@@ -199,13 +200,13 @@ impl CommandSession<'_> {
                 )?,
                 FramePhase::CheckCompat {
                     ctx,
-                    resolved_attrs,
+                    settings,
                     compat,
                 } => self.step_check_compat(
                     frame.configured,
                     frame.encoded,
                     ctx,
-                    resolved_attrs,
+                    settings,
                     compat,
                     &mut state,
                 )?,
@@ -361,7 +362,7 @@ impl CommandSession<'_> {
     ) -> Result<Option<NodeRecord>> {
         let mut settings = BTreeMap::new();
         for (raw_cond, cond_label) in select_conds {
-            let rec = self.read_ready_analysis(&ConfiguredLabel {
+            let rec = self.read_ready_analysis(ConfiguredLabel {
                 target: cond_label.clone(),
                 config: configured.config.clone(),
             })?;
@@ -436,19 +437,12 @@ impl CommandSession<'_> {
                 config: configured.config.clone(),
             })
             .collect();
-        let mut resolved_attrs = BTreeMap::new();
-        for (attr_name, raw_val) in &ctx.decl.attrs {
-            resolved_attrs.insert(
-                attr_name.clone(),
-                resolve_attr_value(raw_val, &settings, &effective_config)?,
-            );
-        }
         state.work.push(AnalysisFrame {
             configured,
             encoded,
             phase: FramePhase::CheckCompat {
                 ctx,
-                resolved_attrs,
+                settings,
                 compat: CompatLabels {
                     target: target_compat_labels,
                     exec: exec_compat_labels,
@@ -470,7 +464,7 @@ impl CommandSession<'_> {
         configured: ConfiguredLabel,
         encoded: Vec<u8>,
         mut ctx: TargetFrameContext,
-        mut resolved_attrs: BTreeMap<String, RawAttrValue>,
+        settings: BTreeMap<String, ConfigSettingSpec>,
         compat: CompatLabels,
         state: &mut AnalysisLoopState<'a, '_>,
     ) -> Result<Option<NodeRecord>> {
@@ -493,6 +487,15 @@ impl CommandSession<'_> {
             let rec = self.store_incompatible(&encoded, ctx.edges)?;
             state.finish(&encoded, rec);
             return Ok(None);
+        }
+        // Resolve remaining attributes only after compatibility passes so incompatible targets
+        // with platform-guarded select() expressions lacking DEFAULT do not fail analysis.
+        let mut resolved_attrs = BTreeMap::new();
+        for (attr_name, raw_val) in &ctx.decl.attrs {
+            resolved_attrs.insert(
+                attr_name.clone(),
+                resolve_attr_value(raw_val, &settings, &effective_config)?,
+            );
         }
         let step_stack = make_stack(&state.active_order, &state.active_set);
         let mut alias_reads = BTreeSet::new();
@@ -597,7 +600,7 @@ impl CommandSession<'_> {
         let mut dep_incompatible = false;
         let mut dep_has_validations = false;
         for (raw, label_ref, dep_cfg, dep_decl_rec) in dep_checks {
-            let dep_rec = self.read_ready_analysis(&ConfiguredLabel {
+            let dep_rec = self.read_ready_analysis(ConfiguredLabel {
                 target: label_ref.target.clone(),
                 config: dep_cfg,
             })?;
@@ -606,6 +609,9 @@ impl CommandSession<'_> {
             ctx.edges.push(make_edge(ctx.edges.len(), &dep_rec));
             if dep_analysis.incompatible {
                 dep_incompatible = true;
+                continue;
+            }
+            if dep_incompatible {
                 continue;
             }
             dep_has_validations |= dep_analysis.has_transitive_validations;
@@ -758,7 +764,7 @@ impl CommandSession<'_> {
     ) -> Result<bool> {
         let mut compatible = true;
         for compat_label in labels {
-            let rec = self.read_ready_analysis(&ConfiguredLabel {
+            let rec = self.read_ready_analysis(ConfiguredLabel {
                 target: compat_label.clone(),
                 config: config_id.clone(),
             })?;
@@ -799,17 +805,12 @@ impl CommandSession<'_> {
         Ok(self.store.get_node_state(encoded)? != Some(NodeState::Valid))
     }
 
-    fn read_ready_analysis(&self, configured: &ConfiguredLabel) -> Result<NodeRecord> {
-        let encoded = Key::TargetAnalysis {
-            label: configured.clone(),
-        }
-        .encode();
-        self.store.get_node(&encoded)?.ok_or_else(|| {
-            anyhow!(
-                "missing TargetAnalysis for '{}'",
-                configured.target.canonical()
-            )
-        })
+    fn read_ready_analysis(&self, configured: ConfiguredLabel) -> Result<NodeRecord> {
+        let missing = configured.target.canonical();
+        let encoded = Key::TargetAnalysis { label: configured }.encode();
+        self.store
+            .get_node(&encoded)?
+            .ok_or_else(|| anyhow!("missing TargetAnalysis for '{missing}'"))
     }
 
     fn store_analysis_node(
@@ -916,7 +917,7 @@ enum FramePhase {
     },
     CheckCompat {
         ctx: TargetFrameContext,
-        resolved_attrs: BTreeMap<String, RawAttrValue>,
+        settings: BTreeMap<String, ConfigSettingSpec>,
         compat: CompatLabels,
     },
     Ready {

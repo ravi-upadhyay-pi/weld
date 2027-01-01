@@ -16,11 +16,11 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use anyhow::Result;
-use anyhow::bail;
 
 use crate::cli::WELD_VERSION;
 use crate::daemon::protocol::DaemonMeta;
 use crate::fs_util::ensure_private_cache_dir;
+use crate::fs_util::non_empty_env_os;
 use crate::fs_util::sha256_bytes;
 
 const META_NAME: &str = "daemon.meta";
@@ -71,30 +71,22 @@ pub(super) fn read_lock_pid(repo_root: &Path) -> Option<u32> {
 }
 
 /// Computes the private per-repo Unix domain socket path without touching the filesystem.
-pub(super) fn socket_path(repo_root: &Path) -> Result<PathBuf> {
+pub(super) fn socket_path(repo_root: &Path) -> PathBuf {
     let digest = sha256_bytes(repo_root.as_os_str().as_bytes());
     let file_name = format!("{}.sock", &digest[..16]);
-    let sock_path = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|raw| !raw.is_empty())
+    non_empty_env_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("weld").join(&file_name))
         .filter(|sock| sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES)
         .unwrap_or_else(|| {
             PathBuf::from(format!("/tmp/weld-{}", unsafe { libc::geteuid() })).join(&file_name)
-        });
-    if sock_path.as_os_str().len() > MAX_UNIX_SOCKET_PATH_BYTES {
-        bail!(
-            "daemon socket path exceeds Unix limit: {}",
-            sock_path.display()
-        );
-    }
-    Ok(sock_path)
+        })
 }
 
 /// Computes the per-repo socket path and ensures its private parent directory exists.
 pub(super) fn prepare_socket_path(repo_root: &Path) -> Result<PathBuf> {
-    let sock_path = socket_path(repo_root)?;
+    let sock_path = socket_path(repo_root);
     let parent = sock_path.parent().expect("socket path has parent dir");
     ensure_private_cache_dir(parent)?;
     Ok(sock_path)
@@ -145,9 +137,7 @@ pub(super) fn cleanup_stale_files(repo_root: &Path) {
     if let Some(meta) = read_meta(&meta_file) {
         let _ = fs::remove_file(&meta.socket_path);
     }
-    if let Ok(path) = socket_path(repo_root) {
-        let _ = fs::remove_file(path);
-    }
+    let _ = fs::remove_file(socket_path(repo_root));
     let _ = fs::remove_file(meta_file);
 }
 

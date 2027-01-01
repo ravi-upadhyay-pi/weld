@@ -11,6 +11,7 @@ use std::process;
 use std::slice;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -83,6 +84,7 @@ pub struct ReapiClient {
     max_batch_bytes: AtomicU64,
     capabilities_lock: Mutex<bool>,
     known_remote_blobs: DashSet<String>,
+    known_remote_count: AtomicUsize,
 }
 
 impl RemoteCache for ReapiClient {
@@ -137,6 +139,7 @@ impl ReapiClient {
             max_batch_bytes: AtomicU64::new(DEFAULT_MAX_BATCH_BYTES),
             capabilities_lock: Mutex::new(false),
             known_remote_blobs: DashSet::new(),
+            known_remote_count: AtomicUsize::new(0),
         })
     }
 
@@ -151,6 +154,7 @@ impl ReapiClient {
     /// Clears cached remote blob presence markers at command boundaries to avoid stale eviction assumptions.
     pub fn clear_known_remote_blobs(&self) {
         self.known_remote_blobs.clear();
+        self.known_remote_count.store(0, Ordering::Relaxed);
     }
 
     /// Fetches an `ActionResult` from the remote cache, returning `Ok(None)` on `NOT_FOUND`.
@@ -266,7 +270,7 @@ impl ReapiClient {
                 .collect();
             for digest in chunk {
                 if missing_hashes.contains(digest.sha256.as_str()) {
-                    self.known_remote_blobs.remove(&digest.sha256);
+                    self.forget_remote_blob(&digest.sha256);
                 } else {
                     self.remember_remote_blob(&digest.sha256);
                 }
@@ -381,7 +385,14 @@ impl ReapiClient {
                     );
                 }
                 let next_offset = guard.1 + count as u64;
-                let finish = next_offset >= digest.size_bytes || count == 0;
+                if next_offset > digest.size_bytes {
+                    bail!(
+                        "file '{}' grew during ByteStream/Write ({next_offset} > {})",
+                        path.display(),
+                        digest.size_bytes
+                    );
+                }
+                let finish = next_offset == digest.size_bytes || count == 0;
                 let req = encode_write_request(resource, guard.1, finish, &buffer[..count]);
                 guard.1 = next_offset;
                 if finish {
@@ -450,14 +461,14 @@ impl ReapiClient {
         let resp = self.unary_with_retry(PATH_BATCH_READ_BLOBS, &req)?;
         if resp.status == GRPC_NOT_FOUND {
             for digest in digests {
-                self.known_remote_blobs.remove(&digest.sha256);
+                self.forget_remote_blob(&digest.sha256);
             }
             return Ok(());
         }
         ensure_grpc_ok(resp.status, &resp.message, "BatchReadBlobs")?;
         for item in decode_batch_read_response(&resp.body)? {
             if item.code == GRPC_NOT_FOUND {
-                self.known_remote_blobs.remove(&item.digest.sha256);
+                self.forget_remote_blob(&item.digest.sha256);
                 continue;
             }
             ensure_grpc_ok(item.code, &item.message, "BatchReadBlobs item")?;
@@ -532,10 +543,25 @@ impl ReapiClient {
     }
 
     fn remember_remote_blob(&self, sha256: &str) {
-        if self.known_remote_blobs.len() >= MAX_KNOWN_REMOTE_BLOBS {
-            self.known_remote_blobs.clear();
+        if self.known_remote_blobs.contains(sha256) {
+            return;
         }
-        self.known_remote_blobs.insert(sha256.to_string());
+        if self.known_remote_count.load(Ordering::Relaxed) >= MAX_KNOWN_REMOTE_BLOBS {
+            self.clear_known_remote_blobs();
+        }
+        if self.known_remote_blobs.insert(sha256.to_string()) {
+            self.known_remote_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn forget_remote_blob(&self, sha256: &str) {
+        if self.known_remote_blobs.remove(sha256).is_some() {
+            let _ =
+                self.known_remote_count
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        Some(count.saturating_sub(1))
+                    });
+        }
     }
 
     fn read_bytestream(
@@ -564,7 +590,7 @@ impl ReapiClient {
             |st| st.code,
         )?;
         if status.code == GRPC_NOT_FOUND {
-            self.known_remote_blobs.remove(&digest.sha256);
+            self.forget_remote_blob(&digest.sha256);
             return Ok(false);
         }
         ensure_grpc_ok(status.code, &status.message, "ByteStream/Read")?;

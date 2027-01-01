@@ -60,10 +60,9 @@ impl CommandSession<'_> {
                     "map '{map_name}' not found on '{}'",
                     owner.target.canonical()
                 )
-            })?
-            .clone();
+            })?;
         let mut edges = vec![make_edge(0, &analysis_rec)];
-        let (inputs, _) = self.collect_map_inputs(&spec, &spec.discover_cmd, stack, &mut edges)?;
+        let (inputs, _) = self.collect_map_inputs(spec, &spec.discover_cmd, stack, &mut edges)?;
         self.ensure_inputs_local_or_recover(&inputs, true, stack)?;
         let resolve_tset = |id: &str| self.resolve_tset(id);
         let (sandbox, argv, env_map) =
@@ -111,6 +110,12 @@ impl CommandSession<'_> {
             );
         };
         let selected = select_cases(&configured.target, &discover.cases, options)?;
+        if selected.is_empty() {
+            return Ok(target_test_report(
+                &configured.target.canonical(),
+                Vec::new(),
+            ));
+        }
         let mut prefetched = Vec::new();
         if !options.rerun
             && let Some(clean_cases) =
@@ -160,16 +165,11 @@ impl CommandSession<'_> {
     ) -> Result<(BTreeMap<String, TestCaseReport>, Vec<MappedCaseMiss>)> {
         let mut reports = BTreeMap::new();
         let mut misses = Vec::new();
-        if selected.is_empty() {
-            return Ok((reports, misses));
-        }
         let resolve_tset = |id: &str| self.resolve_tset(id);
         let prepared_digest =
             PreparedMapDigest::new(spec, inputs, &self.config.exec_platform, &resolve_tset)?;
         let mut prefetched_iter = prefetched.into_iter();
         for case in selected {
-            let base_digest = prepared_digest.compute_case_digest(&case)?;
-            let input_digest = fold_host_digest(base_digest, host_obs)?;
             let (encoded_key, prev) = match prefetched_iter.next() {
                 Some(entry) => entry,
                 None => {
@@ -178,6 +178,15 @@ impl CommandSession<'_> {
                     (encoded, rec)
                 }
             };
+            if !rerun && let Some(verdict) = prev.as_ref().and_then(valid_pass_verdict) {
+                self.counters
+                    .map_items_reused
+                    .fetch_add(1, Ordering::Relaxed);
+                reports.insert(case.id, case_report_from_verdict(verdict.clone(), true));
+                continue;
+            }
+            let base_digest = prepared_digest.compute_case_digest(&case)?;
+            let input_digest = fold_host_digest(base_digest, host_obs)?;
             if !rerun
                 && let Some(prev_rec) = prev.as_ref()
                 && let Some(verdict) = reusable_pass_verdict(prev_rec, &input_digest)

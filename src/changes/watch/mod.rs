@@ -23,6 +23,8 @@ use crate::store::GraphStore;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use active::DirtySet;
+#[cfg(target_os = "linux")]
+use active::MAX_TRACKED_DIRTY_PATHS;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use active::PlatformWatcher;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -158,7 +160,6 @@ mod active {
     use crate::changes::git::encode_git_baseline;
     use crate::changes::git::ignore_config_stamps;
     use crate::changes::recheck_candidate_paths;
-    use crate::changes::recheck_dirs_and_packages;
     use crate::changes::update_ignored_inputs;
     use crate::fs_util::FileStamp;
     use crate::model::Baseline;
@@ -166,7 +167,7 @@ mod active {
     use crate::model::Stats;
     use crate::store::GraphStore;
 
-    const MAX_TRACKED_DIRTY_PATHS: usize = 512;
+    pub(super) const MAX_TRACKED_DIRTY_PATHS: usize = 512;
     const WAIT_POLL_SLICE: Duration = Duration::from_millis(200);
     const MAX_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 
@@ -236,25 +237,16 @@ mod active {
                 let dirty = state.dirty.lock();
                 !dirty.initialized || dirty.overflowed
             };
-            if needs_full {
-                return reconcile_full_rescan(
-                    fallback,
-                    &mut state,
-                    repo_id,
-                    repo_root,
-                    checkout_rev,
-                    store,
-                    stats,
-                );
-            }
-            if let Some(watcher) = &state.watcher {
-                watcher.drain_pending();
-            }
-            let (overflowed, paths) = {
+            let paths = if needs_full {
+                None
+            } else {
+                if let Some(watcher) = &state.watcher {
+                    watcher.drain_pending();
+                }
                 let mut dirty = state.dirty.lock();
-                (dirty.overflowed, mem::take(&mut dirty.paths))
+                (!dirty.overflowed).then(|| mem::take(&mut dirty.paths))
             };
-            if overflowed {
+            let Some(paths) = paths else {
                 return reconcile_full_rescan(
                     fallback,
                     &mut state,
@@ -264,15 +256,16 @@ mod active {
                     store,
                     stats,
                 );
-            }
+            };
             if paths.is_empty() {
                 return Ok(ReconcileOutcome {
                     mode: "watcher_clean",
                     changed_keys: Vec::new(),
                 });
             }
-            let changed = recheck_watcher_delta(repo_id, repo_root, fallback, store, &paths, stats)
-                .inspect_err(|_| mark_dirty_overflow(&mut state.dirty.lock()))?;
+            let changed =
+                recheck_candidate_paths(repo_id, repo_root, fallback, store, &paths, true, stats)
+                    .inspect_err(|_| mark_dirty_overflow(&mut state.dirty.lock()))?;
             record_watcher_git_delta(repo_id, repo_root, saved, paths, store);
             Ok(ReconcileOutcome {
                 mode: "watcher_delta",
@@ -281,8 +274,8 @@ mod active {
         }
 
         pub(super) fn invalidate_watch_state(&self) {
-            for entry in self.repos.iter() {
-                let state = entry.value().lock();
+            for entry in self.repo_states() {
+                let state = entry.lock();
                 if state.watcher.is_some() {
                     mark_dirty_overflow(&mut state.dirty.lock());
                 }
@@ -305,7 +298,7 @@ mod active {
             if cancel.load(Ordering::Acquire) {
                 return WatchWaitStatus::Cancelled;
             }
-            let deadline = Instant::now() + timeout;
+            let deadline = Instant::now().checked_add(timeout);
             let observed_seq = self.notifier.current_seq();
             if self.has_pending_dirty() {
                 return self.debounce_changes(debounce, deadline, cancel);
@@ -315,15 +308,24 @@ mod active {
                     return WatchWaitStatus::Cancelled;
                 }
                 let now = Instant::now();
-                if now >= deadline {
+                if deadline.is_some_and(|limit| now >= limit) {
                     return WatchWaitStatus::Timeout;
                 }
-                let slice = deadline.saturating_duration_since(now).min(WAIT_POLL_SLICE);
+                let slice = deadline.map_or(WAIT_POLL_SLICE, |limit| {
+                    limit.saturating_duration_since(now).min(WAIT_POLL_SLICE)
+                });
                 let next_seq = self.notifier.wait_for_change(observed_seq, slice);
                 if next_seq != observed_seq || self.has_pending_dirty() {
                     return self.debounce_changes(debounce, deadline, cancel);
                 }
             }
+        }
+
+        fn repo_states(&self) -> Vec<Arc<Mutex<RepoWatchState>>> {
+            self.repos
+                .iter()
+                .map(|entry| Arc::clone(entry.value()))
+                .collect()
         }
 
         fn entry_for(&self, repo_id: &RepoId, repo_root: &Path) -> Arc<Mutex<RepoWatchState>> {
@@ -341,14 +343,14 @@ mod active {
         }
 
         fn has_active_watcher(&self) -> bool {
-            self.repos
-                .iter()
-                .any(|entry| entry.value().lock().watcher.is_some())
+            self.repo_states()
+                .into_iter()
+                .any(|entry| entry.lock().watcher.is_some())
         }
 
         fn has_pending_dirty(&self) -> bool {
-            self.repos.iter().any(|entry| {
-                let state = entry.value().lock();
+            self.repo_states().into_iter().any(|entry| {
+                let state = entry.lock();
                 if state.watcher.is_none() {
                     return false;
                 }
@@ -360,7 +362,7 @@ mod active {
         fn debounce_changes(
             &self,
             debounce: Duration,
-            deadline: Instant,
+            deadline: Option<Instant>,
             cancel: &AtomicBool,
         ) -> WatchWaitStatus {
             if cancel.load(Ordering::Acquire) {
@@ -370,24 +372,29 @@ mod active {
                 return WatchWaitStatus::Changed;
             }
             let started = Instant::now();
-            let max_until = (started + MAX_DEBOUNCE_WINDOW.max(debounce)).min(deadline);
-            let mut quiet_until = (started + debounce).min(max_until);
+            let max_until = cap_deadline(
+                started.checked_add(MAX_DEBOUNCE_WINDOW.max(debounce)),
+                deadline,
+            );
+            let mut quiet_until = cap_deadline(started.checked_add(debounce), max_until);
             let mut seen_seq = self.notifier.current_seq();
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return WatchWaitStatus::Cancelled;
                 }
                 let now = Instant::now();
-                if now >= quiet_until || now >= max_until {
+                if quiet_until.is_some_and(|limit| now >= limit)
+                    || max_until.is_some_and(|limit| now >= limit)
+                {
                     return WatchWaitStatus::Changed;
                 }
-                let wait_time = quiet_until
-                    .saturating_duration_since(now)
-                    .min(WAIT_POLL_SLICE);
+                let wait_time = quiet_until.map_or(WAIT_POLL_SLICE, |limit| {
+                    limit.saturating_duration_since(now).min(WAIT_POLL_SLICE)
+                });
                 let next_seq = self.notifier.wait_for_change(seen_seq, wait_time);
                 if next_seq != seen_seq {
                     seen_seq = next_seq;
-                    quiet_until = (Instant::now() + debounce).min(max_until);
+                    quiet_until = cap_deadline(Instant::now().checked_add(debounce), max_until);
                 }
             }
         }
@@ -460,25 +467,11 @@ mod active {
         Ok(outcome)
     }
 
-    fn recheck_watcher_delta(
-        repo_id: &RepoId,
-        repo_root: &Path,
-        change_source: &dyn ChangeSource,
-        store: &dyn GraphStore,
-        paths: &BTreeSet<String>,
-        stats: &mut Stats,
-    ) -> Result<Vec<Vec<u8>>> {
-        let mut changed =
-            recheck_candidate_paths(repo_id, repo_root, change_source, store, paths, stats)?;
-        changed.extend(recheck_dirs_and_packages(
-            repo_id,
-            repo_root,
-            change_source,
-            store,
-            paths,
-            false,
-        )?);
-        Ok(changed)
+    fn cap_deadline(base: Option<Instant>, limit: Option<Instant>) -> Option<Instant> {
+        match (base, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn record_watcher_git_delta(

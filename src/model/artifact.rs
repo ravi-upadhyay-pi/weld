@@ -232,6 +232,7 @@ impl TreeManifest {
                 cursor = prefix;
             }
         }
+        validate_manifest_symlinks(&entries)?;
         let mut hasher = Sha256Writer(Sha256::new());
         serde_json::to_writer(&mut hasher, &entries).expect("tree entries serialize cleanly");
         let size_bytes = entries.iter().fold(0u64, |acc, entry| {
@@ -303,13 +304,30 @@ impl ArtifactValue {
     }
 }
 
+pub(crate) const GEN_OUTPUT_PREFIX: &str = "weld-out/gen/";
+
 /// Returns the canonical `weld-out/gen/<cfg>/<owner>` prefix for a target's declared outputs.
 pub fn canonical_output_prefix(owner: &ConfiguredLabel) -> String {
     format!(
-        "weld-out/gen/{}/{}",
+        "{GEN_OUTPUT_PREFIX}{}/{}",
         short_hash(owner.config.as_str()),
         owner.target.out_rel_dir()
     )
+}
+
+/// Strips a canonical `weld-out/gen/<cfg>/<repo_hash>/<depth>/<pkg>/<target>/` prefix.
+pub(crate) fn strip_canonical_output_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(GEN_OUTPUT_PREFIX)?;
+    let mut parts = rest.splitn(4, '/');
+    let _cfg = parts.next()?;
+    let _repo_hash = parts.next()?;
+    let depth: usize = parts.next()?.parse().ok()?;
+    let mut tail = parts.next()?;
+    for _ in 0..depth.max(1) + 1 {
+        let (_, after) = tail.split_once('/')?;
+        tail = after;
+    }
+    (!tail.is_empty()).then_some(tail)
 }
 
 /// Validates every symlink and chained symlink traversal inside a directory manifest.
@@ -318,7 +336,9 @@ pub fn validate_manifest_symlinks(entries: &[TreeEntry]) -> Result<()> {
     for entry in entries {
         if let Some(target) = &entry.symlink_target {
             let rel = normalize_rel_path(&entry.rel_path)?;
-            symlinks.insert(rel, target.clone());
+            if symlinks.insert(rel, target.clone()).is_some() {
+                bail!("duplicate symlink entry '{}'", entry.rel_path);
+            }
         }
     }
     validate_symlink_map(&symlinks)

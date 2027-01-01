@@ -36,6 +36,7 @@ use super::prefix_action_outputs;
 use super::remap_remote_outputs;
 #[cfg(unix)]
 use super::stamps::BlobStamp;
+use super::tree::order_symlinks_after_targets;
 use crate::fs_util::file_matches;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
@@ -204,27 +205,32 @@ fn local_cache_materialize_tree_rejects_chained_symlink_escape() {
     // Arrange: build a manifest where `a/b -> ..` and `x -> a/b/../escape` bypass naive depth checks.
     let dir = tempdir().unwrap();
     let local = LocalCache::open(dir.path()).unwrap();
-    let manifest = TreeManifest::from_entries(vec![
-        TreeEntry {
-            rel_path: "a/b".to_string(),
-            digest: Digest {
-                sha256: sha256_bytes(b".."),
-                size_bytes: 2,
-            },
-            executable: false,
-            symlink_target: Some("..".to_string()),
+    let manifest = TreeManifest {
+        tree_digest: Digest {
+            sha256: sha256_bytes(b"chained-escape"),
+            size_bytes: 0,
         },
-        TreeEntry {
-            rel_path: "x".to_string(),
-            digest: Digest {
-                sha256: sha256_bytes(b"a/b/../escape"),
-                size_bytes: 13,
+        entries: Arc::new(vec![
+            TreeEntry {
+                rel_path: "a/b".to_string(),
+                digest: Digest {
+                    sha256: sha256_bytes(b".."),
+                    size_bytes: 2,
+                },
+                executable: false,
+                symlink_target: Some("..".to_string()),
             },
-            executable: false,
-            symlink_target: Some("a/b/../escape".to_string()),
-        },
-    ])
-    .unwrap();
+            TreeEntry {
+                rel_path: "x".to_string(),
+                digest: Digest {
+                    sha256: sha256_bytes(b"a/b/../escape"),
+                    size_bytes: 13,
+                },
+                executable: false,
+                symlink_target: Some("a/b/../escape".to_string()),
+            },
+        ]),
+    };
 
     // Act: attempt to materialize the escaping chained symlink manifest.
     let result = local.materialize_tree(&manifest);
@@ -543,7 +549,10 @@ fn local_cache_observe_host_file_reuses_persisted_stamp_and_detects_edit() {
 
 #[cfg(unix)]
 fn set_file_mtime(path: &Path, time: SystemTime) {
-    let secs = time.duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+    let secs = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as libc::time_t,
+        Err(err) => -(err.duration().as_secs() as libc::time_t),
+    };
     let times = [
         libc::timespec {
             tv_sec: secs,
@@ -1090,5 +1099,71 @@ fn get_to_file_cross_mode_collision_copies_cleanly_between_peer_shards() {
             .mode()
             & 0o777,
         0o444
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_cache_pre_epoch_mtime_flushes_stamps_without_error() {
+    // Arrange: create a host file backdated before UNIX_EPOCH and open a local cache.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let host_file = dir.path().join("old.txt");
+    fs::write(&host_file, b"ancient-file").unwrap();
+    set_file_mtime(&host_file, UNIX_EPOCH - Duration::from_secs(86_400));
+    let mut stats = Stats::default();
+    let stamp = BlobStamp::from_meta(&fs::metadata(&host_file).unwrap());
+
+    // Act: observe the file and flush the stamp cache.
+    let obs = local
+        .observe_host_file(host_file.to_str().unwrap(), &mut stats)
+        .unwrap();
+    let flush_result = local.flush_stamps();
+
+    // Assert: pre-epoch mtime normalizes to None and flush succeeds without poisoning dirty state.
+    assert_eq!(stamp.mtime, None);
+    assert!(matches!(obs, FileObservation::File { .. }));
+    assert!(flush_result.is_ok());
+    assert!(!local.stamps_dirty.load(Ordering::Acquire));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_cache_verified_blob_rejects_executable_file_in_readonly_shard() {
+    // Arrange: store a read-only blob in cas/sha256 and chmod it executable behind the cache's back.
+    let dir = tempdir().unwrap();
+    let local = LocalCache::open(dir.path()).unwrap();
+    let digest = local.put_bytes(b"corrupted-mode").unwrap();
+    let ro_path = local.blob_path(&digest.sha256).unwrap();
+    fs::set_permissions(&ro_path, Permissions::from_mode(0o555)).unwrap();
+
+    // Act: request the blob from the non-executable shard.
+    let found = local
+        .verified_blob_with_meta_for_mode(&digest.sha256, false)
+        .unwrap();
+
+    // Assert: mismatched executable bit in cas/sha256 is rejected and evicted.
+    assert!(found.is_none());
+    assert!(!ro_path.exists());
+}
+
+#[test]
+fn order_symlinks_after_targets_intermediate_dir_symlink_prefix_orders_target_first() {
+    // Arrange: a symlink targeting a path through another directory symlink listed later.
+    let mut symlinks = vec![
+        ("a_link".to_string(), "z_dir/subdir"),
+        ("z_dir".to_string(), "real_dir"),
+    ];
+
+    // Act: order symlinks so targets and directory symlink prefixes precede dependents.
+    order_symlinks_after_targets(&mut symlinks);
+
+    // Assert: the directory symlink prefix is created before the link traversing through it.
+    assert_eq!(
+        symlinks,
+        vec![
+            ("z_dir".to_string(), "real_dir"),
+            ("a_link".to_string(), "z_dir/subdir"),
+        ]
     );
 }

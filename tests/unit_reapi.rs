@@ -1504,8 +1504,7 @@ fn materialize_outputs_fetches_twenty_file_directory_in_one_batch_read() {
     let mut stats = Stats::default();
 
     // Act: materialize the 20-file directory output from remote CAS.
-    let built =
-        materialize_outputs(repo_dir.path(), &owner, 0, &outputs, &cache, &mut stats).unwrap();
+    let built = materialize_outputs(repo_dir.path(), &owner, &outputs, &cache, &mut stats).unwrap();
 
     // Assert: all 20 files are fetched in a single BatchReadBlobs RPC and exist on disk.
     assert_eq!(built.len(), 1);

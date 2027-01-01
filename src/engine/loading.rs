@@ -719,18 +719,18 @@ impl CommandSession<'_> {
     fn cached_bzl_if_fresh(&self, repo: &RepoId, path: &str) -> Option<FrozenModule> {
         let expected_sha = self.bzl_transitive_sha256(repo, path)?;
         let key = (repo.clone(), path.to_string());
-        let entry = self.runtime.bzl_cache.get(&key)?;
-        if entry.0 != expected_sha {
-            return None;
-        }
-        let deps_fresh = entry
-            .1
-            .dep_digests
-            .iter()
-            .all(|(dep_repo, dep_path, dep_sha)| {
-                self.bzl_transitive_sha256(dep_repo, dep_path).as_deref() == Some(dep_sha.as_str())
-            });
-        deps_fresh.then(|| entry.1.module.clone())
+        // Clone and drop the DashMap shard guard before calling bzl_transitive_sha256 to avoid blocking writers.
+        let (module, dep_digests) = {
+            let entry = self.runtime.bzl_cache.get(&key)?;
+            if entry.0 != expected_sha {
+                return None;
+            }
+            (entry.1.module.clone(), entry.1.dep_digests.clone())
+        };
+        let deps_fresh = dep_digests.iter().all(|(dep_repo, dep_path, dep_sha)| {
+            self.bzl_transitive_sha256(dep_repo, dep_path).as_deref() == Some(dep_sha.as_str())
+        });
+        deps_fresh.then_some(module)
     }
 
     fn collect_cached_dep_digests(

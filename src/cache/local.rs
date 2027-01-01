@@ -34,6 +34,8 @@ use crate::fs_util::hex_encode;
 use crate::fs_util::is_executable;
 #[cfg(unix)]
 use crate::fs_util::is_same_inode_and_mode;
+#[cfg(windows)]
+use crate::fs_util::is_same_windows_file;
 use crate::fs_util::is_symlink_or_reparse;
 use crate::fs_util::link_or_copy_file;
 use crate::fs_util::lock_exec_write;
@@ -47,6 +49,7 @@ use crate::model::Digest;
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
+#[derive(Default)]
 pub(super) struct StampTables {
     pub(super) verified_blobs: DashMap<PathBuf, BlobStamp>,
     pub(super) host_stamps: DashMap<String, CachedFileStamp>,
@@ -160,33 +163,19 @@ impl LocalCache {
     ) -> Result<Option<(PathBuf, Metadata, bool)>> {
         #[cfg(unix)]
         {
-            let (primary_path, primary_exec, peer_path, peer_exec) = if executable {
-                (
-                    self.exec_blob_path(sha256)?,
-                    true,
-                    self.blob_path(sha256)?,
-                    false,
-                )
-            } else {
-                (
-                    self.blob_path(sha256)?,
-                    false,
-                    self.exec_blob_path(sha256)?,
-                    true,
-                )
-            };
-            if let Some((path, meta)) = self.verify_blob_at(primary_path, sha256, primary_exec)? {
+            let primary_path = self.blob_path_for_mode(sha256, executable)?;
+            let peer_path = self.blob_path_for_mode(sha256, !executable)?;
+            if let Some((path, meta)) = self.verify_blob_at(primary_path, sha256, executable)? {
                 return Ok(Some((path, meta, true)));
             }
-            if let Some((path, meta)) = self.verify_blob_at(peer_path, sha256, peer_exec)? {
+            if let Some((path, meta)) = self.verify_blob_at(peer_path, sha256, !executable)? {
                 return Ok(Some((path, meta, false)));
             }
             Ok(None)
         }
         #[cfg(not(unix))]
         {
-            let _ = executable;
-            let path = self.blob_path(sha256)?;
+            let path = self.blob_path_for_mode(sha256, executable)?;
             Ok(self
                 .verify_blob_at(path, sha256)?
                 .map(|(path, meta)| (path, meta, true)))
@@ -227,37 +216,47 @@ impl LocalCache {
 
     /// Returns true if `dest` is hardlinked to the verified local CAS blob for `digest` with matching mode.
     pub fn is_materialized_from_cas(&self, digest: &Digest, dest: &Path, executable: bool) -> bool {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (digest, dest, executable);
             false
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let Ok(dest_meta) = fs::symlink_metadata(dest) else {
                 return false;
             };
-            if !dest_meta.is_file()
-                || dest_meta.len() != digest.size_bytes
-                || is_executable(&dest_meta) != executable
-            {
+            if !dest_meta.is_file() || dest_meta.len() != digest.size_bytes {
                 return false;
             }
-            let cas_path = if executable {
-                self.exec_blob_path(&digest.sha256)
-            } else {
-                self.blob_path(&digest.sha256)
-            };
-            let Ok(cas_path) = cas_path else {
+            #[cfg(unix)]
+            if is_executable(&dest_meta) != executable {
+                return false;
+            }
+            let Ok(cas_path) = self.blob_path_for_mode(&digest.sha256, executable) else {
                 return false;
             };
-            let Ok(Some((_, blob_meta))) =
-                self.verify_blob_at(cas_path, &digest.sha256, executable)
-            else {
+            let Ok(Some((verified_path, blob_meta))) = self.verify_blob_at(
+                cas_path,
+                &digest.sha256,
+                #[cfg(unix)]
+                executable,
+            ) else {
                 return false;
             };
-            blob_meta.len() == digest.size_bytes
-                && is_same_inode_and_mode(&blob_meta, &dest_meta, executable)
+            if blob_meta.len() != digest.size_bytes {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                let _ = verified_path;
+                is_same_inode_and_mode(&blob_meta, &dest_meta, executable)
+            }
+            #[cfg(windows)]
+            {
+                let _ = executable;
+                is_same_windows_file(&verified_path, dest, &dest_meta)
+            }
         }
     }
 
@@ -295,11 +294,8 @@ impl LocalCache {
     pub fn put_file_with_mode(&self, src_path: &Path, executable: bool) -> Result<Digest> {
         let mut reader = File::open(src_path)
             .with_context(|| format!("open {} for CAS ingest", src_path.display()))?;
-        let mut tmp = NamedTempFile::new_in(&self.tmp_dir)?;
-        let (sha256, size_bytes) = copy_and_hash(&mut reader, tmp.as_file_mut())
-            .with_context(|| format!("hash and copy {}", src_path.display()))?;
-        self.finalize_tmp_blob_with_mode(tmp, &sha256, executable)?;
-        Ok(Digest { sha256, size_bytes })
+        self.put_reader_with_mode(&mut reader, executable)
+            .with_context(|| format!("hash and copy {}", src_path.display()))
     }
 
     /// Streams arbitrary bytes from `reader` directly into a read-only CAS blob in a single pass.
@@ -464,14 +460,14 @@ impl LocalCache {
         &self,
         path: PathBuf,
         sha256: &str,
-        #[cfg(unix)] require_exec: bool,
+        #[cfg(unix)] expected_exec: bool,
     ) -> Result<Option<(PathBuf, Metadata)>> {
         let Some(meta) = self.stat_regular_blob(&path)? else {
             return Ok(None);
         };
         let stamp = BlobStamp::from_meta(&meta);
         #[cfg(unix)]
-        if require_exec && !stamp.executable {
+        if stamp.executable != expected_exec {
             self.evict_blob(&path)?;
             return Ok(None);
         }
@@ -595,44 +591,29 @@ impl LocalCache {
         Ok(false)
     }
 
+    fn blob_path_for_mode(&self, sha256: &str, executable: bool) -> Result<PathBuf> {
+        #[cfg(unix)]
+        if executable {
+            return self.exec_blob_path(sha256);
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        self.blob_path(sha256)
+    }
+
     fn finalize_tmp_blob_with_mode(
         &self,
         tmp: NamedTempFile,
         sha256: &str,
         executable: bool,
     ) -> Result<()> {
-        #[cfg(unix)]
-        if executable {
-            let dest = self.exec_blob_path(sha256)?;
-            if self.verify_blob_at(dest.clone(), sha256, true)?.is_some() {
-                return Ok(());
-            }
-            let parent = dest
-                .parent()
-                .ok_or_else(|| anyhow!("exec CAS blob has no parent: {}", dest.display()))?;
-            fs::create_dir_all(parent)?;
-            // Linux fork() inherits open writable fds before execve, so sibling spawns can hit ETXTBSY until close.
-            let _exec_guard = lock_exec_write();
-            if self.verify_blob_at(dest.clone(), sha256, true)?.is_some() {
-                return Ok(());
-            }
-            if !self.install_or_verify_blob(tmp, &dest, sha256, true)? {
-                bail!(
-                    "failed to install verified exec CAS blob {}",
-                    dest.display()
-                );
-            }
-            return Ok(());
-        }
-        #[cfg(not(unix))]
-        let _ = executable;
-        let dest = self.blob_path(sha256)?;
+        let dest = self.blob_path_for_mode(sha256, executable)?;
         if self
             .verify_blob_at(
                 dest.clone(),
                 sha256,
                 #[cfg(unix)]
-                false,
+                executable,
             )?
             .is_some()
         {
@@ -642,8 +623,16 @@ impl LocalCache {
             .parent()
             .ok_or_else(|| anyhow!("CAS blob has no parent: {}", dest.display()))?;
         fs::create_dir_all(parent)?;
-        if !self.install_or_verify_blob(tmp, &dest, sha256, false)? {
-            bail!("failed to install verified CAS blob {}", dest.display());
+        // Linux fork() inherits open writable fds before execve, so sibling spawns can hit ETXTBSY until close.
+        #[cfg(unix)]
+        let _exec_guard = executable.then(lock_exec_write);
+        #[cfg(unix)]
+        if executable && self.verify_blob_at(dest.clone(), sha256, true)?.is_some() {
+            return Ok(());
+        }
+        if !self.install_or_verify_blob(tmp, &dest, sha256, executable)? {
+            let kind = if executable { "exec CAS" } else { "CAS" };
+            bail!("failed to install verified {kind} blob {}", dest.display());
         }
         Ok(())
     }

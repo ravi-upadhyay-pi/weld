@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::fs;
 use std::io::Write;
 use std::io::stderr;
 use std::io::stdout;
@@ -80,7 +79,13 @@ pub fn write_command_output(
         ResolvedUi::Ci => write_ci(output, ctx, suppress_error, err),
         ResolvedUi::Quiet => {
             if !output.ok && !suppress_error {
-                write_failure_or_error(output, ctx, None, err);
+                if output.command == "test"
+                    && output.test_reports.iter().any(|report| !report.passed)
+                {
+                    write_failed_test_reports(output, ctx, err);
+                } else {
+                    write_failure_or_error(output, ctx, None, err);
+                }
             }
         }
         ResolvedUi::Json => unreachable!(),
@@ -261,7 +266,7 @@ fn write_interactive(
             write_install_or_uninstall(output, ctx, false, err);
         }
         other => {
-            write_clean_or_lock(other, output.clean_report, err);
+            write_clean_or_lock(other, output.clean_report, false, err);
         }
     }
 }
@@ -352,20 +357,7 @@ fn write_interactive_tests(
             );
         }
     }
-    for report in output.test_reports.iter().filter(|r| !r.passed) {
-        let _ = writeln!(err, "{} {}", red_bold(ctx, "FAIL"), report.label);
-        for case in report
-            .cases
-            .iter()
-            .filter(|case| case.outcome == TestOutcome::Fail)
-        {
-            let _ = writeln!(err, "  {} {}", red_bold(ctx, "[FAIL]"), case.id);
-            if !case.diagnostics.is_empty() {
-                let _ = writeln!(err, "    {}", case.diagnostics);
-            }
-            write_test_case_logs(&case.stdout, &case.stderr, err);
-        }
-    }
+    write_failed_test_reports(output, ctx, err);
     let summary_prefix = if output.ok {
         green_bold(ctx, "Tests:")
     } else {
@@ -407,16 +399,12 @@ fn write_agent(
                 "ok: build {count} {target_word} in {duration} ({total_actions} {action_word})"
             );
         }
-        "clean" => {
-            let _ = writeln!(err, "{}", format_clean_message(output.clean_report, true));
-        }
-        "lock" => {
-            let _ = writeln!(err, "ok: lock");
-        }
         "install" | "uninstall" => {
             write_install_or_uninstall(output, ctx, true, err);
         }
-        _ => {}
+        other => {
+            write_clean_or_lock(other, output.clean_report, true, err);
+        }
     }
 }
 
@@ -530,20 +518,43 @@ fn write_ci(output: &CommandOutput, ctx: UiContext, suppress_error: bool, err: &
             write_install_or_uninstall(output, ctx, false, err);
         }
         other => {
-            write_clean_or_lock(other, output.clean_report, err);
+            write_clean_or_lock(other, output.clean_report, false, err);
         }
     }
 }
 
-fn write_clean_or_lock(command: &str, report: Option<CleanReport>, err: &mut impl Write) {
+fn write_clean_or_lock(
+    command: &str,
+    report: Option<CleanReport>,
+    agent: bool,
+    err: &mut impl Write,
+) {
     match command {
         "clean" => {
-            let _ = writeln!(err, "{}", format_clean_message(report, false));
+            let _ = writeln!(err, "{}", format_clean_message(report, agent));
         }
         "lock" => {
-            let _ = writeln!(err, "Wrote WELD.lock");
+            let message = if agent { "ok: lock" } else { "Wrote WELD.lock" };
+            let _ = writeln!(err, "{message}");
         }
         _ => {}
+    }
+}
+
+fn write_failed_test_reports(output: &CommandOutput, ctx: UiContext, err: &mut impl Write) {
+    for report in output.test_reports.iter().filter(|r| !r.passed) {
+        let _ = writeln!(err, "{} {}", red_bold(ctx, "FAIL"), report.label);
+        for case in report
+            .cases
+            .iter()
+            .filter(|case| case.outcome == TestOutcome::Fail)
+        {
+            let _ = writeln!(err, "  {} {}", red_bold(ctx, "[FAIL]"), case.id);
+            if !case.diagnostics.is_empty() {
+                let _ = writeln!(err, "    {}", case.diagnostics);
+            }
+            write_test_case_logs(&case.stdout, &case.stderr, err);
+        }
     }
 }
 
@@ -763,13 +774,7 @@ fn write_last_failure_log(raw: &str, repo_root: Option<&Path>) -> bool {
     let Some(root) = repo_root else {
         return false;
     };
-    let log_path = root.join(LAST_FAILURE_LOG_REL);
-    if let Some(parent) = log_path.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return false;
-    }
-    fs::write(log_path, raw).is_ok()
+    atomic_write_bytes(&root.join(LAST_FAILURE_LOG_REL), raw.as_bytes(), false).is_ok()
 }
 
 fn floor_char_slice(text: &str, max_bytes: usize) -> &str {
@@ -808,11 +813,7 @@ fn tally_tests(output: &CommandOutput) -> (u64, u64, u64) {
 }
 
 fn baseline_label(mode: &str) -> Option<&str> {
-    matches!(
-        mode,
-        "cold" | "rehash_fallback" | "git_delta" | "watcher_clean" | "watcher_delta"
-    )
-    .then_some(mode)
+    (!mode.is_empty()).then_some(mode)
 }
 
 fn format_clean_message(report: Option<CleanReport>, agent: bool) -> String {

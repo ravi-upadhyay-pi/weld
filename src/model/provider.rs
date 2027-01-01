@@ -364,35 +364,6 @@ impl CmdArgsSpec {
     }
 }
 
-struct RenderContext<'a, F> {
-    exec_root: Option<&'a Path>,
-    abs_root: Option<&'a Path>,
-    relative_to: Option<&'a str>,
-    absolute_suffix: Option<&'a str>,
-    resolve_tset: &'a F,
-}
-
-fn apply_arg_format(value: Cow<'_, str>, spec: &CmdArgsSpec) -> String {
-    match &spec.format {
-        Some(template) => template.replace("{}", &value),
-        None => value.into_owned(),
-    }
-}
-
-fn format_arg_path<F>(rel: &str, spec: &CmdArgsSpec, ctx: &RenderContext<'_, F>) -> String {
-    let mut adjusted = if let Some(root) = ctx.abs_root {
-        root.join(rel).to_string_lossy().to_string()
-    } else if let Some(base) = ctx.relative_to {
-        relative_path_from(rel, base)
-    } else {
-        rel.to_string()
-    };
-    if let Some(suffix) = ctx.absolute_suffix {
-        adjusted.push_str(suffix);
-    }
-    apply_arg_format(Cow::Owned(adjusted), spec)
-}
-
 impl CanonicalProviderId {
     /// Builds the identifier for a built-in provider.
     pub fn builtin(name: &str) -> Self {
@@ -484,6 +455,35 @@ impl TSet {
     ) -> Vec<(String, Arc<TSetNode>)> {
         traverse_tset(&self.root_id, order, resolve)
     }
+}
+
+struct RenderContext<'a, F> {
+    exec_root: Option<&'a Path>,
+    abs_root: Option<&'a Path>,
+    relative_to: Option<&'a str>,
+    absolute_suffix: Option<&'a str>,
+    resolve_tset: &'a F,
+}
+
+fn apply_arg_format(value: Cow<'_, str>, spec: &CmdArgsSpec) -> String {
+    match &spec.format {
+        Some(template) => template.replace("{}", &value),
+        None => value.into_owned(),
+    }
+}
+
+fn format_arg_path<F>(rel: &str, spec: &CmdArgsSpec, ctx: &RenderContext<'_, F>) -> String {
+    let mut adjusted = if let Some(root) = ctx.abs_root {
+        root.join(rel).to_string_lossy().to_string()
+    } else if let Some(base) = ctx.relative_to {
+        relative_path_from(rel, base)
+    } else {
+        rel.to_string()
+    };
+    if let Some(suffix) = ctx.absolute_suffix {
+        adjusted.push_str(suffix);
+    }
+    apply_arg_format(Cow::Owned(adjusted), spec)
 }
 
 fn traverse_tset(

@@ -85,6 +85,28 @@ pub struct BzlExportIndex {
     bindings: BTreeMap<String, BindingSummary>,
 }
 
+/// Extracts span-free, comment-free binding digests and intra-module reference closures from `ast`.
+pub fn extract_bzl_exports(
+    ast: &AstModule,
+    loads: &[ParsedLoad],
+    loaded_export_digests: &BTreeMap<(RepoId, String, String), String>,
+) -> BzlExportIndex {
+    let mut index = BzlExportIndex::default();
+    let mut load_cursor = 0usize;
+    let mut top_level_stmts = Vec::new();
+    flatten_statements(ast.statement(), &mut top_level_stmts);
+    for stmt in top_level_stmts {
+        record_top_level_stmt(
+            stmt,
+            loads,
+            &mut load_cursor,
+            loaded_export_digests,
+            &mut index,
+        );
+    }
+    index
+}
+
 #[derive(Debug, Clone, Default)]
 struct CallSummary {
     called_idents: BTreeSet<String>,
@@ -293,28 +315,6 @@ impl BzlExportIndex {
     }
 }
 
-/// Extracts span-free, comment-free binding digests and intra-module reference closures from `ast`.
-pub fn extract_bzl_exports(
-    ast: &AstModule,
-    loads: &[ParsedLoad],
-    loaded_export_digests: &BTreeMap<(RepoId, String, String), String>,
-) -> BzlExportIndex {
-    let mut index = BzlExportIndex::default();
-    let mut load_cursor = 0usize;
-    let mut top_level_stmts = Vec::new();
-    flatten_statements(ast.statement(), &mut top_level_stmts);
-    for stmt in top_level_stmts {
-        record_top_level_stmt(
-            stmt,
-            loads,
-            &mut load_cursor,
-            loaded_export_digests,
-            &mut index,
-        );
-    }
-    index
-}
-
 fn flatten_statements<'a>(stmt: &'a AstStmt, out: &mut Vec<&'a AstStmt>) {
     match &stmt.node {
         StmtP::Statements(items) => {
@@ -460,13 +460,7 @@ fn collect_def_refs(
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
 ) {
-    let mut inner_locals = outer_locals.clone();
-    for param in &def.params {
-        collect_param_outer_refs(param, outer_locals, refs, flags);
-        if let Some(ident) = param.ident() {
-            inner_locals.insert(ident.node.ident.clone());
-        }
-    }
+    let mut inner_locals = collect_params_refs(&def.params, outer_locals, refs, flags);
     if let Some(ret_ty) = &def.return_type {
         collect_expr_refs(&ret_ty.expr, outer_locals, refs, flags);
     }
@@ -474,6 +468,22 @@ fn collect_def_refs(
     let was_deferred = mem::replace(&mut flags.in_deferred_body, true);
     collect_stmt_refs(&def.body, &inner_locals, refs, flags);
     flags.in_deferred_body = was_deferred;
+}
+
+fn collect_params_refs(
+    params: &[AstParameter],
+    outer_locals: &BTreeSet<String>,
+    refs: &mut BTreeSet<String>,
+    flags: &mut EffectFlags,
+) -> BTreeSet<String> {
+    let mut inner_locals = outer_locals.clone();
+    for param in params {
+        collect_param_outer_refs(param, outer_locals, refs, flags);
+        if let Some(ident) = param.ident() {
+            inner_locals.insert(ident.node.ident.clone());
+        }
+    }
+    inner_locals
 }
 
 fn collect_param_outer_refs(
@@ -609,7 +619,10 @@ fn mark_target_effects(
 ) {
     match &target.node {
         AssignTargetP::Identifier(ident) => {
-            if include_ident_as_nonlocal && !locals.contains(&ident.node.ident) {
+            if include_ident_as_nonlocal
+                && !flags.in_deferred_body
+                && !locals.contains(&ident.node.ident)
+            {
                 flags.mutates_global = true;
             }
         }
@@ -625,7 +638,7 @@ fn mark_target_effects(
 
 fn mark_mutating_base(base: &AstExpr, locals: &BTreeSet<String>, flags: &mut EffectFlags) {
     flags.may_mutate_any = true;
-    if !expr_root_ident(base).is_some_and(|root| locals.contains(root)) {
+    if !flags.in_deferred_body && !expr_root_ident(base).is_some_and(|root| locals.contains(root)) {
         flags.mutates_global = true;
     }
 }
@@ -650,55 +663,6 @@ fn collect_target_expr_refs(
         AssignTargetP::Dot(base, _) => {
             collect_expr_refs(base, locals, refs, flags);
         }
-    }
-}
-
-fn is_builtin_attrs_dot(callee: &AstExpr, locals: &BTreeSet<String>) -> bool {
-    matches!(
-        &callee.node,
-        ExprP::Dot(base, _)
-            if matches!(&base.node, ExprP::Identifier(ident) if ident.node.ident == "attrs" && !locals.contains("attrs"))
-    )
-}
-
-fn mark_unknown_call(flags: &mut EffectFlags) {
-    flags.calls.has_unknown_call = true;
-    if !flags.in_deferred_body {
-        flags.init_calls.has_unknown_call = true;
-    }
-}
-
-fn record_call_effects(callee: &AstExpr, locals: &BTreeSet<String>, flags: &mut EffectFlags) {
-    if is_builtin_attrs_dot(callee, locals) {
-        flags.calls.calls_attrs = true;
-        if !flags.in_deferred_body {
-            flags.init_calls.calls_attrs = true;
-        }
-        return;
-    }
-    let ExprP::Identifier(ident) = &callee.node else {
-        mark_unknown_call(flags);
-        return;
-    };
-    if locals.contains(&ident.node.ident) {
-        mark_unknown_call(flags);
-        return;
-    }
-    flags.calls.called_idents.insert(ident.node.ident.clone());
-    if !flags.in_deferred_body {
-        flags
-            .init_calls
-            .called_idents
-            .insert(ident.node.ident.clone());
-    }
-}
-
-fn expr_root_ident(expr: &AstExpr) -> Option<&str> {
-    match &expr.node {
-        ExprP::Identifier(ident) => Some(ident.node.ident.as_str()),
-        ExprP::Dot(base, _) => expr_root_ident(base),
-        ExprP::Index(pair) => expr_root_ident(&pair.0),
-        _ => None,
     }
 }
 
@@ -731,10 +695,7 @@ fn collect_expr_refs(
             if let ExprP::Dot(receiver, attr) = &callee.node
                 && MUTATING_METHODS.contains(&attr.node.as_str())
             {
-                flags.may_mutate_any = true;
-                if !expr_root_ident(receiver).is_some_and(|root| locals.contains(root)) {
-                    flags.mutates_global = true;
-                }
+                mark_mutating_base(receiver, locals, flags);
             }
             record_call_effects(callee, locals, flags);
             collect_expr_refs(callee, locals, refs, flags);
@@ -790,19 +751,62 @@ fn collect_expr_refs(
     }
 }
 
+fn is_builtin_attrs_dot(callee: &AstExpr, locals: &BTreeSet<String>) -> bool {
+    matches!(
+        &callee.node,
+        ExprP::Dot(base, _)
+            if matches!(&base.node, ExprP::Identifier(ident) if ident.node.ident == "attrs" && !locals.contains("attrs"))
+    )
+}
+
+fn mark_unknown_call(flags: &mut EffectFlags) {
+    flags.calls.has_unknown_call = true;
+    if !flags.in_deferred_body {
+        flags.init_calls.has_unknown_call = true;
+    }
+}
+
+fn record_call_effects(callee: &AstExpr, locals: &BTreeSet<String>, flags: &mut EffectFlags) {
+    if is_builtin_attrs_dot(callee, locals) {
+        flags.calls.calls_attrs = true;
+        if !flags.in_deferred_body {
+            flags.init_calls.calls_attrs = true;
+        }
+        return;
+    }
+    let ExprP::Identifier(ident) = &callee.node else {
+        mark_unknown_call(flags);
+        return;
+    };
+    if locals.contains(&ident.node.ident) {
+        mark_unknown_call(flags);
+        return;
+    }
+    flags.calls.called_idents.insert(ident.node.ident.clone());
+    if !flags.in_deferred_body {
+        flags
+            .init_calls
+            .called_idents
+            .insert(ident.node.ident.clone());
+    }
+}
+
+fn expr_root_ident(expr: &AstExpr) -> Option<&str> {
+    match &expr.node {
+        ExprP::Identifier(ident) => Some(ident.node.ident.as_str()),
+        ExprP::Dot(base, _) => expr_root_ident(base),
+        ExprP::Index(pair) => expr_root_ident(&pair.0),
+        _ => None,
+    }
+}
+
 fn collect_lambda_refs(
     lambda: &LambdaP<AstNoPayload>,
     outer_locals: &BTreeSet<String>,
     refs: &mut BTreeSet<String>,
     flags: &mut EffectFlags,
 ) {
-    let mut inner_locals = outer_locals.clone();
-    for param in &lambda.params {
-        collect_param_outer_refs(param, outer_locals, refs, flags);
-        if let Some(ident) = param.ident() {
-            inner_locals.insert(ident.node.ident.clone());
-        }
-    }
+    let inner_locals = collect_params_refs(&lambda.params, outer_locals, refs, flags);
     let was_deferred = mem::replace(&mut flags.in_deferred_body, true);
     collect_expr_refs(&lambda.body, &inner_locals, refs, flags);
     flags.in_deferred_body = was_deferred;

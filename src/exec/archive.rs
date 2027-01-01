@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
+use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Seek;
@@ -88,7 +89,7 @@ pub(crate) fn extract_archive_to_manifest(
     match kind {
         ArchiveFormat::Tar => {
             file.seek(SeekFrom::Start(0))?;
-            unpack_tar(file, &norm_strip, cache)
+            unpack_tar(BufReader::new(file), &norm_strip, cache)
         }
         ArchiveFormat::TarGz => {
             file.seek(SeekFrom::Start(0))?;
@@ -96,12 +97,12 @@ pub(crate) fn extract_archive_to_manifest(
         }
         ArchiveFormat::Zip => extract_zip(&mut file, &norm_strip, cache),
         ArchiveFormat::TarXz => {
-            drop(file);
-            unpack_piped_tar("xz", archive_path, &norm_strip, cache)
+            file.seek(SeekFrom::Start(0))?;
+            unpack_piped_tar("xz", file, archive_path, &norm_strip, cache)
         }
         ArchiveFormat::TarZst => {
-            drop(file);
-            unpack_piped_tar("zstd", archive_path, &norm_strip, cache)
+            file.seek(SeekFrom::Start(0))?;
+            unpack_piped_tar("zstd", file, archive_path, &norm_strip, cache)
         }
     }
 }
@@ -149,14 +150,14 @@ fn detect_archive_format(path: &Path, hint: Option<&str>) -> Result<(ArchiveForm
 
 fn unpack_piped_tar(
     tool: &str,
+    file: File,
     archive_path: &Path,
     strip: &str,
     cache: &LayeredCache,
 ) -> Result<TreeManifest> {
     let mut cmd = Command::new(tool);
     cmd.args(["-dc"])
-        .arg(archive_path)
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(file))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = {
@@ -178,7 +179,7 @@ fn unpack_piped_tar(
             let _ = stderr.read_to_end(&mut buf);
             buf
         });
-        let unpacked = unpack_tar(stdout, strip, cache);
+        let unpacked = unpack_tar(BufReader::new(stdout), strip, cache);
         let waited = wait_or_kill_child(&mut child, unpacked.is_err());
         let collected = stderr_handle.join().unwrap_or_default();
         (unpacked, waited, collected)
@@ -245,23 +246,12 @@ fn unpack_tar<R: Read>(reader: R, strip: &str, cache: &LayeredCache) -> Result<T
             continue;
         }
         if entry_type == EntryType::Symlink {
-            let link_name = entry
-                .link_name()?
-                .ok_or_else(|| anyhow!("tar symlink '{rel}' missing target"))?;
-            let target = link_name
-                .to_str()
-                .ok_or_else(|| anyhow!("non-UTF-8 tar symlink target at '{rel}'"))?;
-            tracker.record_symlink(&rel, target)?;
+            let target = read_tar_link_target(&entry, &rel, "symlink")?;
+            tracker.record_symlink(&rel, &target)?;
             continue;
         }
         if entry_type == EntryType::Link {
-            let link_name = entry
-                .link_name()?
-                .ok_or_else(|| anyhow!("tar hardlink '{rel}' missing target"))?;
-            let link_raw = link_name
-                .to_str()
-                .ok_or_else(|| anyhow!("non-UTF-8 tar hardlink target at '{rel}'"))?
-                .replace('\\', "/");
+            let link_raw = read_tar_link_target(&entry, &rel, "hardlink")?.replace('\\', "/");
             let Some(src_rel) = strip_archive_path(&link_raw, strip)? else {
                 bail!("tar hardlink '{rel}' points outside strip_prefix");
             };
@@ -358,6 +348,20 @@ fn read_zip_central_directory(file: &mut File, len: u64) -> Result<(Vec<u8>, u16
     Ok((cd, total_entries))
 }
 
+fn read_tar_link_target<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    rel: &str,
+    kind: &str,
+) -> Result<String> {
+    let link_name = entry
+        .link_name()?
+        .ok_or_else(|| anyhow!("tar {kind} '{rel}' missing target"))?;
+    link_name
+        .to_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow!("non-UTF-8 tar {kind} target at '{rel}'"))
+}
+
 fn parse_zip_cd_entry<'a>(cd: &'a [u8], cursor: &mut usize) -> Result<ZipCdEntry<'a>> {
     let base = *cursor;
     if read_u32(cd, base)? != ZIP_CD_SIG {
@@ -367,13 +371,24 @@ fn parse_zip_cd_entry<'a>(cd: &'a [u8], cursor: &mut usize) -> Result<ZipCdEntry
     let flags = read_u16(cd, base + 8)?;
     let method = read_u16(cd, base + 10)?;
     let expected_crc = read_u32(cd, base + 16)?;
-    let comp_size = read_u32(cd, base + 20)? as u64;
-    let uncomp_size = read_u32(cd, base + 24)? as u64;
+    let comp_size_raw = read_u32(cd, base + 20)?;
+    let uncomp_size_raw = read_u32(cd, base + 24)?;
     let name_len = read_u16(cd, base + 28)? as usize;
     let extra_len = read_u16(cd, base + 30)? as usize;
     let comment_len = read_u16(cd, base + 32)? as usize;
+    let disk_start = read_u16(cd, base + 34)?;
     let ext_attr = read_u32(cd, base + 38)?;
-    let local_offset = read_u32(cd, base + 42)? as u64;
+    let local_offset_raw = read_u32(cd, base + 42)?;
+    if comp_size_raw == u32::MAX
+        || uncomp_size_raw == u32::MAX
+        || disk_start == u16::MAX
+        || local_offset_raw == u32::MAX
+    {
+        bail!("ZIP64 archives are not supported");
+    }
+    let comp_size = comp_size_raw as u64;
+    let uncomp_size = uncomp_size_raw as u64;
+    let local_offset = local_offset_raw as u64;
     let name_start = base
         .checked_add(46)
         .ok_or_else(|| anyhow!("zip central directory entry overflow"))?;

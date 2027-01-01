@@ -247,7 +247,7 @@ pub fn execute_with_progress_in_root(
         _ => {}
     }
     let runtime = WorkspaceRuntime::open(repo_root, false, args.jobs)?;
-    execute_on_runtime_with_policy(&runtime, args, cwd, progress, start, true)
+    execute_on_runtime_with_install_source(&runtime, args, cwd, progress, start, true, None)
 }
 
 /// Builds and materializes a `weld run` target in one-shot mode using a pre-resolved `repo_root`.
@@ -270,7 +270,7 @@ pub fn execute_on_runtime(
     progress: &ProgressReporter,
     start: Instant,
 ) -> Result<CommandOutput> {
-    execute_on_runtime_with_policy(runtime, args, cwd, progress, start, false)
+    execute_on_runtime_with_install_source(runtime, args, cwd, progress, start, false, None)
 }
 
 /// Builds and materializes a `weld run` target against a live `WorkspaceRuntime`.
@@ -352,17 +352,6 @@ pub fn install_from_git(args: &CliArgs, progress: &ProgressReporter) -> Result<C
             subdir: normalized_subdir,
         }),
     )
-}
-
-fn execute_on_runtime_with_policy(
-    runtime: &WorkspaceRuntime,
-    args: &CliArgs,
-    cwd: &Path,
-    progress: &ProgressReporter,
-    start: Instant,
-    force_persist: bool,
-) -> Result<CommandOutput> {
-    execute_on_runtime_with_install_source(runtime, args, cwd, progress, start, force_persist, None)
 }
 
 fn execute_on_runtime_with_install_source(
@@ -796,24 +785,21 @@ impl WorkspaceRuntime {
         self.store.set_max_cached_nodes(max_nodes);
         let persistence_trigger: Arc<dyn PersistenceTrigger> = args
             .persistence
-            .map(PersistencePolicy::from)
             .or_else(|| root_manifest.and_then(|manifest| manifest.persistence))
             .map(|policy| Arc::new(policy) as Arc<dyn PersistenceTrigger>)
             .unwrap_or_else(|| Arc::clone(&self.persistence_trigger));
         let watcher_env = env::var("WELD_WATCHER").ok();
         let watcher_mode = resolve_watcher_mode(
-            args.watcher.map(WatcherMode::from),
+            args.watcher,
             watcher_env.as_deref(),
             root_manifest.and_then(|manifest| manifest.watcher),
         )?;
         let sandbox_mode = args
             .sandbox
-            .map(SandboxMode::from)
             .or_else(|| root_manifest.and_then(|manifest| manifest.sandbox))
             .unwrap_or(SandboxMode::Auto);
         let upload_scope = args
             .remote_cache_upload_scope
-            .map(CacheUploadScope::from)
             .or_else(|| {
                 root_manifest
                     .and_then(|manifest| manifest.remote_cache.as_ref())
@@ -1151,7 +1137,6 @@ impl CommandSession<'_> {
     fn compute_node(&self, key: &Key, stack: &CallStack) -> Result<ComputedNode> {
         match key {
             Key::SourceFile { repo, path } => {
-                self.new_source_paths.insert((repo.clone(), path.clone()));
                 let root = self.repo_root_of(repo)?;
                 let mut stats = Stats::default();
                 let obs = self.change_source.observe_file(&root, path, &mut stats)?;
@@ -1161,6 +1146,9 @@ impl CommandSession<'_> {
                 if !matches!(obs, FileObservation::Missing) {
                     self.ensure_source_not_gitignored(repo, path)?;
                 }
+                // Record only after observation and gitignore validation succeed so failed paths
+                // do not pollute GitBaseline::ignored_inputs on session commit.
+                self.new_source_paths.insert((repo.clone(), path.clone()));
                 Ok(ComputedNode {
                     value: Value::SourceFile(obs),
                     edges: Vec::new(),

@@ -35,13 +35,13 @@ const TAG_INLINE_VALUE: u8 = 0;
 const TAG_ACTION_EXEC: u8 = 1;
 const TAG_ARTIFACT_PROJECTION: u8 = 2;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 enum StoredArtifactValue {
     File { digest: Digest, executable: bool },
     Directory { tree_digest: Digest },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct StoredActionResult {
     action_digest: String,
     outputs: BTreeMap<String, StoredArtifactValue>,
@@ -216,7 +216,7 @@ pub(crate) fn read_reverse_dependents(
 }
 
 /// Queries all transitive downstream nodes of `seed_ids` via an indexed integer recursive CTE.
-/// When `skip_persisted_suspect` is true, persisted-`Suspect` rows are omitted to avoid N+1 state reads.
+/// When `skip_persisted_suspect` is true, persisted-`Suspect` and valueless rows are omitted to avoid N+1 state reads.
 pub(crate) fn read_downstream_suspect_candidates(
     conn: &Connection,
     seed_ids: &[i64],
@@ -465,6 +465,18 @@ pub(crate) fn extract_artifact_refs_from_blob(
     Ok(())
 }
 
+/// Builds a comma-separated list of `count` SQLite positional `?` placeholders.
+pub(crate) fn sql_placeholders(count: usize) -> String {
+    let mut out = String::with_capacity(count * 2);
+    for idx in 0..count {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('?');
+    }
+    out
+}
+
 fn row_to_raw_node(row: &Row<'_>, kind: KeyKind) -> RusqliteResult<RawNodeRow> {
     Ok(RawNodeRow {
         node_id: row.get(0)?,
@@ -493,19 +505,8 @@ fn downstream_cte_sql(seed_filter: &str) -> String {
          SELECT n.node_id, n.key_blob
          FROM downstream d
          JOIN nodes n ON n.node_id = d.id
-         WHERE (? = 0 OR n.state != ?)"
+         WHERE (? = 0 OR (n.state != ? AND n.value_blob IS NOT NULL))"
     )
-}
-
-pub(crate) fn sql_placeholders(count: usize) -> String {
-    let mut out = String::with_capacity(count * 2);
-    for idx in 0..count {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push('?');
-    }
-    out
 }
 
 fn decode_payload<'a, T: Deserialize<'a>>(

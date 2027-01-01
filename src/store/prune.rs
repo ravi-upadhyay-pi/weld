@@ -36,6 +36,7 @@ pub struct LiveCasRefs {
     pub actions: BTreeSet<String>,
 }
 
+#[derive(Default)]
 pub(crate) struct PruneOutcome {
     pub(crate) deleted_keys: Vec<Vec<u8>>,
     pub(crate) deleted_tree_shas: Vec<String>,
@@ -48,7 +49,7 @@ pub fn collect_live_cas_refs_from_db(db_path: &Path) -> Result<LiveCasRefs> {
     with_compatible_read_conn(db_path, |conn| {
         let mut refs = collect_live_artifact_refs(conn)?;
         collect_tree_entry_blobs(conn, &refs.trees, &mut refs.blobs)?;
-        collect_live_source_blobs(conn, &mut refs.blobs)?;
+        collect_source_blobs(conn, None, &mut refs.blobs)?;
         Ok(refs)
     })
 }
@@ -70,68 +71,59 @@ pub fn collect_frontier_cas_refs(
     immutable_repos: &HashSet<RepoId>,
 ) -> Result<LiveCasRefs> {
     let mut refs = LiveCasRefs::default();
-    collect_mutable_source_blobs(conn, immutable_repos, &mut refs.blobs)?;
+    collect_source_blobs(conn, Some(immutable_repos), &mut refs.blobs)?;
     collect_mutable_action_refs(conn, immutable_repos, &mut refs)?;
-    let mut queue = collect_mutable_to_immutable_seeds(conn, immutable_repos)?;
-    let mut visited = HashSet::new();
-    let mut forwarding_cache: HashMap<ConfiguredLabel, HashMap<u32, bool>> = HashMap::new();
-    while let Some(key_blob) = queue.pop_front() {
-        if !visited.insert(key_blob.clone()) {
-            continue;
-        }
-        let Ok(key) = Key::decode(&key_blob) else {
-            continue;
-        };
-        let Some((node_id, value_blob)) = read_node_id_and_blob(conn, &key_blob)? else {
-            continue;
-        };
-        if let Some(blob) = value_blob {
-            extract_artifact_refs_from_blob(
-                &key_blob,
-                &blob,
-                &mut refs.blobs,
-                &mut refs.trees,
-                &mut refs.actions,
-            )?;
-        }
-        match key {
-            Key::ArtifactProjection {
-                owner,
-                action_idx,
-                sub_path,
-                ..
-            } => {
-                if sub_path.is_empty() && immutable_repos.contains(&owner.target.repo) {
-                    queue.push_back(Key::ActionExec { owner, action_idx }.encode());
-                }
+    if !immutable_repos.is_empty() {
+        let mut queue = collect_mutable_to_immutable_seeds(conn, immutable_repos)?;
+        let mut visited = HashSet::new();
+        let mut forwarding_cache: HashMap<ConfiguredLabel, HashMap<u32, bool>> = HashMap::new();
+        while let Some(key_blob) = queue.pop_front() {
+            if visited.contains(&key_blob) {
+                continue;
             }
-            Key::ActionExec { owner, action_idx } => {
-                if is_forwarding_action(conn, &owner, action_idx, &mut forwarding_cache)? {
-                    enqueue_immutable_artifact_deps(conn, node_id, immutable_repos, &mut queue)?;
-                }
+            visited.insert(key_blob.clone());
+            let Ok(key) = Key::decode(&key_blob) else {
+                continue;
+            };
+            let Some((node_id, value_blob)) = read_node_id_and_blob(conn, &key_blob)? else {
+                continue;
+            };
+            if let Some(blob) = value_blob {
+                extract_artifact_refs_from_blob(
+                    &key_blob,
+                    &blob,
+                    &mut refs.blobs,
+                    &mut refs.trees,
+                    &mut refs.actions,
+                )?;
             }
-            _ => {}
+            match key {
+                Key::ArtifactProjection {
+                    owner,
+                    action_idx,
+                    sub_path,
+                    ..
+                } => {
+                    if sub_path.is_empty() && immutable_repos.contains(&owner.target.repo) {
+                        queue.push_back(Key::ActionExec { owner, action_idx }.encode());
+                    }
+                }
+                Key::ActionExec { owner, action_idx } => {
+                    if is_forwarding_action(conn, &owner, action_idx, &mut forwarding_cache)? {
+                        enqueue_immutable_artifact_deps(
+                            conn,
+                            node_id,
+                            immutable_repos,
+                            &mut queue,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     collect_tree_entry_blobs(conn, &refs.trees, &mut refs.blobs)?;
     Ok(refs)
-}
-
-fn with_compatible_read_conn(
-    db_path: &Path,
-    read: impl FnOnce(&Connection) -> Result<LiveCasRefs>,
-) -> Result<LiveCasRefs> {
-    if !db_path.is_file() {
-        return Ok(LiveCasRefs::default());
-    }
-    let conn = open_read_conn(db_path)?;
-    if !has_compatible_schema(&conn)? {
-        bail!(
-            "cannot prune unreferenced CAS entries: incompatible graph database at {}",
-            db_path.display()
-        );
-    }
-    read(&conn)
 }
 
 /// Computes encoded keys for owned downstream nodes dropped when overwriting `old` with `new`.
@@ -259,7 +251,7 @@ pub(crate) fn prune_dead_nodes_in_tx(
     collect_cas_refs: bool,
 ) -> Result<PruneOutcome> {
     if seeds.is_empty() {
-        return Ok(PruneOutcome::empty());
+        return Ok(PruneOutcome::default());
     }
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _prune_seeds (key_blob BLOB PRIMARY KEY);
@@ -293,7 +285,7 @@ pub(crate) fn prune_dead_nodes_in_tx(
     let deleted_keys = read_dead_keys(conn)?;
     if deleted_keys.is_empty() {
         conn.execute_batch("DELETE FROM _prune_seeds; DELETE FROM _dead_nodes;")?;
-        return Ok(PruneOutcome::empty());
+        return Ok(PruneOutcome::default());
     }
     conn.execute_batch(
         "DELETE FROM edges
@@ -317,7 +309,7 @@ pub(crate) fn prune_dead_nodes_in_tx(
     let deleted_tset_ids = prune_orphaned_tset_nodes(conn)?;
     let collected_cas = if collect_cas_refs {
         collect_tree_entry_blobs(conn, &cas_refs.trees, &mut cas_refs.blobs)?;
-        collect_live_source_blobs(conn, &mut cas_refs.blobs)?;
+        collect_source_blobs(conn, None, &mut cas_refs.blobs)?;
         Some(cas_refs)
     } else {
         None
@@ -330,15 +322,21 @@ pub(crate) fn prune_dead_nodes_in_tx(
     })
 }
 
-impl PruneOutcome {
-    fn empty() -> Self {
-        Self {
-            deleted_keys: Vec::new(),
-            deleted_tree_shas: Vec::new(),
-            deleted_tset_ids: Vec::new(),
-            cas_refs: None,
-        }
+fn with_compatible_read_conn(
+    db_path: &Path,
+    read: impl FnOnce(&Connection) -> Result<LiveCasRefs>,
+) -> Result<LiveCasRefs> {
+    if !db_path.is_file() {
+        return Ok(LiveCasRefs::default());
     }
+    let conn = open_read_conn(db_path)?;
+    if !has_compatible_schema(&conn)? {
+        bail!(
+            "cannot prune unreferenced CAS entries: incompatible graph database at {}",
+            db_path.display()
+        );
+    }
+    read(&conn)
 }
 
 fn expand_dropped_artifact_projections(
@@ -413,45 +411,42 @@ fn collect_tree_entry_blobs(
     if live_trees.is_empty() {
         return Ok(());
     }
-    let mut stmt = conn.prepare_cached("SELECT tree_sha256, data FROM tree_manifests")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let sha = row.get_ref(0)?.as_str()?;
-        if !live_trees.contains(sha) {
-            continue;
-        }
-        let manifest: TreeManifest = postcard::from_bytes(row.get_ref(1)?.as_blob()?)
-            .with_context(|| format!("decode tree '{sha}'"))?;
-        for entry in manifest.entries.iter() {
-            if entry.symlink_target.is_none() {
-                blobs_out.insert(entry.digest.sha256.clone());
+    let shas: Vec<&str> = live_trees.iter().map(String::as_str).collect();
+    for chunk in shas.chunks(SQL_CHUNK_SIZE) {
+        let placeholders = sql_placeholders(chunk.len());
+        let sql = format!(
+            "SELECT tree_sha256, data FROM tree_manifests WHERE tree_sha256 IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+        while let Some(row) = rows.next()? {
+            let sha = row.get_ref(0)?.as_str()?;
+            let manifest: TreeManifest = postcard::from_bytes(row.get_ref(1)?.as_blob()?)
+                .with_context(|| format!("decode tree '{sha}'"))?;
+            for entry in manifest.entries.iter() {
+                if entry.symlink_target.is_none() {
+                    blobs_out.insert(entry.digest.sha256.clone());
+                }
             }
         }
     }
     Ok(())
 }
 
-fn collect_live_source_blobs(conn: &Connection, blobs_out: &mut BTreeSet<String>) -> Result<()> {
-    for_each_node_blob_by_kinds(conn, &[KeyKind::SourceFile], |key_blob, blob| {
-        let decoded = decode_value_blob(key_blob, blob, &|_| Ok(None))?;
-        if let Value::SourceFile(FileObservation::File { sha256, .. }) = decoded.as_ref() {
-            blobs_out.insert(sha256.clone());
-        }
-        Ok(())
-    })
-}
-
-fn collect_mutable_source_blobs(
+fn collect_source_blobs(
     conn: &Connection,
-    immutable_repos: &HashSet<RepoId>,
+    immutable_repos: Option<&HashSet<RepoId>>,
     blobs_out: &mut BTreeSet<String>,
 ) -> Result<()> {
+    let filter_repos = immutable_repos.filter(|repos| !repos.is_empty());
     for_each_node_blob_by_kinds(conn, &[KeyKind::SourceFile], |key_blob, blob| {
-        let Ok(Key::SourceFile { repo, .. }) = Key::decode(key_blob) else {
-            return Ok(());
-        };
-        if immutable_repos.contains(&repo) {
-            return Ok(());
+        if let Some(repos) = filter_repos {
+            let Ok(Key::SourceFile { repo, .. }) = Key::decode(key_blob) else {
+                return Ok(());
+            };
+            if repos.contains(&repo) {
+                return Ok(());
+            }
         }
         let decoded = decode_value_blob(key_blob, blob, &|_| Ok(None))?;
         if let Value::SourceFile(FileObservation::File { sha256, .. }) = decoded.as_ref() {
@@ -466,12 +461,15 @@ fn collect_mutable_action_refs(
     immutable_repos: &HashSet<RepoId>,
     refs: &mut LiveCasRefs,
 ) -> Result<()> {
+    let skip_filter = immutable_repos.is_empty();
     for_each_node_blob_by_kinds(conn, &[KeyKind::ActionExec], |key_blob, blob| {
-        let Ok(Key::ActionExec { owner, .. }) = Key::decode(key_blob) else {
-            return Ok(());
-        };
-        if immutable_repos.contains(&owner.target.repo) {
-            return Ok(());
+        if !skip_filter {
+            let Ok(Key::ActionExec { owner, .. }) = Key::decode(key_blob) else {
+                return Ok(());
+            };
+            if immutable_repos.contains(&owner.target.repo) {
+                return Ok(());
+            }
         }
         extract_artifact_refs_from_blob(
             key_blob,
@@ -683,14 +681,12 @@ fn collect_live_tset_roots(conn: &Connection) -> Result<Vec<String>> {
 
 fn read_all_tset_nodes(conn: &Connection) -> Result<BTreeMap<String, TSetNode>> {
     let mut stmt = conn.prepare_cached("SELECT node_id, data FROM tset_nodes")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
+    let mut rows = stmt.query([])?;
     let mut nodes = BTreeMap::new();
-    for row in rows {
-        let (node_id, data) = row?;
-        let node: TSetNode =
-            postcard::from_bytes(&data).with_context(|| format!("decode tset '{node_id}'"))?;
+    while let Some(row) = rows.next()? {
+        let node_id = row.get_ref(0)?.as_str()?.to_string();
+        let node: TSetNode = postcard::from_bytes(row.get_ref(1)?.as_blob()?)
+            .with_context(|| format!("decode tset '{node_id}'"))?;
         nodes.insert(node_id, node);
     }
     Ok(nodes)

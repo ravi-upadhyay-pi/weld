@@ -63,12 +63,21 @@ mod unix {
     use anyhow::Result;
     use anyhow::bail;
     use anyhow::ensure;
+    use libc::ECHILD;
+    use libc::P_PID;
     use libc::SIGINT;
     use libc::SIGKILL;
     use libc::SIGTERM;
+    use libc::WEXITED;
+    use libc::WNOHANG;
+    use libc::WNOWAIT;
     use libc::c_int;
+    use libc::id_t;
+    use libc::kill;
     use libc::sigaction;
     use libc::sigemptyset;
+    use libc::siginfo_t;
+    use libc::waitid;
     use serde_json::Value;
     use serde_json::json;
 
@@ -212,8 +221,8 @@ mod unix {
         action.sa_flags = 0;
         unsafe {
             sigemptyset(&mut action.sa_mask);
-            libc::sigaction(SIGINT, &action, ptr::null_mut());
-            libc::sigaction(SIGTERM, &action, ptr::null_mut());
+            sigaction(SIGINT, &action, ptr::null_mut());
+            sigaction(SIGTERM, &action, ptr::null_mut());
         }
     }
 
@@ -436,15 +445,8 @@ mod unix {
     fn leader_exited_no_reap(pid: u32) -> bool {
         // Poll without reaping so the zombie pins `pid`/`pgid` until stragglers are killed.
         loop {
-            let mut info: libc::siginfo_t = unsafe { mem::zeroed() };
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                )
-            };
+            let mut info: siginfo_t = unsafe { mem::zeroed() };
+            let rc = unsafe { waitid(P_PID, pid as id_t, &mut info, WEXITED | WNOWAIT | WNOHANG) };
             if rc == 0 {
                 return info.si_signo != 0;
             }
@@ -452,7 +454,7 @@ mod unix {
             if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            return err.raw_os_error() == Some(libc::ECHILD);
+            return err.raw_os_error() == Some(ECHILD);
         }
     }
 
@@ -460,7 +462,7 @@ mod unix {
         let pgid = pid as i32;
         if pgid > 1 {
             unsafe {
-                libc::kill(-pgid, signal);
+                kill(-pgid, signal);
             }
         }
     }

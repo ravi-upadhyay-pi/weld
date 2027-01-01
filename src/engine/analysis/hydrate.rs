@@ -66,21 +66,35 @@ pub fn build_attrs_struct<'v>(
     let mut pairs = Vec::with_capacity(resolved_attrs.len() + 2);
     pairs.push(("name".to_string(), heap.alloc(decl.label.name.as_str())));
     let mut tool_deps: Vec<Value<'v>> = Vec::new();
+    let mut seen_tool_labels: BTreeSet<&str> = BTreeSet::new();
     for (attr_name, val) in resolved_attrs {
         let attr_kind = rule.attrs.get(attr_name).map(|spec| &spec.kind);
         let hydrated =
             hydrate_attr_value(&decl.label, val, attr_kind, dep_cache, root_repo_name, heap)?;
-        if let Some((text, _)) = implicit_tool_ref(attr_name, val, attr_kind)
+        let mut skip_embedded = false;
+        if let Some((text, is_tool_attr)) = implicit_tool_ref(attr_name, val, attr_kind)
             && is_label_like(text)
-            && let Some((target, sub, providers)) = dep_cache.get(text)
         {
-            tool_deps.push(alloc_starlark_dep(
-                target,
-                sub,
-                providers,
+            push_tool_dep(
+                text,
+                dep_cache,
                 root_repo_name,
                 heap,
-            ));
+                &mut seen_tool_labels,
+                &mut tool_deps,
+            );
+            skip_embedded = is_tool_attr;
+        }
+        if !skip_embedded {
+            collect_embedded_tool_deps(
+                val,
+                attr_kind,
+                dep_cache,
+                root_repo_name,
+                heap,
+                &mut seen_tool_labels,
+                &mut tool_deps,
+            );
         }
         pairs.push((attr_name.clone(), hydrated));
     }
@@ -135,6 +149,122 @@ fn is_string_or_cmd_kind(kind: Option<&AttrKind>) -> bool {
             !inners.is_empty() && inners.iter().all(|k| is_string_or_cmd_kind(Some(k)))
         }
         _ => false,
+    }
+}
+
+fn push_tool_dep<'a, 'v>(
+    text: &'a str,
+    dep_cache: &ResolvedDepMap,
+    root_repo_name: &str,
+    heap: Heap<'v>,
+    seen: &mut BTreeSet<&'a str>,
+    tool_deps: &mut Vec<Value<'v>>,
+) {
+    if !is_label_like(text) || !seen.insert(text) {
+        return;
+    }
+    let Some((target, sub, providers)) = dep_cache.get(text) else {
+        return;
+    };
+    tool_deps.push(alloc_starlark_dep(
+        target,
+        sub,
+        providers,
+        root_repo_name,
+        heap,
+    ));
+}
+
+fn collect_embedded_tool_deps<'a, 'v>(
+    raw: &'a RawAttrValue,
+    kind: Option<&AttrKind>,
+    dep_cache: &ResolvedDepMap,
+    root_repo_name: &str,
+    heap: Heap<'v>,
+    seen: &mut BTreeSet<&'a str>,
+    tool_deps: &mut Vec<Value<'v>>,
+) {
+    match (raw, kind) {
+        (val, Some(AttrKind::Option(inner))) => collect_embedded_tool_deps(
+            val,
+            Some(inner),
+            dep_cache,
+            root_repo_name,
+            heap,
+            seen,
+            tool_deps,
+        ),
+        (RawAttrValue::Str(text), str_kind) => collect_str_embedded_tool_deps(
+            text,
+            str_kind,
+            dep_cache,
+            root_repo_name,
+            heap,
+            seen,
+            tool_deps,
+        ),
+        (RawAttrValue::List(items), list_kind) => {
+            let elem_kind = list_elem_kind(list_kind);
+            for item in items {
+                collect_embedded_tool_deps(
+                    item,
+                    elem_kind,
+                    dep_cache,
+                    root_repo_name,
+                    heap,
+                    seen,
+                    tool_deps,
+                );
+            }
+        }
+        (RawAttrValue::Dict(entries), dict_kind) => {
+            let (kk, vk) = dict_entry_kinds(dict_kind);
+            for (k, v) in entries {
+                if kk.is_some() {
+                    collect_str_embedded_tool_deps(
+                        k,
+                        kk,
+                        dep_cache,
+                        root_repo_name,
+                        heap,
+                        seen,
+                        tool_deps,
+                    );
+                }
+                collect_embedded_tool_deps(v, vk, dep_cache, root_repo_name, heap, seen, tool_deps);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_str_embedded_tool_deps<'a, 'v>(
+    text: &'a str,
+    kind: Option<&AttrKind>,
+    dep_cache: &ResolvedDepMap,
+    root_repo_name: &str,
+    heap: Heap<'v>,
+    seen: &mut BTreeSet<&'a str>,
+    tool_deps: &mut Vec<Value<'v>>,
+) {
+    match kind {
+        Some(AttrKind::Option(inner)) => collect_str_embedded_tool_deps(
+            text,
+            Some(inner),
+            dep_cache,
+            root_repo_name,
+            heap,
+            seen,
+            tool_deps,
+        ),
+        Some(AttrKind::Dep { .. } | AttrKind::ExecDep { .. } | AttrKind::ToolchainDep { .. }) => {}
+        Some(AttrKind::Source { .. }) if is_label_like(text) => {}
+        Some(AttrKind::OneOf(inners)) if is_label_like(text) && has_label_attr_kind(inners) => {}
+        _ => {
+            for (inner, _) in scan_embedded_locations(text) {
+                push_tool_dep(inner, dep_cache, root_repo_name, heap, seen, tool_deps);
+            }
+        }
     }
 }
 
@@ -289,11 +419,8 @@ fn hydrate_str_attr<'v>(
             }
             alloc_source_artifact(owner, text, heap)
         }
-        Some(
-            AttrKind::Dep { providers: req }
-            | AttrKind::ExecDep { providers: req }
-            | AttrKind::ToolchainDep { providers: req },
-        ) => {
+        Some(inner) if dep_required_providers(inner).is_some() => {
+            let req = dep_required_providers(inner).expect("checked Some above");
             let Some((target, sub, providers)) = dep_cache.get(text) else {
                 bail!("unresolved dependency '{text}' on '{}'", owner.canonical());
             };
@@ -321,6 +448,10 @@ fn hydrate_one_of_str<'v>(
     root_repo_name: &str,
     heap: Heap<'v>,
 ) -> Result<Value<'v>> {
+    let has_source = inners.iter().any(|k| matches!(k, AttrKind::Source { .. }));
+    let has_string = inners
+        .iter()
+        .any(|k| matches!(k, AttrKind::String | AttrKind::Arg));
     if has_label_attr_kind(inners)
         && is_label_like(text)
         && let Some((target, sub, providers)) = dep_cache.get(text)
@@ -328,10 +459,7 @@ fn hydrate_one_of_str<'v>(
         let mut dep_found = false;
         let mut last_err = None;
         for inner in inners {
-            let (AttrKind::Dep { providers: req }
-            | AttrKind::ExecDep { providers: req }
-            | AttrKind::ToolchainDep { providers: req }) = inner
-            else {
+            let Some(req) = dep_required_providers(inner) else {
                 continue;
             };
             dep_found = true;
@@ -347,7 +475,7 @@ fn hydrate_one_of_str<'v>(
                 heap,
             ));
         }
-        if inners.iter().any(|k| matches!(k, AttrKind::Source { .. })) {
+        if has_source {
             let artifact = unwrap_single_default_output(target, providers)?;
             return Ok(heap.alloc(StarlarkArtifact::new(artifact)));
         }
@@ -364,16 +492,22 @@ fn hydrate_one_of_str<'v>(
             enum_allowed.extend(variants.iter().map(String::as_str));
         }
     }
-    let has_source = inners.iter().any(|k| matches!(k, AttrKind::Source { .. }));
-    let has_string = inners.iter().any(|k| matches!(k, AttrKind::String));
     if !is_abs_host_path(text) && has_source && !has_string {
         return alloc_source_artifact(owner, text, heap);
     }
-    if !enum_allowed.is_empty() && !has_string && !has_source {
+    if !has_string {
+        if has_source && is_abs_host_path(text) {
+            bail!(
+                "invalid value '{text}' on '{}': absolute host paths are not allowed for source attributes",
+                owner.canonical()
+            );
+        }
+        if !enum_allowed.is_empty() {
+            return Err(invalid_enum_error(owner, text, &enum_allowed));
+        }
         bail!(
-            "invalid enum value '{text}' on '{}' (allowed: {})",
-            owner.canonical(),
-            enum_allowed.join(", ")
+            "unresolved dependency or invalid value '{text}' on '{}'",
+            owner.canonical()
         );
     }
     Ok(heap.alloc(text))
@@ -406,13 +540,27 @@ fn dict_entry_kinds(kind: Option<&AttrKind>) -> (Option<&AttrKind>, Option<&Attr
     }
 }
 
+fn dep_required_providers(kind: &AttrKind) -> Option<&[ProviderRef]> {
+    match kind {
+        AttrKind::Dep { providers }
+        | AttrKind::ExecDep { providers }
+        | AttrKind::ToolchainDep { providers } => Some(providers.as_slice()),
+        _ => None,
+    }
+}
+
+fn invalid_enum_error(owner: &CanonicalLabel, text: &str, allowed: &[&str]) -> anyhow::Error {
+    anyhow!(
+        "invalid enum value '{text}' on '{}' (allowed: {})",
+        owner.canonical(),
+        allowed.join(", ")
+    )
+}
+
 fn validate_enum_value(owner: &CanonicalLabel, text: &str, variants: &[String]) -> Result<()> {
     if !variants.iter().any(|allowed| allowed == text) {
-        bail!(
-            "invalid enum value '{text}' on '{}' (allowed: {})",
-            owner.canonical(),
-            variants.join(", ")
-        );
+        let allowed: Vec<&str> = variants.iter().map(String::as_str).collect();
+        return Err(invalid_enum_error(owner, text, &allowed));
     }
     Ok(())
 }
@@ -480,16 +628,18 @@ fn unwrap_single_default_output(
         return Ok(id.clone());
     }
     if let Some(ProviderValue::List(items)) = default_info.get("default_outputs") {
-        if items.len() == 1
-            && let ProviderValue::Artifact(id) = &items[0]
-        {
-            return Ok(id.clone());
-        }
-        bail!(
-            "source target '{}' must produce exactly 1 default output (found {})",
-            target.canonical(),
-            items.len()
-        );
+        return match items.as_slice() {
+            [ProviderValue::Artifact(id)] => Ok(id.clone()),
+            [_] => bail!(
+                "source target '{}' default output is not an artifact",
+                target.canonical()
+            ),
+            _ => bail!(
+                "source target '{}' must produce exactly 1 default output (found {})",
+                target.canonical(),
+                items.len()
+            ),
+        };
     }
     bail!(
         "source target '{}' exposes no default output",

@@ -16,7 +16,6 @@ use crate::config::toolchain::ToolchainSpec;
 use crate::config::toolchain::is_compatible;
 use crate::engine::CommandSession;
 use crate::engine::scheduler::CallStack;
-use crate::engine::scheduler::format_encoded_cycle;
 use crate::engine::scheduler::make_edge;
 use crate::model::AnalysisResult;
 use crate::model::CanonicalLabel;
@@ -278,6 +277,7 @@ pub(super) fn resolve_missing_toolchain_deps(
     edges.push(make_edge(edges.len(), &tc_rec));
     let exec_cfg = session.exec_config_id();
     let mut recorded_candidates = BTreeSet::new();
+    let mut seen_prereq_keys = BTreeSet::new();
     let mut probed_analyses = BTreeMap::new();
     for (attr_name, required_providers) in missing {
         let required_ids: Vec<CanonicalProviderId> = required_providers
@@ -292,6 +292,7 @@ pub(super) fn resolve_missing_toolchain_deps(
             explicit_type.as_ref(),
             &required_ids,
             &mut recorded_candidates,
+            &mut seen_prereq_keys,
             &mut probed_analyses,
             edges,
             stack,
@@ -302,7 +303,13 @@ pub(super) fn resolve_missing_toolchain_deps(
                 decl.label.canonical()
             );
         };
-        resolved_attrs.insert(attr_name.to_string(), RawAttrValue::Str(label.canonical()));
+        // Keep an explicit '@' so external-repo targets resolve root-repo toolchains back to root.
+        let raw_label = if label.repo.is_root() {
+            format!("@{}", label.canonical())
+        } else {
+            label.canonical()
+        };
+        resolved_attrs.insert(attr_name.to_string(), RawAttrValue::Str(raw_label));
     }
     Ok(())
 }
@@ -561,21 +568,6 @@ fn resolve_toolchain_candidate(
     ))
 }
 
-fn demand_analysis_record(
-    session: &CommandSession<'_>,
-    target: &CanonicalLabel,
-    config_id: &ConfigId,
-    stack: &CallStack,
-) -> Result<NodeRecord> {
-    let configured = ConfiguredLabel {
-        target: target.clone(),
-        config: config_id.clone(),
-    };
-    let rec = session.demand_target_analysis_iterative(&configured, stack)?;
-    super::analysis_ref(&rec, target)?;
-    Ok(rec)
-}
-
 fn resolve_constraint_values(
     session: &CommandSession<'_>,
     labels: &[CanonicalLabel],
@@ -590,14 +582,7 @@ fn resolve_constraint_values(
             target: compat_label.clone(),
             config: config_id.clone(),
         };
-        let encoded = Key::TargetAnalysis { label: configured }.encode();
-        if stack.active.contains(&encoded) {
-            bail!(
-                "dependency cycle detected: {}",
-                format_encoded_cycle(&stack.stack, &encoded)
-            );
-        }
-        let rec = demand_analysis_record(session, compat_label, config_id, stack)?;
+        let rec = session.demand_target_analysis_iterative(&configured, stack)?;
         let analysis = super::analysis_ref(&rec, compat_label)?;
         resolved.push(constraint_value_label(analysis, compat_label, attr_name)?);
         prereqs.push(rec);
@@ -642,7 +627,13 @@ fn resolve_attr_with_select(
         let cond_label = session
             .resolve_dep_label_tracked(owner, &cond, alias_reads)?
             .target;
-        let cond_rec = demand_analysis_record(session, &cond_label, &cfg_id, stack)?;
+        let cond_rec = session.demand_target_analysis_iterative(
+            &ConfiguredLabel {
+                target: cond_label.clone(),
+                config: cfg_id.clone(),
+            },
+            stack,
+        )?;
         let analysis = super::analysis_ref(&cond_rec, &cond_label)?;
         let spec = config_setting_from_analysis(&cond, &cond_label, analysis)?;
         prereqs.push(cond_rec);
@@ -672,6 +663,7 @@ fn probe_compatible_toolchain<'a>(
     explicit_type: Option<&CanonicalLabel>,
     required_ids: &[CanonicalProviderId],
     recorded_candidates: &mut BTreeSet<&'a CanonicalLabel>,
+    seen_prereq_keys: &mut BTreeSet<&'a [u8]>,
     probed_analyses: &mut BTreeMap<CanonicalLabel, Option<NodeRecord>>,
     edges: &mut Vec<Edge>,
     stack: &CallStack,
@@ -681,7 +673,9 @@ fn probe_compatible_toolchain<'a>(
             && let Some(prereqs) = resolved.prereqs.get(&spec.label)
         {
             for rec in prereqs {
-                edges.push(make_edge(edges.len(), rec));
+                if seen_prereq_keys.insert(rec.key.as_slice()) {
+                    edges.push(make_edge(edges.len(), rec));
+                }
             }
         }
         if !is_compatible(spec, target_config) {
@@ -721,11 +715,14 @@ fn toolchain_provides_all(
                 target: spec.label.clone(),
                 config: exec_cfg.clone(),
             };
-            let encoded = Key::TargetAnalysis { label: configured }.encode();
+            let encoded = Key::TargetAnalysis {
+                label: configured.clone(),
+            }
+            .encode();
             let loaded = if stack.active.contains(&encoded) {
                 None
             } else {
-                let rec = demand_analysis_record(session, &spec.label, exec_cfg, stack)?;
+                let rec = session.demand_target_analysis_iterative(&configured, stack)?;
                 edges.push(make_edge(edges.len(), &rec));
                 Some(rec)
             };

@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::changes::observe_dirs_batch;
+use crate::fs_util::match_segment;
 use crate::model::DirObservation;
 use crate::model::label::join_repo_rel;
 
@@ -131,6 +132,11 @@ impl CompiledGlob {
         })
     }
 
+    fn excludes_subtree(&self, dir_segs: &[&str], leaf: &str, scratch: &mut GlobScratch) -> bool {
+        matches!(self.segments.last(), Some(GlobSegment::DoubleStar))
+            && self.matches(dir_segs, leaf, scratch)
+    }
+
     fn matches(&self, dir_segs: &[&str], leaf: &str, scratch: &mut GlobScratch) -> bool {
         let total = dir_segs.len() + 1;
         scratch.dp.clear();
@@ -193,17 +199,15 @@ fn process_observation(
     }
     let dir_segs: Vec<&str> = rel_dir.split('/').filter(|seg| !seg.is_empty()).collect();
     for entry in observation.entries {
-        let entry_rel = if rel_dir.is_empty() {
-            entry.name.clone()
-        } else {
-            format!("{rel_dir}/{}", entry.name)
-        };
         if entry.is_dir {
             if include_globs
                 .iter()
                 .any(|glob| glob.allows_dir(&dir_segs, &entry.name))
+                && !exclude_globs
+                    .iter()
+                    .any(|glob| glob.excludes_subtree(&dir_segs, &entry.name, scratch))
             {
-                next_level.push(entry_rel);
+                next_level.push(join_entry_rel(rel_dir, entry.name));
             }
             continue;
         }
@@ -214,8 +218,16 @@ fn process_observation(
                 .iter()
                 .any(|glob| glob.matches(&dir_segs, &entry.name, scratch))
         {
-            files.insert(entry_rel);
+            files.insert(join_entry_rel(rel_dir, entry.name));
         }
+    }
+}
+
+fn join_entry_rel(rel_dir: &str, name: String) -> String {
+    if rel_dir.is_empty() {
+        name
+    } else {
+        format!("{rel_dir}/{name}")
     }
 }
 
@@ -228,43 +240,4 @@ fn compile_globs(patterns: &[String]) -> Vec<CompiledGlob> {
         .iter()
         .filter_map(|pattern| CompiledGlob::parse(pattern))
         .collect()
-}
-
-fn match_segment(pat: &str, text: &str) -> bool {
-    if pat.is_ascii() && text.is_ascii() {
-        return match_segment_slice(pat.as_bytes(), text.as_bytes(), b'*', b'?');
-    }
-    let pat_chars: Vec<char> = pat.chars().collect();
-    let text_chars: Vec<char> = text.chars().collect();
-    match_segment_slice(&pat_chars, &text_chars, '*', '?')
-}
-
-fn match_segment_slice<T: Copy + PartialEq>(pat: &[T], text: &[T], star: T, question: T) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-    while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == question) {
-            pi += 1;
-            ti += 1;
-            continue;
-        }
-        if pi < pat.len() && pat[pi] == star {
-            pi += 1;
-            star_pi = Some(pi);
-            star_ti = ti;
-            continue;
-        }
-        if let Some(saved_pi) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = saved_pi;
-            continue;
-        }
-        return false;
-    }
-    while pi < pat.len() && pat[pi] == star {
-        pi += 1;
-    }
-    pi == pat.len()
 }

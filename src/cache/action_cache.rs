@@ -35,7 +35,34 @@ struct ActionCacheEntry {
 impl LocalCache {
     /// Loads a local action cache entry keyed strictly by `action_digest.sha256`.
     pub fn get_action_result(&self, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
-        read_action_result(&self.ac_root, action_digest)
+        let (_, path) = ac_entry_path(&self.ac_root, &action_digest.sha256)?;
+        let Ok(mut file) = File::open(&path) else {
+            return Ok(None);
+        };
+        let meta = file.metadata().ok();
+        let capacity = meta
+            .as_ref()
+            .and_then(|entry_meta| usize::try_from(entry_meta.len()).ok())
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
+        if file.read_to_end(&mut bytes).is_err() {
+            return Ok(None);
+        }
+        drop(file);
+        let Some(entry) = postcard::from_bytes::<ActionCacheEntry>(&bytes)
+            .ok()
+            .filter(|entry| {
+                entry.version == AC_CACHE_VERSION
+                    && entry.result.action_digest == action_digest.sha256
+            })
+        else {
+            let _ = remove_if_exists(&path);
+            return Ok(None);
+        };
+        if let Some(entry_meta) = meta {
+            let _ = touch_mtime_if_stale(&path, entry_meta);
+        }
+        Ok(Some(entry.result))
     }
 
     /// Stores a self-contained binary action cache entry keyed strictly by `action_digest.sha256`.
@@ -44,61 +71,23 @@ impl LocalCache {
         action_digest: &Digest,
         result: &ActionResultValue,
     ) -> Result<()> {
-        write_action_result(&self.ac_root, action_digest, result)
+        let (shard_dir, path) = ac_entry_path(&self.ac_root, &action_digest.sha256)?;
+        fs::create_dir_all(&shard_dir)?;
+        let bytes = postcard::to_allocvec(&BorrowedActionCacheEntry {
+            version: AC_CACHE_VERSION,
+            result,
+        })?;
+        let mut tmp = NamedTempFile::new_in(&shard_dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.persist(&path)
+            .map_err(|err| anyhow!("persist AC entry {}: {}", path.display(), err.error))?;
+        Ok(())
     }
 }
 
-fn read_action_result(ac_root: &Path, action_digest: &Digest) -> Result<Option<ActionResultValue>> {
-    let path = ac_entry_path(ac_root, &action_digest.sha256)?;
-    let Ok(mut file) = File::open(&path) else {
-        return Ok(None);
-    };
-    let meta = file.metadata().ok();
-    let capacity = meta
-        .as_ref()
-        .and_then(|entry_meta| usize::try_from(entry_meta.len()).ok())
-        .unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity.saturating_add(1));
-    if file.read_to_end(&mut bytes).is_err() {
-        return Ok(None);
-    }
-    drop(file);
-    let Ok(entry) = postcard::from_bytes::<ActionCacheEntry>(&bytes) else {
-        let _ = remove_if_exists(&path);
-        return Ok(None);
-    };
-    if entry.version != AC_CACHE_VERSION || entry.result.action_digest != action_digest.sha256 {
-        let _ = remove_if_exists(&path);
-        return Ok(None);
-    }
-    if let Some(entry_meta) = meta {
-        let _ = touch_mtime_if_stale(&path, entry_meta);
-    }
-    Ok(Some(entry.result))
-}
-
-fn write_action_result(
-    ac_root: &Path,
-    action_digest: &Digest,
-    result: &ActionResultValue,
-) -> Result<()> {
-    let path = ac_entry_path(ac_root, &action_digest.sha256)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("AC entry has no parent: {}", path.display()))?;
-    fs::create_dir_all(parent)?;
-    let bytes = postcard::to_allocvec(&BorrowedActionCacheEntry {
-        version: AC_CACHE_VERSION,
-        result,
-    })?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(&bytes)?;
-    tmp.persist(&path)
-        .map_err(|err| anyhow!("persist AC entry {}: {}", path.display(), err.error))?;
-    Ok(())
-}
-
-fn ac_entry_path(ac_root: &Path, sha256: &str) -> Result<PathBuf> {
+fn ac_entry_path(ac_root: &Path, sha256: &str) -> Result<(PathBuf, PathBuf)> {
     validate_sha256(sha256)?;
-    Ok(ac_root.join(&sha256[..2]).join(format!("{sha256}.bin")))
+    let shard_dir = ac_root.join(&sha256[..2]);
+    let path = shard_dir.join(format!("{sha256}.bin"));
+    Ok((shard_dir, path))
 }

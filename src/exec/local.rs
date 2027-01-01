@@ -13,6 +13,8 @@ use std::iter;
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -127,17 +129,30 @@ pub fn run_subprocess_sandboxed(
     }
     let start = Instant::now();
     let mut child = spawn_retrying_busy(&mut cmd, &program)?;
-    drop(prepared_sandbox);
+    drop((cmd, prepared_sandbox));
     let (wait_result, stdout_bytes, stderr_bytes) = collect_subprocess_io(&mut child, &program);
-    let exit_code = wait_result?
-        .code()
-        .ok_or_else(|| anyhow!("process '{}' terminated by signal", program.display()))?;
+    let status = wait_result?;
+    let exit_code = status_exit_code(&status, &program)?;
     Ok(SubprocessOutput {
         exit_code,
         stdout: bytes_to_lossy_string(stdout_bytes),
         stderr: bytes_to_lossy_string(stderr_bytes),
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+fn status_exit_code(status: &ExitStatus, program: &Path) -> Result<i32> {
+    if let Some(code) = status.code() {
+        return Ok(code);
+    }
+    #[cfg(unix)]
+    if let Some(sig) = status.signal() {
+        return Ok(128 + sig);
+    }
+    bail!(
+        "process '{}' terminated without exit code",
+        program.display()
+    )
 }
 
 fn build_subprocess_command(

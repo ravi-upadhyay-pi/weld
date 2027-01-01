@@ -17,6 +17,7 @@ use crate::engine::mapped_test::encode_map_item_key;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::make_edge;
 use crate::exec::canonical_cmd_args;
+use crate::exec::canonical_cmd_env;
 use crate::exec::local::SubprocessOutput;
 use crate::exec::local::render_cmd_args_with_tsets;
 use crate::exec::local::render_cmd_string_with_tsets;
@@ -494,13 +495,9 @@ fn compute_single_test_digest(
         .iter()
         .map(|(id, val)| (id.canonical_rel_path(), val.digest_summary()))
         .collect();
-    let env_canon: BTreeMap<&str, JsonValue> = env
-        .iter()
-        .map(|(k, v)| (k.as_str(), canonical_cmd_args(v, resolve_tset)))
-        .collect();
     let payload = json!({
         "cmd": canonical_cmd_args(cmd, resolve_tset),
-        "env": env_canon,
+        "env": canonical_cmd_env(env, resolve_tset),
         "inputs": input_summaries,
         "host": host_obs,
         "platform": platform,

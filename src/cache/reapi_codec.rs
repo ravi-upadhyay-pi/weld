@@ -11,7 +11,9 @@ use crate::cache::proto::WireValue;
 use crate::cache::proto::encode_bool_field;
 use crate::cache::proto::encode_message_field;
 use crate::cache::proto::encode_string_field;
+use crate::cache::proto::encode_varint;
 use crate::cache::proto::encode_varint_field;
+use crate::cache::proto::varint_len;
 use crate::fs_util::sha256_bytes;
 use crate::model::ActionResultValue;
 use crate::model::ArtifactValue;
@@ -286,10 +288,20 @@ pub(crate) fn visit_bytestream_read_response(
 }
 
 pub(crate) fn encode_digest_field(out: &mut Vec<u8>, field: u32, digest: &Digest) {
-    let mut msg = Vec::new();
-    encode_string_field(&mut msg, 1, &digest.sha256);
-    encode_varint_field(&mut msg, 2, digest.size_bytes);
-    encode_message_field(out, field, &msg);
+    let sha_len = digest.sha256.len();
+    let msg_len = if sha_len == 0 {
+        0
+    } else {
+        1 + varint_len(sha_len as u64) + sha_len
+    } + if digest.size_bytes == 0 {
+        0
+    } else {
+        1 + varint_len(digest.size_bytes)
+    };
+    encode_varint(out, ((field as u64) << 3) | 2);
+    encode_varint(out, msg_len as u64);
+    encode_string_field(out, 1, &digest.sha256);
+    encode_varint_field(out, 2, digest.size_bytes);
 }
 
 pub(crate) fn decode_digest(bytes: &[u8]) -> Result<Digest> {
@@ -299,7 +311,12 @@ pub(crate) fn decode_digest(bytes: &[u8]) -> Result<Digest> {
     while let Some((field, value)) = reader.next_field()? {
         match (field, value) {
             (1, WireValue::Bytes(raw)) => sha256 = decode_utf8(raw)?,
-            (2, WireValue::Varint(size)) => size_bytes = size,
+            (2, WireValue::Varint(size)) => {
+                if size > i64::MAX as u64 {
+                    bail!("REAPI Digest has negative size_bytes");
+                }
+                size_bytes = size;
+            }
             _ => {}
         }
     }
@@ -315,27 +332,26 @@ pub(crate) fn ensure_grpc_ok(code: i32, message: &str, rpc: &str) -> Result<()> 
 }
 
 #[derive(Default)]
-struct FolderNode {
-    files: BTreeMap<String, (Digest, bool)>,
-    symlinks: BTreeMap<String, String>,
-    dirs: BTreeMap<String, FolderNode>,
+struct FolderNode<'a> {
+    files: BTreeMap<&'a str, (&'a Digest, bool)>,
+    symlinks: BTreeMap<&'a str, &'a str>,
+    dirs: BTreeMap<&'a str, FolderNode<'a>>,
 }
 
-impl FolderNode {
-    fn insert(&mut self, rel: &str, entry: &TreeEntry) {
+impl<'a> FolderNode<'a> {
+    fn insert(&mut self, rel: &'a str, entry: &'a TreeEntry) {
         let mut node = self;
         let mut parts = rel.split('/').peekable();
         while let Some(part) = parts.next() {
             if parts.peek().is_some() {
-                node = node.dirs.entry(part.to_string()).or_default();
+                node = node.dirs.entry(part).or_default();
                 continue;
             }
             if let Some(target) = &entry.symlink_target {
-                node.symlinks.insert(part.to_string(), target.clone());
+                node.symlinks.insert(part, target.as_str());
                 return;
             }
-            node.files
-                .insert(part.to_string(), (entry.digest.clone(), entry.executable));
+            node.files.insert(part, (&entry.digest, entry.executable));
         }
     }
 

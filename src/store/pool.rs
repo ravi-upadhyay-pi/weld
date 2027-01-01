@@ -46,10 +46,10 @@ pub(crate) struct DbFingerprint {
 }
 
 impl ReaderPool {
-    pub(crate) fn new(db_path: PathBuf, max_idle: usize, initial: Option<Connection>) -> Self {
+    pub(crate) fn new(db_path: PathBuf, max_idle: usize) -> Self {
         Self {
             db_path,
-            idle: Mutex::new(initial.into_iter().collect()),
+            idle: Mutex::new(Vec::new()),
             max_idle: max_idle.clamp(1, MAX_READER_POOL),
         }
     }
@@ -66,12 +66,8 @@ impl ReaderPool {
         })
     }
 
-    pub(crate) fn reset(&self, initial: Option<Connection>) {
-        let mut idle = self.idle.lock();
-        idle.clear();
-        if let Some(conn) = initial {
-            idle.push(conn);
-        }
+    pub(crate) fn reset(&self) {
+        self.idle.lock().clear();
     }
 }
 
@@ -91,10 +87,6 @@ impl Drop for PooledReader<'_> {
             idle.push(conn);
         }
     }
-}
-
-pub(crate) fn fingerprints_match(prev: &DbFingerprint, current: &DbFingerprint) -> bool {
-    prev == current
 }
 
 pub(crate) fn read_db_fingerprint(db_path: &Path, conn: &Connection) -> Result<DbFingerprint> {

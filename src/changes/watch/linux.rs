@@ -50,6 +50,7 @@ use parking_lot::Mutex;
 
 use crate::changes::observe::is_ignored_repo_path;
 use crate::changes::watch::DirtySet;
+use crate::changes::watch::MAX_TRACKED_DIRTY_PATHS;
 use crate::changes::watch::PlatformWatcher;
 use crate::changes::watch::mark_dirty_overflow;
 use crate::changes::watch::record_dirty_path;
@@ -232,21 +233,38 @@ impl WatcherCore {
                 Err(err) => return Err(err.into()),
             };
             let raw_name = entry.file_name();
-            let name = raw_name.to_string_lossy();
+            let Some(name) = raw_name.to_str() else {
+                if let Some(batch) = pending.as_deref_mut() {
+                    batch.overflowed = true;
+                    return Ok(());
+                }
+                bail!("non-UTF-8 entry in {}", dir.display());
+            };
             if let Some(batch) = pending.as_deref_mut()
                 && name == ".gitignore"
             {
                 batch.overflowed = true;
                 return Ok(());
             }
-            let Ok(entry_rel) = join_repo_rel(rel, &name) else {
-                continue;
+            let entry_rel = match join_repo_rel(rel, name) {
+                Ok(entry_rel) => entry_rel,
+                Err(err) => {
+                    if let Some(batch) = pending.as_deref_mut() {
+                        batch.overflowed = true;
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
             };
             if is_ignored_repo_path(&entry_rel) {
                 continue;
             }
             if let Some(batch) = pending.as_deref_mut() {
                 batch.paths.push(entry_rel.clone());
+                if batch.paths.len() > MAX_TRACKED_DIRTY_PATHS {
+                    batch.overflowed = true;
+                    return Ok(());
+                }
             }
             if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
                 self.register_tree(&entry.path(), &entry_rel, pending.as_deref_mut())?;

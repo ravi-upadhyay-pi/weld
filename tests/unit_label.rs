@@ -14,7 +14,6 @@ use super::join_repo_rel;
 use super::normalize_package;
 use super::normalize_rel_path;
 use super::resolve_bzl_load;
-use super::unwrap_location_ref;
 use super::validate_target_name;
 
 #[test]
@@ -213,40 +212,6 @@ fn path_helpers_normalize_and_reject_traversal() {
     // Assert: traversal is rejected and clean path joins properly.
     assert!(bad.is_err());
     assert_eq!(joined, "pkg/a/b.txt");
-}
-
-#[test]
-fn unwrap_location_ref_valid_and_malformed_inputs_handled_strictly() {
-    // Arrange: valid macros and malformed nested/whitespace inputs.
-    let valid_loc = "$(location //pkg:app[out.txt])";
-    let valid_exe = "$(exe :tool)";
-    let empty = "$(location )";
-    let extra_paren = "$(location :a) :b)";
-    let nested_macro = "$(location $(exe :t))";
-    let whitespace_inner = "$(location :a :b)";
-
-    // Act: unwrap each macro expression.
-    let results = [
-        unwrap_location_ref(valid_loc),
-        unwrap_location_ref(valid_exe),
-        unwrap_location_ref(empty),
-        unwrap_location_ref(extra_paren),
-        unwrap_location_ref(nested_macro),
-        unwrap_location_ref(whitespace_inner),
-    ];
-
-    // Assert: only single clean macro payloads unwrap.
-    assert_eq!(
-        results,
-        [
-            Some("//pkg:app[out.txt]"),
-            Some(":tool"),
-            None,
-            None,
-            None,
-            None
-        ]
-    );
 }
 
 #[test]

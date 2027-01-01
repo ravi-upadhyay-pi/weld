@@ -76,11 +76,14 @@ const RESERVED_RULE_ATTRS: &[&str] = &[
     "tags",
 ];
 
+/// Recorded config lookup `(repo_override, section, key)` during Starlark evaluation.
+pub type ConfigRead = (Option<RepoId>, String, String);
+
 /// Result of evaluating one `BUILD` file.
 pub struct BuildEvalOutput {
     pub targets: BTreeMap<String, TargetDecl>,
     pub observed_dirs: Vec<String>,
-    pub config_reads: Vec<(Option<RepoId>, String, String)>,
+    pub config_reads: Vec<ConfigRead>,
 }
 
 /// Result of evaluating a rule implementation function.
@@ -88,7 +91,7 @@ pub struct RuleEvalOutput {
     pub analysis: AnalysisResult,
     pub tset_nodes: Vec<(String, Arc<TSetNode>)>,
     pub host_files: Vec<String>,
-    pub config_reads: Vec<(Option<RepoId>, String, String)>,
+    pub config_reads: Vec<ConfigRead>,
 }
 
 /// Result of evaluating a `dynamic_output` callback.
@@ -96,7 +99,7 @@ pub struct DynamicEvalOutput {
     pub actions: Vec<ActionSpec>,
     pub tset_nodes: Vec<(String, Arc<TSetNode>)>,
     pub host_files: Vec<String>,
-    pub config_reads: Vec<(Option<RepoId>, String, String)>,
+    pub config_reads: Vec<ConfigRead>,
 }
 
 /// Callback trait resolving repo aliases, root repo display name, config values, and callbacks.
@@ -138,7 +141,7 @@ pub struct EvalExtra<'a> {
     pub host: &'a dyn EvalHost,
     pub targets: RefCell<BTreeMap<String, TargetDecl>>,
     pub observed_dirs: RefCell<BTreeSet<String>>,
-    pub config_reads: RefCell<BTreeSet<(Option<RepoId>, String, String)>>,
+    pub config_reads: RefCell<BTreeSet<ConfigRead>>,
     pub pending_callables: RefCell<Vec<(String, Arc<FrozenFuncHolder>)>>,
     pub pending_tset_nodes: RefCell<BTreeMap<String, Arc<TSetNode>>>,
     pub pending_tset_order: RefCell<Vec<String>>,
@@ -271,7 +274,7 @@ impl<'a> EvalExtra<'a> {
         Ok(res.files)
     }
 
-    fn take_config_reads(&self) -> Vec<(Option<RepoId>, String, String)> {
+    fn take_config_reads(&self) -> Vec<ConfigRead> {
         mem::take(&mut *self.config_reads.borrow_mut())
             .into_iter()
             .collect()
@@ -319,7 +322,7 @@ pub fn eval_bzl_module(
     ast: AstModule,
     loaded_modules: &HashMap<(RepoId, String), FrozenModule>,
     host: &dyn EvalHost,
-) -> Result<(FrozenModule, Vec<(Option<RepoId>, String, String)>)> {
+) -> Result<(FrozenModule, Vec<ConfigRead>)> {
     let (frozen, _, config_reads) =
         eval_bzl_module_with_names(repo, bzl_path, package, ast, loaded_modules, host)?;
     Ok((frozen, config_reads))
@@ -333,11 +336,7 @@ pub fn eval_bzl_module_with_names(
     ast: AstModule,
     loaded_modules: &HashMap<(RepoId, String), FrozenModule>,
     host: &dyn EvalHost,
-) -> Result<(
-    FrozenModule,
-    Vec<String>,
-    Vec<(Option<RepoId>, String, String)>,
-)> {
+) -> Result<(FrozenModule, Vec<String>, Vec<ConfigRead>)> {
     let loader = ResolvedFileLoader {
         current_repo: repo,
         current_package: package,
@@ -510,80 +509,7 @@ pub fn invoke_rule_decl<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
     let extra = require_eval_extra(eval)?;
-    if !extra.is_build {
-        return Err(starlark::Error::new_other(anyhow!(
-            "rules can only be instantiated inside BUILD files"
-        )));
-    }
-    let rule_id = rule.canonical_id().map_err(starlark::Error::new_other)?;
-    args.no_positional_args(eval.heap())?;
-    let named = args.names_map()?;
-    let mut raw_attrs = BTreeMap::new();
-    for (key, val) in named {
-        let key_name = key.as_str();
-        if !rule.attrs.contains_key(key_name) && !RESERVED_RULE_ATTRS.contains(&key_name) {
-            return Err(starlark::Error::new_other(anyhow!(
-                "unknown attribute '{key_name}' for rule '{}'",
-                rule_id.name
-            )));
-        }
-        let converted = starlark_to_raw_attr(val).map_err(starlark::Error::new_other)?;
-        raw_attrs.insert(key_name.to_string(), converted);
-    }
-    let name = match raw_attrs.remove("name") {
-        Some(RawAttrValue::Str(text)) => text,
-        _ => {
-            return Err(starlark::Error::new_other(anyhow!(
-                "rule '{}' requires a string 'name' attribute",
-                rule_id.name
-            )));
-        }
-    };
-    let label = CanonicalLabel::new(extra.repo.clone(), &extra.package, &name)
-        .map_err(starlark::Error::new_other)?;
-    let visibility = parse_visibility(raw_attrs.remove("visibility"), &extra.repo, extra.host)
-        .map_err(starlark::Error::new_other)?;
-    let target_compatible_with = raw_attrs.remove("target_compatible_with");
-    let exec_compatible_with = raw_attrs.remove("exec_compatible_with");
-    raw_attrs.remove("tags");
-    for (attr_name, spec) in &rule.attrs {
-        if raw_attrs.contains_key(attr_name) {
-            continue;
-        }
-        if let Some(default) = &spec.default {
-            raw_attrs.insert(attr_name.clone(), default.clone());
-            continue;
-        }
-        if is_toolchain_dep_kind(&spec.kind) {
-            continue;
-        }
-        return Err(starlark::Error::new_other(anyhow!(
-            "target '{}' missing required attribute '{attr_name}' for rule '{}'",
-            label.canonical(),
-            rule_id.name
-        )));
-    }
-    let key = label.canonical();
-    let mut targets = extra.targets.borrow_mut();
-    if targets.contains_key(&key) {
-        return Err(starlark::Error::new_other(anyhow!(
-            "duplicate target '{key}' declared in package '{}'",
-            extra.package
-        )));
-    }
-    targets.insert(
-        key,
-        TargetDecl {
-            label,
-            rule: rule_id,
-            is_test: rule.is_test,
-            is_toolchain: rule.is_toolchain,
-            visibility,
-            target_compatible_with,
-            exec_compatible_with,
-            attrs: raw_attrs,
-        },
-    );
+    register_rule_decl(rule, args, eval.heap(), extra).map_err(starlark::Error::new_other)?;
     Ok(Value::new_none())
 }
 
@@ -616,11 +542,7 @@ pub(crate) fn eval_bzl_with_globals(
     globals: &Globals,
     loader: Option<&dyn FileLoader>,
     host: &dyn EvalHost,
-) -> Result<(
-    FrozenModule,
-    Vec<String>,
-    Vec<(Option<RepoId>, String, String)>,
-)> {
+) -> Result<(FrozenModule, Vec<String>, Vec<ConfigRead>)> {
     let extra = EvalExtra::new(repo.clone(), package.to_string(), None, host, false);
     let (frozen, all_names) = eval_module_with_loader(ast, globals, loader, &extra, |module| {
         let all_names: Vec<String> = module
@@ -644,7 +566,77 @@ struct AnalysisEvalOutput {
     dynamics: Vec<DynamicSpec>,
     tset_nodes: Vec<(String, Arc<TSetNode>)>,
     host_files: Vec<String>,
-    config_reads: Vec<(Option<RepoId>, String, String)>,
+    config_reads: Vec<ConfigRead>,
+}
+
+fn register_rule_decl<'v>(
+    rule: &RuleValue,
+    args: &Arguments<'v, '_>,
+    heap: Heap<'v>,
+    extra: &EvalExtra<'_>,
+) -> Result<()> {
+    if !extra.is_build {
+        bail!("rules can only be instantiated inside BUILD files");
+    }
+    let rule_id = rule.canonical_id()?;
+    args.no_positional_args(heap)
+        .map_err(|err| anyhow!("{err}"))?;
+    let named = args.names_map().map_err(|err| anyhow!("{err}"))?;
+    let mut raw_attrs = BTreeMap::new();
+    for (key, val) in named {
+        let key_name = key.as_str();
+        if !rule.attrs.contains_key(key_name) && !RESERVED_RULE_ATTRS.contains(&key_name) {
+            bail!("unknown attribute '{key_name}' for rule '{}'", rule_id.name);
+        }
+        raw_attrs.insert(key_name.to_string(), starlark_to_raw_attr(val)?);
+    }
+    let Some(RawAttrValue::Str(name)) = raw_attrs.remove("name") else {
+        bail!("rule '{}' requires a string 'name' attribute", rule_id.name);
+    };
+    let label = CanonicalLabel::new(extra.repo.clone(), &extra.package, &name)?;
+    let visibility = parse_visibility(raw_attrs.remove("visibility"), &extra.repo, extra.host)?;
+    let target_compatible_with = raw_attrs.remove("target_compatible_with");
+    let exec_compatible_with = raw_attrs.remove("exec_compatible_with");
+    raw_attrs.remove("tags");
+    for (attr_name, spec) in &rule.attrs {
+        if raw_attrs.contains_key(attr_name) {
+            continue;
+        }
+        if let Some(default) = &spec.default {
+            raw_attrs.insert(attr_name.clone(), default.clone());
+            continue;
+        }
+        if is_toolchain_dep_kind(&spec.kind) {
+            continue;
+        }
+        bail!(
+            "target '{}' missing required attribute '{attr_name}' for rule '{}'",
+            label.canonical(),
+            rule_id.name
+        );
+    }
+    let key = label.canonical();
+    let mut targets = extra.targets.borrow_mut();
+    if targets.contains_key(&key) {
+        bail!(
+            "duplicate target '{key}' declared in package '{}'",
+            extra.package
+        );
+    }
+    targets.insert(
+        key,
+        TargetDecl {
+            label,
+            rule: rule_id,
+            is_test: rule.is_test,
+            is_toolchain: rule.is_toolchain,
+            visibility,
+            target_compatible_with,
+            exec_compatible_with,
+            attrs: raw_attrs,
+        },
+    );
+    Ok(())
 }
 
 fn eval_module_with_loader<T>(
@@ -743,9 +735,6 @@ fn resolve_load_target(
 }
 
 fn stamp_binding_value(val: Value<'_>, export_name: &str, repo: &RepoId, bzl_path: &str) {
-    if export_name.starts_with(CALLBACK_SLOT_PREFIX) {
-        return;
-    }
     if let Some(rule) = val.downcast_ref::<RuleValue>() {
         rule.stamp_id(RuleId {
             repo: repo.clone(),
@@ -859,5 +848,5 @@ fn resolve_visibility_pattern(
     } else {
         host.resolve_repo_alias(owner_repo, alias)?
     };
-    Ok(format!("{resolved}//{rest}"))
+    Ok(format!("@{}//{rest}", resolved.as_str()))
 }

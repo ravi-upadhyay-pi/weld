@@ -17,7 +17,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -25,23 +25,23 @@ use tempfile::NamedTempFile;
 use tempfile::tempdir_in;
 
 use crate::fs_util::GZIP_MAGIC;
+use crate::fs_util::require_parent;
 use crate::store::schema::SQLITE_BUSY_TIMEOUT_MS;
 use crate::store::schema::has_compatible_schema;
 use crate::store::schema::lock_state;
 use crate::store::schema::remove_sidecar_files;
-use crate::store::schema::require_parent_dir;
 
 /// Exports a validated gzip-compressed snapshot of `state_dir/graph.db` to `dest`.
 pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
     let source = state_dir.join("graph.db");
     ensure!(source.is_file(), "no checkpoint at {}", source.display());
-    let _lock = lock_state(state_dir)?;
+    let lock = lock_state(state_dir)?;
     ensure_absent(dest)?;
     let conn = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .with_context(|| format!("open checkpoint {}", source.display()))?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
     validate_checkpoint(&conn)?;
-    let dest_dir = require_parent_dir(dest)?;
+    let dest_dir = require_parent(dest)?;
     fs::create_dir_all(dest_dir)?;
     let vacuum_dir = tempdir_in(dest_dir)?;
     let vacuum_file = vacuum_dir.path().join("vacuum.db");
@@ -50,6 +50,7 @@ pub fn save_snapshot(state_dir: &Path, dest: &Path) -> Result<PathBuf> {
         .context("non-UTF-8 snapshot directory")?;
     conn.execute("VACUUM INTO ?1", [vacuum_path])?;
     drop(conn);
+    drop(lock);
     let mut raw_reader = BufReader::new(File::open(&vacuum_file)?);
     let gz_tmp = NamedTempFile::new_in(dest_dir)?;
     let mut encoder = GzEncoder::new(BufWriter::new(gz_tmp.as_file()), Compression::fast());
@@ -72,11 +73,7 @@ pub fn restore_snapshot(state_dir: &Path, src: &Path) -> Result<PathBuf> {
     let staged = staged.into_temp_path();
     let validation = Connection::open_with_flags(&staged, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open checkpoint {}", src.display()))
-        .and_then(|conn| {
-            let result = validate_checkpoint(&conn);
-            drop(conn);
-            result
-        });
+        .and_then(|conn| validate_checkpoint(&conn));
     let cleanup = remove_sidecar_files(&staged);
     validation?;
     cleanup?;

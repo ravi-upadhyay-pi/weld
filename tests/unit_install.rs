@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +19,7 @@ use super::PreparedInstall;
 use super::commit_install;
 use super::format_unix_launcher;
 use super::format_windows_launcher;
+use super::install_root_dir_from;
 use super::is_dir_on_path_value;
 use super::list_installs;
 use super::load_manifest;
@@ -82,6 +85,14 @@ fn validate_install_name_valid_and_invalid_names_checks_rules() {
         "a/b",
         "a\\b",
         "a\0b",
+        "a\x1fb",
+        "D:foo",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a|b",
+        "a?b",
+        "a*b",
         "foo..bar",
         "has space",
         ".hidden",
@@ -382,4 +393,60 @@ fn load_manifest_unknown_field_or_bad_version_returns_error() {
     // Assert: strict serde deserialization and version checking reject both.
     assert!(unknown_res.is_err());
     assert!(version_res.is_err());
+}
+
+#[test]
+fn install_root_dir_relative_env_returns_absolute_path() {
+    // Arrange: return a relative WELD_INSTALL_DIR from the fake environment.
+    let env_lookup = |key: &str| match key {
+        "WELD_INSTALL_DIR" => Some(OsString::from("relative/installs")),
+        _ => None,
+    };
+    let expected = env::current_dir().unwrap().join("relative/installs");
+
+    // Act: resolve the install root directory.
+    let resolved = install_root_dir_from(&env_lookup).unwrap();
+
+    // Assert: the relative override is resolved against the current working directory.
+    assert!(resolved.is_absolute());
+    assert_eq!(resolved, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn commit_install_reinstall_via_symlinked_install_root_preserves_bundle() {
+    // Arrange: install a bundle through a real root directory and expose it via a symlink alias.
+    let tmp = TempDir::new().unwrap();
+    let cache = LocalCache::open(&tmp.path().join("state")).unwrap();
+    let real_root = tmp.path().join("real-installs");
+    let link_root = tmp.path().join("link-installs");
+    fs::create_dir_all(&real_root).unwrap();
+    symlink(&real_root, &link_root).unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let repo = tmp.path().join("repo");
+    let (id, val) = store_blob(&cache, b"#!/bin/sh\necho ok\n", true);
+    let prepared = PreparedInstall::Bundle {
+        cmd_spec: CmdArgsSpec {
+            parts: vec![CmdArgPart::Artifact(id.clone())],
+            ..CmdArgsSpec::default()
+        },
+        artifacts: BTreeMap::from([(id, val)]),
+    };
+    let req_real = local_request(&real_root, &bin_dir, "symtool", &repo, false);
+    let req_link = local_request(&link_root, &bin_dir, "symtool", &repo, false);
+    let (first, _) = commit_install(&req_real, prepared.clone(), &cache, &no_tset).unwrap();
+
+    // Act: reinstall the same bundle digest through the symlinked install root.
+    let (second, upgraded) = commit_install(&req_link, prepared, &cache, &no_tset).unwrap();
+
+    // Assert: cleanup recognizes the canonical match and preserves the live bundle directory.
+    let first_bundle = first.bundle_dir.unwrap();
+    let second_bundle = second.bundle_dir.unwrap();
+    assert!(upgraded);
+    assert!(first_bundle.is_dir());
+    assert!(second_bundle.is_dir());
+    assert_eq!(
+        fs::canonicalize(&first_bundle).unwrap(),
+        fs::canonicalize(&second_bundle).unwrap()
+    );
 }

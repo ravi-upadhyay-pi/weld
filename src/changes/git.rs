@@ -73,6 +73,12 @@ pub fn filter_git_ignored_rules(repo_root: &Path, paths: &[String]) -> BTreeSet<
     filter_git_ignored_impl(repo_root, &refs, true, true)
 }
 
+pub(super) struct ParsedPorcelain {
+    dirty: BTreeSet<String>,
+    untracked: BTreeSet<String>,
+    gitlink_candidates: BTreeSet<String>,
+}
+
 pub(super) struct GitSnapshot {
     pub(super) head: String,
     pub(super) prefix: String,
@@ -123,13 +129,18 @@ pub(super) fn inspect_git(repo_root: &Path) -> Option<GitSnapshot> {
     .chain(pathspecs.iter().map(String::as_str))
     .collect();
     let status_raw = run_git_stdout(repo_root, &status_args)?;
-    let (mut dirty_paths, mut untracked_paths) = parse_porcelain_z(&status_raw, &prefix)?;
-    promote_dir_and_gitlink_paths(repo_root, &mut dirty_paths, &mut untracked_paths);
+    let mut status = parse_porcelain_status(&status_raw, &prefix)?;
+    promote_dir_and_gitlink_paths(
+        repo_root,
+        &mut status.dirty,
+        &mut status.untracked,
+        &status.gitlink_candidates,
+    );
     Some(GitSnapshot {
         head: head_raw.trim().to_string(),
         prefix,
-        dirty_paths,
-        untracked_paths,
+        dirty_paths: status.dirty,
+        untracked_paths: status.untracked,
         ignore_rules_digest: compute_ignore_rules_digest(repo_root, exclude_path),
     })
 }
@@ -232,12 +243,18 @@ pub(super) fn build_baseline(
     encode_git_baseline(repo_root, checkout_rev, &git_state)
 }
 
+#[cfg(test)]
 pub(super) fn parse_porcelain_z(
     raw: &str,
     prefix: &str,
 ) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    parse_porcelain_status(raw, prefix).map(|status| (status.dirty, status.untracked))
+}
+
+fn parse_porcelain_status(raw: &str, prefix: &str) -> Option<ParsedPorcelain> {
     let mut dirty = BTreeSet::new();
     let mut untracked = BTreeSet::new();
+    let mut gitlink_candidates = BTreeSet::new();
     let mut iter = raw.split('\0');
     while let Some(entry) = iter.next() {
         if entry.is_empty() {
@@ -250,17 +267,28 @@ pub(super) fn parse_porcelain_z(
             return None;
         }
         let code = &entry[..2];
-        let target = if code == "??" {
-            &mut untracked
-        } else {
-            &mut dirty
-        };
-        insert_mapped_path(&entry[3..], prefix, false, target)?;
+        match map_git_path(&entry[3..], prefix, false) {
+            MappedGitPath::InRepo(rel) if code == "??" => {
+                untracked.insert(rel);
+            }
+            MappedGitPath::InRepo(rel) => {
+                if code.contains('T') || code.contains('D') {
+                    gitlink_candidates.insert(rel.clone());
+                }
+                dirty.insert(rel);
+            }
+            MappedGitPath::Outside => {}
+            MappedGitPath::Invalid => return None,
+        }
         if code.starts_with('R') || code.starts_with('C') {
             insert_mapped_path(iter.next()?, prefix, false, &mut dirty)?;
         }
     }
-    Some((dirty, untracked))
+    Some(ParsedPorcelain {
+        dirty,
+        untracked,
+        gitlink_candidates,
+    })
 }
 
 enum MappedGitPath {
@@ -376,8 +404,9 @@ fn promote_dir_and_gitlink_paths(
     repo_root: &Path,
     dirty: &mut BTreeSet<String>,
     untracked: &mut BTreeSet<String>,
+    gitlink_candidates: &BTreeSet<String>,
 ) {
-    let mut missing = Vec::new();
+    let mut query_paths = Vec::new();
     let mut dirs = BTreeSet::new();
     for (is_dirty, path) in dirty
         .iter()
@@ -391,15 +420,18 @@ fn promote_dir_and_gitlink_paths(
             Ok(meta) if meta.is_dir() => {
                 dirs.insert(path.clone());
             }
+            Ok(_) if is_dirty && gitlink_candidates.contains(path) => {
+                query_paths.push(path.as_str());
+            }
             Ok(_) => {}
-            Err(_) if is_dirty => missing.push(path.as_str()),
+            Err(_) if is_dirty => query_paths.push(path.as_str()),
             Err(_) => {}
         }
     }
-    let gitlinks = if missing.is_empty() {
+    let gitlinks = if query_paths.is_empty() {
         BTreeSet::new()
     } else {
-        find_gitlink_paths(repo_root, &missing)
+        find_gitlink_paths(repo_root, &query_paths)
     };
     if dirs.is_empty() && gitlinks.is_empty() {
         return;
@@ -435,8 +467,8 @@ fn find_gitlink_paths(repo_root: &Path, candidates: &[&str]) -> BTreeSet<String>
         let chunk = &candidates[start..end];
         start = end;
         for base_args in [
-            &["ls-tree", "-r", "-z", "HEAD", "--"][..],
-            &["ls-files", "--stage", "-z", "--"][..],
+            &["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--"][..],
+            &["--literal-pathspecs", "ls-files", "--stage", "-z", "--"][..],
         ] {
             let args: Vec<&str> = base_args
                 .iter()

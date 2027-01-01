@@ -47,6 +47,7 @@ type FSEventStreamCreateFlags = u32;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: FSEventStreamEventId = u64::MAX;
 const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+const K_FS_EVENT_STREAM_CREATE_FLAG_WATCH_ROOT: FSEventStreamCreateFlags = 0x0000_0004;
 const K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS: FSEventStreamCreateFlags = 0x0000_0010;
 const K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUBDIRS: FSEventStreamEventFlags = 0x0000_0001;
 const K_FS_EVENT_STREAM_EVENT_FLAG_USER_DROPPED: FSEventStreamEventFlags = 0x0000_0002;
@@ -364,7 +365,9 @@ fn create_and_start_stream(
         release: None,
         copy_description: None,
     };
-    let flags = K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS | K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER;
+    let flags = K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS
+        | K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER
+        | K_FS_EVENT_STREAM_CREATE_FLAG_WATCH_ROOT;
     // SAFETY: `stream_ctx`, `cf_array`, and `on_fs_event` remain valid for the stream lifetime.
     let stream = unsafe {
         FSEventStreamCreate(

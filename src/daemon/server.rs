@@ -66,6 +66,7 @@ use crate::repo::user_config_path;
 
 const DEFAULT_IDLE_SECS: u64 = 1800;
 const POLL_INTERVAL_MS: i32 = 200;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SWEEP_IDLE: Duration = Duration::from_secs(60);
 const AUTO_SWEEP_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -240,6 +241,9 @@ fn write_daemon_meta(meta_file: &Path, sock_path: &Path) -> Result<DaemonMeta> {
 }
 
 fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle<()>>) {
+    if state.sweep_running.load(Ordering::Acquire) {
+        return;
+    }
     if state.active_runs.load(Ordering::Acquire) > 0 {
         return;
     }
@@ -276,11 +280,11 @@ fn maybe_spawn_idle_sweep(state: &Arc<ServerState>, workers: &mut Vec<JoinHandle
         if cancel() {
             return;
         }
-        let sweep_res = sweep_state
+        let _ = sweep_state
             .runtime
             .local_cache
             .sweep_stale(max_age, &cancel);
-        if sweep_res.is_ok() && !cancel() {
+        if !cancel() {
             *sweep_state.last_sweep.lock() = Some(Instant::now());
         }
     }));
@@ -352,6 +356,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 
 fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
     let Ok(request) = read_frame::<ClientRequest>(&mut stream) else {
         return;
     };
@@ -393,6 +398,9 @@ fn handle_client(state: Arc<ServerState>, mut stream: UnixStream) {
             let _active_guard =
                 ActiveActivityGuard::enter(&state.active_runs, &state.last_activity);
             let _cmd_guard = state.command_lock.lock();
+            if state.is_shutting_down() {
+                return;
+            }
             *state.last_activity.lock() = Instant::now();
             let writer = Arc::new(Mutex::new(stream));
             let resp =

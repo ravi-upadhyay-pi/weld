@@ -1,5 +1,6 @@
 use anyhow::Result;
 use anyhow::bail;
+use clap::ValueEnum;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -13,7 +14,7 @@ pub const DEFAULT_STALE_CAS_DAYS: u32 = 14;
 pub const DEFAULT_DAEMON_MAX_NODES: usize = 50_000;
 
 /// Controls whether local action execution uses OS sandboxing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
     #[default]
@@ -31,7 +32,7 @@ pub fn parse_sandbox_mode(raw: &str) -> Result<SandboxMode> {
 }
 
 /// Controls which executed `Run` actions upload results to the remote action cache.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheUploadScope {
     #[default]
@@ -113,7 +114,7 @@ impl StorageConfig {
 }
 
 /// Controls CLI presentation style across terminals, AI agents, and CI environments.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum UiMode {
     #[default]
@@ -137,7 +138,7 @@ pub fn parse_ui_mode(raw: &str) -> Result<UiMode> {
 }
 
 /// Controls whether repository change detection prefers an OS watcher or pure VCS delta checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum WatcherMode {
     #[default]
@@ -174,7 +175,7 @@ pub fn resolve_watcher_mode(
 }
 
 /// Controls when dirty graph mutations and CAS stamps are flushed to SQLite.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistencePolicy {
     #[default]

@@ -44,11 +44,11 @@ use crate::starlark::artifact::StarlarkArtifact;
 use crate::starlark::builtins::unpack_string_list;
 use crate::starlark::builtins::visit_str_dict;
 use crate::starlark::conv_attr::starlark_to_provider_value;
+use crate::starlark::conv_cmd_json::any_projected_spec;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
 use crate::starlark::conv_cmd_json::collect_cmd_outputs;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
 use crate::starlark::conv_cmd_json::starlark_to_json;
-use crate::starlark::conv_cmd_json::try_for_each_projected_spec;
 use crate::starlark::conv_cmd_json::value_to_cmd_args_spec;
 use crate::starlark::eval::CALLBACK_SLOT_PREFIX;
 use crate::starlark::eval::require_eval_extra;
@@ -310,17 +310,26 @@ fn actions_methods(builder: &mut MethodsBuilder) {
             collect_cmd_outputs(spec, &mut raw_outputs);
         }
         let mut outputs = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeMap<String, bool> = BTreeMap::new();
         let mut action_idx = None;
         for out in raw_outputs {
             let (declared, idx) = declared_output_and_idx(&out, &actions.collector.owner)
                 .map_err(starlark::Error::new_other)?;
-            if seen.insert(declared.short_path.clone()) {
-                if action_idx.is_none() {
-                    action_idx = Some(idx);
+            if let Some(&prev_is_dir) = seen.get(&declared.short_path) {
+                if prev_is_dir != declared.is_dir {
+                    return Err(starlark::Error::new_other(anyhow!(
+                        "output artifact '{}' declared with conflicting dir flags ({prev_is_dir} vs {})",
+                        declared.short_path,
+                        declared.is_dir
+                    )));
                 }
-                outputs.push(declared);
+                continue;
             }
+            seen.insert(declared.short_path.clone(), declared.is_dir);
+            if action_idx.is_none() {
+                action_idx = Some(idx);
+            }
+            outputs.push(declared);
         }
         let cwd_id = cwd
             .into_option()
@@ -746,13 +755,9 @@ fn spec_uses_absolute(
             root_id,
             name,
             order,
-        } => try_for_each_projected_spec(root_id, name, *order, resolve_tset, |proj| {
-            if spec_uses_absolute(proj, resolve_tset) {
-                bail!("uses absolute");
-            }
-            Ok(())
-        })
-        .is_err(),
+        } => any_projected_spec(root_id, name, *order, resolve_tset, |proj| {
+            spec_uses_absolute(proj, resolve_tset)
+        }),
         _ => false,
     })
 }

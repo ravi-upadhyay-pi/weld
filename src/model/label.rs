@@ -153,10 +153,7 @@ impl CanonicalLabel {
 
     /// Returns the canonical `//pkg:name` or `@repo//pkg:name` string form.
     pub fn canonical(&self) -> String {
-        if self.package.is_empty() {
-            return format!("{}//:{}", self.repo, self.name);
-        }
-        format!("{}//{}:{}", self.repo, self.package, self.name)
+        self.to_string()
     }
 
     /// Returns a collision-free relative output directory segment for this label.
@@ -182,7 +179,7 @@ impl Display for CanonicalLabel {
 
 impl Serialize for CanonicalLabel {
     fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
-        serializer.serialize_str(&self.canonical())
+        serializer.collect_str(self)
     }
 }
 
@@ -231,10 +228,7 @@ impl LabelRef {
 
     /// Returns the canonical label string with optional `[subtarget]`.
     pub fn canonical(&self) -> String {
-        match &self.subtarget {
-            Some(sub) => format!("{}[{sub}]", self.target.canonical()),
-            None => self.target.canonical(),
-        }
+        self.to_string()
     }
 }
 
@@ -364,23 +358,6 @@ pub fn resolve_bzl_load(
     }
     let path = join_repo_rel(&normalize_package(raw_pkg)?, file)?;
     Ok((repo, path))
-}
-
-/// Extracts the inner label from `$(location <label>)` or `$(exe <label>)` syntax.
-pub fn unwrap_location_ref(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("$(location ")
-        .or_else(|| trimmed.strip_prefix("$(exe "))?;
-    let inner = rest.strip_suffix(')')?.trim();
-    if inner.is_empty()
-        || inner.contains(')')
-        || inner.contains("$(")
-        || inner.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
-    Some(inner)
 }
 
 /// Scans `text` for `$(location <ref>)` and `$(exe <ref>)` macros, returning `(ref, is_exec)` pairs.

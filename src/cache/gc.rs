@@ -1,5 +1,5 @@
-use std::borrow::Cow;
 use std::fs;
+use std::fs::DirEntry;
 use std::fs::Metadata;
 use std::path::Path;
 use std::time::Duration;
@@ -34,8 +34,10 @@ impl LocalCache {
     /// `live_refs` without touching `cas/tmp`, updating and flushing verification stamps.
     pub fn prune_unreferenced(&self, live_refs: &LiveCasRefs) -> Result<SweepStats> {
         let mut stats = SweepStats::default();
-        let mut missing_blob = |path: &Path, _meta: &Metadata| {
-            !live_refs.blobs.contains(file_name_lossy(path).as_ref())
+        let mut missing_blob = |entry: &DirEntry| {
+            !live_refs
+                .blobs
+                .contains(entry.file_name().to_string_lossy().as_ref())
         };
         self.sweep_sharded_dir(
             &self.cas_root,
@@ -52,24 +54,18 @@ impl LocalCache {
             true,
             &mut missing_blob,
         );
-        self.sweep_flat_dir(
-            &self.trees_root,
-            &mut stats,
-            NO_CANCEL,
-            false,
-            |path, _meta| !live_refs.trees.contains(file_name_lossy(path).as_ref()),
-        );
-        self.sweep_sharded_dir(
-            &self.ac_root,
-            &mut stats,
-            NO_CANCEL,
-            false,
-            |path, _meta| {
-                file_name_lossy(path)
-                    .strip_suffix(".bin")
-                    .is_none_or(|sha| !live_refs.actions.contains(sha))
-            },
-        );
+        self.sweep_flat_dir(&self.trees_root, &mut stats, NO_CANCEL, false, |entry| {
+            !live_refs
+                .trees
+                .contains(entry.file_name().to_string_lossy().as_ref())
+        });
+        self.sweep_sharded_dir(&self.ac_root, &mut stats, NO_CANCEL, false, |entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_suffix(".bin")
+                .is_none_or(|sha| !live_refs.actions.contains(sha))
+        });
         self.flush_stamps()?;
         Ok(stats)
     }
@@ -79,14 +75,14 @@ impl LocalCache {
     pub fn sweep_stale(&self, max_age: Duration, cancel: &dyn Fn() -> bool) -> Result<SweepStats> {
         let now = SystemTime::now();
         let mut stats = SweepStats::default();
-        let mut is_stale = |_path: &Path, meta: &Metadata| is_older_than(meta, now, max_age);
+        let mut is_stale = |entry: &DirEntry| is_entry_older_than(entry, now, max_age);
         self.sweep_sharded_dir(&self.cas_root, &mut stats, cancel, true, &mut is_stale);
         #[cfg(unix)]
         self.sweep_sharded_dir(&self.exec_cas_root, &mut stats, cancel, true, &mut is_stale);
         self.sweep_flat_dir(&self.trees_root, &mut stats, cancel, false, &mut is_stale);
         self.sweep_sharded_dir(&self.ac_root, &mut stats, cancel, false, &mut is_stale);
-        self.sweep_flat_dir(&self.tmp_dir, &mut stats, cancel, false, |_path, meta| {
-            is_older_than(meta, now, TMP_STALE_DEFAULT_AGE)
+        self.sweep_flat_dir(&self.tmp_dir, &mut stats, cancel, false, |entry| {
+            is_entry_older_than(entry, now, TMP_STALE_DEFAULT_AGE)
         });
         self.flush_stamps()?;
         Ok(stats)
@@ -96,13 +92,9 @@ impl LocalCache {
     pub fn sweep_tmp_older_than(&self, max_age: Duration) -> Result<SweepStats> {
         let now = SystemTime::now();
         let mut stats = SweepStats::default();
-        self.sweep_flat_dir(
-            &self.tmp_dir,
-            &mut stats,
-            NO_CANCEL,
-            false,
-            |_path, meta| is_older_than(meta, now, max_age),
-        );
+        self.sweep_flat_dir(&self.tmp_dir, &mut stats, NO_CANCEL, false, |entry| {
+            is_entry_older_than(entry, now, max_age)
+        });
         Ok(stats)
     }
 
@@ -112,7 +104,7 @@ impl LocalCache {
         stats: &mut SweepStats,
         cancel: &dyn Fn() -> bool,
         clear_stamps: bool,
-        mut should_remove: impl FnMut(&Path, &Metadata) -> bool,
+        mut should_remove: impl FnMut(&DirEntry) -> bool,
     ) {
         if cancel() {
             return;
@@ -124,14 +116,19 @@ impl LocalCache {
             if cancel() {
                 return;
             }
-            let shard_path = shard.path();
-            let Ok(shard_meta) = fs::symlink_metadata(&shard_path) else {
+            let Ok(shard_meta) = shard.metadata() else {
                 continue;
             };
             if is_symlink_or_reparse(&shard_meta) || !shard_meta.is_dir() {
                 continue;
             }
-            self.sweep_flat_dir(&shard_path, stats, cancel, clear_stamps, &mut should_remove);
+            self.sweep_flat_dir(
+                &shard.path(),
+                stats,
+                cancel,
+                clear_stamps,
+                &mut should_remove,
+            );
         }
     }
 
@@ -141,7 +138,7 @@ impl LocalCache {
         stats: &mut SweepStats,
         cancel: &dyn Fn() -> bool,
         clear_stamps: bool,
-        mut should_remove: impl FnMut(&Path, &Metadata) -> bool,
+        mut should_remove: impl FnMut(&DirEntry) -> bool,
     ) {
         if cancel() {
             return;
@@ -153,13 +150,13 @@ impl LocalCache {
             if cancel() {
                 return;
             }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !should_remove(&path, &meta) {
+            if !should_remove(&entry) {
                 continue;
             }
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
             let bytes = entry_size_bytes(&path, &meta);
             if remove_if_exists(&path).is_ok() {
                 if clear_stamps {
@@ -231,8 +228,11 @@ fn touch_mtime_now(path: &Path, meta: &Metadata) -> bool {
     }
 }
 
-fn file_name_lossy(path: &Path) -> Cow<'_, str> {
-    path.file_name().unwrap_or_default().to_string_lossy()
+fn is_entry_older_than(entry: &DirEntry, now: SystemTime, max_age: Duration) -> bool {
+    entry
+        .metadata()
+        .ok()
+        .is_some_and(|meta| is_older_than(&meta, now, max_age))
 }
 
 fn is_older_than(meta: &Metadata, now: SystemTime, max_age: Duration) -> bool {
@@ -256,15 +256,14 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_symlink_or_reparse(&meta) {
             continue;
         }
         if meta.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&path));
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
         } else if meta.is_file() {
             total = total.saturating_add(meta.len());
         }

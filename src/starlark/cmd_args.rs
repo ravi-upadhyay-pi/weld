@@ -143,10 +143,7 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
         #[starlark(default = NoneOr::None)] prepend: NoneOr<String>,
         #[starlark(default = NoneOr::None)] delimiter: NoneOr<String>,
     ) -> starlark::Result<Value<'v>> {
-        let cmd = this
-            .downcast_ref::<CmdArgsValue>()
-            .expect("receiver is cmd_args");
-        cmd.check_mutable()?;
+        let cmd = mutable_receiver(this)?;
         let format = format.into_option();
         let prepend = prepend.into_option();
         let delimiter = delimiter.into_option();
@@ -174,10 +171,7 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
         this: Value<'v>,
         #[starlark(args)] items: UnpackTuple<Value<'v>>,
     ) -> starlark::Result<Value<'v>> {
-        let cmd = this
-            .downcast_ref::<CmdArgsValue>()
-            .expect("receiver is cmd_args");
-        cmd.check_mutable()?;
+        let cmd = mutable_receiver(this)?;
         let mut staged = CmdArgsSpec::default();
         for item in items.items {
             collect_hidden_artifacts(item, &mut staged).map_err(starlark::Error::new_other)?;
@@ -190,10 +184,7 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
     }
 
     fn relative_to<'v>(this: Value<'v>, dir: Value<'v>) -> starlark::Result<Value<'v>> {
-        let cmd = this
-            .downcast_ref::<CmdArgsValue>()
-            .expect("receiver is cmd_args");
-        cmd.check_mutable()?;
+        let cmd = mutable_receiver(this)?;
         let base = unpack_relative_to(dir).map_err(starlark::Error::new_other)?;
         cmd.spec.lock().relative_to = Some(base);
         Ok(this)
@@ -204,23 +195,27 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
         suffix: &str,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let cmd = this
-            .downcast_ref::<CmdArgsValue>()
-            .expect("receiver is cmd_args");
-        let mut spec = cmd.to_spec();
+        let mut spec = receiver(this).to_spec();
         if !suffix.is_empty() {
-            spec.absolute_suffix = Some(match spec.absolute_suffix {
-                Some(existing) => format!("{existing}{suffix}"),
-                None => suffix.to_string(),
-            });
+            spec.absolute_suffix
+                .get_or_insert_default()
+                .push_str(suffix);
         }
         Ok(heap.alloc(CmdArgsValue::from_spec(spec)))
     }
 
     fn copy<'v>(this: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let cmd = this
-            .downcast_ref::<CmdArgsValue>()
-            .expect("receiver is cmd_args");
-        Ok(heap.alloc(CmdArgsValue::from_spec(cmd.to_spec())))
+        Ok(heap.alloc(CmdArgsValue::from_spec(receiver(this).to_spec())))
     }
+}
+
+fn receiver<'v>(this: Value<'v>) -> &'v CmdArgsValue {
+    this.downcast_ref::<CmdArgsValue>()
+        .expect("receiver is cmd_args")
+}
+
+fn mutable_receiver<'v>(this: Value<'v>) -> starlark::Result<&'v CmdArgsValue> {
+    let cmd = receiver(this);
+    cmd.check_mutable()?;
+    Ok(cmd)
 }

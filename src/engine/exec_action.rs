@@ -23,10 +23,13 @@ use crate::engine::materialize::project_tree_subpath;
 use crate::engine::scheduler::CallStack;
 use crate::engine::scheduler::ComputedNode;
 use crate::engine::scheduler::make_edge;
+use crate::exec::ActionCachePolicy;
 use crate::exec::ActionContext;
 use crate::exec::LocalExecutor;
 use crate::exec::compute_action_digest_with_tsets;
+use crate::exec::lookup_cached_action;
 use crate::exec::staging::ExecSandbox;
+use crate::exec::store_cached_action;
 use crate::fs_util::FileStamp;
 use crate::fs_util::sha256_bytes;
 use crate::fs_util::sha256_file;
@@ -39,6 +42,7 @@ use crate::model::ArtifactValue;
 use crate::model::CacheUploadScope;
 use crate::model::CmdArgsSpec;
 use crate::model::ConfiguredLabel;
+use crate::model::DeclaredOutput;
 use crate::model::Digest;
 use crate::model::DynamicSpec;
 use crate::model::Edge;
@@ -49,7 +53,6 @@ use crate::model::RuleId;
 use crate::model::TSetNode;
 use crate::model::Value;
 use crate::model::WriteContent;
-use crate::model::canonical_output_prefix;
 use crate::starlark::conv_cmd_json::collect_cmd_host_paths_with_tsets;
 use crate::starlark::conv_cmd_json::collect_cmd_inputs_with_tsets;
 use crate::starlark::conv_cmd_json::is_host_env_tracked;
@@ -92,34 +95,15 @@ impl CommandSession<'_> {
             &resolve_tset,
         )?;
         let digest = fold_host_digest(base_digest, &host_obs)?;
-        let (local_only, allow_cache_upload) = match &action.kind {
-            ActionKind::Run {
-                local_only,
-                allow_cache_upload,
-                ..
-            } => (*local_only, *allow_cache_upload),
-            _ => (false, true),
-        };
-        let uses_local_cache = action.kind.uses_local_action_cache() && !local_only;
-        let uses_remote_cache = action.kind.uses_remote_action_cache() && !local_only;
-        let owner_prefix = canonical_output_prefix(owner);
-        let expected_short_paths: Vec<String> = action
-            .outputs
-            .iter()
-            .map(|out| out.short_path.clone())
-            .collect();
-        let digest_obj = Digest {
+        let policy = ActionCachePolicy::for_kind(&action.kind);
+        let digest_obj = policy.uses_local.then(|| Digest {
             sha256: digest.clone(),
             size_bytes: 0,
-        };
-        if uses_local_cache
+        });
+        if let Some(digest_ref) = digest_obj.as_ref()
             && !bypass_action_cache
-            && let Some(hit) = self.lookup_cached_action(
-                &digest_obj,
-                &owner_prefix,
-                &expected_short_paths,
-                uses_remote_cache,
-            )?
+            && let Some(hit) =
+                self.lookup_cached_action(digest_ref, owner, &action.outputs, policy.uses_remote)?
         {
             return Ok(ComputedNode {
                 value: Value::ActionExec(hit),
@@ -135,16 +119,11 @@ impl CommandSession<'_> {
             stack,
             &resolve_tset,
         )?;
-        if uses_local_cache {
-            let upload_remote = uses_remote_cache
-                && allow_cache_upload
+        if let Some(digest_ref) = digest_obj.as_ref() {
+            let upload_remote = policy.uses_remote
+                && policy.allow_remote_upload
                 && self.should_upload_to_remote(owner, action_idx);
-            self.cache.put_action_result_canonical(
-                &digest_obj,
-                &owner_prefix,
-                &executed,
-                upload_remote,
-            )?;
+            store_cached_action(&self.cache, digest_ref, owner, &executed, upload_remote)?;
         }
         self.counters
             .actions_executed
@@ -447,77 +426,102 @@ impl CommandSession<'_> {
         edges: &mut Vec<Edge>,
     ) -> Result<BTreeMap<ArtifactId, ArtifactValue>> {
         let unique_needed: Vec<ArtifactId> = BTreeSet::from_iter(needed).into_iter().collect();
-        let parallel_results = self.scheduler.map_parallel(unique_needed, |id| {
+        let mut visited_written = BTreeSet::new();
+        let mut initial_wave = Vec::new();
+        for id in &unique_needed {
+            if let Some(node) = artifact_action_node(id)
+                && visited_written.insert(node.clone())
+            {
+                initial_wave.push(node);
+            }
+        }
+        let mut resolved = BTreeMap::new();
+        self.resolve_artifact_batch_deferred(unique_needed, stack, edges, &mut resolved)?;
+        self.collect_transitive_written_inputs_deferred(
+            initial_wave,
+            stack,
+            &mut visited_written,
+            edges,
+            &mut resolved,
+        )?;
+        Ok(resolved)
+    }
+
+    fn resolve_artifact_batch_deferred(
+        &self,
+        batch: Vec<ArtifactId>,
+        stack: &CallStack,
+        edges: &mut Vec<Edge>,
+        resolved: &mut BTreeMap<ArtifactId, ArtifactValue>,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let parallel_results = self.scheduler.map_parallel(batch, |id| {
             let mut local_edges = Vec::new();
             let val = self.resolve_artifact_value_deferred(&id, stack, &mut local_edges)?;
             Ok((id, val, local_edges))
         });
-        let mut resolved = BTreeMap::new();
-        let mut direct_ids = Vec::new();
         for item in parallel_results {
             let (id, val, local_edges) = item?;
-            for mut edge in local_edges {
-                edge.ordinal = edges.len();
-                edges.push(edge);
-            }
-            direct_ids.push(id.clone());
+            append_reindexed_edges(edges, local_edges);
             resolved.insert(id, val);
         }
-        let mut visited_written = BTreeSet::new();
-        for id in direct_ids {
-            self.collect_transitive_written_inputs_deferred(
-                &id,
-                stack,
-                &mut visited_written,
-                edges,
-                &mut resolved,
-            )?;
-        }
-        Ok(resolved)
+        Ok(())
     }
 
-    /// Recursively resolves transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)` without probing remote blob presence.
-    pub(super) fn collect_transitive_written_inputs_deferred(
+    /// Resolves transitive inputs referenced by `write(with_inputs=True)` or `write_json(with_inputs=True)`
+    /// in parallel BFS waves without probing remote blob presence.
+    fn collect_transitive_written_inputs_deferred(
         &self,
-        id: &ArtifactId,
+        mut wave: Vec<(ConfiguredLabel, u32)>,
         stack: &CallStack,
-        visited: &mut BTreeSet<ArtifactId>,
+        visited: &mut BTreeSet<(ConfiguredLabel, u32)>,
         edges: &mut Vec<Edge>,
         resolved: &mut BTreeMap<ArtifactId, ArtifactValue>,
     ) -> Result<()> {
-        let mut declared = id;
-        while let ArtifactId::Projected { base, .. } = declared {
-            declared = base.as_ref();
-        }
-        let ArtifactId::Declared {
-            owner, action_idx, ..
-        } = declared
-        else {
-            return Ok(());
-        };
-        if !visited.insert(declared.clone()) {
-            return Ok(());
-        }
-        let (analysis, analysis_rec) = self.demand_target_analysis(owner, stack)?;
-        edges.push(make_edge(edges.len(), &analysis_rec));
-        let Some(action) =
-            self.lookup_action_spec(&analysis, owner, *action_idx, false, stack, Some(edges))?
-        else {
-            return Ok(());
-        };
-        let mut extra_inputs = Vec::new();
-        let resolve_tset = |id: &str| self.resolve_tset(id);
-        if !collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut extra_inputs) {
-            return Ok(());
-        }
-        for dep_id in extra_inputs {
-            if !resolved.contains_key(&dep_id) {
-                let val = self.resolve_artifact_value_deferred(&dep_id, stack, edges)?;
-                resolved.insert(dep_id.clone(), val);
+        while !wave.is_empty() {
+            let discovered = self.scheduler.map_parallel(wave, |(owner, action_idx)| {
+                let mut local_edges = Vec::new();
+                let (analysis, analysis_rec) = self.demand_target_analysis(&owner, stack)?;
+                local_edges.push(make_edge(0, &analysis_rec));
+                let Some(action) = self.lookup_action_spec(
+                    &analysis,
+                    &owner,
+                    action_idx,
+                    false,
+                    stack,
+                    Some(&mut local_edges),
+                )?
+                else {
+                    return Ok((Vec::new(), local_edges));
+                };
+                let mut extra_inputs = Vec::new();
+                let resolve_tset = |id: &str| self.resolve_tset(id);
+                if !collect_with_inputs_artifacts(&action.kind, &resolve_tset, &mut extra_inputs) {
+                    return Ok((Vec::new(), local_edges));
+                }
+                Ok((extra_inputs, local_edges))
+            });
+            let mut unresolved = Vec::new();
+            let mut seen_unresolved = BTreeSet::new();
+            let mut next_wave = Vec::new();
+            for item in discovered {
+                let (extra_inputs, local_edges) = item?;
+                append_reindexed_edges(edges, local_edges);
+                for dep_id in extra_inputs {
+                    if let Some(node) = artifact_action_node(&dep_id)
+                        && visited.insert(node.clone())
+                    {
+                        next_wave.push(node);
+                    }
+                    if !resolved.contains_key(&dep_id) && seen_unresolved.insert(dep_id.clone()) {
+                        unresolved.push(dep_id);
+                    }
+                }
             }
-            self.collect_transitive_written_inputs_deferred(
-                &dep_id, stack, visited, edges, resolved,
-            )?;
+            self.resolve_artifact_batch_deferred(unresolved, stack, edges, resolved)?;
+            wave = next_wave;
         }
         Ok(())
     }
@@ -587,25 +591,16 @@ impl CommandSession<'_> {
     fn lookup_cached_action(
         &self,
         digest_obj: &Digest,
-        owner_prefix: &str,
-        expected_short_paths: &[String],
+        owner: &ConfiguredLabel,
+        outputs: &[DeclaredOutput],
         use_remote: bool,
     ) -> Result<Option<ActionResultValue>> {
         self.counters
             .action_cache_lookups
             .fetch_add(1, Ordering::Relaxed);
-        let found = if use_remote {
-            self.cache.get_action_result_canonical(
-                digest_obj,
-                owner_prefix,
-                expected_short_paths,
-            )?
-        } else {
-            self.cache
-                .get_action_result_local_only(digest_obj)?
-                .map(|result| (result, CacheHitSource::Local))
-        };
-        let Some((hit, source)) = found else {
+        let Some((hit, source)) =
+            lookup_cached_action(&self.cache, digest_obj, owner, outputs, use_remote)?
+        else {
             return Ok(None);
         };
         self.counters
@@ -686,22 +681,20 @@ impl CommandSession<'_> {
             if !seen.insert(id) {
                 continue;
             }
-            let val = resolved.get(id).expect("resolved dynamic_output input");
-            if !matches!(val, ArtifactValue::File { .. }) {
+            let ArtifactValue::File { digest, .. } =
+                resolved.get(id).expect("resolved dynamic_output input")
+            else {
                 bail!(
                     "dynamic_output input '{}' must be a file artifact",
                     id.canonical_rel_path()
                 );
-            }
-            unique_inputs.push((id, val));
+            };
+            unique_inputs.push((id, digest));
         }
         let mark_frontier = !self.repo_graph.is_immutable(&owner.target.repo);
         self.ensure_inputs_local_or_recover(&resolved, mark_frontier, stack)?;
         let mut input_handles = Vec::with_capacity(unique_inputs.len());
-        for (id, val) in unique_inputs {
-            let ArtifactValue::File { digest, .. } = val else {
-                unreachable!("validated file artifact above");
-            };
+        for (id, digest) in unique_inputs {
             let bytes = self.cache.get_bytes(digest)?.ok_or_else(|| {
                 anyhow!(
                     "missing CAS blob '{}' for dynamic_output input",
@@ -752,7 +745,8 @@ impl CommandSession<'_> {
     }
 
     fn ensure_source_blob(&self, full_path: &Path, expected_sha256: &str) -> Result<Digest> {
-        let current_stamp = FileStamp::from_path(full_path);
+        let src_meta = fs::metadata(full_path).ok();
+        let current_stamp = src_meta.as_ref().map(FileStamp::from_meta);
         if let Some(cached) = self.verified_source_blobs.get(full_path)
             && cached.0 == expected_sha256
             && cached.1 == current_stamp
@@ -763,7 +757,7 @@ impl CommandSession<'_> {
             .cache
             .local()
             .verified_blob_with_meta(expected_sha256)?
-            && let Ok(src_meta) = fs::metadata(full_path)
+            && let Some(src_meta) = src_meta.as_ref()
             && src_meta.is_file()
             && src_meta.len() == meta.len()
         {
@@ -783,11 +777,20 @@ impl CommandSession<'_> {
             return Ok(digest);
         }
         let digest = self.cache.put_file(full_path)?;
-        self.verified_source_blobs.insert(
-            full_path.to_path_buf(),
-            (expected_sha256.to_string(), current_stamp, digest.clone()),
-        );
+        if current_stamp.is_some() && digest.sha256 == expected_sha256 {
+            self.verified_source_blobs.insert(
+                full_path.to_path_buf(),
+                (expected_sha256.to_string(), current_stamp, digest.clone()),
+            );
+        }
         Ok(digest)
+    }
+}
+
+fn append_reindexed_edges(edges: &mut Vec<Edge>, local_edges: Vec<Edge>) {
+    for mut edge in local_edges {
+        edge.ordinal = edges.len();
+        edges.push(edge);
     }
 }
 

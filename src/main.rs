@@ -14,7 +14,6 @@ pub mod store;
 mod watch;
 
 use std::env;
-use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::IsTerminal;
@@ -59,7 +58,6 @@ use crate::model::BuiltOutput;
 use crate::model::CommandOutput;
 use crate::model::InstallReport;
 use crate::model::Stats;
-use crate::model::UiMode;
 use crate::repo::find_repo_root;
 use crate::repo::find_workspace_manifest;
 use crate::repo::inspect_repo;
@@ -281,7 +279,7 @@ fn init_ui_and_progress(
         load_effective_ui_mode(repo_root, user_config_path().as_deref())?
     };
     let ui_ctx = resolve_ui_context(
-        parsed.ui.map(UiMode::from),
+        parsed.ui,
         config_ui,
         parsed.json,
         |name| env::var(name).ok(),
@@ -492,9 +490,7 @@ fn exec_prepared_run(
 }
 
 fn copy_single_output(output: &CommandOutput, dest: &Path) -> Result<()> {
-    if fs::metadata(dest).is_ok_and(|meta| meta.is_dir())
-        || fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_dir())
-    {
+    if dest.is_dir() {
         bail!("--out destination '{}' is a directory", dest.display());
     }
     let [single]: &[BuiltOutput] = output.materialized.as_slice() else {

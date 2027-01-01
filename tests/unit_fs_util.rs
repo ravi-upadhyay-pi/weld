@@ -165,6 +165,26 @@ fn link_or_copy_file_same_path_returns_ok_without_truncating() {
     assert_eq!(fs::read(&file).unwrap(), b"keep-me");
 }
 
+#[cfg(unix)]
+#[test]
+fn link_or_copy_file_same_path_mode_mismatch_replaces_without_mutating_hardlink() {
+    // Arrange: create a non-executable read-only file with a sibling hardlink to the same inode.
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("same.bin");
+    let sibling = dir.path().join("sibling.bin");
+    atomic_write_bytes(&file, b"payload", false).unwrap();
+    set_readonly_mode(&file, false).unwrap();
+    fs::hard_link(&file, &sibling).unwrap();
+
+    // Act: materialize the same path requesting executable mode.
+    link_or_copy_file(&file, &file, true).unwrap();
+
+    // Assert: target becomes executable while the hardlinked sibling stays non-executable.
+    assert_eq!(fs::read(&file).unwrap(), b"payload");
+    assert!(is_executable(&fs::metadata(&file).unwrap()));
+    assert!(!is_executable(&fs::metadata(&sibling).unwrap()));
+}
+
 #[test]
 fn link_or_copy_file_mismatched_mode_preserves_source_permissions() {
     // Arrange: create a non-executable read-only source file.

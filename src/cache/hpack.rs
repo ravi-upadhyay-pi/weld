@@ -374,6 +374,9 @@ impl HpackDecoder {
                 continue;
             }
             if (first & 0x20) != 0 {
+                if !headers.is_empty() {
+                    bail!("HPACK dynamic table size update must precede header fields");
+                }
                 let new_limit = decode_hpack_int(block, &mut pos, 5)?;
                 if new_limit > DEFAULT_DYNAMIC_TABLE_LIMIT {
                     bail!("HPACK dynamic table size {new_limit} exceeds negotiated maximum");
@@ -438,10 +441,6 @@ impl HpackDecoder {
             self.dynamic_table_bytes -= dynamic_entry_bytes(&name, &value);
         }
     }
-}
-
-fn dynamic_entry_bytes(name: &str, value: &str) -> usize {
-    name.len() + value.len() + 32
 }
 
 /// Encodes gRPC cleartext `POST` request headers without Huffman compression.
@@ -525,6 +524,10 @@ pub(crate) fn decode_huffman(input: &[u8]) -> Result<Vec<u8>> {
         bail!("invalid HPACK Huffman trailing padding");
     }
     Ok(out)
+}
+
+fn dynamic_entry_bytes(name: &str, value: &str) -> usize {
+    name.len() + value.len() + 32
 }
 
 fn huffman_trie() -> &'static [[u16; 2]] {

@@ -63,14 +63,17 @@ impl FrozenFuncHolder {
         eval: &mut Evaluator<'v, '_, '_>,
         args: &[Value<'v>],
     ) -> starlark::Result<Value<'v>> {
-        let func = self
-            .inner
-            .get()
-            .ok_or_else(|| starlark::Error::new_other(anyhow!("frozen callable was never bound")))?
+        let owned = self.inner.get().ok_or_else(|| {
+            starlark::Error::new_other(anyhow!("frozen callable was never bound"))
+        })?;
+        // Keep the owning frozen heap alive for the evaluator module's lifetime `'v`.
+        eval.frozen_heap().add_reference(owned.owner());
+        let func = owned
             .value()
             .unpack_frozen()
-            .ok_or_else(|| starlark::Error::new_other(anyhow!("bound callable was not frozen")))?;
-        eval.eval_function(func.to_value(), args, &[])
+            .expect("OwnedFrozenValue always holds a FrozenValue")
+            .to_value();
+        eval.eval_function(func, args, &[])
     }
 }
 

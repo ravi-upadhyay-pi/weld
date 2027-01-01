@@ -4419,3 +4419,350 @@ use_tc(name = "app", toolchain_type = ":my_type")
     assert!(res.ok, "{:?}", res.error);
     assert_eq!(fs::read_to_string(&res.materialized[0].path).unwrap(), "ok");
 }
+
+#[test]
+fn scheduler_recompute_discards_in_flight_stale_error() {
+    // Arrange: one thread holds an in-flight demand that fails while recompute waits on the same key.
+    let dir = tempdir().unwrap();
+    let store = Arc::new(GraphSession::open(&dir.path().join("graph.db"), "repo").unwrap());
+    let scheduler = Arc::new(Scheduler::new(2));
+    let key = Key::ConfigValue {
+        repo: None,
+        section: "s".to_string(),
+        key: "k".to_string(),
+    };
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let sched_bg = Arc::clone(&scheduler);
+    let store_bg = Arc::clone(&store);
+    let key_bg = key.clone();
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let handle = thread::spawn(move || {
+        sched_bg.demand(
+            store_bg.as_ref(),
+            &key_bg,
+            &CallStack::default(),
+            false,
+            |_| {
+                entered_bg.wait();
+                release_bg.wait();
+                Err(anyhow::anyhow!("stale failure"))
+            },
+        )
+    });
+    entered.wait();
+    let release_after = Arc::clone(&release);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        release_after.wait();
+    });
+
+    // Act: force recomputation while the stale failing computation is in flight.
+    let fresh = scheduler
+        .recompute(store.as_ref(), &key, &CallStack::default(), |_| {
+            Ok(ComputedNode {
+                value: Value::ConfigValue {
+                    value: Some("fresh".to_string()),
+                },
+                edges: Vec::new(),
+            })
+        })
+        .unwrap();
+    let stale_err = handle.join().unwrap();
+
+    // Assert: stale caller sees its error while recompute succeeds with the fresh value.
+    assert!(stale_err.is_err());
+    assert_eq!(
+        fresh.value.as_deref(),
+        Some(&Value::ConfigValue {
+            value: Some("fresh".to_string())
+        })
+    );
+}
+
+#[test]
+fn build_incompatible_target_skips_platform_select_without_default() {
+    // Arrange: an incompatible target whose select() lacks DEFAULT alongside a compatible target.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let incompatible_os = if cfg!(target_os = "windows") {
+        "@weld//os:linux"
+    } else {
+        "@weld//os:windows"
+    };
+    write_text(&repo.join("WELD"), "repo(name = \"incompat_sel\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _write_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs.msg)
+    return [DefaultInfo(default_output = out)]
+
+write_msg = rule(impl = _write_impl, attrs = {"msg": attrs.string()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        &format!(
+            r#"
+load(":defs.bzl", "write_msg")
+write_msg(name = "ok", msg = "alive")
+write_msg(
+    name = "other_only",
+    target_compatible_with = ["{incompatible_os}"],
+    msg = select({{"{incompatible_os}": "other"}}),
+)
+"#
+        ),
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//..."])
+            .unwrap();
+
+    // Act: build all compatible targets in the repo.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: incompatible target is skipped instead of failing select() without DEFAULT.
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(res.targets, vec!["//:ok".to_string()]);
+}
+
+#[test]
+fn build_one_of_dep_int_rejects_non_label_string() {
+    // Arrange: a rule with one_of(dep, int) given a non-label string.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"oneof_dep_int\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, str(ctx.attrs.val))
+    return [DefaultInfo(default_output = out)]
+
+r = rule(impl = _impl, attrs = {"val": attrs.one_of(attrs.dep(), attrs.int())})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"r\")\nr(name = \"bad\", val = \"not_a_label\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:bad"])
+            .unwrap();
+
+    // Act: build the target with an invalid string for one_of(dep, int).
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: analysis fails instead of passing through a raw Starlark string.
+    assert!(!res.ok);
+}
+
+#[test]
+fn build_one_of_source_enum_rejects_abs_host_path() {
+    // Arrange: a rule with one_of(source, enum) given an absolute host path.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    let abs_path = if cfg!(windows) {
+        "C:/abs/file.txt"
+    } else {
+        "/abs/file.txt"
+    };
+    write_text(&repo.join("WELD"), "repo(name = \"oneof_src_enum\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, str(ctx.attrs.mode))
+    return [DefaultInfo(default_output = out)]
+
+r = rule(impl = _impl, attrs = {"mode": attrs.one_of(attrs.source(), attrs.enum(["auto"]))})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        &format!("load(\":defs.bzl\", \"r\")\nr(name = \"bad\", mode = \"{abs_path}\")\n"),
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:bad"])
+            .unwrap();
+
+    // Act: build the target with an absolute host path for one_of(source, enum).
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: analysis rejects the absolute host path instead of returning a raw string.
+    assert!(!res.ok);
+}
+
+#[test]
+fn build_one_of_source_arg_keeps_raw_arg_string() {
+    // Arrange: a rule with one_of(source, arg) given a raw CLI flag string.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"oneof_src_arg\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, ctx.attrs.item)
+    return [DefaultInfo(default_output = out)]
+
+r = rule(impl = _impl, attrs = {"item": attrs.one_of(attrs.source(), attrs.arg())})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"r\")\nr(name = \"ok\", item = \"--flag\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:ok"])
+            .unwrap();
+
+    // Act: build the target with an arg string matching the Arg branch of OneOf.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: the value stays a raw string instead of being hydrated as a Source artifact.
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(
+        fs::read_to_string(&res.materialized[0].path).unwrap(),
+        "--flag"
+    );
+}
+
+#[test]
+fn build_embedded_location_resolves_in_resolved_tools() {
+    // Arrange: a rule referencing another target only via $(location //:helper) in a string attribute.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"emb_loc\")\n");
+    write_text(&repo.join("helper.txt"), "hi");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, str(len(getattr(ctx.attrs, "_resolved_tools", []))))
+    return [DefaultInfo(default_output = out)]
+
+r = rule(impl = _impl, attrs = {"note": attrs.string()})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "r")
+export_file(name = "helper", src = "helper.txt")
+r(name = "ok", note = "$(location //:helper) $(location //:helper)")
+"#,
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "build", "//:ok"])
+            .unwrap();
+
+    // Act: build the target containing duplicate embedded $(location //:helper) references.
+    let res = execute(&args, repo).unwrap();
+
+    // Assert: _resolved_tools contains the deduplicated resolved dep once.
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(fs::read_to_string(&res.materialized[0].path).unwrap(), "1");
+}
+
+#[test]
+fn build_external_repo_resolves_root_toolchain_label() {
+    // Arrange: root repo registers a toolchain consumed by an external repo target without explicit @.
+    let dir = tempdir().unwrap();
+    let root_repo = dir.path().join("root");
+    let ext_repo = dir.path().join("ext");
+    fs::create_dir_all(&root_repo).unwrap();
+    fs::create_dir_all(&ext_repo).unwrap();
+    write_text(
+        &root_repo.join("WELD"),
+        "repo(name = \"root\", toolchains = [\"//:root_tc\"])\nlocal_dep(name = \"ext\", path = \"../ext\")\n",
+    );
+    write_text(
+        &root_repo.join("defs.bzl"),
+        r#"
+def _tc_impl(ctx):
+    return [DefaultInfo()]
+
+tc_type = rule(impl = _tc_impl, attrs = {})
+tc_rule = rule(impl = _tc_impl, attrs = {"toolchain_type": attrs.string()}, is_toolchain = True)
+"#,
+    );
+    write_text(
+        &root_repo.join("BUILD"),
+        r#"
+load(":defs.bzl", "tc_type", "tc_rule")
+tc_type(name = "my_type", visibility = ["PUBLIC"])
+tc_rule(name = "root_tc", toolchain_type = ":my_type", visibility = ["PUBLIC"])
+"#,
+    );
+    write_text(&ext_repo.join("WELD"), "repo(name = \"ext\")\n");
+    write_text(
+        &ext_repo.join("defs.bzl"),
+        r#"
+def _use_impl(ctx):
+    out = ctx.actions.declare_output("out.txt")
+    ctx.actions.write(out, "ok")
+    return [DefaultInfo(default_output = out)]
+
+use_tc = rule(impl = _use_impl, attrs = {"tc": attrs.toolchain_dep(providers = [])})
+"#,
+    );
+    write_text(
+        &ext_repo.join("BUILD"),
+        "load(\":defs.bzl\", \"use_tc\")\nuse_tc(name = \"app\", visibility = [\"PUBLIC\"])\n",
+    );
+    let args = CliArgs::try_parse_from([
+        "weld",
+        "--repo",
+        root_repo.to_str().unwrap(),
+        "build",
+        "@ext//:app",
+    ])
+    .unwrap();
+
+    // Act: build the external repo target relying on the root repo toolchain.
+    let res = execute(&args, &root_repo).unwrap();
+
+    // Assert: toolchain resolution preserves the root '@' prefix and succeeds.
+    assert!(res.ok, "{:?}", res.error);
+}
+
+#[test]
+fn prepare_executable_bare_path_command_stays_unjoined() {
+    // Arrange: runnable target whose RunInfo command is a bare executable name on PATH.
+    let dir = tempdir().unwrap();
+    let repo = dir.path();
+    write_text(&repo.join("WELD"), "repo(name = \"bare_run\")\n");
+    write_text(
+        &repo.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    return [DefaultInfo(), RunInfo(args = cmd_args("my-bare-tool", "--flag"))]
+
+bare = rule(impl = _impl, attrs = {})
+"#,
+    );
+    write_text(
+        &repo.join("BUILD"),
+        "load(\":defs.bzl\", \"bare\")\nbare(name = \"tool\")\n",
+    );
+    let args =
+        CliArgs::try_parse_from(["weld", "--repo", repo.to_str().unwrap(), "run", "//:tool"])
+            .unwrap();
+
+    // Act: prepare the runnable target without executing it.
+    let (res, prepared) =
+        prepare_run_with_progress_in_root(repo, &args, repo, &ProgressReporter::disabled())
+            .unwrap();
+
+    // Assert: bare PATH command is not prefixed with root_repo_dir.
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(prepared.unwrap().program, "my-bare-tool");
+}
