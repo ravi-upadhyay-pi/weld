@@ -122,3 +122,17 @@ pub fn checked(output: weld.model.action.DeclaredOutput, value: weld.model.actio
     if output.executable && value is .File { digest, .. } { return .File { digest: digest.clone(), executable: true } }
     value.clone()
 }
+
+/// Removes a directory tree post-order so parents are empty before removal.
+pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(path) else {
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    for entry in entries {
+        let child = "$path/${entry.name}"
+        if entry.kind is .Dir { remove_tree_quiet(child) }
+        else { let _ = try std.sys.Fs.remove(child) }
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
