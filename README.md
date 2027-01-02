@@ -41,7 +41,7 @@ GitHub [releases](https://github.com/ravi-upadhyay-pi/weld/releases) include
 
 ```sh
 set -eu
-version=0.3.0
+version=0.4.0
 base="https://github.com/ravi-upadhyay-pi/weld/releases/download/v$version"
 bin=$(mktemp -d)
 (
