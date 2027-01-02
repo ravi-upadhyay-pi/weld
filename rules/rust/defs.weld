@@ -5,39 +5,90 @@ rule sync_tool(script: File) {
 }
 
 const ENV = { PATH: "/usr/bin" }
+const DEFAULT_LINKER = "/usr/bin/gcc"
+const DEV_CODEGEN_UNITS = "256"
 
 struct RustToolchain {
     compiler: Artifact
     lib: Artifact
     driver: Option<Artifact> = None
     cfg: Option<Artifact> = None
+    opt_level: str = ""
+    codegen_units: str = ""
+    strip: str = ""
+    linker: str = ""
+    use_lld: bool = true
+    flags: Vec<str> = []
 }
 
-rule toolchain(compiler: Option<File> = None, lib: Option<File> = None, driver_src: Option<File> = None, sysroot: Option<Dep> = None) {
-    if sysroot != None {
-        let tree = sysroot.outputs[0]
-        return bootstrap(ctx, tree.project("bin/rustc"), tree.project("lib"), driver_src)
+rule toolchain(
+    compiler: Option<File> = None,
+    lib: Option<File> = None,
+    driver_src: Option<File> = None,
+    sysroot: Option<Dep> = None,
+    opt_level: str = "",
+    codegen_units: str = "",
+    strip: str = "",
+    linker: str = "",
+    use_lld: bool = true,
+    flags: Vec<str> = [],
+) {
+    let has_sysroot = sysroot != None
+    if !has_sysroot && (compiler == None || lib == None) {
+        fail("rust.toolchain requires sysroot or compiler and lib")
     }
-    if compiler == None || lib == None { fail("rust.toolchain requires sysroot or compiler and lib") }
-    return bootstrap(ctx, compiler, lib, driver_src)
+    let tool = RustToolchain {
+        compiler: if has_sysroot { sysroot.outputs[0].project("bin/rustc") } else { compiler },
+        lib: if has_sysroot { sysroot.outputs[0].project("lib") } else { lib },
+        opt_level: if opt_level != "" { opt_level } else { read_config("rust", "opt_level", "") },
+        codegen_units: codegen_units,
+        strip: strip,
+        linker: linker,
+        use_lld: use_lld,
+        flags: flags,
+    }
+    return bootstrap(ctx, tool, driver_src)
 }
 
-fn bootstrap(ctx, compiler, lib, driver_src) {
-    if driver_src == None {
-        return [RustToolchain { compiler: compiler, lib: lib }]
-    }
+fn bootstrap(ctx, tool, driver_src) {
+    if driver_src == None { return [tool] }
     let driver = ctx.actions.run(
-        cmd: [compiler, driver_src, "--edition", "2024", "-o", "$(out)"],
-        tools: [lib], env: ENV, runtime: ["gcc"], out: "rust_driver", executable: true,
+        cmd: [tool.compiler, driver_src, "--edition", "2024", "-C", "opt-level=2"] + linker_flags(tool) + ["-o", "$(out)"],
+        tools: [tool.lib], env: ENV, runtime: ["gcc"], out: "rust_driver", executable: true,
     )
     let cfg = ctx.actions.run(
-        cmd: [driver, "probe-cfg", "--rustc", compiler, "--sysroot", lib.dirname, "--out", "$(out)"],
-        tools: [lib], env: ENV, out: "rust.cfg",
+        cmd: [driver, "probe-cfg", "--rustc", tool.compiler, "--sysroot", tool.lib.dirname, "--out", "$(out)"],
+        tools: [tool.lib], env: ENV, out: "rust.cfg",
     )
     return [
         DefaultInfo { outputs: [driver], sub_targets: { "cfg": [cfg] } },
-        RustToolchain { compiler: compiler, lib: lib, driver: driver, cfg: cfg },
+        RustToolchain {
+            compiler: tool.compiler, lib: tool.lib, driver: driver, cfg: cfg,
+            opt_level: tool.opt_level, codegen_units: tool.codegen_units, strip: tool.strip,
+            linker: tool.linker, use_lld: tool.use_lld, flags: tool.flags,
+        },
     ]
+}
+
+// Omitting -C linker lets rustc 1.90+ on Linux x86_64 invoke its bundled rust-lld
+// via cc on stable; -C linker-features=+lld requires unstable options.
+fn linker_flags(tool) {
+    if tool.linker != "" { return ["-C", "linker=${tool.linker}"] }
+    if tool.use_lld { return [] }
+    return ["-C", "linker=$DEFAULT_LINKER"]
+}
+
+fn profile_flags(tool) {
+    let opt = if tool.opt_level == "" { [] } else { ["-C", "opt-level=${tool.opt_level}"] }
+    let cgu = if tool.codegen_units != "" {
+        ["-C", "codegen-units=${tool.codegen_units}"]
+    } else if tool.opt_level == "0" {
+        ["-C", "codegen-units=$DEV_CODEGEN_UNITS"]
+    } else {
+        []
+    }
+    let strip = if tool.strip == "" { [] } else { ["-C", "strip=${tool.strip}"] }
+    return opt + cgu + strip + tool.flags
 }
 
 struct RustInfo {
@@ -138,9 +189,12 @@ fn build(ctx, tool, tree, path, edition, flags, env, features, build_deps, exter
     let script = compile(ctx, tool, "build_script_build", edition, "${tree.path}/$path", [tree], build_deps,
                          "bin", "build_script", flags, env, externs, manifest: tree.path)
     let metadata = [dep.RustInfo for dep in deps if dep.RustInfo.links != ""]
+    let profile = if tool.opt_level == "0" { "debug" } else { "release" }
+    let profile_spec = if tool.opt_level == "" { "" } else { "OPT_LEVEL\t${tool.opt_level}\nPROFILE\t$profile\n" }
     let spec = ctx.actions.write(out: "build.spec", content: [
         "SCRIPT\t${script.path}\nMANIFEST_DIR\t${tree.path}\nCFG_FILE\t${tool.cfg.path}\n",
         "RUSTC\t${tool.compiler.path}\nSYSROOT\t${tool.lib.dirname}\nCC\t/usr/bin/gcc\nCXX\t/usr/bin/g++\nAR\t/usr/bin/ar\n",
+        profile_spec,
         if links == "" { "" } else { "LINKS\t$links\n" },
     ] + ["FEATURE\t$f\n" for f in features] +
         ["DEP_METADATA_FILE\t${m.links}\t${m.script.path}/metadata\t${m.script.path}/out\n" for m in metadata])
@@ -174,16 +228,19 @@ fn library_outputs(ctx, tool, crate, edition, root, srcs, deps, flags = [], env 
 // Only direct edges enter the extern prelude. The linker also needs transitive
 // rlibs and the native search paths supplied by dependency build scripts.
 fn compile(ctx, tool, crate, edition, root, srcs, deps, kind, out, flags = [], env = ENV, externs = {}, script = None, manifest = "") {
+    let needs_linker = kind != "rlib"
     let libs = tset(children: [dep.RustInfo.closure for dep in deps])
-    let scripts = if kind == "rlib" { [] } else { tset(children: [dep.RustInfo.scripts for dep in deps]) }
+    let scripts = if needs_linker { tset(children: [dep.RustInfo.scripts for dep in deps]) } else { [] }
+    let link = if needs_linker { linker_flags(tool) } else { [] }
     let macro_flags = if kind == "proc-macro" { ["--extern", "proc_macro"] } else { [] }
     let args = [root, "--crate-name", crate, "--edition", edition, "--crate-type", kind,
-                "-C", "metadata=${ctx.label.raw_target}", "-C", "linker=/usr/bin/gcc"] + flags + macro_flags +
+                "-C", "metadata=${ctx.label.raw_target}"] + profile_flags(tool) + link + flags + macro_flags +
         [extern_arg(dep, externs) for dep in deps] + ["-Ldependency=${lib.dirname}" for lib in libs]
     let cmd = compile_cmd(ctx, tool, args, out, manifest, script, scripts)
     let own = if script == None { [] } else { [script] }
+    let runtime = if needs_linker { ["gcc"] } else { [] }
     return ctx.actions.run(cmd: cmd, env: env, tools: [tool.compiler, tool.lib],
-        inputs: srcs + libs + scripts + own, runtime: ["gcc"], out: out, executable: kind == "bin")
+        inputs: srcs + libs + scripts + own, runtime: runtime, out: out, executable: kind == "bin")
 }
 
 fn compile_cmd(ctx, tool, args, out, manifest, script, scripts) {

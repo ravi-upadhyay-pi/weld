@@ -1,9 +1,12 @@
 """Offline unit tests for Cargo catalog generation."""
 
 from pathlib import Path
+import json
 import shutil
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 import sync
 
@@ -149,6 +152,50 @@ class CatalogTest(unittest.TestCase):
             path.write_text('[dependencies]\nfoo = {path = "../foo"}\n')
             with self.assertRaisesRegex(ValueError, "crates.io"):
                 sync.sync(path.parent)
+
+    def test_resolve_graphs_runs_locked_platforms_in_parallel_preserving_order(self):
+        triples = list(sync.PLATFORMS)
+        barrier = threading.Barrier(len(triples), timeout=5)
+        commands = []
+        guard = threading.Lock()
+
+        def fake_output(cmd, cwd):
+            triple = cmd[cmd.index("--filter-platform") + 1]
+            with guard:
+                commands.append(cmd)
+            barrier.wait()
+            return json.dumps({"triple": triple}).encode()
+
+        with mock.patch.object(sync.subprocess, "check_output", side_effect=fake_output):
+            graphs = sync.resolve_graphs(Path("/tmp"), None, locked=True)
+
+        self.assertEqual(list(graphs), list(sync.PLATFORMS.values()))
+        self.assertEqual([g["triple"] for g in graphs.values()], triples)
+        self.assertTrue(all("--locked" in cmd for cmd in commands))
+
+    def test_resolve_graphs_unlocks_only_first_platform_when_unlocked(self):
+        triples = list(sync.PLATFORMS)
+        first_done = threading.Event()
+        barrier = threading.Barrier(len(triples) - 1, timeout=5)
+        locked_flags = {}
+
+        def fake_output(cmd, cwd):
+            triple = cmd[cmd.index("--filter-platform") + 1]
+            is_locked = "--locked" in cmd
+            locked_flags[triple] = is_locked
+            if triple == triples[0]:
+                first_done.set()
+            else:
+                self.assertTrue(first_done.is_set(), "locked query ran before initial resolve finished")
+                barrier.wait()
+            return json.dumps({"triple": triple}).encode()
+
+        with mock.patch.object(sync.subprocess, "check_output", side_effect=fake_output):
+            graphs = sync.resolve_graphs(Path("/tmp"), None, locked=False)
+
+        self.assertEqual(list(graphs), list(sync.PLATFORMS.values()))
+        self.assertFalse(locked_flags[triples[0]])
+        self.assertTrue(all(locked_flags[t] for t in triples[1:]))
 
 
 if __name__ == "__main__":

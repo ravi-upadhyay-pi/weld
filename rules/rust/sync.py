@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -55,14 +56,7 @@ def sync(directory, check=False, update=False, platforms=None):
             resolved.write_bytes(lock.read_bytes())
         if update:
             subprocess.run(["cargo", "update"], cwd=root, check=True)
-        graphs = {}
-        for triple, platform in PLATFORMS.items():
-            if platforms and triple not in platforms:
-                continue
-            cmd = ["cargo", "metadata", "--format-version", "1", "--filter-platform", triple]
-            if check or graphs:
-                cmd.append("--locked")
-            graphs[platform] = json.loads(subprocess.check_output(cmd, cwd=root))
+        graphs = resolve_graphs(root, platforms, locked=check or update)
         catalog = render(graphs, tomllib.loads(resolved.read_text(encoding="utf-8")))
         outputs = {lock: resolved.read_bytes(), build: catalog.encode()}
     for path, content in outputs.items():
@@ -74,6 +68,31 @@ def sync(directory, check=False, update=False, platforms=None):
             staged = Path(tmp) / path.name
             staged.write_bytes(content)
             staged.replace(path)
+
+
+def resolve_graphs(root, platforms, locked):
+    targets = [(triple, platform) for triple, platform in PLATFORMS.items()
+               if not platforms or triple in platforms]
+    graphs = {}
+    if not locked and targets:
+        first_triple, first_platform = targets[0]
+        graphs[first_platform] = metadata(root, first_triple, locked=False)
+        targets = targets[1:]
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            fetched = pool.map(lambda item: metadata(root, item[0], locked=True), targets)
+            graphs.update((platform, graph) for (_, platform), graph in zip(targets, fetched))
+    elif targets:
+        triple, platform = targets[0]
+        graphs[platform] = metadata(root, triple, locked=True)
+    return graphs
+
+
+def metadata(root, triple, locked):
+    cmd = ["cargo", "metadata", "--format-version", "1", "--filter-platform", triple]
+    if locked:
+        cmd.append("--locked")
+    return json.loads(subprocess.check_output(cmd, cwd=root))
 
 
 def render(graphs, lock):

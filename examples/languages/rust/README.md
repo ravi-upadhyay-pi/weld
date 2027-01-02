@@ -38,8 +38,12 @@ weld --offline run //:hello          # reuse verified crate archives
 ```
 
 The `rust.toolchain` target stages the real compiler (not the rustup shim)
-and adjacent `lib` tree. Use a Linux toolchain with `/usr/bin/gcc` as linker.
-Production repositories should supply those files from a pinned toolchain.
+and adjacent `lib` tree. By default it lets `rustc` invoke `cc` (using its
+bundled `rust-lld` on supported Linux `x86_64` toolchains); pass `use_lld: false`
+to pin `/usr/bin/gcc`, or set `linker`, `opt_level` (also configurable via
+`rust.opt_level`), `codegen_units`, `strip`, and `flags`. `rlib` compiles omit
+the linker and `gcc` runtime. Production repositories should supply those files
+from a pinned toolchain.
 
 ## Update and consume
 
