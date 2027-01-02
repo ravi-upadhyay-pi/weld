@@ -390,16 +390,22 @@ rule bootstrap_tool(
     ]
 }
 
+fn expand_srcs(srcs: Vec<File>, groups: Vec<Dep>) -> Vec<File> {
+    return tset(items: srcs, children: [g.outputs for g in groups])
+}
+
 // Builds a Blood binary using a generated workspace or a direct cwd package.
 rule binary(
     toolchain: Dep,
-    srcs: Vec<File>,
+    srcs: Vec<File> = [],
+    src_groups: Vec<Dep> = [],
     manifests: Option<Dep> = None,
     deps_dir: Option<File> = None,
     cwd: str = "",
     release: bool = false,
 ) {
     let blood = toolchain.BloodInfo
+    let all_srcs = expand_srcs(srcs, src_groups)
     let mode_flags = if release { ["--release"] } else { ["--dev"] }
     let out_name = if blood.is_windows { "${ctx.name}.exe" } else { ctx.name }
     if manifests == None {
@@ -408,7 +414,7 @@ rule binary(
             cmd: [blood.compiler, "--db", "$(scratch)/db", "build"] + mode_flags + ["-o", "$(out)"],
             env: build_env(blood),
             cwd: cwd,
-            inputs: srcs,
+            inputs: all_srcs,
             tools: [blood.std],
             out: out_name,
             executable: true,
@@ -416,38 +422,41 @@ rule binary(
         return common.exe_binary_providers(exe)
     }
     let m = manifests.BloodManifestInfo
-    let exe = run_staged(ctx, blood, m, srcs, deps_dir, ["build"] + mode_flags, out_name, true)
+    let exe = run_staged(ctx, blood, m, all_srcs, deps_dir, ["build"] + mode_flags, out_name, true)
     return common.exe_binary_providers(exe)
 }
 
 // Runs `blood check` in an isolated workspace generated from `manifests`.
 test_rule check(
     toolchain: Dep,
-    srcs: Vec<File>,
+    srcs: Vec<File> = [],
+    src_groups: Vec<Dep> = [],
     manifests: Dep,
     deps_dir: Option<File> = None,
     targets: Vec<str> = [],
 ) {
     let blood = toolchain.BloodInfo
-    run_staged(ctx, blood, manifests.BloodManifestInfo, srcs, deps_dir, ["check"] + targets, "", false)
+    run_staged(ctx, blood, manifests.BloodManifestInfo, expand_srcs(srcs, src_groups), deps_dir, ["check"] + targets, "", false)
 }
 
 // Runs `blood lint` in an isolated workspace generated from `manifests`.
 test_rule lint(
     toolchain: Dep,
-    srcs: Vec<File>,
+    srcs: Vec<File> = [],
+    src_groups: Vec<Dep> = [],
     manifests: Dep,
     deps_dir: Option<File> = None,
     targets: Vec<str> = ["src"],
 ) {
     let blood = toolchain.BloodInfo
-    run_staged(ctx, blood, manifests.BloodManifestInfo, srcs, deps_dir, ["lint"] + targets, "", false)
+    run_staged(ctx, blood, manifests.BloodManifestInfo, expand_srcs(srcs, src_groups), deps_dir, ["lint"] + targets, "", false)
 }
 
 // Runs `blood test` in an isolated workspace generated from `manifests`.
 test_rule test(
     toolchain: Dep,
-    srcs: Vec<File>,
+    srcs: Vec<File> = [],
+    src_groups: Vec<Dep> = [],
     manifests: Dep,
     deps_dir: Option<File> = None,
     targets: Vec<str> = [],
@@ -455,7 +464,7 @@ test_rule test(
 ) {
     let blood = toolchain.BloodInfo
     let flags = if engine != "" { ["--engine", engine] } else { [] }
-    run_staged(ctx, blood, manifests.BloodManifestInfo, srcs, deps_dir, ["test"] + flags + targets, "", false)
+    run_staged(ctx, blood, manifests.BloodManifestInfo, expand_srcs(srcs, src_groups), deps_dir, ["test"] + flags + targets, "", false)
 }
 
 fn run_staged(

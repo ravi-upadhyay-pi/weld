@@ -39,12 +39,34 @@ blood.toolchain(
 
 alias(name: "blood_manifests", actual: "//third_party/blood:manifests")
 
+const WELD_MODULES = [
+    "cache",
+    "changes",
+    "cli",
+    "daemon",
+    "engine",
+    "exec",
+    "install",
+    "lang",
+    "model",
+    "repo",
+    "store",
+    "ws",
+]
+
+const WELD_ROOT_FILES = ["error.blood", "main.blood", "session_tests.blood"]
+
+const WELD_SRC_GROUPS = ["//$m:srcs" for m in WELD_MODULES]
+
+const WELD_TARGETS = WELD_ROOT_FILES + WELD_MODULES
+
 blood.binary(
     name: "weld",
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: ["src"],
+    srcs: WELD_ROOT_FILES,
+    src_groups: WELD_SRC_GROUPS,
 )
 
 blood.binary(
@@ -52,7 +74,8 @@ blood.binary(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: ["src"],
+    srcs: WELD_ROOT_FILES,
+    src_groups: WELD_SRC_GROUPS,
     release: true,
 )
 
@@ -61,8 +84,9 @@ blood.check(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: ["src"],
-    targets: ["src"],
+    srcs: WELD_ROOT_FILES,
+    src_groups: WELD_SRC_GROUPS,
+    targets: WELD_TARGETS,
 )
 
 blood.lint(
@@ -70,8 +94,9 @@ blood.lint(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: ["src"],
-    targets: ["src"],
+    srcs: WELD_ROOT_FILES,
+    src_groups: WELD_SRC_GROUPS,
+    targets: WELD_TARGETS,
 )
 
 blood.test(
@@ -79,9 +104,10 @@ blood.test(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: ["src"],
+    srcs: WELD_ROOT_FILES,
+    src_groups: WELD_SRC_GROUPS,
     engine: "native",
-    targets: ["src"],
+    targets: WELD_TARGETS,
 )
 
 blood.test(
@@ -89,13 +115,14 @@ blood.test(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: ["src"],
+    srcs: WELD_ROOT_FILES,
+    src_groups: WELD_SRC_GROUPS,
     engine: "native",
     targets: [
-        "src/cli/args_tests.blood",
-        "src/lang",
-        "src/model",
-        "src/engine/plan_tests.blood",
-        "src/engine/query_tests.blood",
+        "cli/args_tests.blood",
+        "lang",
+        "model",
+        "engine/plan_tests.blood",
+        "engine/query_tests.blood",
     ],
 )
