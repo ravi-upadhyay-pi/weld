@@ -52,9 +52,18 @@ def parse_lock(lock_path: Path) -> list[tuple[str, str, str]]:
 
 
 def verify_sha256(path: Path, expected: str) -> None:
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as f:
+        actual = hashlib.file_digest(f, "sha256").hexdigest()
     if actual != expected:
         raise ValueError(f"sha256 mismatch for {path.name}: expected {expected}, got {actual}")
+
+
+def link_or_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> str | os.PathLike[str]:
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
 
 
 def find_toolchain_files(root: Path) -> tuple[Path, Path]:
@@ -102,15 +111,17 @@ def stage_toolchain(compiler: Path, std: Path, dest: Path) -> tuple[Path, Path]:
     dest.mkdir(parents=True, exist_ok=True)
     out_compiler = dest / exe
     out_std = dest / "std-store"
-    shutil.copy2(compiler, out_compiler)
-    if platform.system() != "Windows":
+    if platform.system() != "Windows" and (compiler.stat().st_mode & 0o777) != 0o755:
+        shutil.copy2(compiler, out_compiler)
         out_compiler.chmod(0o755)
+    else:
+        link_or_copy(compiler, out_compiler)
     # Windows zip layouts place blood.exe and any sibling DLLs inside bin/.
     if compiler.parent.name == "bin":
         for entry in compiler.parent.iterdir():
             if entry.is_file() and entry.suffix.lower() == ".dll":
-                shutil.copy2(entry, dest / entry.name)
-    shutil.copytree(std, out_std)
+                link_or_copy(entry, dest / entry.name)
+    shutil.copytree(std, out_std, copy_function=link_or_copy)
     return out_compiler, out_std
 
 
@@ -132,7 +143,7 @@ def stage_packages(deps: list[tuple[str, str, str]], cache_dir: Path, out_dir: P
             raise FileNotFoundError(f"missing cached package '{name}' ({digest}) in {cache_dir}")
         dst = out_dir / rel_path
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst, copy_function=link_or_copy)
 
 
 def replace_dir(staged: Path, out_dir: Path) -> None:

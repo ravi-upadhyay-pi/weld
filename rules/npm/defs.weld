@@ -1,5 +1,4 @@
 // Native Weldlang rules for checked-in, offline-verified npm packages.
-load("//rules:common.weld", common)
 
 const ASSEMBLE_SCRIPT = """
 import fs from "node:fs";
@@ -16,23 +15,45 @@ const linkRel = (linkPath, targetPath) => {
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
   fs.symlinkSync(path.relative(path.dirname(linkPath), targetPath), linkPath);
 };
+const linkOrCopy = (src, dst) => {
+  try {
+    fs.linkSync(src, dst);
+  } catch {
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_FICLONE);
+  }
+};
+const stageTree = (src, dst) => {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dst, entry.name);
+    if (entry.isDirectory()) stageTree(from, to);
+    else if (entry.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), to);
+    else linkOrCopy(from, to);
+  }
+};
+const normDeps = (deps) => [...(deps || [])].map((d) => `${d.pkg_name}\0${d.key}`).sort();
+const normBins = (bins) => Object.entries(bins || {}).sort(([a], [b]) => a.localeCompare(b));
+const samePkg = (a, b) =>
+  a.pkg_name === b.pkg_name &&
+  a.version === b.version &&
+  a.tree === b.tree &&
+  JSON.stringify(normDeps(a.direct_deps)) === JSON.stringify(normDeps(b.direct_deps)) &&
+  JSON.stringify(normBins(a.bins)) === JSON.stringify(normBins(b.bins));
 const [manifestPath, outDir] = process.argv.slice(2);
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-const nmDir = manifest.app ? path.join(outDir, "node_modules") : outDir;
-fs.mkdirSync(nmDir, { recursive: true });
+fs.mkdirSync(outDir, { recursive: true });
 const byKey = new Map();
 for (const pkg of manifest.packages || []) {
   if (!pkg.key || /[\/\\]/.test(pkg.key) || pkg.key === "." || pkg.key === "..") fail(`invalid key: ${pkg.key}`);
   const prev = byKey.get(pkg.key);
-  if (prev && JSON.stringify(prev) !== JSON.stringify(pkg)) fail(`conflicting entry for key ${pkg.key}`);
+  if (prev && !samePkg(prev, pkg)) fail(`conflicting entry for key ${pkg.key}`);
   byKey.set(pkg.key, pkg);
 }
 const pkgs = [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
-const pkgDir = (p) => path.join(nmDir, ".weld", p.key, "node_modules", normRel(p.pkg_name, "pkg_name"));
+const pkgDir = (p) => path.join(outDir, ".weld", p.key, "node_modules", normRel(p.pkg_name, "pkg_name"));
 for (const p of pkgs) {
-  const dst = pkgDir(p);
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.cpSync(path.resolve(p.tree), dst, { recursive: true, verbatimSymlinks: true });
+  stageTree(path.resolve(p.tree), pkgDir(p));
 }
 for (const p of pkgs) {
   const selfName = normRel(p.pkg_name, "pkg_name");
@@ -45,7 +66,7 @@ for (const p of pkgs) {
   }
   for (const [dep, depKey] of [...seen.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const target = byKey.get(depKey) ?? fail(`missing dep key ${depKey} for ${p.key}`);
-    linkRel(path.join(nmDir, ".weld", p.key, "node_modules", dep), pkgDir(target));
+    linkRel(path.join(outDir, ".weld", p.key, "node_modules", dep), pkgDir(target));
   }
 }
 const seenRoots = new Map();
@@ -59,7 +80,7 @@ for (const r of [...(manifest.roots || [])].sort((a, b) => a.alias.localeCompare
   }
   seenRoots.set(alias, r.key);
   const tDir = pkgDir(target);
-  linkRel(path.join(nmDir, alias), tDir);
+  linkRel(path.join(outDir, alias), tDir);
   for (const [bin, relRaw] of Object.entries(target.bins || {}).sort(([a], [b]) => a.localeCompare(b))) {
     const binName = normRel(bin, "bin name");
     if (binName.includes("/")) fail(`invalid bin name: ${bin}`);
@@ -67,27 +88,16 @@ for (const r of [...(manifest.roots || [])].sort((a, b) => a.alias.localeCompare
     seenBins.set(binName, r.key);
     const binTarget = path.join(tDir, normRel(relRaw, "bin path"));
     if (!fs.existsSync(binTarget)) fail(`missing bin ${relRaw} in ${r.key}`);
-    fs.chmodSync(binTarget, fs.statSync(binTarget).mode | 0o111);
-    linkRel(path.join(nmDir, ".bin", binName), binTarget);
-  }
-}
-if (manifest.app) {
-  const staged = new Map();
-  for (const item of [manifest.app.entry, ...(manifest.app.srcs || [])]) {
-    const rel = normRel(item.path, "app path");
-    if (rel === "node_modules" || rel.startsWith("node_modules/")) fail(`app path conflicts with node_modules: ${rel}`);
-    const src = path.resolve(item.file);
-    if (staged.has(rel) && staged.get(rel) !== src) fail(`conflicting app path ${rel}`);
-    if (staged.has(rel)) continue;
-    staged.set(rel, src);
-    const dst = path.join(outDir, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    if (fs.statSync(src).isDirectory()) {
-      fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
-    } else {
-      fs.copyFileSync(src, dst);
-      fs.chmodSync(dst, (fs.statSync(src).mode & 0o111) !== 0 ? 0o755 : 0o644);
+    const realBin = fs.realpathSync(binTarget);
+    const st = fs.statSync(realBin);
+    // Copy before chmod so hardlinked CAS blobs are never mutated in place.
+    if ((st.mode & 0o111) !== 0o111) {
+      const tmp = `${realBin}.bin-tmp`;
+      fs.copyFileSync(realBin, tmp);
+      fs.chmodSync(tmp, st.mode | 0o111);
+      fs.renameSync(tmp, realBin);
     }
+    linkRel(path.join(outDir, ".bin", binName), binTarget);
   }
 }
 """
@@ -160,13 +170,13 @@ rule npm_package(
 
 // Assembles a strict pnpm-style node_modules tree for direct npm_package deps.
 rule node_modules(deps: Vec<Dep> = []) {
-    let nm = assemble_tree(ctx, deps, None, [], "node_modules")
+    let nm = assemble_node_modules(ctx, deps, "node_modules")
     return [DefaultInfo { outputs: [nm] }, NpmNodeModulesInfo { node_modules: nm }]
 }
 
 // Stages an app entry, sources, and node_modules as a runnable Node target.
 rule binary(entry: File, srcs: Vec<File> = [], deps: Vec<Dep> = [], node_args: Vec<str> = []) {
-    let app = assemble_tree(ctx, deps, entry, srcs, "app")
+    let app = stage_app(ctx, deps, entry, srcs)
     let cmd = ["node"] + node_args + [app.project(entry.short_path)]
     return [DefaultInfo { outputs: [app] }, RunInfo { args: cmd, hidden: [app] }]
 }
@@ -180,7 +190,7 @@ test_rule test(
     node_args: Vec<str> = [],
     timeout_ms: Option<int> = None,
 ) {
-    let app = assemble_tree(ctx, deps, entry, srcs, "app")
+    let app = stage_app(ctx, deps, entry, srcs)
     let cmd = ["node"] + node_args + [app.project(entry.short_path)] + args
     return [
         DefaultInfo { outputs: [app] },
@@ -195,20 +205,26 @@ test_rule test(
     ]
 }
 
-fn assemble_tree(ctx, deps: Vec<Dep>, entry: Option<File>, srcs: Vec<File>, out_name: str) -> Artifact {
+fn assemble_node_modules(ctx, deps: Vec<Dep>, out_name: str) -> Artifact {
+    if deps == [] { return ctx.actions.copied_dir(out: out_name, entries: {}) }
     let all_packages = tset(items: [], children: [d.NpmPackageInfo.all_packages for d in deps])
     let roots = [{ "alias": d.NpmPackageInfo.pkg_name, "key": d.NpmPackageInfo.key } for d in deps]
-    let app = if entry == None { None } else {
-        { "entry": { "path": entry.short_path, "file": entry }, "srcs": [{ "path": s.short_path, "file": s } for s in srcs] }
-    }
-    let manifest = ctx.actions.write_json(out: "$out_name.manifest.json", content: { "packages": all_packages, "roots": roots, "app": app })
+    let manifest = ctx.actions.write_json(out: "$out_name.manifest.json", content: { "packages": all_packages, "roots": roots })
     let script = ctx.actions.write(out: "$out_name.assemble.mjs", content: ASSEMBLE_SCRIPT)
     return ctx.actions.run(
         runtime: ["node"],
         cmd: ["node", script, manifest, "$(out)"],
         env: { PATH: "/usr/bin:/bin", HOME: "$(scratch)/home" },
-        inputs: [manifest, script] + [pkg.tree for pkg in all_packages] + common.opt_list(entry) + srcs,
+        inputs: [manifest, script] + [pkg.tree for pkg in all_packages],
         is_dir: true,
         out: out_name,
     )
+}
+
+fn stage_app(ctx, deps: Vec<Dep>, entry: File, srcs: Vec<File>) -> Artifact {
+    let files = tset(items: [entry] + srcs)
+    let nm = assemble_node_modules(ctx, deps, "node_modules")
+    let nm_dir = ctx.actions.copied_dir(out: "app.nm", entries: { "node_modules": nm })
+    let src_dirs = [ctx.actions.copied_dir(out: "app.src/${f.short_path}", entries: { "${f.short_path}": f }) for f in files]
+    return ctx.actions.merged_dir(out: "app", srcs: [nm_dir] + src_dirs)
 }

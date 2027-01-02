@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
+import zlib from "node:zlib";
 import {
   LOAD_LINE,
   MARKER,
@@ -13,6 +14,7 @@ import {
   detectStripPrefix,
   parseSha512Integrity,
   renderBuild,
+  resolveAllTarballs,
   syncCatalog,
   validateExistingBuild,
   validateFinalUrl,
@@ -448,5 +450,115 @@ test("syncCatalog resolves real npm graph idempotently, ignores scripts, and che
     server.closeAllConnections?.();
     server.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function makeTarHeader(name, size, type = "0", prefix = "") {
+  const hdr = Buffer.alloc(512);
+  hdr.write(name, 0, Math.min(Buffer.byteLength(name), 100), "utf8");
+  hdr.write(size.toString(8).padStart(11, "0"), 124, 11, "ascii");
+  hdr.write(type, 156, 1, "ascii");
+  if (prefix) hdr.write(prefix, 345, Math.min(Buffer.byteLength(prefix), 155), "utf8");
+  return hdr;
+}
+
+function makePaxRecord(key, value) {
+  const body = `${key}=${value}\n`;
+  let len = Buffer.byteLength(body) + 1;
+  while (Buffer.byteLength(`${len} ${body}`) !== len) len = Buffer.byteLength(`${len} ${body}`);
+  return Buffer.from(`${len} ${body}`, "utf8");
+}
+
+function pad512(buf) {
+  const rem = buf.length % 512;
+  return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(512 - rem)]);
+}
+
+test("detectStripPrefix_paxExtendedHeader_usesPaxPathWithoutUstarPrefix", () => {
+  const content = Buffer.from("export default 1;\n", "utf8");
+  const paxPayload = makePaxRecord("path", "pax-root/deep/index.js");
+  const tar = Buffer.concat([
+    makeTarHeader("PaxHeaders/ignored", paxPayload.length, "x"),
+    pad512(paxPayload),
+    makeTarHeader("truncated.js", content.length, "0", "wrong-prefix"),
+    pad512(content),
+    Buffer.alloc(1024),
+  ]);
+
+  const prefix = detectStripPrefix(zlib.gzipSync(tar), "pax-pkg");
+
+  assert.equal(prefix, "pax-root");
+});
+
+test("buildGraph_deepDiamond_hashesCanonicalKeysLinearly", () => {
+  const depth = 80;
+  const packages = { "": { dependencies: { "n-0": "1.0.0" } } };
+  for (let i = 0; i < depth; i++) {
+    packages[`node_modules/n-${i}`] = {
+      version: "1.0.0",
+      resolved: `https://example.invalid/n-${i}.tgz`,
+      integrity: fakeIntegrity(`n-${i}`),
+      dependencies: { [`a-${i}`]: "1.0.0", [`b-${i}`]: "1.0.0" },
+    };
+    for (const side of ["a", "b"]) {
+      packages[`node_modules/${side}-${i}`] = {
+        version: "1.0.0",
+        resolved: `https://example.invalid/${side}-${i}.tgz`,
+        integrity: fakeIntegrity(`${side}-${i}`),
+        dependencies: { [`n-${i + 1}`]: "1.0.0" },
+      };
+    }
+  }
+  packages[`node_modules/n-${depth}`] = {
+    version: "1.0.0",
+    resolved: `https://example.invalid/n-${depth}.tgz`,
+    integrity: fakeIntegrity(`n-${depth}`),
+  };
+
+  const nodes = buildGraph({ lockfileVersion: 3, packages });
+
+  assert.equal(nodes.length, depth * 3 + 1);
+  for (const node of nodes) assert.match(node.canonicalKey, /^[0-9a-f]{64}$/);
+});
+
+test("resolveAllTarballs_duplicateAndMultiple_deduplicatesAndBoundsConcurrency", async () => {
+  const blobs = new Map();
+  for (let i = 0; i < 4; i++) {
+    blobs.set(`/p${i}.tgz`, makeTarball({ "package.json": `{"name":"p${i}","version":"1.0.0"}` }));
+  }
+  const counts = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const server = http.createServer((req, res) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    counts.set(req.url, (counts.get(req.url) || 0) + 1);
+    setTimeout(() => {
+      inFlight--;
+      res.writeHead(200);
+      res.end(blobs.get(req.url));
+    }, 30);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const makeNode = (i, suffix = "") => ({
+    pkgName: `p${i}${suffix}`,
+    version: "1.0.0",
+    url: `${origin}/p${i}.tgz`,
+    integrity: sri(blobs.get(`/p${i}.tgz`)),
+  });
+  const nodes = [makeNode(0), makeNode(0, "-dup"), makeNode(1), makeNode(2), makeNode(2, "-dup"), makeNode(3)];
+
+  try {
+    await resolveAllTarballs(nodes, { cacheDir: "", offline: false, concurrency: 2 });
+
+    assert.equal(maxInFlight, 2);
+    for (let i = 0; i < 4; i++) assert.equal(counts.get(`/p${i}.tgz`), 1);
+    assert.equal(nodes[0].sha256, nodes[1].sha256);
+    assert.equal(nodes[3].sha256, nodes[4].sha256);
+    for (const node of nodes) assert.equal(node.stripPrefix, "package");
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
   }
 });
