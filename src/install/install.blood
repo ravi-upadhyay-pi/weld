@@ -156,7 +156,7 @@ priv fn prepare(stage: str, bundles: str, root: str, plan: Launch) -> (str, str)
         let rel = weld.exec.staging.relative(id)?
         let .Some(.File { digest, executable: true }) = files.get_view(rel) else { fail weld.error.msg("'$rel' is not executable") }
         if plan.parts.len() == 1 && files.len() == 1 {
-            weld.cache.local.materialize(cas, .File { digest: digest.clone(), executable: true }, "$stage/bin")?
+            write_executable("$stage/bin", weld.cache.local.get_bytes(cas, digest)?)?
             return ("", digest.sha256.clone())
         }
     }
@@ -174,8 +174,14 @@ priv fn prepare(stage: str, bundles: str, root: str, plan: Launch) -> (str, str)
     let args = render(plan, bundle)?
     let launcher = if std.os.target() is .Windows { windows_launcher(args)? } else { shell_launcher(args) }
     let digest = weld.cache.local.put_bytes(cas, launcher)?
-    weld.cache.local.materialize(cas, .File { digest: digest.clone(), executable: true }, "$stage/bin")?
+    write_executable("$stage/bin", launcher)?
     (hash, digest.sha256.clone())
+}
+
+priv fn write_executable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o755)?
+    file.write_all(bytes) catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+    std.sys.AtomicFile.commit(move file)?
 }
 
 priv fn shell_launcher(args: Vec<str>) -> str {

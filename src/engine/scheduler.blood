@@ -109,4 +109,6 @@ pub fn ReadyQueue.complete(mut q: ReadyQueue, id: u64) {
     }
 }
 
+pub fn ReadyQueue.ready_len(q: ReadyQueue) -> u64 { q.ready.len() }
+
 pub fn ReadyQueue.done(q: ReadyQueue) -> bool { q.pending == 0 }

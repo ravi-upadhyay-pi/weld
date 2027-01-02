@@ -51,3 +51,18 @@ test "readyQueue_missingProducer_fails" {
 
     assert result is .Err(e) && weld.error.format_error(e).contains("missing producer")
 }
+
+test "readyQueue_serialChain_keepsReadyLenZeroAfterPop" {
+    let a = weld.engine.plan.Step { owner: owner(), index: 0, inputs: [] }
+    let out_a = weld.model.action.ArtifactId.Declared { owner: owner(), action_idx: 0, short_path: "a" }
+    let b = weld.engine.plan.Step { owner: owner(), index: 1, inputs: [out_a] }
+    let queue = ReadyQueue.new([a, b])?
+
+    assert queue.ready_len() == 1
+    assert queue.pop() == .Some(0)
+    assert queue.ready_len() == 0
+    queue.complete(0)
+    assert queue.ready_len() == 1
+    assert queue.pop() == .Some(1)
+    assert queue.ready_len() == 0
+}
