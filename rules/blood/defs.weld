@@ -1,0 +1,609 @@
+// Weldlang rules for Blood toolchains, generated manifests/locks, and offline builds.
+load("//rules:common.weld", common)
+
+const RUNNER = """
+import os
+import shutil
+import subprocess
+import sys
+
+args = sys.argv[1:]
+out_path = ""
+pkg_file = ""
+ws_file = ""
+compiler = ""
+srcs = []
+deps = []
+deps_dir = ""
+dep_paths = []
+i = 0
+while i < len(args):
+    tok = args[i]
+    if tok == "--":
+        i += 1
+        break
+    if tok == "__out__":
+        out_path = os.path.abspath(args[i + 1])
+        i += 2
+    elif tok == "__pkg__":
+        pkg_file = os.path.abspath(args[i + 1])
+        i += 2
+    elif tok == "__ws__":
+        ws_file = os.path.abspath(args[i + 1])
+        i += 2
+    elif tok == "__compiler__":
+        compiler = os.path.abspath(args[i + 1])
+        i += 2
+    elif tok == "__deps_dir__":
+        deps_dir = os.path.abspath(args[i + 1])
+        i += 2
+    elif tok == "__dep_path__":
+        dep_paths.append(args[i + 1])
+        i += 2
+    elif tok == "__src__":
+        srcs.append((args[i + 1], os.path.abspath(args[i + 2])))
+        i += 3
+    elif tok == "__dep__":
+        deps.append((args[i + 1], os.path.abspath(args[i + 2])))
+        i += 3
+    else:
+        raise SystemExit(f"blood runner: unexpected arg {tok!r}")
+cmd = args[i:]
+scratch = os.environ["WELD_SCRATCH_PATH"]
+ws = os.path.join(scratch, "ws")
+db = os.path.join(scratch, "db")
+home = os.path.join(scratch, "home")
+cache = os.path.join(scratch, "pkg-cache")
+for d in (ws, db, home, cache):
+    os.makedirs(d, exist_ok=True)
+if pkg_file:
+    shutil.copy2(pkg_file, os.path.join(ws, "package.blood"))
+if ws_file:
+    shutil.copy2(ws_file, os.path.join(ws, "workspace.blood"))
+
+def copy_entry(src, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.isdir(src):
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst)
+
+for dest, src in srcs:
+    copy_entry(src, os.path.join(ws, dest))
+for dest, src in sorted(deps, key=lambda pair: len(pair[0])):
+    copy_entry(src, os.path.join(ws, dest))
+if deps_dir:
+    for dest in sorted(dep_paths, key=len):
+        copy_entry(os.path.join(deps_dir, dest), os.path.join(ws, dest))
+
+env = os.environ.copy()
+env["HOME"] = home
+env["BLOOD_PKG_CACHE"] = cache
+env["BLOOD_OFFLINE"] = "1"
+if not env.get("BLOOD_CC"):
+    candidates = ["clang"] + [f"clang-{v}" for v in range(23, 15, -1)]
+    for cand in candidates:
+        found = shutil.which(cand, path=env.get("PATH"))
+        if found:
+            env["BLOOD_CC"] = found
+            break
+
+full = [compiler, "--db", db] + cmd
+if out_path:
+    full += ["-o", out_path]
+if os.name == "posix":
+    os.chdir(ws)
+    os.execvpe(compiler, full, env)
+raise SystemExit(subprocess.call(full, cwd=ws, env=env))
+"""
+
+struct BloodInfo {
+    compiler: File
+    std: File
+    cc: str = ""
+    path: str = "/usr/bin"
+    runtime: Vec<str> = ["clang", "shell"]
+    is_windows: bool = false
+    python: str = "python3"
+}
+
+struct BloodGrant {
+    via: Vec<str>
+    caps: Vec<str> = []
+    allow_ffi: bool = false
+    allow_callbacks: Vec<str> = []
+}
+
+struct BloodPkgSpec {
+    name: str
+    hash: str
+    path: str = ""
+    caps: Vec<str> = []
+    deps: Vec<str> = []
+    allow_ffi: bool = false
+    allow_callbacks: Vec<str> = []
+    test_only: bool = false
+    direct: bool = true
+}
+
+struct BloodDepRecord {
+    name: str
+    src: Option<File> = None
+    version: str = "0.1.0"
+    url: str = ""
+    ref: str = ""
+    commit: str = ""
+    hash: str = ""
+    path: str = ""
+    caps: Vec<str> = []
+    deps: Vec<str> = []
+    allow_ffi: bool = false
+    allow_callbacks: Vec<str> = []
+    test_only: bool = false
+}
+
+struct BloodDepInfo {
+    record: BloodDepRecord
+    all_deps: Vec<BloodDepRecord>
+}
+
+struct BloodManifestInfo {
+    package_file: Artifact
+    path_package_file: Artifact
+    workspace_file: Artifact
+    lock_file: Artifact
+    all_deps: Vec<BloodDepRecord>
+}
+
+// Constructs a transitive capability or FFI grant for manifest rules.
+fn grant(
+    via: Vec<str>,
+    caps: Vec<str> = [],
+    allow_ffi: bool = false,
+    allow_callbacks: Vec<str> = [],
+) -> BloodGrant {
+    return BloodGrant { via: via, caps: caps, allow_ffi: allow_ffi, allow_callbacks: allow_callbacks }
+}
+
+// Declares one compact package entry for `locked_manifest` (shared url/version/commit/ref).
+fn pkg(
+    name: str,
+    hash: str,
+    path: str = "",
+    caps: Vec<str> = [],
+    deps: Vec<str> = [],
+    allow_ffi: bool = false,
+    allow_callbacks: Vec<str> = [],
+    test_only: bool = false,
+    direct: bool = true,
+) -> BloodPkgSpec {
+    return BloodPkgSpec {
+        name: name,
+        hash: hash,
+        path: path,
+        caps: caps,
+        deps: deps,
+        allow_ffi: allow_ffi,
+        allow_callbacks: allow_callbacks,
+        test_only: test_only,
+        direct: direct,
+    }
+}
+
+// Declares a staged Blood compiler and adjacent std-store directory.
+rule toolchain(
+    compiler: File,
+    std: File,
+    cc: str = "",
+    path: str = "/usr/bin",
+    runtime: Vec<str> = ["clang", "shell"],
+    is_windows: bool = false,
+    python: str = "python3",
+) {
+    return [BloodInfo {
+        compiler: compiler,
+        std: std,
+        cc: cc,
+        path: path,
+        runtime: runtime,
+        is_windows: is_windows,
+        python: python,
+    }]
+}
+
+// Declares one Blood dependency target for downstream repos; transitive names derive from `deps`.
+rule dep(
+    pkg_name: str = "",
+    src: Option<File> = None,
+    version: str = "0.1.0",
+    url: str = "",
+    ref: str = "",
+    commit: str = "",
+    hash: str = "",
+    path: str = "",
+    caps: Vec<str> = [],
+    deps: Vec<Dep> = [],
+    allow_ffi: bool = false,
+    allow_callbacks: Vec<str> = [],
+    test_only: bool = false,
+) {
+    let name = if pkg_name != "" { pkg_name } else { ctx.name }
+    if name == "" {
+        fail("blood.dep requires a non-empty name")
+    }
+    let dep_path = if path != "" { path } else { "pkg/$name" }
+    let record = BloodDepRecord {
+        name: name,
+        src: src,
+        version: version,
+        url: url,
+        ref: ref,
+        commit: commit,
+        hash: hash,
+        path: dep_path,
+        caps: caps,
+        deps: [d.BloodDepInfo.record.name for d in deps],
+        allow_ffi: allow_ffi,
+        allow_callbacks: allow_callbacks,
+        test_only: test_only,
+    }
+    let all_deps = tset(
+        items: [record],
+        children: [d.BloodDepInfo.all_deps for d in deps],
+    )
+    return [
+        DefaultInfo { outputs: common.opt_list(src) },
+        BloodDepInfo { record: record, all_deps: all_deps },
+    ]
+}
+
+// Generates package.blood, workspace.blood, and package.lock from blood.dep targets.
+rule manifest(
+    pkg_name: str,
+    entry: str = "",
+    ffi_symbols: Vec<str> = [],
+    deps: Vec<Dep> = [],
+    test_deps: Vec<Dep> = [],
+    grants: Vec<BloodGrant> = [],
+) {
+    let direct_deps = [d.BloodDepInfo.record for d in deps]
+    let direct_test_deps = [d.BloodDepInfo.record for d in test_deps]
+    let all_deps = tset(
+        items: [],
+        children: [d.BloodDepInfo.all_deps for d in deps] + [d.BloodDepInfo.all_deps for d in test_deps],
+    )
+    return emit_manifest(ctx, pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, all_deps, grants)
+}
+
+fn to_dep_record(p: BloodPkgSpec, url: str, version: str, ref: str, commit: str) -> BloodDepRecord {
+    return BloodDepRecord {
+        name: p.name,
+        version: version,
+        url: url,
+        ref: if p.direct { ref } else { "" },
+        commit: commit,
+        hash: p.hash,
+        path: if p.path != "" { p.path } else { "pkg/${p.name}" },
+        caps: p.caps,
+        deps: p.deps,
+        allow_ffi: p.allow_ffi,
+        allow_callbacks: p.allow_callbacks,
+        test_only: p.test_only,
+    }
+}
+
+// Generates package.blood, workspace.blood, and package.lock from compact shared defaults.
+rule locked_manifest(
+    pkg_name: str,
+    url: str,
+    version: str,
+    ref: str,
+    commit: str,
+    packages: Vec<BloodPkgSpec>,
+    entry: str = "",
+    ffi_symbols: Vec<str> = [],
+    grants: Vec<BloodGrant> = [],
+) {
+    let all_deps = [to_dep_record(p, url, version, ref, commit) for p in packages]
+    let direct_deps = [d for d in all_deps if d.ref != "" && !d.test_only]
+    let direct_test_deps = [d for d in all_deps if d.ref != "" && d.test_only]
+    return emit_manifest(ctx, pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, all_deps, grants)
+}
+
+fn emit_manifest(
+    ctx,
+    pkg_name: str,
+    entry: str,
+    ffi_symbols: Vec<str>,
+    direct_deps: Vec<BloodDepRecord>,
+    direct_test_deps: Vec<BloodDepRecord>,
+    all_deps: Vec<BloodDepRecord>,
+    grants: Vec<BloodGrant>,
+) {
+    let pkg_file = ctx.actions.write(
+        out: "package.blood",
+        content: render_package(pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, grants, false),
+    )
+    let pkg_ws_file = ctx.actions.write(
+        out: "package.ws.blood",
+        content: render_package(pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, [], true),
+    )
+    let ws_file = ctx.actions.write(
+        out: "workspace.blood",
+        content: render_workspace(all_deps, grants),
+    )
+    let lock_file = ctx.actions.write(
+        out: "package.lock",
+        content: render_lock(all_deps),
+    )
+    return [
+        DefaultInfo {
+            outputs: [pkg_file, lock_file, ws_file, pkg_ws_file],
+            sub_targets: {
+                "package": [pkg_file],
+                "lock": [lock_file],
+                "workspace": [ws_file],
+                "path_package": [pkg_ws_file],
+            },
+        },
+        BloodManifestInfo {
+            package_file: pkg_file,
+            path_package_file: pkg_ws_file,
+            workspace_file: ws_file,
+            lock_file: lock_file,
+            all_deps: all_deps,
+        },
+    ]
+}
+
+// Exposes the Python bootstrap CLI via `weld run` using generated manifests.
+rule bootstrap_tool(
+    script: File,
+    manifests: Dep,
+    python: str = "python3",
+) {
+    let info = manifests.BloodManifestInfo
+    let tool = ctx.actions.copy(src: script, out: "bootstrap.py", executable: true)
+    return [
+        DefaultInfo { outputs: [tool] },
+        RunInfo {
+            args: [python, tool, "--package", info.package_file, "--lock", info.lock_file],
+            hidden: [tool, info.package_file, info.lock_file],
+        },
+    ]
+}
+
+// Builds a Blood binary using a generated workspace or a direct cwd package.
+rule binary(
+    toolchain: Dep,
+    srcs: Vec<File>,
+    manifests: Option<Dep> = None,
+    deps_dir: Option<File> = None,
+    cwd: str = "",
+    release: bool = false,
+) {
+    let blood = toolchain.BloodInfo
+    let mode_flags = if release { ["--release"] } else { ["--dev"] }
+    let out_name = if blood.is_windows { "${ctx.name}.exe" } else { ctx.name }
+    if manifests == None {
+        let exe = ctx.actions.run(
+            runtime: blood.runtime,
+            cmd: [blood.compiler, "--db", "$(scratch)/db", "build"] + mode_flags + ["-o", "$(out)"],
+            env: build_env(blood),
+            cwd: cwd,
+            inputs: srcs,
+            tools: [blood.std],
+            out: out_name,
+            executable: true,
+        )
+        return common.exe_binary_providers(exe)
+    }
+    let m = manifests.BloodManifestInfo
+    let exe = run_staged(ctx, blood, m, srcs, deps_dir, ["build"] + mode_flags, out_name, true)
+    return common.exe_binary_providers(exe)
+}
+
+// Runs `blood check` in an isolated workspace generated from `manifests`.
+test_rule check(
+    toolchain: Dep,
+    srcs: Vec<File>,
+    manifests: Dep,
+    deps_dir: Option<File> = None,
+    targets: Vec<str> = [],
+) {
+    let blood = toolchain.BloodInfo
+    run_staged(ctx, blood, manifests.BloodManifestInfo, srcs, deps_dir, ["check"] + targets, "", false)
+}
+
+// Runs `blood lint` in an isolated workspace generated from `manifests`.
+test_rule lint(
+    toolchain: Dep,
+    srcs: Vec<File>,
+    manifests: Dep,
+    deps_dir: Option<File> = None,
+    targets: Vec<str> = ["src"],
+) {
+    let blood = toolchain.BloodInfo
+    run_staged(ctx, blood, manifests.BloodManifestInfo, srcs, deps_dir, ["lint"] + targets, "", false)
+}
+
+// Runs `blood test` in an isolated workspace generated from `manifests`.
+test_rule test(
+    toolchain: Dep,
+    srcs: Vec<File>,
+    manifests: Dep,
+    deps_dir: Option<File> = None,
+    targets: Vec<str> = [],
+    engine: str = "native",
+) {
+    let blood = toolchain.BloodInfo
+    let flags = if engine != "" { ["--engine", engine] } else { [] }
+    run_staged(ctx, blood, manifests.BloodManifestInfo, srcs, deps_dir, ["test"] + flags + targets, "", false)
+}
+
+fn run_staged(
+    ctx,
+    blood: BloodInfo,
+    m: BloodManifestInfo,
+    srcs: Vec<File>,
+    deps_dir: Option<File>,
+    blood_args: Vec<str>,
+    out_name: str,
+    executable: bool,
+) -> Option<Artifact> {
+    let dep_inputs = if deps_dir != None { [deps_dir] } else { [require_dep_src(d) for d in m.all_deps] }
+    let dep_args = if deps_dir != None {
+        ["__deps_dir__", deps_dir] + [["__dep_path__", d.path] for d in m.all_deps]
+    } else {
+        [["__dep__", d.path, require_dep_src(d)] for d in m.all_deps]
+    }
+    let out_args = if out_name != "" { ["__out__", "$(out)"] } else { [] }
+    let src_args = [["__src__", s.short_path, s] for s in srcs]
+    let runner = ctx.actions.write(out: "${ctx.name}.runner.py", content: RUNNER)
+    let cmd = [blood.python, runner] + out_args + [
+        "__pkg__", m.path_package_file,
+        "__ws__", m.workspace_file,
+        "__compiler__", blood.compiler,
+    ] + src_args + dep_args + ["--"] + blood_args
+    let inputs = [runner, m.path_package_file, m.workspace_file] + srcs + dep_inputs
+    if out_name != "" {
+        return ctx.actions.run(
+            runtime: blood.runtime,
+            cmd: cmd,
+            env: build_env(blood),
+            inputs: inputs,
+            tools: [blood.compiler, blood.std],
+            out: out_name,
+            executable: executable,
+        )
+    }
+    ctx.actions.run(
+        runtime: blood.runtime,
+        cmd: cmd,
+        env: build_env(blood),
+        inputs: inputs,
+        tools: [blood.compiler, blood.std],
+    )
+    return None
+}
+
+fn require_dep_src(d: BloodDepRecord) -> File {
+    if d.src == None {
+        fail("blood dep '${d.name}' is missing `src` (pass `deps_dir` or set `src` on each blood.dep)")
+    }
+    return d.src
+}
+
+fn build_env(blood: BloodInfo) -> Map<str, str> {
+    if blood.cc != "" {
+        return {
+            PATH: blood.path,
+            HOME: "$(scratch)/home",
+            BLOOD_PKG_CACHE: "$(scratch)/pkg-cache",
+            BLOOD_OFFLINE: "1",
+            BLOOD_CC: blood.cc,
+        }
+    }
+    return {
+        PATH: blood.path,
+        HOME: "$(scratch)/home",
+        BLOOD_PKG_CACHE: "$(scratch)/pkg-cache",
+        BLOOD_OFFLINE: "1",
+    }
+}
+
+fn joined_str(items: Vec<str>, sep: str) -> Vec<any> {
+    if items == [] { return [] }
+    return [cmd_args(items, delimiter: sep)]
+}
+
+fn render_caps(caps: Vec<str>) -> Vec<any> {
+    return joined_str([".$c" for c in caps], ", ")
+}
+
+fn render_str_list(items: Vec<str>) -> Vec<any> {
+    return joined_str([json.encode(item) for item in items], ", ")
+}
+
+fn render_dep_line(d: BloodDepRecord, use_path: bool) -> Vec<any> {
+    let source = if use_path { ".Path { path: ${json.encode(d.path)} }" } else { ".Blood" }
+    let caps = if d.caps != [] { [", caps: ["] + render_caps(d.caps) + ["]"] } else { [] }
+    let ffi = if d.allow_ffi { [", allow_ffi: true"] } else { [] }
+    let callbacks = if d.allow_callbacks != [] { [", allow_callbacks: ["] + render_str_list(d.allow_callbacks) + ["]"] } else { [] }
+    return ["        Dep { name: ${json.encode(d.name)}, source: $source"] + caps + ffi + callbacks + [" }\n"]
+}
+
+fn render_grant_line(g: BloodGrant) -> Vec<any> {
+    let caps = if g.caps != [] { [", caps: ["] + render_caps(g.caps) + ["]"] } else { [] }
+    let ffi = if g.allow_ffi { [", allow_ffi: true"] } else { [] }
+    let callbacks = if g.allow_callbacks != [] { [", allow_callbacks: ["] + render_str_list(g.allow_callbacks) + ["]"] } else { [] }
+    return ["        Grant { via: ["] + render_str_list(g.via) + ["]"] + caps + ffi + callbacks + [" }\n"]
+}
+
+fn render_package(
+    pkg_name: str,
+    entry: str,
+    ffi_symbols: Vec<str>,
+    deps: Vec<BloodDepRecord>,
+    test_deps: Vec<BloodDepRecord>,
+    grants: Vec<BloodGrant>,
+    use_path: bool,
+) -> Vec<any> {
+    let entry_lines = if entry != "" { ["    entry: ${json.encode(entry)}\n"] } else { [] }
+    let ffi_lines = if ffi_symbols != [] {
+        ["    ffi: .Some { value: Ffi { symbols: ["] + render_str_list(ffi_symbols) + ["] } }\n"]
+    } else {
+        ["    ffi: .Some { value: Ffi { symbols: [] } }\n"]
+    }
+    let dep_lines = if deps != [] {
+        ["    deps: [\n"] + [render_dep_line(d, use_path) for d in deps] + ["    ]\n"]
+    } else {
+        []
+    }
+    let test_dep_lines = if test_deps != [] {
+        ["    test_deps: [\n"] + [render_dep_line(d, use_path) for d in test_deps] + ["    ]\n"]
+    } else {
+        []
+    }
+    let grant_lines = if grants != [] {
+        ["    grants: [\n"] + [render_grant_line(g) for g in grants] + ["    ]\n"]
+    } else {
+        []
+    }
+    return ["Package {\n", "    name: ${json.encode(pkg_name)}\n"] + entry_lines + ffi_lines + dep_lines + test_dep_lines + grant_lines + ["}\n"]
+}
+
+fn render_workspace(all_deps: Vec<BloodDepRecord>, grants: Vec<BloodGrant>) -> Vec<any> {
+    let members = ["        \".\"\n"] + ["        ${json.encode(d.path)}\n" for d in all_deps]
+    let grant_lines = if grants != [] {
+        ["    grants: [\n"] + [render_grant_line(g) for g in grants] + ["    ]\n"]
+    } else {
+        []
+    }
+    return ["Workspace {\n", "    members: [\n"] + members + ["    ]\n"] + grant_lines + ["}\n"]
+}
+
+fn render_lock_entry(d: BloodDepRecord) -> Vec<any> {
+    let ref_lines = if d.ref != "" { ["      ref: ${json.encode(d.ref)}\n"] } else { [] }
+    let dep_lines = if d.deps != [] { ["      deps: ["] + render_str_list(d.deps) + ["]\n"] } else { [] }
+    let caps_lines = if d.caps != [] { ["      caps: ["] + render_caps(d.caps) + ["]\n"] } else { [] }
+    let ffi_lines = if d.allow_ffi { ["      allow_ffi: true\n"] } else { [] }
+    let cb_lines = if d.allow_callbacks != [] { ["      allow_callbacks: ["] + render_str_list(d.allow_callbacks) + ["]\n"] } else { [] }
+    let test_lines = if d.test_only { ["      test_only: true\n"] } else { [] }
+    return [
+        "    LockedDep {\n",
+        "      name: ${json.encode(d.name)}\n",
+        "      url: ${json.encode(d.url)}\n",
+        "      version: ${json.encode(d.version)}\n",
+    ] + ref_lines + [
+        "      commit: ${json.encode(d.commit)}\n",
+        "      hash: ${json.encode(d.hash)}\n",
+        "      path: ${json.encode(d.path)}\n",
+    ] + dep_lines + caps_lines + ffi_lines + cb_lines + test_lines + ["    }\n"]
+}
+
+fn render_lock(all_deps: Vec<BloodDepRecord>) -> Vec<any> {
+    return ["Lock {\n", "  deps: [\n"] + [render_lock_entry(d) for d in all_deps] + ["  ]\n", "}\n"]
+}

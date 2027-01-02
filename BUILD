@@ -1,20 +1,89 @@
 repo(name: "weld")
 
-load("blood.weld", blood)
+load("//rules/blood:defs.weld", blood)
 
 blood.toolchain(
     name: "blood",
-    compiler: ".blood/toolchain/blood",
-    std: ".blood/toolchain/std-store",
+    compiler: select({
+        "@weld//os:windows": ".blood/bootstrap/toolchain/blood.exe",
+        "DEFAULT": ".blood/bootstrap/toolchain/blood",
+    }),
+    std: ".blood/bootstrap/toolchain/std-store",
+    cc: read_config("blood", "cc", ""),
+    path: read_config("blood", "path", "/usr/bin"),
+    runtime: select({
+        "@weld//os:windows": [],
+        "DEFAULT": ["clang", "shell"],
+    }),
+    is_windows: select({
+        "@weld//os:windows": true,
+        "DEFAULT": false,
+    }),
+    python: select({
+        "@weld//os:windows": read_config("blood", "python", "python"),
+        "DEFAULT": read_config("blood", "python", "python3"),
+    }),
 )
+
+alias(name: "blood_manifests", actual: "//third_party/blood:manifests")
 
 blood.binary(
     name: "weld",
     toolchain: ":blood",
-    cwd: ".",
-    srcs: ["package.blood", "package.lock", ".blood/pkgs", "src"] + glob([
-        ".blood/pkg-cache/.git-*",
-        ".blood/pkg-cache/.tag-*",
-        ".blood/pkg-cache/.ws-*",
-    ]),
+    manifests: ":blood_manifests",
+    deps_dir: ".blood/bootstrap",
+    srcs: ["src"],
+)
+
+blood.binary(
+    name: "weld_release",
+    toolchain: ":blood",
+    manifests: ":blood_manifests",
+    deps_dir: ".blood/bootstrap",
+    srcs: ["src"],
+    release: true,
+)
+
+blood.check(
+    name: "check",
+    toolchain: ":blood",
+    manifests: ":blood_manifests",
+    deps_dir: ".blood/bootstrap",
+    srcs: ["src"],
+    targets: ["src"],
+)
+
+blood.lint(
+    name: "lint",
+    toolchain: ":blood",
+    manifests: ":blood_manifests",
+    deps_dir: ".blood/bootstrap",
+    srcs: ["src"],
+    targets: ["src"],
+)
+
+blood.test(
+    name: "test",
+    toolchain: ":blood",
+    manifests: ":blood_manifests",
+    deps_dir: ".blood/bootstrap",
+    srcs: ["src"],
+    engine: "native",
+    targets: ["src"],
+)
+
+blood.test(
+    name: "test_windows",
+    toolchain: ":blood",
+    manifests: ":blood_manifests",
+    deps_dir: ".blood/bootstrap",
+    srcs: ["src"],
+    engine: "native",
+    targets: [
+        "src/cli/args_tests.blood",
+        "src/lang",
+        "src/model",
+        "src/engine/plan_tests.blood",
+        "src/engine/query_tests.blood",
+    ],
 )

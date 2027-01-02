@@ -1,4 +1,4 @@
-load("//:blood.weld", blood)
+load("//rules/blood:defs.weld", blood)
 load("catalog.weld", catalog)
 
 blood.binary(

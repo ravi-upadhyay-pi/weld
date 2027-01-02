@@ -59,14 +59,13 @@ weld --locked test //...
 
 ### Build from source
 
-Start at the root of this checkout with Git, [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang 16+, and a linker installed.
-The first build needs access to the packages in [package.lock](package.lock).
+Start at the root of this checkout with a release `weld` binary (above), Git, Python 3, Clang 16+, and a linker installed.
+The bootstrap step downloads [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and the pinned packages in [third_party/blood/BUILD](third_party/blood/BUILD) into `.blood/bootstrap` (or pass `--toolchain` and `--pkg-cache` when offline).
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
+weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap
 mkdir -p .blood/bin
-BLOOD_PKG_CACHE="$PWD/.blood/pkg-cache" blood pkg fetch
-blood build --dev -o .blood/bin/weld
+weld build //:weld --out .blood/bin/weld
 export PATH="$PWD/.blood/bin:$PATH"
 ```
 
@@ -106,12 +105,11 @@ puts that artifact on the test command line and makes it a dependency. Change
 
 ### Build a Blood program
 
-To run the catalog example, stage the compiler and standard library as declared
-inputs. Adjust the paths if Blood isn't installed under `~/.blood/default`.
+To run the catalog example, stage the pinned Blood toolchain and packages into
+`.blood/bootstrap` (or pass `--toolchain` and `--pkg-cache` when offline).
 
 ```sh
-mkdir -p .blood/toolchain
-cp -R "$HOME/.blood/default/blood" "$HOME/.blood/default/std-store" .blood/toolchain/
+weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap
 weld build //examples/catalog:index --show-outputs
 weld test //examples/catalog:check
 weld uquery 'deps(//examples/catalog:check)'
@@ -368,17 +366,17 @@ only from sources you trust.
 
 ## 8. Supported languages and third-party packages
 
-The [root BUILD](BUILD) declares the repository, imports [Blood rules](blood.weld),
+The [root BUILD](BUILD) declares the repository, imports [Blood rules](rules/blood/defs.weld),
 and defines the compiler target in one file:
 
 ```text
 repo(name: "weld")
-load("blood.weld", blood)
+load("//rules/blood:defs.weld", blood)
 
 blood.toolchain(
     name: "blood",
-    compiler: ".blood/toolchain/blood",
-    std: ".blood/toolchain/std-store",
+    compiler: ".blood/bootstrap/toolchain/blood",
+    std: ".blood/bootstrap/toolchain/std-store",
 )
 ```
 
@@ -388,9 +386,11 @@ fixture's `BUILD.example` to `BUILD` and follow its toolchain instructions.
 
 | Language | Rules | Example |
 |---|---|---|
-| Blood | [blood.weld](blood.weld) | [Catalog](examples/catalog/) |
+| Blood | [Blood rules](rules/blood/defs.weld) | [Catalog](examples/catalog/) |
 | C and C++ | [cc.weld](rules/cc.weld) | [Mixed libraries, generated headers](examples/languages/cc/) |
-| Go | [go.weld](rules/go.weld) | [Go modules](examples/languages/go/) |
+| Go | [Go rules](rules/go/defs.weld) | [Go modules](examples/languages/go/) · [Catalog](examples/languages/go/catalog/) |
+| Rust | [Rust rules](rules/rust/defs.weld) | [Cargo crates](examples/languages/rust/) |
+| JavaScript | [npm rules](rules/npm/defs.weld) | [npm packages](examples/languages/npm/) |
 | Haskell | [haskell.weld](rules/haskell.weld) | [Library dependencies](examples/languages/haskell/) |
 | Java and Kotlin | [jvm.weld](rules/jvm.weld) | [Mixed JVM project](examples/languages/jvm/) |
 | Zig | [zig.weld](rules/zig.weld) | [Module graph](examples/languages/zig/) |
@@ -405,6 +405,36 @@ weld test //examples/languages/cc:all
 
 The [language integration workflow](.github/workflows/languages.yml) shows
 the exact compiler setup and build, run and test commands used in CI.
+
+### Third-party packages
+
+Declare direct dependencies in a dedicated catalog directory. Run the matching
+update tool explicitly; it resolves the transitive graph and writes ordinary
+`BUILD` targets with exact versions, download digests and dependency edges.
+Check the generated file into Git alongside the resolver inputs. Review changes
+like any other dependency update. A normal build fetches pinned archives as
+needed, but doesn't ask a registry to select versions.
+
+In a consuming repository, declare the checkout containing these rules as
+`weld_rules` (the name `weld` is reserved for platform constraints). For
+example, use `local_repo(name: "weld_rules", path: "../weld")` for local
+experiments. Run the relevant command from the repository root:
+
+```sh
+weld run @weld_rules//rules/rust:sync -- third_party/rust  # Cargo.toml
+weld run @weld_rules//rules/go:sync -- third_party/go      # go.mod
+weld run @weld_rules//rules/npm:sync -- third_party/npm    # package.json
+```
+
+To share a catalog, run the same command in a dedicated third-party repository
+and pin that repository in the application. Only the target label changes:
+`//third_party/rust:itertools` becomes `@third_party//rust:itertools` if the
+shared repository stores crates under `rust/`. Use `--offline` for builds only
+after the required toolchains, repositories and archives are available locally.
+
+npm supplies a package graph and a `node_modules` tree. A bundler such as
+Rolldown can consume those artifacts, but the catalog itself requires no bundler.
+See the examples above for supported package shapes and prerequisites.
 
 ### Rule building blocks
 
@@ -517,12 +547,13 @@ settings win: workspace `BUILD`, repository `BUILD`, discovered siblings,
 workspace `.weld.local`, repository `.weld.local`, then `--override shared_ui=PATH`.
 A command-line path is relative to the current directory.
 
-The quick start builds Weld directly with Blood. To build Weld with itself,
-first fetch the packages and their workspace receipts into the checkout.
-The `//:weld` target then invokes the staged compiler offline:
+The [root BUILD](BUILD) builds Weld from the pinned packages in
+[third_party/blood/BUILD](third_party/blood/BUILD). Stage the toolchain and
+packages into `.blood/bootstrap`, and `//:weld` invokes the staged compiler
+offline:
 
 ```sh
-BLOOD_PKG_CACHE="$PWD/.blood/pkg-cache" blood pkg fetch
+weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap
 weld run //:weld -- --version
 ```
 

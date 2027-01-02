@@ -19,19 +19,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ravi-upadhyay-pi/setup-ci/weld@weld-v0.3.0
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
+        with:
+          weld-version: v0.3.0
+          save-cache: 'never'
       - name: Install native compilers and verified toolchains
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential golang-go ghc bubblewrap
+          for tool in python3 go cargo rustc node npm; do
+            command -v "$tool" >/dev/null
+            "$tool" --version
+          done
           fetch() {
             curl --fail --silent --show-error --location --retry 3 "$1" -o "$RUNNER_TEMP/$2"
             echo "$3  $RUNNER_TEMP/$2" | sha256sum --check --strict -
           }
-          fetch https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz blood.tgz \
-            f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
-          mkdir -p .blood/toolchain
-          tar -xzf "$RUNNER_TEMP/blood.tgz" -C .blood/toolchain
-          echo "$PWD/.blood/toolchain" >> "$GITHUB_PATH"
           fetch https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz zig.tar.xz \
             473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982
           sudo mkdir -p /opt/zig
@@ -41,11 +46,17 @@ jobs:
             bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
           fetch https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip kotlin.zip \
             eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a27
-      - name: Build Weld and enable the example packages
+      - name: Run language generator tests
         run: |
-          blood pkg fetch
-          blood build --release -o "$RUNNER_TEMP/weld"
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          python3 -B rules/rust/test_sync.py
+          python3 -B rules/go/sync_test.py
+          node --test rules/npm/sync.test.mjs
+      - name: Bootstrap Blood, build Weld, and enable example packages
+        run: |
+          weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap
+          weld build //:weld_release --out "$RUNNER_TEMP/weld"
+          # Isolate candidate Weld graph state from the bootstrap v0.3.0 snapshot.
+          rm -rf weld-out
           # Blood checks source trees for symlinks. Stage the JDK only after building Weld.
           jvm=examples/languages/jvm/toolchain
           mkdir -p "$jvm/jdk"
@@ -57,43 +68,49 @@ jobs:
           done
       - name: Build, run and test Blood
         run: |
-          weld build //examples/catalog:index --out "$RUNNER_TEMP/index.txt"
+          weld="$RUNNER_TEMP/weld"
+          "$weld" build //examples/catalog:index --out "$RUNNER_TEMP/index.txt"
           cmp examples/catalog/expected.txt "$RUNNER_TEMP/index.txt"
-          weld run //examples/catalog:catalog_tool -- check "$RUNNER_TEMP/index.txt" examples/catalog/expected.txt
-          weld test //examples/catalog:check
+          "$weld" run //examples/catalog:catalog_tool -- check "$RUNNER_TEMP/index.txt" examples/catalog/expected.txt
+          "$weld" test //examples/catalog:check
       - name: Build, run and test C and C++
         run: |
+          weld="$RUNNER_TEMP/weld"
           pkg=//examples/languages/cc
-          weld build "$pkg:hello"
-          test "$(weld run "$pkg:hello")" = '14'
-          weld test "$pkg:all"
+          "$weld" build "$pkg:hello"
+          test "$("$weld" run "$pkg:hello")" = '14'
+          "$weld" test "$pkg:all"
       - name: Build, run and test Go
         run: |
+          weld="$RUNNER_TEMP/weld"
           pkg=//examples/languages/go
-          weld build "$pkg:hello"
-          test "$(weld run "$pkg:hello")" = '[WELD] hello, go'
-          weld test "$pkg:greet_test"
+          "$weld" build "$pkg:hello"
+          test "$("$weld" run "$pkg:hello")" = '[WELD] hello, go'
+          "$weld" test "$pkg:greet_test"
       - name: Build, run and test Haskell
         run: |
+          weld="$RUNNER_TEMP/weld"
           pkg=//examples/languages/haskell
-          weld build "$pkg:app"
-          test "$(weld run "$pkg:app")" = 'hello weld 42'
-          weld test "$pkg:greeting_test"
+          "$weld" build "$pkg:app"
+          test "$("$weld" run "$pkg:app")" = 'hello weld 42'
+          "$weld" test "$pkg:greeting_test"
       - name: Build, run and test Java and Kotlin
         run: |
+          weld="$RUNNER_TEMP/weld"
           pkg=//examples/languages/jvm
-          weld build "$pkg:hello" "$pkg:hello_kt"
-          test "$(weld run "$pkg:hello" -- Weld)" = 'Hello, Weld!'
-          test "$(weld run "$pkg:hello_kt" -- Weld)" = '[Hello, Weld!]'
-          weld test "$pkg:greeter_test" "$pkg:format_test"
+          "$weld" build "$pkg:hello" "$pkg:hello_kt"
+          test "$("$weld" run "$pkg:hello" -- Weld)" = 'Hello, Weld!'
+          test "$("$weld" run "$pkg:hello_kt" -- Weld)" = '[Hello, Weld!]'
+          "$weld" test "$pkg:greeter_test" "$pkg:format_test"
       - name: Build, run and test Zig
         run: |
+          weld="$RUNNER_TEMP/weld"
           pkg=//examples/languages/zig
-          weld build "$pkg:math" "$pkg:hello"
-          test "$(weld run "$pkg:hello")" = '42'
-          weld test "$pkg:math_test"
+          "$weld" build "$pkg:math" "$pkg:hello"
+          test "$("$weld" run "$pkg:hello")" = '42'
+          "$weld" test "$pkg:math_test"
       - name: Recheck every cached test verdict
         run: |
-          weld --json test //examples/... | jq -e '
+          "$RUNNER_TEMP/weld" --json test //examples/... | jq -e '
             .ok and .stats.actions_executed == 0 and
             (.tests | length >= 10) and all(.tests[].cases[]; .cached and .passed)'
