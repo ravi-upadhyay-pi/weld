@@ -14,3 +14,29 @@ test "within rejects a symlink to a sibling with the same prefix" {
         assert result.is_err()
     }
 }
+
+test "withinCached_symlinkLeafOrParentEscapingRoot_rejectsBoth" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-staging-cached")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.path()}/root"
+        let outside = "${temp.path()}/outside"
+        std.sys.Fs.create_dir(root)?
+        std.sys.Fs.create_dir("$root/sub")?
+        std.sys.Fs.create_dir(outside)?
+        std.sys.write_text("$outside/secret", "nope")?
+        std.sys.write_text("$root/sub/ok", "yes")?
+        std.sys.Fs.symlink("$outside/secret", "$root/sub/escape_file")?
+        std.sys.Fs.symlink(outside, "$root/escape_dir")?
+        let base = std.sys.Fs.resolve(root)?
+        let dirs: Map<str, str> = Map.new()
+        dirs.insert(root.clone(), base.clone())
+
+        let ok = within_cached(base, "$root/sub/ok", mut dirs)?
+        let file_escape = try within_cached(base, "$root/sub/escape_file", mut dirs)
+        let dir_escape = try within_cached(base, "$root/escape_dir/secret", mut dirs)
+
+        assert ok == "$base/sub/ok"
+        assert file_escape.is_err() && dir_escape.is_err()
+    }
+}

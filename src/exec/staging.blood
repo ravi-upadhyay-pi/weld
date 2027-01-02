@@ -42,10 +42,58 @@ pub fn output_path(root: str, owner: weld.model.label.ConfiguredLabel, short: st
 
 /// Check after resolving symlinks, including links created by the child.
 pub fn within(root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
     let base = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
-    if resolved != base && !std.path.is_under_in(std.path.host_flavor(), resolved, base) { fail weld.error.msg("'$path' escapes execution root") }
+    within_base(base, path)?
+}
+
+/// Check `path` stays under already-resolved `base`, reusing a per-session directory
+/// resolution cache and verifying non-symlink components with `stat` (`lstat`).
+pub fn within_cached(base: str, path: str, mut dirs: Map<str, str>) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if path.contains("..") { return within_base(base, path)? }
+    let .Some((parent, name)) = split_leaf(path) else { return within_base(base, path)? }
+    let .Some(resolved_parent) = resolve_dir(parent, mut dirs) else { return within_base(base, path)? }
+    if !is_inside(resolved_parent, base) { fail weld.error.msg("'$path' escapes execution root") }
+    let info = std.sys.Fs.stat(path) catch { _ => return within_base(base, path)? }
+    if !(info.kind is .File) { return within_base(base, path)? }
+    let full = if resolved_parent == "/" { "/$name" } else { "$resolved_parent/$name" }
+    if !is_inside(full, base) { fail weld.error.msg("'$path' escapes execution root") }
+    full
+}
+
+priv fn within_base(base: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let resolved = std.sys.Fs.resolve(path) catch { e => fail weld.error.from_io(path, e) }
+    if !is_inside(resolved, base) { fail weld.error.msg("'$path' escapes execution root") }
     resolved
+}
+
+priv fn is_inside(resolved: str, base: str) -> bool {
+    resolved == base || std.path.is_under_in(std.path.host_flavor(), resolved, base)
+}
+
+priv fn split_leaf(path: str) -> Option<(str, str)> {
+    let parent = std.path.parent(path) ?? return .None
+    if parent == path { return .None }
+    let sep = if parent == "/" { 1 } else { parent.len() + 1 }
+    if sep > path.len() || (parent != "/" && path[parent.len()..sep] != "/") { return .None }
+    let name = path[sep..path.len()].clone()
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") { return .None }
+    .Some((parent, name))
+}
+
+priv fn resolve_dir(dir: str, mut dirs: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    if dirs.get_view(dir) is .Some(hit) { return .Some(hit.to_owned()) }
+    if split_leaf(dir) is .Some((parent, name)) {
+        if resolve_dir(parent, mut dirs) is .Some(parent_resolved) {
+            if (std.sys.Fs.stat(dir) ?? return .None).kind is .Dir {
+                let full = if parent_resolved == "/" { "/$name" } else { "$parent_resolved/$name" }
+                dirs.insert(dir.clone(), full.clone())
+                return .Some(full)
+            }
+        }
+    }
+    let resolved = std.sys.Fs.resolve(dir) ?? return .None
+    dirs.insert(dir.clone(), resolved.clone())
+    .Some(resolved)
 }
 
 pub fn capture(root: str, cas: str, owner: weld.model.label.ConfiguredLabel, outputs: [weld.model.action.DeclaredOutput]) -> Map<str, weld.model.action.ArtifactValue> needs { std.sys.Fs } fails { weld.error.WeldError } {

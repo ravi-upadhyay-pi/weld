@@ -37,6 +37,7 @@ pub fn reconcile(roots: Map<str, str>, baseline: str) -> Delta
     let next: Map<str, Checkout> = Map.new()
     let delta = Delta {}
     let observed: Map<str, str> = Map.new()
+    let git_bin = git_program()
     for name in roots.keys_view() {
         let .Some(root) = roots.lookup(name) else { continue }
         // Aliases share a checkout observation, but each has its own saved baseline.
@@ -44,9 +45,9 @@ pub fn reconcile(roots: Map<str, str>, baseline: str) -> Delta
             next.get(alias) ?? fail weld.error.msg("missing checkout observation for $alias")
         } else {
             observed.insert(root.clone(), name.clone())
-            inspect(root)?
+            inspect(root, git_bin)?
         }
-        let paths = candidates(saved.remove(name), current)
+        let paths = candidates(saved.remove(name), current, git_bin)
         if paths is .Some(changes) {
             if !changes.is_empty() { delta.changed.insert(name.clone(), changes) }
         } else { let _ = delta.cold.insert(name.clone()) }
@@ -57,21 +58,21 @@ pub fn reconcile(roots: Map<str, str>, baseline: str) -> Delta
     delta
 }
 
-priv fn inspect(root: str) -> Checkout needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+priv fn inspect(root: str, git_bin: str = "git") -> Checkout needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     // Porcelain paths are relative to the Git root, not necessarily the Weld root.
     if (std.sys.Fs.exists("$root/.git") ?? false) {
-        if git(root, ["--no-optional-locks", "-c", if std.os.target() is .Windows { "core.fileMode=false" } else { "core.fileMode=true" }, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none", "-z", "--", "."]) is .Some(raw) {
+        if git(root, ["--no-optional-locks", "-c", if std.os.target() is .Windows { "core.fileMode=false" } else { "core.fileMode=true" }, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none", "-z", "--", "."], git_bin) is .Some(raw) {
             if porcelain(root, raw) is .Some(state) { return state }
         }
     }
-    if checkout(root) is .Some(state) { return state }
+    if checkout(root, git_bin) is .Some(state) { return state }
     // After restart no native watcher can vouch for edits made while offline.
     let files: Map<str, str> = Map.new()
     scan(root, "", mut files) catch { e => fail weld.error.from_io(root, e) }
     Checkout { root: root.clone(), files }
 }
 
-priv fn candidates(saved: Option<Checkout>, current: Checkout) -> Option<Vec<str>> needs { std.sys.Process } {
+priv fn candidates(saved: Option<Checkout>, current: Checkout, git_bin: str = "git") -> Option<Vec<str>> needs { std.sys.Process } {
     let .Some(old) = saved else { return .None }
     if old.head.is_empty() != current.head.is_empty() { return .None }
     // A Git root's paths are relative to its commit tree, not the location
@@ -91,7 +92,7 @@ priv fn candidates(saved: Option<Checkout>, current: Checkout) -> Option<Vec<str
         for path in current.dirty { let _ = paths.insert(path.clone()) }
         if old.head != current.head {
             if !valid_head(old.head) { return .None }
-            let .Some(commits) = diff(current.root, [old.head.clone(), current.head.clone()]) else { return .None }
+            let .Some(commits) = diff(current.root, [old.head.clone(), current.head.clone()], git_bin) else { return .None }
             collect(mut paths, commits)
         }
     }
@@ -124,14 +125,14 @@ priv fn porcelain(root: str, raw: str) -> Option<Checkout> {
     .Some(Checkout { root: root.clone(), head, git_root: true, dirty: sorted(dirty) })
 }
 
-priv fn checkout(root: str) -> Option<Checkout> needs { std.sys.Process } {
-    let .Some(rev) = git(root, ["rev-parse", "--verify", "HEAD"]) else { return .None }
+priv fn checkout(root: str, git_bin: str = "git") -> Option<Checkout> needs { std.sys.Process } {
+    let .Some(rev) = git(root, ["rev-parse", "--verify", "HEAD"], git_bin) else { return .None }
     let head = rev.trim()
     if !valid_head(head) { return .None }
-    let .Some(edits) = diff(root, [head.clone()]) else { return .None }
-    let .Some(added) = git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]) else { return .None }
+    let .Some(edits) = diff(root, [head.clone()], git_bin) else { return .None }
+    let .Some(added) = git(root, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], git_bin) else { return .None }
     // An explicitly declared input can live below an ignored directory. Keep just its prefix.
-    let .Some(ignored) = git(root, ["ls-files", "--others", "--ignored", "--directory", "--exclude-standard", "-z", "--", "."]) else { return .None }
+    let .Some(ignored) = git(root, ["ls-files", "--others", "--ignored", "--directory", "--exclude-standard", "-z", "--", "."], git_bin) else { return .None }
     let dirty: Set<str> = Set.new()
     collect(mut dirty, edits)
     collect(mut dirty, added)
@@ -143,18 +144,25 @@ priv fn valid_head(head: str) -> bool {
     (head.len() == 40 || head.len() == 64) && std.enc.is_lower_hex(head)
 }
 
-priv fn git(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.Command { cwd: root.clone(), args: args.clone(), ..std.sys.command("git") }
+priv fn git_program() -> str needs { std.sys.Fs } {
+    if !(std.os.target() is .Windows) && (try std.sys.Fs.stat("/usr/bin/git")) is .Ok(info) && info.kind is .File && (info.mode & 0o111) != 0 {
+        return "/usr/bin/git"
+    }
+    "git"
+}
+
+priv fn git(root: str, args: Vec<str>, git_bin: str = "git") -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command { cwd: root.clone(), args: args.clone(), ..std.sys.command(git_bin) }
     let .Ok(out) = try std.sys.Process.run_status(cmd) else { return .None }
     if out.status == std.sys.Exit.Code(0) { .Some(out.stdout) } else { .None }
 }
 
-priv fn diff(root: str, revisions: Vec<str>) -> Option<str> needs { std.sys.Process } {
+priv fn diff(root: str, revisions: Vec<str>, git_bin: str = "git") -> Option<str> needs { std.sys.Process } {
     let args: Vec<str> = ["-c", if std.os.target() is .Windows { "core.fileMode=false" } else { "core.fileMode=true" }, "diff", "--relative", "--name-only", "--no-renames", "--ignore-submodules=none", "-z"]
     for rev in revisions { args.push(rev.clone()) }
     args.push("--")
     args.push(".")
-    git(root, args)
+    git(root, args, git_bin)
 }
 
 priv fn excluded() -> Vec<str> { [".git", ".weld", "weld-out", "buck-out"] }

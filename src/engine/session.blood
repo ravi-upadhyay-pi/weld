@@ -7,6 +7,181 @@ pub struct Build {
     pub runnable: Option<weld.model.provider.AnalysisResult> = .None
 }
 
+/// Long-lived linear resources retained across resident daemon requests.
+pub linear struct Resources {
+    pub enabled: bool = false
+    db: Option<bsqlite.Database> = .None
+    db_path: str = ""
+    db_stamp: str = ""
+    watcher: Option<watch.Watch> = .None
+    watcher_roots: str = ""
+    watcher_baseline: str = ""
+    watcher_git: str = ""
+    watcher_clean: bool = false
+}
+
+pub fn Resources.new(enabled: bool) -> Resources {
+    Resources { enabled }
+}
+
+priv fn replace_db(mut r: Resources, move next: Option<bsqlite.Database>) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut r.db, move next)
+    if move prev is .Some(conn) { bsqlite.Database.close(move conn) }
+}
+
+priv fn replace_watcher(mut r: Resources, move next: Option<watch.Watch>) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut r.watcher, move next)
+    if move prev is .Some(w) { watch.Watch.close(move w) }
+}
+
+pub fn Resources.close_db(mut r: Resources) needs { std.sys.Fs } {
+    replace_db(mut r, .None)
+    r.db_path = ""
+    r.db_stamp = ""
+}
+
+pub fn Resources.close(move r: Resources) needs { std.sys.Fs } {
+    let Resources { db, watcher, .. } = move r
+    if move db is .Some(conn) { bsqlite.Database.close(move conn) }
+    if move watcher is .Some(w) { watch.Watch.close(move w) }
+}
+
+priv fn close_watcher(mut r: Resources) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut r.watcher, .None)
+    if move prev is .Some(w) { watch.Watch.close(move w) }
+    r.watcher_roots = ""
+    r.watcher_clean = false
+    r.watcher_baseline = ""
+    r.watcher_git = ""
+}
+
+priv fn take_db(mut r: Resources, path: str, mut reused: bool) -> bsqlite.Database needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if r.db.is_some() && r.db_path == path && stat_stamp(path) is .Some(stamp) && stamp == r.db_stamp {
+        let prev = std.mem.replace(mut r.db, .None)
+        if move prev is .Some(conn) {
+            reused = true
+            return move conn
+        }
+    }
+    r.close_db()
+    reused = false
+    weld.store.graph.open(path) catch { e => fail weld.error.msg("open build graph: $e") }
+}
+
+priv fn return_db(mut r: Resources, move db: bsqlite.Database, path: str, ok: bool) needs { std.sys.Fs } {
+    if !ok || !r.enabled || db.is_in_transaction() {
+        bsqlite.Database.close(move db)
+        r.db_path = ""
+        r.db_stamp = ""
+        return
+    }
+    let stamp = stat_stamp(path) ?? ""
+    if stamp.is_empty() {
+        bsqlite.Database.close(move db)
+        return
+    }
+    r.close_db()
+    r.db_path = path.clone()
+    r.db_stamp = stamp
+    replace_db(mut r, .Some(move db))
+}
+
+priv fn drain_watcher(mut w: watch.Watch) -> Result<bool, weld.error.WeldError> needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    try {
+        let changed = false
+        while weld.changes.wait_batch(mut w, 0)? { changed = true }
+        changed
+    }
+}
+
+priv fn opt_stat_stamp(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Err(e) => if e.kind is .NotFound { .Some("missing") } else { .None }
+        .Ok(info) => if stampable(info) { .Some(file_stamp(info)) } else { .None }
+    }
+}
+
+priv fn git_stamps(roots: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for name in roots.keys_view() {
+        let .Some(root) = roots.lookup(name) else { continue }
+        let git_dir = "$root/.git"
+        match try std.sys.Fs.stat(git_dir) {
+            .Err(e) => {
+                if !(e.kind is .NotFound) { return .None }
+                push_field(mut out, "nogit:$root")
+            }
+            .Ok(info) => {
+                if !(info.kind is .Dir) { return .None }
+                let head_path = "$git_dir/HEAD"
+                let head_stamp = stat_stamp(head_path) ?? return .None
+                let index_stamp = opt_stat_stamp("$git_dir/index") ?? return .None
+                let packed_stamp = opt_stat_stamp("$git_dir/packed-refs") ?? return .None
+                let exclude_stamp = opt_stat_stamp("$git_dir/info/exclude") ?? return .None
+                let head_text = (std.sys.Fs.read_text(head_path) ?? return .None).trim()
+                let ref_stamp = if head_text == "ref: refs/heads/.invalid" {
+                    // Git reftable backend: refs/heads is a stub file; tables.list tracks all ref updates.
+                    stat_stamp("$git_dir/reftable/tables.list") ?? return .None
+                } else if head_text.starts_with("ref: ") {
+                    let rel = head_text[5..head_text.len()].clone()
+                    if rel.contains("..") { return .None }
+                    opt_stat_stamp("$git_dir/$rel") ?? return .None
+                } else { head_text }
+                push_field(mut out, "git:$root:$head_stamp:$index_stamp:$packed_stamp:$exclude_stamp:$ref_stamp")
+            }
+        }
+    }
+    .Some(weld.lang.cone.blake3_hex(out.view_of()))
+}
+
+priv fn reconcile_cached(mut res: Resources, roots: Map<str, str>, baseline: str) -> weld.changes.Delta
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { weld.error.WeldError } {
+    if !res.enabled { return weld.changes.reconcile(roots, baseline)? }
+    let roots_key = weld.lang.cone.blake3_hex(std.json.encode(roots))
+    if res.watcher_roots != roots_key { close_watcher(mut res) }
+    let dirty = true
+    if res.watcher.is_some() {
+        let prev = std.mem.replace(mut res.watcher, .None)
+        if move prev is .Some(w) {
+            match drain_watcher(mut w) {
+                .Ok(changed) => {
+                    dirty = changed
+                    replace_watcher(mut res, .Some(move w))
+                }
+                .Err(_) => {
+                    watch.Watch.close(move w)
+                    res.watcher_roots = ""
+                    res.watcher_clean = false
+                }
+            }
+        }
+    }
+    let gs = git_stamps(roots)
+    if !dirty && res.watcher_clean && !baseline.is_empty() && res.watcher_baseline == baseline && gs is .Some(stamp) && stamp == res.watcher_git {
+        return weld.changes.Delta { baseline: baseline.clone() }
+    }
+    // Open watcher before reconcile() so edits during or after reconcile() are queued.
+    if res.watcher.is_none() {
+        if (try weld.changes.open(roots)) is .Ok(w) {
+            replace_watcher(mut res, .Some(move w))
+            res.watcher_roots = roots_key
+        }
+    }
+    let pre_gs = git_stamps(roots)
+    let delta = weld.changes.reconcile(roots, baseline)?
+    let post_gs = git_stamps(roots)
+    if res.watcher.is_some() && !delta.baseline.is_empty() && delta.changed.is_empty() && delta.cold.is_empty() && pre_gs is .Some(pre) && post_gs is .Some(stamp) && pre == stamp {
+        res.watcher_baseline = delta.baseline.clone()
+        res.watcher_git = stamp
+        res.watcher_clean = true
+    } else {
+        res.watcher_clean = false
+        res.watcher_baseline = ""
+        res.watcher_git = ""
+    }
+    delta
+}
+
 priv struct Session {
     cas: str
     delta: weld.changes.Delta
@@ -33,20 +208,44 @@ priv struct Session {
     stamps_dirty: bool = false
     stamps_old: Option<weld.model.key.NodeRecord> = .None
     output_stamps: Map<str, str> = Map.new()
+    known_edges: Map<str, Vec<weld.model.key.Edge>> = Map.new()
+    resolved_roots: Map<str, str> = Map.new()
+    resolved_dirs: Map<str, str> = Map.new()
     build: Build = Build {}
 }
 
-pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo) -> Build
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+priv fn Session.within_root(mut s: Session, root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let base = if s.resolved_roots.get_view(root) is .Some(hit) {
+        hit.to_owned()
+    } else {
+        let resolved = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
+        s.resolved_roots.insert(root.clone(), resolved.clone())
+        s.resolved_dirs.insert(root.clone(), resolved.clone())
+        resolved
+    }
+    weld.exec.staging.within_cached(base, path, mut s.resolved_dirs)?
+}
+
+pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources) -> Build
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
     let output = "${d.repo_root}/weld-out"
     std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
-    let db = weld.store.graph.open("$output/graph.db") catch { e => fail weld.error.msg("open build graph: $e") }
-    defer bsqlite.Database.close(move db)
+    let db_path = "$output/graph.db"
+    let db_reused = false
+    let db = take_db(mut res, db_path, mut db_reused)?
+    let outcome = try execute_with_db(mut db, db_reused, start, output, d, roots, options, config, mut memo, mut res)
+    return_db(mut res, move db, db_path, outcome.is_ok())
+    outcome?
+}
+
+priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, output: str, d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources) -> Build
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
+    fails { weld.error.WeldError } {
     let ledger = weld.engine.ledger.Ledger {}
     let baseline = ledger.begin(mut db, options.globals.persistence == "on-demand") catch { e => fail weld.error.msg("load baseline: $e") }
-    let delta = weld.changes.reconcile(roots, baseline)?
+    let delta = reconcile_cached(mut res, roots, baseline)?
     let clean = !delta.baseline.is_empty() && delta.changed.is_empty() && delta.cold.is_empty()
     let save_baseline = if delta.changed.is_empty() { delta.baseline.clone() } else { "" }
     let explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
@@ -70,10 +269,13 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let requested_strict = weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox)
     let strict = if requested_strict.is_none() && memo.enabled { memo.sandbox_supported } else { requested_strict }
     let session = Session { cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict }
+    if memo.enabled && db_reused { session.known_edges = memo.hit_edges.clone() }
     if memo.enabled && !baseline.is_empty() && memo.stamps_root == d.repo_root {
         session.stamps_loaded = true
         session.output_stamps = memo.output_stamps.clone()
     }
+    let _ = db.exec("BEGIN") catch { e => fail weld.error.msg("begin read transaction: $e") }
+    defer { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
     let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo, save_baseline, clean)?
     let active: Vec<weld.model.label.CanonicalLabel> = []
     for label in labels {
@@ -125,7 +327,11 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
         save_output_stamps(mut db, mut session.ledger, session.stamps_old, session.output_stamps)?
     }
     save_retention(mut db, mut session.ledger, session.observed_purity)?
+    if db.is_in_transaction() {
+        let _ = db.exec("ROLLBACK") catch { e => fail weld.error.msg("end read transaction: $e") }
+    }
     session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
+    if memo.enabled { memo.hit_edges = session.known_edges.clone() }
     result
 }
 
@@ -195,8 +401,18 @@ priv fn stampable(info: std.sys.Stat) -> bool {
     info.changed.ns != 0 && info.dev != 0 && (info.inode != 0 || info.inode_hi != 0)
 }
 
+priv fn file_stamp(info: std.sys.Stat) -> str {
+    "${info.dev}:${info.inode}:${info.inode_hi}:${info.mode}:${info.len}:${info.modified.ns}:${info.changed.ns}"
+}
+
+priv fn stat_stamp(path: str) -> Option<str> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if !stampable(info) { return .None }
+    .Some(file_stamp(info))
+}
+
 priv fn output_stamp(info: std.sys.Stat, sha256: str) -> str {
-    "${info.dev}:${info.inode}:${info.inode_hi}:${info.mode}:${info.len}:${info.modified.ns}:${info.changed.ns}:$sha256"
+    "${file_stamp(info)}:$sha256"
 }
 
 priv fn Session.load_output_stamps(mut s: Session, mut db: bsqlite.Database) needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -232,16 +448,16 @@ priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roo
     if s.build.outputs.contains(entry) { return }
     if id is .Source { repo, rel_path } {
         let dir = roots.get(repo.name) ?? fail weld.error.msg("unknown repository ${repo.name}")
-        let src = weld.exec.staging.within(dir, "$dir/$rel_path")?
+        let src = s.within_root(dir, "$dir/$rel_path")?
         if !(std.sys.Fs.exists(src) catch { e => fail weld.error.from_io(src, e) }) { fail weld.error.msg("missing source $src") }
         if !repo.is_root() {
-            let _ = weld.exec.staging.within("$root/weld-out", path)?
+            let _ = s.within_root("$root/weld-out", path)?
             weld.cache.local.materialize(s.cas, weld.cache.local.capture(s.cas, src)?, path)?
         }
     } else {
         ensure_bytes(mut s, id)?
         let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
-        let _ = weld.exec.staging.within("$root/weld-out", path)?
+        let _ = s.within_root("$root/weld-out", path)?
         s.load_output_stamps(mut db)?
         if !s.current_output(value, path, rel) {
             weld.cache.local.materialize(s.cas, value, path)?
@@ -300,6 +516,7 @@ priv struct Pending {
     digest: weld.model.digest.Digest
     upload: bool
     case_name: Option<str> = .None
+    exact_hit: bool = false
     started: u64
 }
 
@@ -516,7 +733,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
             let key = weld.model.key.Key.SourceFile { repo: repo.clone(), rel_path: rel_path.clone() }
             let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read source: $e") }
             let path = "$root/$rel_path"
-            let resolved = weld.exec.staging.within(root, path)?
+            let resolved = s.within_root(root, path)?
             // Git reports changes to a symlink's destination under its real name.
             if resolved == std.path.normalize(path) && old is .Some(record) && record.state is .Valid && !s.delta.affects(repo.name, rel_path)
                 && (try std.json.decode<weld.model.action.ArtifactValue>(record.value_json)) is .Ok(hit) {
@@ -595,6 +812,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         if !spec.outputs.is_empty() {
             s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: cached.remote })
         }
+        pending.exact_hit = cached.exact
         s.finish(pending, cached.result, true)?
         return .Done
     }
@@ -624,7 +842,18 @@ priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.acti
         }
     } else if result.exit_code != 0 { fail weld.error.msg("${owner.format()} exited ${result.exit_code}\n${result.stdout}${result.stderr}") }
     if !cached && pending.upload && s.client is .Some(client) { weld.cache.remote.upload(client, s.cas, pending.digest, result)? }
-    let edge = s.ledger.record(pending.key, pending.old, std.json.encode(result), pending.edges)
+    let edge = if cached && pending.exact_hit && pending.old is .Some(old_node) {
+        let key_str = pending.key.encode()
+        if s.known_edges.get_view(key_str) is .Some(saved) && saved == pending.edges {
+            weld.model.key.Edge { dep_key: old_node.key.clone(), ordinal: 0, observed_rev: old_node.value_rev }
+        } else {
+            s.known_edges.insert(key_str, pending.edges.clone())
+            s.ledger.record(pending.key, pending.old, old_node.value_json.clone(), pending.edges)
+        }
+    } else {
+        if result.exit_code == 0 { s.known_edges.insert(pending.key.encode(), pending.edges.clone()) }
+        s.ledger.record(pending.key, pending.old, std.json.encode(result), pending.edges)
+    }
     for path in result.outputs.keys_view() {
         let id = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: path.clone() }
         if !cached { let _ = s.ready.insert(id.clone()) }
@@ -636,6 +865,7 @@ priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.acti
 priv struct Hit {
     result: weld.model.action.ActionResult
     remote: bool
+    exact: bool = false
 }
 
 priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<weld.model.key.NodeRecord>, digest: weld.model.digest.Digest, spec: weld.model.action.ActionSpec) -> Option<Hit>
@@ -644,7 +874,7 @@ priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<wel
         if hit.digest == digest.sha256 {
             if hit.exit_code != 0 { return .None }
             s.build.stats.cache_local_hits += 1
-            return .Some(Hit { result: hit, remote: false })
+            return .Some(Hit { result: hit, remote: false, exact: record.state is .Valid })
         }
         // Keep displaced build results by content, not test verdicts (reruns can revoke passes).
         if hit.exit_code == 0 && !hit.outputs.is_empty() {

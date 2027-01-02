@@ -10,6 +10,7 @@ pub struct Memo {
     pub selection_explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
     pub stamps_root: str = ""
     pub output_stamps: Map<str, str> = Map.new()
+    pub hit_edges: Map<str, Vec<weld.model.key.Edge>> = Map.new()
     request: str = ""
     plan_baseline: str = ""
     inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}

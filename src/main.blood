@@ -23,6 +23,8 @@ priv fn dispatch(args: Vec<str>) -> str
     fails { weld.error.WeldError } {
     let opt = weld.cli.parse(args)?
     let memo = weld.engine.plan.Memo { enabled: opt.watch || opt.command == "daemon" }
+    let res = weld.engine.session.Resources.new(opt.command == "daemon" && (opt.args.get_cloned(0) ?? "") == "serve")
+    defer weld.engine.session.Resources.close(move res)
     if !opt.help.is_empty() { return opt.help.clone() }
     if opt.globals.offline && (opt.command == "lock" || opt.command == "update" || !opt.git.is_empty()) {
         fail weld.error.msg("this command requires resolving Git refs; remove --offline")
@@ -41,7 +43,7 @@ priv fn dispatch(args: Vec<str>) -> str
         let temp = std.r#test.TempDir.with_prefix("weld-install") catch { e => fail weld.error.from_io("install", e) }
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = weld.install.checkout(opt, temp.path())?
-        return execute(weld.repo.discover(dir)?, opt, mut memo)?
+        return execute(weld.repo.discover(dir)?, opt, mut memo, mut res)?
     }
     if opt.command == "repo" || opt.command == "workspace" {
         let dir = if opt.dir.is_empty() { cwd.clone() } else { std.path.join(cwd, opt.dir) }
@@ -52,7 +54,7 @@ priv fn dispatch(args: Vec<str>) -> str
     if opt.command == "daemon" {
         if opt.args[0] == "serve" {
             return weld.daemon.serve(d.repo_root) { dir, argv =>
-                provide { std.sys.Stdio.Capture } { weld.daemon.capture(try invoke(dir, argv, mut memo)) }
+                provide { std.sys.Stdio.Capture } { weld.daemon.capture(try invoke(dir, argv, mut memo, mut res)) }
             }?
         }
         return weld.daemon.control(d.repo_root, opt.args[0])?
@@ -60,24 +62,24 @@ priv fn dispatch(args: Vec<str>) -> str
     if opt.watch {
         let roots = repositories(d, opt.globals)?
         if opt.command == "run" {
-            return weld.daemon.watch_run(roots, opt.globals.watcher, opt.watch_notify) { try prepare_run(cwd, opt, mut memo) }?
+            return weld.daemon.watch_run(roots, opt.globals.watcher, opt.watch_notify) { try prepare_run(cwd, opt, mut memo, mut res) }?
         }
-        return weld.daemon.watch(roots, opt.globals.watcher) { try invoke(cwd, args, mut memo) }?
+        return weld.daemon.watch(roots, opt.globals.watcher) { try invoke(cwd, args, mut memo, mut res) }?
     }
     if opt.out.is_empty() && opt.globals.stats_json.is_empty() && opt.globals.overrides.is_empty() && !opt.globals.no_daemon && std.sys.Env.var("WELD_NO_DAEMON") != .Some("1") && (opt.command == "build" || opt.command == "test" || opt.command.ends_with("query")) {
         if weld.daemon.request(d.repo_root, cwd, args)? is .Some(output) { return output }
     }
-    execute(d, opt, mut memo)?
+    execute(d, opt, mut memo, mut res)?
 }
 
-priv fn invoke(cwd: str, args: Vec<str>, mut memo: weld.engine.plan.Memo) -> str
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+priv fn invoke(cwd: str, args: Vec<str>, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc }
     fails { weld.error.WeldError } {
-    execute(weld.repo.discover(cwd)?, weld.cli.parse(args)?, mut memo)?
+    execute(weld.repo.discover(cwd)?, weld.cli.parse(args)?, mut memo, mut res)?
 }
 
-priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo) -> str
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc }
     fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     if opt.command.ends_with("query") {
@@ -93,14 +95,16 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
     defer std.sys.Fs.close_quiet(move lock)
     match opt.command {
-        "state" if opt.args[0] == "flush" => return state(d.repo_root, "flush", "")?
-        "state" => return state(d.repo_root, opt.args[0], opt.args[1])?
+        "state" if opt.args[0] == "flush" => { res.close_db(); return state(d.repo_root, "flush", "")? }
+        "state" => { res.close_db(); return state(d.repo_root, opt.args[0], opt.args[1])? }
         "lock" | "update" => return weld.repo.lock(d, opt.command == "update", opt.args)?
         "clean" if !opt.stale.is_empty() => {
+            res.close_db()
             let days = if opt.stale == "config" { d.manifest.storage.stale_days } else { std.num.parse_u64(opt.stale) ?? fail weld.error.msg("invalid age") }
             return prune(apply_overrides(d, opt.globals)?, .Some(days))?
         }
         "clean" => {
+            res.close_db()
             let entries = std.sys.Fs.list(output) catch { e => fail weld.error.from_io(output, e) }
             for entry in entries {
                 if entry.name == "state.lock" { continue }
@@ -112,7 +116,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
         "build" | "test" | "run" | "install" => {}
         _ => fail weld.error.msg("unsupported command: ${opt.command}")
     }
-    let built = build(d, opt, mut memo)?
+    let built = build(d, opt, mut memo, mut res)?
     if built.runnable is .Some(target) {
         weld.cli.write_stats(opt.globals.stats_json, built.stats)?
         if opt.command == "run" {
@@ -128,26 +132,26 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     weld.cli.render(built, opt)?
 }
 
-priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo) -> weld.engine.session.Build
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> weld.engine.session.Build
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
     fails { weld.error.WeldError } {
     let effective = apply_overrides(d, opt.globals)?
     let config = weld.engine.plan.Config.new(effective.manifest.config, opt.globals.config, effective.manifest.toolchains)?
     let roots = repositories(effective, opt.globals)?
-    let built = weld.engine.session.execute(effective, roots, opt, config, mut memo)?
+    let built = weld.engine.session.execute(effective, roots, opt, config, mut memo, mut res)?
     if opt.globals.persistence != "on-demand" && effective.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(effective, .None)? }
     built
 }
 
-priv fn prepare_run(cwd: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo) -> weld.daemon.Program
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+priv fn prepare_run(cwd: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> weld.daemon.Program
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
     fails { weld.error.WeldError } {
     let d = weld.repo.discover(cwd)?
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     let output = "${d.repo_root}/weld-out"
     let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
     defer std.sys.Fs.close_quiet(move lock)
-    let built = build(d, opt, mut memo)?
+    let built = build(d, opt, mut memo, mut res)?
     let .Some(target) = built.runnable else { fail weld.error.msg("missing runnable target") }
     let command = weld.install.command(d.repo_root, target, opt.passthrough)?
     weld.daemon.Program { command, target: target.label.target.format(), outputs: built.outputs.map { entry => entry.path.clone() } }

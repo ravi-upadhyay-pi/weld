@@ -12,10 +12,16 @@ pub struct Snapshot {
     pub baseline: str
 }
 
+priv const SCHEMA_VERSION: u64 = 1
+
 pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
-    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?
+    let ver = db.query("PRAGMA user_version")?
+    let current = if ver.get(0) is .Some(row) { number(row, 0)? } else { 0 }
+    if current == SCHEMA_VERSION { return move db }
+    let _ = db.exec("PRAGMA journal_mode = DELETE;")?
     db.transaction() { mut tx =>
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind INTEGER, state INTEGER, rev INTEGER, payload TEXT, run INTEGER)")?
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS node_keys ON nodes(kind, id)")?
@@ -24,6 +30,7 @@ pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS baseline (id INTEGER PRIMARY KEY, value TEXT)")?
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY, delta TEXT)")?
     }?
+    let _ = db.exec("PRAGMA user_version = $SCHEMA_VERSION;")?
     move db
 }
 
