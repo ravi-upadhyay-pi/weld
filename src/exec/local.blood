@@ -14,13 +14,19 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
     let result = weld.model.action.ActionResult { outputs: Map.new(), stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
     if spec.kind is .Run { cmd, env, cwd, timeout_ms } {
         let work_root = action_tmp_root(cas, tmp_root)
-        let temp = std.r#test.TempDir.new_in(work_root, "weld") catch { e => fail weld.error.from_io("create execution directory", e) }
+        let temp = std.r#test.TempDir.new_in(work_root, "w") catch { e => fail weld.error.from_io("create execution directory", e) }
         let temp_dir = std.r#test.TempDir.keep(move temp)
         defer weld.exec.staging.remove_tree_quiet(temp_dir)
-        let root = "$temp_dir/root"
+        let scratch_temp = if !(std.os.target() is .Windows) && !tmp_root.is_empty() && work_root.len() > tmp_root.len() {
+            let t = std.r#test.TempDir.new_in(tmp_root, "w") catch { e => fail weld.error.from_io("create scratch directory", e) }
+            std.r#test.TempDir.keep(move t)
+        } else { "" }
+        defer if !scratch_temp.is_empty() { weld.exec.staging.remove_tree_quiet(scratch_temp) }
+        let root = "$temp_dir/r"
+        let scratch = if scratch_temp.is_empty() { "$temp_dir/t" } else { scratch_temp.clone() }
         weld.exec.staging.prepare(root, cas, inputs, owner, spec.outputs)?
         let opts = weld.exec.sandbox.RunOpts { strict: spec.strict, loopback: spec.loopback, runtime: spec.runtime.clone(), cgroup: cgroup.clone(), cgroup_resolved }
-        let out = weld.exec.sandbox.run(root, "$temp_dir/tmp", cmd, env, cwd, timeout_ms, tsets, opts)?
+        let out = weld.exec.sandbox.run(root, scratch, cmd, env, cwd, timeout_ms, tsets, opts)?
         result.stdout = out.stdout.clone()
         result.stderr = out.stderr.clone()
         result.exit_code = match out.status {
@@ -54,8 +60,16 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
 
 priv fn action_tmp_root(cas: str, fallback: str) -> str needs { std.sys.Fs } {
     if !cas.ends_with("/cas") || cas.len() <= 4 { return fallback.clone() }
-    let sibling = "${cas[0..cas.len() - 4]}/tmp"
+    let parent = cas[0..cas.len() - 4]
+    let cas_dev = path_dev(cas)
+    let target = if cas_dev != 0 { cas_dev } else { path_dev(parent) }
+    if target != 0 && path_dev(fallback) == target { return fallback.clone() }
+    let sibling = "$parent/tmp"
     if (try std.sys.Fs.stat(sibling)) is .Ok(info) && info.kind is .Dir { return sibling }
     if (try std.sys.Fs.make_dir_all(sibling)) is .Ok(_) { return sibling }
     fallback.clone()
+}
+
+priv fn path_dev(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(info) { info.dev } else { 0 }
 }

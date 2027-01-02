@@ -55,3 +55,21 @@ test "execute copies a file by digest and sets executable mode" {
         assert result.outputs.get("dir/result")? == .File { digest, executable: true }
     }
 }
+
+test "action_tmp_root_same_filesystem_prefers_fallback" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-dev")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let out = "$root/weld-out"
+        let cas = "$out/cas"
+        let fallback = "$root/fb"
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.make_dir_all(fallback)?
+        let expected = if path_dev(out) != 0 && path_dev(out) == path_dev(fallback) { fallback.clone() } else { "$out/tmp" }
+
+        let chosen = action_tmp_root(cas, fallback)
+
+        assert chosen == expected
+    }
+}
