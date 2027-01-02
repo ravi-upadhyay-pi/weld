@@ -19,7 +19,13 @@ priv struct Session {
     ready: Set<weld.model.action.ArtifactId> = Set.new()
     client: Option<weld.cache.reapi.Client> = .None
     upload: bool = false
-    frontier: Set<weld.model.key.Key> = Set.new()
+    upload_all: bool = false
+    frontier: Set<str> = Set.new()
+    active_repos: Set<str> = Set.new()
+    requested: Set<str> = Set.new()
+    plan_nodes: Map<str, weld.engine.frontier.Node> = Map.new()
+    run_keys: Set<str> = Set.new()
+    observed_purity: Map<str, bool> = Map.new()
     ledger: weld.engine.ledger.Ledger = weld.engine.ledger.Ledger {}
     values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
     revisions: Map<weld.model.action.ArtifactId, weld.model.key.Edge> = Map.new()
@@ -58,8 +64,9 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     if !options.globals.offline && !endpoint.is_empty() {
         session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, d.manifest.tls)?)
         session.upload = options.globals.upload || d.manifest.upload
-        if session.upload { session.frontier = frontier(plan, d, options.globals.upload_scope) }
+        session.upload_all = options.globals.upload_scope == "all" || (options.globals.upload_scope.is_empty() && d.manifest.storage.upload_scope is .All)
     }
+    session.init_frontier(mut db, plan, d, labels, config.id, options.command)?
     for wave in weld.engine.scheduler.waves(plan.actions)? {
         let batch = Batch {}
         for step in wave.view_of() {
@@ -89,6 +96,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let result = session.build
     result.stats.duration_ms = (std.sys.Clock.now() - start) / 1000000
     if options.globals.persistence == "on-success" && (result.tests.any { report => !report.passed }) { return result }
+    save_retention(mut db, mut session.ledger, session.observed_purity)?
     session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
     result
 }
@@ -243,7 +251,11 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
             s.build.tests.push(hit)
             return
         }
-        if s.strict.is_none() { s.strict = .Some(weld.exec.sandbox.supported()?) }
+        if s.strict.is_none() {
+            let available = weld.exec.sandbox.supported()?
+            s.strict = .Some(available)
+            if !available { s.mark_unsandboxed() }
+        }
         spec.strict = s.strict ?? true
         for id in step.inputs { ensure_bytes(mut s, id)? }
         let report = mapped_test(s.cas, step.owner, spec, inputs, options)?
@@ -263,13 +275,16 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         s.strict = .Some(available)
         if !available {
             spec.strict = false
+            s.mark_unsandboxed()
             digest = fingerprint(key, spec, inputs, false)
             if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
         }
     }
+    let key_str = key.encode()
+    s.record_purity(key_str, weld.engine.frontier.is_pure_action(spec, spec.strict, step.inputs.len()))
     let pending = Pending {
         key: key.clone(), old, edges, digest: digest.clone(), started: std.sys.Clock.now(),
-        upload: s.upload && !spec.local_only && s.frontier.contains(key),
+        upload: s.upload && !spec.local_only && (s.upload_all || s.frontier.contains(key_str)),
         case_name: if is_test { .Some(spec.identifier.clone()) } else { .None }
     }
     if hit is .Some(cached) {
@@ -349,20 +364,81 @@ priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<wel
     .Some(Hit { result: hit, remote: true })
 }
 
-priv fn frontier(plan: weld.engine.plan.Plan, d: weld.repo.Discovery, scope: str) -> Set<weld.model.key.Key> {
-    let all = scope == "all" || (scope.is_empty() && d.manifest.storage.upload_scope is .All)
-    let keys: Set<weld.model.key.Key> = Set.new()
-    for step in plan.actions {
-        let repo = step.owner.target.repo
-        if !all && !repo.is_root() && !d.manifest.locals.contains(repo.name) { continue }
-        let _ = keys.insert(.ActionExec { owner: step.owner.clone(), action_idx: step.index })
-        for id in step.inputs {
-            if id is .Declared { owner, action_idx, .. } {
-                let _ = keys.insert(.ActionExec { owner: owner.clone(), action_idx })
-            }
+priv fn Session.init_frontier(mut s: Session, mut db: bsqlite.Database, plan: weld.engine.plan.Plan, d: weld.repo.Discovery, labels: Vec<weld.model.label.CanonicalLabel>, config: str, command: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    s.active_repos = weld.engine.frontier.active_repos(d.manifest.locals)
+    let pub_node = s.ledger.read(mut db, .Published) catch { e => fail weld.error.msg("read publications: $e") }
+    let published = if pub_node is .Some(node) { weld.engine.frontier.decode_published(node.value_json) } else { Map.new() }
+    for label in labels {
+        let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() }
+        let .Some(target) = plan.targets.get_view(owner) else { continue }
+        for id in target.default_outputs { let _ = s.requested.insert(weld.engine.frontier.artifact_key(id).encode()) }
+        if command == "run" || command == "install" {
+            for id in weld.install.required(target)? { let _ = s.requested.insert(weld.engine.frontier.artifact_key(id).encode()) }
         }
     }
-    keys
+    let strict = s.strict ?? true
+    let resolve_tools = s.upload && !s.upload_all
+    for step in plan.actions {
+        let .Some(target) = plan.targets.get_view(step.owner) else { continue }
+        let spec = target.actions[step.index.to_u64()]
+        let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }.encode()
+        if published.get_view(step.owner.format()) is .Some(names) && (spec.outputs.any { out => names.contains(out.short_path) }) {
+            let _ = s.requested.insert(key.clone())
+        }
+        s.register_step(mut db, key, spec, step.inputs, strict, resolve_tools)?
+    }
+    s.recompute_frontier()
+}
+
+priv fn Session.register_step(mut s: Session, mut db: bsqlite.Database, key: str, spec: weld.model.action.ActionSpec, inputs: [weld.model.action.ArtifactId], strict: bool, resolve_tools: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let deps: Vec<str> = []
+    for raw in inputs {
+        let id = s.aliases.lookup(raw) ?? raw.clone()
+        let dep_key = weld.engine.frontier.artifact_key(id).encode()
+        deps.push(dep_key.clone())
+        if id is .Source { repo, .. } && !s.plan_nodes.contains(dep_key) {
+            s.plan_nodes.insert(dep_key.clone(), weld.engine.frontier.Node { key: dep_key, source_repo: .Some(repo.name.clone()), deps: [], pure: false })
+        }
+    }
+    if spec.kind is .Run { .. } { let _ = s.run_keys.insert(key.clone()) }
+    let pure = weld.engine.frontier.is_pure_action(spec, strict, inputs.len())
+    if pure && resolve_tools && spec.kind is .Run { .. } {
+        let tools = host_tools(mut db, mut s.ledger, mut s.tools, spec, inputs)?
+        pure = tools.len() == 0
+    }
+    s.plan_nodes.insert(key.clone(), weld.engine.frontier.Node { key: key.clone(), source_repo: .None, deps, pure })
+}
+
+priv fn Session.record_purity(mut s: Session, key: str, pure: bool) {
+    s.observed_purity.insert(key.clone(), pure)
+    let .Some(node) = s.plan_nodes.remove(key) else { return }
+    let changed = node.pure != pure
+    s.plan_nodes.insert(key.clone(), weld.engine.frontier.Node { pure, ..node })
+    if changed { s.recompute_frontier() }
+}
+
+priv fn Session.mark_unsandboxed(mut s: Session) {
+    for key in s.run_keys.items_view() {
+        if s.plan_nodes.remove(key) is .Some(node) {
+            s.plan_nodes.insert(key.clone(), weld.engine.frontier.Node { pure: false, ..node })
+        }
+        if s.observed_purity.contains(key) { s.observed_purity.insert(key.clone(), false) }
+    }
+    s.recompute_frontier()
+}
+
+priv fn Session.recompute_frontier(mut s: Session) {
+    if !s.upload || s.upload_all { return }
+    s.frontier = weld.engine.frontier.retain(s.plan_nodes, s.active_repos, s.requested)
+}
+
+priv fn save_retention(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, observed: Map<str, bool>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if observed.len() == 0 { return }
+    let old = ledger.read(mut db, .Retention) catch { e => fail weld.error.msg("read retention: $e") }
+    let previous = if old is .Some(node) { weld.engine.frontier.decode(node.value_json) } else { weld.engine.frontier.State {} }
+    let merged = weld.engine.frontier.merge(previous, observed)
+    if (old.is_some() && merged == previous) || (old.is_none() && merged.pure.is_empty()) { return }
+    let _ = ledger.record(.Retention, old, std.json.encode(merged), [])
 }
 
 priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool) -> weld.model.digest.Digest {
@@ -396,15 +472,23 @@ priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Ma
     let steps: Vec<weld.engine.plan.Step> = []
     let owner = expansion.label
     let plan = weld.engine.plan.Plan {}
-    let upload = s.frontier.contains(.ActionExec { owner: outer.owner.clone(), action_idx: outer.index })
+    let outer_key = weld.model.key.Key.ActionExec { owner: outer.owner.clone(), action_idx: outer.index }.encode()
+    let upload = s.upload && (s.upload_all || s.frontier.contains(outer_key))
+    let strict = s.strict ?? true
     for i in 0..expansion.actions.len() {
         let refs = weld.engine.plan.action_inputs(expansion, i)?
         for id in refs {
             if id is .Projected { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
             if id is .Declared { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
         }
-        if upload { let _ = s.frontier.insert(.ActionExec { owner: owner.clone(), action_idx: i.to_u32() }) }
+        let inner_key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx: i.to_u32() }.encode()
+        s.register_step(mut db, inner_key, expansion.actions[i], refs, strict, upload && !s.upload_all)?
         steps.push(weld.engine.plan.Step { owner: owner.clone(), index: i.to_u32(), inputs: refs })
+    }
+    if upload && !s.upload_all && !steps.is_empty() {
+        let last_key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx: (steps.len() - 1).to_u32() }.encode()
+        let _ = s.requested.insert(last_key)
+        s.recompute_frontier()
     }
     for wave in weld.engine.scheduler.waves(steps, captured)? {
         let batch = Batch {}

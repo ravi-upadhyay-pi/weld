@@ -30,22 +30,7 @@ priv fn references(path: str, mutable_repos: Set<str>, frontier: bool) -> Set<st
     let db = weld.store.graph.open(path) catch { e => fail weld.error.msg("open build graph: $e") }
     defer bsqlite.Database.close(move db)
     let graph = weld.store.graph.snapshot(mut db) catch { e => fail weld.error.msg("read build graph: $e") }
-    let keep: Set<str> = Set.new()
-    if frontier {
-        // Select only direct dependencies. An immutable producer does not seed its own inputs.
-        for entry in graph.entries {
-            if entry.node.kind != .ActionExec && entry.node.kind != .SourceFile { continue }
-            let key = weld.model.key.Key.decode(entry.node.key)?
-            let repo = match key {
-                .ActionExec { owner, .. } => owner.target.repo.name.clone()
-                .SourceFile { repo, .. } => repo.name.clone()
-                _ => fail weld.error.msg("unexpected cache key: ${entry.node.key}")
-            }
-            if !repo.is_empty() && !mutable_repos.contains(repo) { continue }
-            let _ = keep.insert(entry.node.key.clone())
-            for edge in entry.edges { let _ = keep.insert(edge.dep_key.clone()) }
-        }
-    }
+    let keep = if frontier { frontier_keys(graph.entries, mutable_repos)? } else { Set.new() }
     for entry in graph.entries {
         if frontier && !keep.contains(entry.node.key) { continue }
         match entry.node.kind {
@@ -63,4 +48,39 @@ priv fn references(path: str, mutable_repos: Set<str>, frontier: bool) -> Set<st
         }
     }
     move live
+}
+
+priv fn frontier_keys(entries: Vec<weld.store.graph.Entry>, active: Set<str>) -> Set<str> fails { weld.error.WeldError } {
+    let pure: Set<str> = Set.new()
+    let published: Map<str, Vec<str>> = Map.new()
+    for entry in entries {
+        if entry.node.kind == .Retention {
+            for key in weld.engine.frontier.decode(entry.node.value_json).pure { let _ = pure.insert(key.clone()) }
+        } else if entry.node.kind == .Published {
+            published = weld.engine.frontier.decode_published(entry.node.value_json)
+        }
+    }
+    let nodes: Map<str, weld.engine.frontier.Node> = Map.new()
+    let requested: Set<str> = Set.new()
+    for entry in entries {
+        if entry.node.kind != .ActionExec && entry.node.kind != .SourceFile { continue }
+        let key = weld.model.key.Key.decode(entry.node.key)?
+        let id = entry.node.key.clone()
+        match key {
+            .SourceFile { repo, .. } => {
+                nodes.insert(id.clone(), weld.engine.frontier.Node { key: id, source_repo: .Some(repo.name), deps: [], pure: false })
+            }
+            .ActionExec { owner, .. } => {
+                if published.get_view(owner.format()) is .Some(names) && !names.is_empty() {
+                    let result = std.json.decode<weld.model.action.ActionResult>(entry.node.value_json) ?? fail weld.error.msg("invalid cached action: $id")
+                    if (names.any { name => result.outputs.contains(name) }) { let _ = requested.insert(id.clone()) }
+                }
+                let deps: Vec<str> = []
+                for edge in entry.edges { deps.push(edge.dep_key.clone()) }
+                nodes.insert(id.clone(), weld.engine.frontier.Node { key: id.clone(), source_repo: .None, deps, pure: pure.contains(id) })
+            }
+            _ => fail weld.error.msg("unexpected cache key: $id")
+        }
+    }
+    weld.engine.frontier.retain(nodes, active, requested)
 }

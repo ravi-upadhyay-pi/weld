@@ -1,0 +1,129 @@
+namespace weld.engine.frontier
+
+/// Persisted payload for `Key.Retention`: sorted encoded keys of intrinsically pure actions.
+@derive(Eq, Show, std.Json)
+pub struct State {
+    pub pure: Vec<str> = []
+}
+
+/// Graph node descriptor used for immutable-origin closure and frontier retention.
+pub struct Node {
+    pub key: str
+    pub source_repo: Option<str>
+    pub deps: Vec<str>
+    pub pure: bool
+}
+
+/// Computes retained frontier keys: non-immutable nodes, requested outputs, and their direct deps.
+pub fn retain(nodes: Map<str, Node>, active: Set<str>, requested: Set<str>) -> Set<str> {
+    let immutable = immutable_closure(nodes, active)
+    let keep: Set<str> = Set.new()
+    for id in nodes.keys_view() {
+        if immutable.contains(id) && !requested.contains(id) { continue }
+        let _ = keep.insert(id.clone())
+        if nodes.get_view(id) is .Some(node) {
+            for dep in node.deps.view_of() { let _ = keep.insert(dep.clone()) }
+        }
+    }
+    keep
+}
+
+/// Computes the immutable-origin closure in O(V+E) using memoized post-order traversal.
+/// Missing nodes, active-repo sources, non-pure actions, and cycles are conservatively non-immutable.
+pub fn immutable_closure(nodes: Map<str, Node>, active: Set<str>) -> Set<str> {
+    let memo: Map<str, u8> = Map.new()
+    let result: Set<str> = Set.new()
+    let stack: Vec<(str, bool)> = []
+    for start in nodes.keys_view() {
+        if memo.contains(start) { continue }
+        stack.push((start.clone(), false))
+        while !stack.is_empty() {
+            let (id, expanded) = stack.pop() ?? break
+            if !expanded {
+                if memo.contains(id) { continue }
+                let .Some(node) = nodes.get_view(id) else {
+                    memo.insert(id, 1)
+                    continue
+                }
+                if node.source_repo is .Some(repo) {
+                    let ok = !is_active(repo, active)
+                    memo.insert(id.clone(), if ok { 2 } else { 1 })
+                    if ok { let _ = result.insert(id) }
+                    continue
+                }
+                if !node.pure {
+                    memo.insert(id, 1)
+                    continue
+                }
+                memo.insert(id.clone(), 0)
+                stack.push((id.clone(), true))
+                for dep in node.deps.view_of() {
+                    if !memo.contains(dep) { stack.push((dep.clone(), false)) }
+                }
+            } else {
+                let .Some(node) = nodes.get_view(id) else { continue }
+                let ok = for dep in node.deps.view_of() {
+                    if (memo.get(dep) ?? 1) != 2 { break false }
+                } else { true }
+                memo.insert(id.clone(), if ok { 2 } else { 1 })
+                if ok { let _ = result.insert(id) }
+            }
+        }
+    }
+    result
+}
+
+/// True when an action's outputs are reconstructible from its inputs (or verified download URL).
+pub fn is_pure_action(spec: weld.model.action.ActionSpec, strict: bool, input_count: u64) -> bool {
+    if spec.local_only || spec.outputs.is_empty() { return false }
+    let has_inputs = input_count > 0
+    match spec.kind {
+        .Download { .. } => true
+        .Extract { .. } | .Copy { .. } | .Tree { .. } => has_inputs
+        .Run { .. } => strict && has_inputs && spec.host_tools.len() == 0 && spec.runtime.is_empty()
+        _ => false
+    }
+}
+
+/// Maps an artifact reference to its producing build-graph key.
+pub fn artifact_key(id: weld.model.action.ArtifactId) -> weld.model.key.Key {
+    match id {
+        .Source { repo, rel_path } => .SourceFile { repo: repo.clone(), rel_path: rel_path.clone() }
+        .Declared { owner, action_idx, .. } => .ActionExec { owner: owner.clone(), action_idx }
+        .Projected { owner, action_idx, .. } => .ActionExec { owner: owner.clone(), action_idx }
+    }
+}
+
+/// Builds the active repository set: root (`""`) plus all workspace/local overrides.
+pub fn active_repos(locals: Map<str, str>) -> Set<str> {
+    let repos: Set<str> = Set.new()
+    let _ = repos.insert("")
+    for name in locals.keys_view() { let _ = repos.insert(name.clone()) }
+    repos
+}
+
+/// Decodes persisted retention metadata, conservatively returning empty state if malformed.
+pub fn decode(raw: str) -> State {
+    std.json.decode<State>(raw) ?? State {}
+}
+
+/// Merges observed action purity into persisted state without dropping unrelated records.
+pub fn merge(previous: State, observed: Map<str, bool>) -> State {
+    let set: Set<str> = Set.new()
+    for key in previous.pure { let _ = set.insert(key.clone()) }
+    observed.for_each { key, pure =>
+        if pure { let _ = set.insert(key.clone()) } else { let _ = set.remove(key) }
+    }
+    let pure = set.items()
+    pure.sort()
+    State { pure }
+}
+
+/// Decodes `Key.Published` (`owner.format() -> short_paths`), returning empty on missing/invalid JSON.
+pub fn decode_published(raw: str) -> Map<str, Vec<str>> {
+    std.json.decode<Map<str, Vec<str>>>(raw) ?? Map.new()
+}
+
+priv fn is_active(repo: str, active: Set<str>) -> bool {
+    repo.is_empty() || active.contains(repo)
+}

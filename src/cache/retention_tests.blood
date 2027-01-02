@@ -28,6 +28,24 @@ priv fn entry(key: weld.model.key.Key, value: weld.model.action.ArtifactValue, d
     weld.store.graph.Entry { node, edges }
 }
 
+priv fn retention_entry(pure: Vec<weld.model.key.Key>) -> weld.store.graph.Entry {
+    let keys: Vec<str> = []
+    for key in pure { keys.push(key.encode()) }
+    keys.sort()
+    let payload = std.json.encode(weld.engine.frontier.State { pure: keys })
+    let node = weld.model.key.NodeRecord { key: weld.model.key.Key.Retention.encode(), kind: .Retention, state: .Valid, value_rev: 1, value_json: payload, updated_run_id: 0 }
+    weld.store.graph.Entry { node, edges: [] }
+}
+
+priv fn published_entry(repo: str, name: str, files: Vec<str>) -> weld.store.graph.Entry {
+    let target = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId { name: repo.clone() }, pkg: "", name: name.clone() }
+    let owner = weld.model.label.ConfiguredLabel { target, config_id: "test" }
+    let map: Map<str, Vec<str>> = Map.new()
+    map.insert(owner.format(), files.clone())
+    let node = weld.model.key.NodeRecord { key: weld.model.key.Key.Published.encode(), kind: .Published, state: .Valid, value_rev: 1, value_json: std.json.encode(map), updated_run_id: 0 }
+    weld.store.graph.Entry { node, edges: [] }
+}
+
 test "frontier retains workspace, root and direct external inputs but not transitive inputs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let cas = "/repo/weld-out/cas"
@@ -43,7 +61,8 @@ test "frontier retains workspace, root and direct external inputs but not transi
             entry(action("workspace", "consumer"), consumer, [action("ext", "lib"), source("ext", "src")]),
             entry(action("ext", "lib"), lib, [source("ext", "hidden")]),
             entry(source("ext", "src"), src, []),
-            entry(source("ext", "hidden"), hidden, [])
+            entry(source("ext", "hidden"), hidden, []),
+            retention_entry([action("ext", "lib")])
         ]
         let _ = {
             let db = weld.store.graph.open("/repo/weld-out/graph.db")?
@@ -108,5 +127,104 @@ test "prune refuses a symlinked CAS directory" {
 
         assert result.is_err()
         assert weld.cache.local.get_bytes(outside, digest)? == std.bytes.of_str("protected")
+    }
+}
+
+test "prune_missingRetentionMetadata_conservativelyRetainsExternalInputs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Arrange: external action has no Key.Retention record.
+        let cas = "/repo/weld-out/cas"
+        let consumer = blob("consumer")?
+        let lib = blob("lib")?
+        let hidden = blob("hidden")?
+        let entries = [
+            entry(action("", "consumer"), consumer, [action("ext", "lib")]),
+            entry(action("ext", "lib"), lib, [source("ext", "hidden")]),
+            entry(source("ext", "hidden"), hidden, [])
+        ]
+        let _ = {
+            let db = weld.store.graph.open("/repo/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
+        }
+
+        // Act: prune in frontier mode without retention metadata.
+        let _ = prune("/repo", Set.new(), true, .None)?
+
+        // Assert: unknown purity conservatively keeps ext:lib and its direct input hidden.
+        assert weld.cache.local.available(cas, consumer)?
+        assert weld.cache.local.available(cas, lib)?
+        assert weld.cache.local.available(cas, hidden)?
+    }
+}
+
+test "prune_workspaceRepoRemoved_dropsInternalIntermediatesAndKeepsBoundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Arrange: pure chain inside workspace repo lib feeding root:app.
+        let cas = "/repo/weld-out/cas"
+        let lib_src = blob("lib-src")?
+        let lib_mid = blob("lib-mid")?
+        let lib_out = blob("lib-out")?
+        let root_src = blob("root-src")?
+        let root_app = blob("root-app")?
+        let entries = [
+            entry(source("lib", "a.c"), lib_src, []),
+            entry(action("lib", "mid"), lib_mid, [source("lib", "a.c")]),
+            entry(action("lib", "out"), lib_out, [action("lib", "mid")]),
+            entry(source("", "main.c"), root_src, []),
+            entry(action("", "app"), root_app, [source("", "main.c"), action("lib", "out")]),
+            retention_entry([action("lib", "mid"), action("lib", "out"), action("", "app")])
+        ]
+        let _ = {
+            let db = weld.store.graph.open("/repo/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
+        }
+        let with_lib: Set<str> = Set.new()
+        let _ = with_lib.insert("lib")
+
+        // Act: prune while lib is active in workspace, then after removing lib from workspace.
+        let _ = prune("/repo", with_lib, true, .None)?
+        assert weld.cache.local.available(cas, lib_src)?
+        assert weld.cache.local.available(cas, lib_mid)?
+        assert weld.cache.local.available(cas, lib_out)?
+        let _ = prune("/repo", Set.new(), true, .None)?
+
+        // Assert: lib internals are pruned while boundary lib:out and root stay.
+        assert !weld.cache.local.available(cas, lib_src)?
+        assert !weld.cache.local.available(cas, lib_mid)?
+        assert weld.cache.local.available(cas, lib_out)?
+        assert weld.cache.local.available(cas, root_src)?
+        assert weld.cache.local.available(cas, root_app)?
+    }
+}
+
+test "prune_publishedPureOutput_retainsOutputAndDirectDepOnly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Arrange: pure download -> extract -> tool chain where tool is published.
+        let cas = "/repo/weld-out/cas"
+        let dl = blob("dl")?
+        let ex = blob("ex")?
+        let tool = blob("tool")?
+        let entries = [
+            entry(action("", "dl"), dl, []),
+            entry(action("", "ex"), ex, [action("", "dl")]),
+            entry(action("", "tool"), tool, [action("", "ex")]),
+            retention_entry([action("", "dl"), action("", "ex"), action("", "tool")]),
+            published_entry("", "tool", ["file"])
+        ]
+        let _ = {
+            let db = weld.store.graph.open("/repo/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
+        }
+
+        // Act: prune in frontier mode.
+        let _ = prune("/repo", Set.new(), true, .None)?
+
+        // Assert: published tool and direct dep ex stay; transitive download drops.
+        assert !weld.cache.local.available(cas, dl)?
+        assert weld.cache.local.available(cas, ex)?
+        assert weld.cache.local.available(cas, tool)?
     }
 }

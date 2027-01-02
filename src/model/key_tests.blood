@@ -15,3 +15,8 @@ test "key decoding rejects trailing data" {
 
     assert (try Key.decode("${key.encode()}!")).is_err()
 }
+
+test "retention key kind round-trips" {
+    assert KeyKind.from_i64(KeyKind.Retention.as_i64()) == .Some(.Retention)
+    assert (try Key.decode(Key.Retention.encode())) == .Ok(.Retention)
+}

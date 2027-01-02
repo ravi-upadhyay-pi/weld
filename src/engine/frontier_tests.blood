@@ -1,0 +1,137 @@
+namespace weld.engine.frontier
+
+priv fn out() -> Vec<weld.model.action.DeclaredOutput> {
+    [weld.model.action.DeclaredOutput { short_path: "out", is_dir: false, executable: false }]
+}
+
+priv fn src_id() -> weld.model.action.ArtifactId {
+    .Source { repo: weld.model.label.RepoId { name: "ext" }, rel_path: "in" }
+}
+
+priv fn spec(kind: weld.model.action.ActionKind) -> weld.model.action.ActionSpec {
+    weld.model.action.ActionSpec { category: "Test", identifier: "t", kind: kind.clone(), outputs: out() }
+}
+
+priv fn src_node(key: str, repo: str) -> Node {
+    Node { key: key.clone(), source_repo: .Some(repo.clone()), deps: [], pure: false }
+}
+
+priv fn act_node(key: str, deps: Vec<str>, pure: bool) -> Node {
+    Node { key: key.clone(), source_repo: .None, deps: deps.clone(), pure }
+}
+
+priv fn insert_all(list: Vec<Node>) -> Map<str, Node> {
+    let map: Map<str, Node> = Map.new()
+    for node in list { map.insert(node.key.clone(), node.clone()) }
+    map
+}
+
+priv fn set_of(items: Vec<str>) -> Set<str> {
+    let set: Set<str> = Set.new()
+    for item in items { let _ = set.insert(item.clone()) }
+    set
+}
+
+test "is_pure_action_allKinds_matchesContract" {
+    // Arrange: representative action kinds and disqualifying flags.
+    let dl = spec(.Download { url: "https://example.com/a", sha256: "0" })
+    let ex = spec(.Extract { archive: src_id(), strip_prefix: "" })
+    let cp = spec(.Copy { src: src_id(), executable: false })
+    let tr = spec(.Tree { sources: [], subdir: "", include: [], exclude: [] })
+    let wr = spec(.Write { content: "hi", executable: false })
+    let run = spec(.Run { cmd: weld.model.action.CmdSpec { parts: [] }, env: [] })
+    let local = weld.model.action.ActionSpec { local_only: true, ..dl.clone() }
+    let no_out = weld.model.action.ActionSpec { outputs: [], ..dl.clone() }
+    let with_runtime = weld.model.action.ActionSpec { runtime: ["shell"], ..run.clone() }
+    let tools: Map<str, str> = Map.new()
+    tools.insert("/usr/bin/cc", "abc")
+    let with_tool = weld.model.action.ActionSpec { host_tools: tools, ..run.clone() }
+
+    // Act & Assert: only deterministic, non-local, output-producing actions with valid inputs are pure.
+    assert is_pure_action(dl, false, 0)
+    assert !is_pure_action(local, true, 1)
+    assert !is_pure_action(no_out, true, 1)
+    assert is_pure_action(ex, false, 1) && !is_pure_action(ex, true, 0)
+    assert is_pure_action(cp, false, 1) && !is_pure_action(cp, true, 0)
+    assert is_pure_action(tr, false, 1) && !is_pure_action(tr, true, 0)
+    assert is_pure_action(run, true, 1)
+    assert !is_pure_action(run, false, 1)
+    assert !is_pure_action(run, true, 0)
+    assert !is_pure_action(with_runtime, true, 1)
+    assert !is_pure_action(with_tool, true, 1)
+    assert !is_pure_action(wr, true, 1)
+}
+
+test "retain_diamondPureClosure_keepsBoundaryAndDropsIntermediates" {
+    // Arrange: diamond rooted in a download consumed by a mutable root action, plus a requested pure target.
+    let nodes = insert_all([
+        act_node("dl", [], true),
+        act_node("left", ["dl"], true),
+        act_node("right", ["dl"], true),
+        act_node("join", ["left", "right"], true),
+        src_node("main", ""),
+        act_node("app", ["main", "join"], true),
+        act_node("req_dl", [], true),
+        act_node("req_ex", ["req_dl"], true),
+        act_node("req_out", ["req_ex"], true)
+    ])
+
+    // Act: compute frontier with root active and req_out requested.
+    let keep = retain(nodes, set_of([""]), set_of(["req_out"]))
+
+    // Assert: non-immutable nodes, requested outputs, and their direct deps stay; transitive pure nodes drop.
+    assert keep.contains("app") && keep.contains("main") && keep.contains("join")
+    assert !keep.contains("left") && !keep.contains("right") && !keep.contains("dl")
+    assert keep.contains("req_out") && keep.contains("req_ex") && !keep.contains("req_dl")
+}
+
+test "retain_impureAndMissingDep_conservativelyRetains" {
+    // Arrange: an impure action (e.g. unsandboxed Run) and a pure action whose dep is missing metadata.
+    let nodes = insert_all([
+        src_node("ext_src", "ext"),
+        act_node("impure", ["ext_src"], false),
+        act_node("after_impure", ["impure"], true),
+        act_node("missing_parent", ["unknown"], true)
+    ])
+
+    // Act: compute frontier with only root active.
+    let keep = retain(nodes, set_of([""]), Set.new())
+
+    // Assert: impure chain and node with missing dependency are retained along with direct deps.
+    assert keep.contains("ext_src") && keep.contains("impure") && keep.contains("after_impure")
+    assert keep.contains("missing_parent")
+}
+
+test "retain_workspaceAddedThenRemoved_dropsInternalIntermediates" {
+    // Arrange: lib has internal pure chain feeding root:app (which also reads root:main).
+    let nodes = insert_all([
+        src_node("lib_src", "lib"),
+        act_node("lib_mid", ["lib_src"], true),
+        act_node("lib_out", ["lib_mid"], true),
+        src_node("root_main", ""),
+        act_node("root_app", ["root_main", "lib_out"], true)
+    ])
+
+    // Act: compute frontier while lib is in the workspace, then after lib is removed.
+    let with_ws = retain(nodes, set_of(["lib"]), Set.new())
+    let without_ws = retain(nodes, Set.new(), Set.new())
+
+    // Assert: lib internals stay while active; once removed, only boundary lib_out remains.
+    assert with_ws.contains("lib_src") && with_ws.contains("lib_mid") && with_ws.contains("lib_out")
+    assert !without_ws.contains("lib_src") && !without_ws.contains("lib_mid")
+    assert without_ws.contains("lib_out") && without_ws.contains("root_app") && without_ws.contains("root_main")
+}
+
+test "merge_updatesObservedKeysAndPreservesUnrelated" {
+    // Arrange: existing state contains an unrelated pure key and a key that turns impure.
+    let previous = State { pure: ["a_keep", "b_demote"] }
+    let observed: Map<str, bool> = Map.new()
+    observed.insert("b_demote", false)
+    observed.insert("c_promote", true)
+
+    // Act: merge observed purities.
+    let merged = merge(previous, observed)
+
+    // Assert: result is sorted, keeps unrelated keys, promotes pure, and demotes impure.
+    assert merged == State { pure: ["a_keep", "c_promote"] }
+}

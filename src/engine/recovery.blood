@@ -62,7 +62,7 @@ priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
     if job.remote { s.build.stats.cache_remote_hits -= 1 } else { s.build.stats.cache_local_hits -= 1 }
     s.build.stats.evictions_recovered += 1
     s.build.stats.actions_executed += 1
-    if s.upload && s.frontier.contains(key) && !job.spec.local_only && s.client is .Some(client) {
+    if s.upload && (s.upload_all || s.frontier.contains(key.encode())) && !job.spec.local_only && s.client is .Some(client) {
         weld.cache.remote.upload(client, s.cas, job.digest, result)?
     }
 }
