@@ -5,73 +5,121 @@ priv struct Recipe {
     inputs: Vec<weld.model.action.ArtifactId>
     digest: weld.model.digest.Digest
     tsets: Vec<weld.model.action.TSetNode>
+    old: Option<weld.model.key.NodeRecord> = .None
     remote: bool
 }
 
-/// Only a consumer or a requested output needs bytes. Removing a recipe before
-/// replay bounds recovery to one execution per producer, even across diamonds.
-priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
+/// Ensures `id` has local bytes, returning `true` if replaying an evicted `.Run`
+/// producer yielded different bytes so callers refresh digests and edges.
+priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId) -> bool
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     if s.aliases.lookup(id) is .Some(producer) { return ensure_bytes(mut s, producer)? }
     if id is .Projected { owner, action_idx, short_path, .. } {
-        if s.ready.contains(id) { return }
+        if s.ready.contains(id) { return false }
         let parent = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() }
-        if s.ready.contains(parent) { return }
+        if s.ready.contains(parent) {
+            if !s.values.contains(id) { project(mut s, id)? }
+            return false
+        }
         let present = if s.values.get_view(id) is .Some(value) {
             let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
             bytes_available(s, key, value)?
         } else { false }
         if present {
             let _ = s.ready.insert(id.clone())
-            return
+            return false
         }
-        return ensure_bytes(mut s, parent)?
+        let changed = ensure_bytes(mut s, parent)?
+        if changed {
+            let _ = s.values.remove(id)
+            project(mut s, id)?
+        }
+        return changed
     }
     if id is .Source { .. } {
         // A source cache hit needs no bytes until a consuming action actually runs.
-        let .Some(path) = s.sources.remove(id) else { return }
+        let .Some(path) = s.sources.remove(id) else { return false }
         let value = s.values.get_view(id) ?? fail weld.error.msg("missing source $path")
         if !weld.cache.local.available(s.cas, value)? && weld.cache.local.capture(s.cas, path)? != value {
             fail weld.error.msg("source changed while building: $path")
         }
-        return
+        return false
     }
-    if s.ready.contains(id) { return }
+    if s.ready.contains(id) { return false }
     let .Declared { owner, action_idx, .. } = id else { fail weld.error.msg("expected declared artifact") }
     let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
     let value = s.values.get_view(id) ?? fail weld.error.msg("missing output ${id.canonical_rel_path()}")
     let _ = s.deferred.get_view(key) ?? fail weld.error.msg("missing producer ${key.display_short()}")
     if bytes_available(s, key, value)? {
         let _ = s.ready.insert(id.clone())
-        return
+        return false
     }
     let job = s.deferred.remove(key) ?? fail weld.error.msg("repeated recovery for ${key.display_short()}")
     let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+    let inputs_changed = false
     for input in job.inputs {
-        ensure_bytes(mut s, input)?
+        if ensure_bytes(mut s, input)? { inputs_changed = true }
         inputs.insert(input.clone(), s.values.get(input) ?? fail weld.error.msg("missing recovery input"))
     }
+    let digest = if inputs_changed { fingerprint(key, job.spec, inputs, false) } else { job.digest.clone() }
     let tsets: Map<str, weld.model.action.TSetNode> = Map.new()
     for node in job.tsets { tsets.insert(node.id.clone(), node.clone()) }
     let result = match job.spec.kind {
-        .Download { .. } | .Extract { .. } => weld.exec.download.execute(s.cas, job.spec, inputs, job.digest.sha256, s.offline)?
-        _ => weld.exec.local.execute(s.cas, owner, job.spec, inputs, tsets, job.digest.sha256)?
+        .Download { .. } | .Extract { .. } => weld.exec.download.execute(s.cas, job.spec, inputs, digest.sha256, s.offline)?
+        _ => weld.exec.local.execute(s.cas, owner, job.spec, inputs, tsets, digest.sha256)?
     }
     if result.exit_code != 0 { fail weld.error.msg("${key.display_short()} recovery failed: ${result.stderr}") }
+    let changed = false
     for output in job.spec.outputs {
         let artifact = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: output.short_path.clone() }
         let actual = result.outputs.get_view(output.short_path) ?? fail weld.error.msg("missing recovered output ${output.short_path}")
         if s.values.get_view(artifact) != .Some(actual) {
-            fail weld.error.msg("${key.display_short()} reproduced different bytes for ${output.short_path}; check undeclared inputs")
+            if !(job.spec.kind is .Run { .. }) {
+                fail weld.error.msg("${key.display_short()} reproduced different bytes for ${output.short_path}; check undeclared inputs")
+            }
+            s.values.insert(artifact.clone(), actual.to_owned())
+            changed = true
         }
         let _ = s.ready.insert(move artifact)
+    }
+    if changed || inputs_changed {
+        let updated_edges: Vec<weld.model.key.Edge> = []
+        for input in job.inputs {
+            let edge = s.revisions.get(input) ?? fail weld.error.msg("missing recovery edge")
+            edge.ordinal = updated_edges.len()
+            updated_edges.push(move edge)
+        }
+        let edge = s.ledger.record(key, job.old, std.json.encode(result), updated_edges)
+        for output in job.spec.outputs {
+            let artifact = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: output.short_path.clone() }
+            s.revisions.insert(move artifact, edge.clone())
+        }
+        let stale: Vec<weld.model.action.ArtifactId> = []
+        for cached_id in s.values.keys_view() {
+            if cached_id is .Projected { owner: o, action_idx: i, .. } && o == owner && i == action_idx { stale.push(cached_id.clone()) }
+        }
+        for cached_id in stale { let _ = s.values.remove(cached_id) }
     }
     if job.remote { s.build.stats.cache_remote_hits -= 1 } else { s.build.stats.cache_local_hits -= 1 }
     s.build.stats.evictions_recovered += 1
     s.build.stats.actions_executed += 1
     if s.upload && (s.upload_all || s.frontier.contains(key.encode())) && !job.spec.local_only && s.client is .Some(client) {
-        weld.cache.remote.upload(client, s.cas, job.digest, result)?
+        weld.cache.remote.upload(client, s.cas, digest, result)?
+    }
+    changed
+}
+
+/// Refreshes `inputs` and `edges` after an evicted producer returned new bytes.
+priv fn refresh_inputs(mut s: Session, ids: [weld.model.action.ArtifactId], mut inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mut edges: Vec<weld.model.key.Edge>) fails { weld.error.WeldError } {
+    inputs.clear()
+    edges.clear()
+    for id in ids {
+        project(mut s, id)?
+        let edge = s.revisions.get(id) ?? fail weld.error.msg("missing producer: ${id.canonical_rel_path()}")
+        edge.ordinal = edges.len()
+        edges.push(move edge)
+        inputs.insert(id.clone(), s.values.get(id) ?? fail weld.error.msg("missing input ${id.canonical_rel_path()}"))
     }
 }
 

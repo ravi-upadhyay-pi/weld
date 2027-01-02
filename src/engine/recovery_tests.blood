@@ -25,7 +25,7 @@ test "ensure_bytes_projectedPresent_skipsParentAndMissingSibling" {
             project(mut session, proj_b)?
 
             // Act: ensure bytes for the present projection, then the missing projection.
-            ensure_bytes(mut session, proj_a)?
+            assert !ensure_bytes(mut session, proj_a)?
             let missing_result = try ensure_bytes(mut session, proj_b)
 
             // Assert: present projection succeeds without recursing to parent; missing falls back and fails.
@@ -33,5 +33,48 @@ test "ensure_bytes_projectedPresent_skipsParentAndMissingSibling" {
             assert !session.ready.contains(parent)
             assert missing_result.is_err()
         }
+    }
+}
+
+test "ensure_bytes_nondeterministicRun_updatesValueAndReturnsTrue" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        // Arrange: a cached `.Run` action whose CAS blob is missing and whose replay outputs new bytes.
+        let temp = std.r#test.TempDir.with_prefix("weld-recover-nondet")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cas = "${temp.path()}/cas"
+        let owner = weld.model.label.ConfiguredLabel {
+            target: weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "gen" },
+            config_id: "cfg",
+        }
+        let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx: 0 }
+        let artifact = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: 0, short_path: "out.txt" }
+        let old_digest = weld.model.digest.digest_bytes("old")
+        let spec = weld.model.action.ActionSpec {
+            category: "gen",
+            identifier: "gen",
+            kind: .Run {
+                cmd: weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal("printf new > \"$1\""), .Literal("sh"), .Artifact(artifact.clone())] },
+                env: [],
+                cwd: .None,
+                timeout_ms: .None,
+            },
+            outputs: [weld.model.action.DeclaredOutput { short_path: "out.txt", is_dir: false, executable: false }],
+        }
+        let session = Session { cas, delta: weld.changes.Delta {}, offline: true, strict: .Some(false) }
+        session.values.insert(artifact.clone(), .File { digest: old_digest.clone(), executable: false })
+        session.revisions.insert(artifact.clone(), weld.model.key.Edge { dep_key: key.encode(), ordinal: 0, observed_rev: 1 })
+        session.deferred.insert(key, Recipe { spec, inputs: [], digest: old_digest, tsets: [], remote: false })
+        session.build.stats.cache_local_hits = 1
+
+        // Act: recover the evicted output.
+        let changed = ensure_bytes(mut session, artifact.clone())?
+
+        // Assert: recovery accepts the new bytes, marks the artifact ready, and increments recovery stats.
+        assert changed
+        assert session.ready.contains(artifact)
+        let expected: weld.model.action.ArtifactValue = .File { digest: weld.model.digest.digest_bytes("new"), executable: false }
+        assert session.values.lookup(artifact) == .Some(expected)
+        assert session.build.stats.evictions_recovered == 1 && session.build.stats.actions_executed == 1 && session.build.stats.cache_local_hits == 0
     }
 }

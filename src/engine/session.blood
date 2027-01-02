@@ -525,7 +525,7 @@ priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roo
             weld.cache.local.materialize(s.cas, weld.cache.local.capture(s.cas, src)?, path)?
         }
     } else {
-        ensure_bytes(mut s, id)?
+        let _ = ensure_bytes(mut s, id)?
         let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
         let _ = s.within_root("$root/weld-out", path)?
         s.load_output_stamps(mut db)?
@@ -824,7 +824,9 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         inputs.insert(id.clone(), s.values.get(id) ?? fail weld.error.msg("missing input ${id.canonical_rel_path()}"))
     }
     if declared.kind is .Dynamic { inputs: manifest, .. } {
-        for id in manifest { ensure_bytes(mut s, id)? }
+        for id in manifest {
+            if ensure_bytes(mut s, id)? { inputs.insert(id.clone(), s.values.get(id) ?? fail weld.error.msg("missing input ${id.canonical_rel_path()}")) }
+        }
         let modules = plan.modules.get_view(step.owner) ?? fail weld.error.msg("missing dynamic module")
         let expansion = weld.engine.dynamic.expand(step.owner, declared, s.cas, inputs, step.index, modules)?
         s.run_callback(mut db, roots, step, declared, expansion, options)?
@@ -851,7 +853,15 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
                 discovery = fingerprint(key, spec, inputs, false)
             }
         }
-        for id in step.inputs { ensure_bytes(mut s, id)? }
+        let map_changed = false
+        for id in step.inputs {
+            if ensure_bytes(mut s, id)? { map_changed = true }
+        }
+        if map_changed {
+            refresh_inputs(mut s, step.inputs, mut inputs, mut edges)?
+            scope = fingerprint(key, spec, inputs, true)
+            discovery = fingerprint(key, spec, inputs, false)
+        }
         return .Mapped { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, scope: scope.sha256, discovery: discovery.sha256, options: options.clone() }
     }
     let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
@@ -881,13 +891,29 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     }
     if hit is .Some(cached) {
         if !spec.outputs.is_empty() {
-            s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: cached.remote })
+            s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), old: pending.old.clone(), remote: cached.remote })
         }
         pending.exact_hit = cached.exact
         s.finish(pending, cached.result, true)?
         return .Done
     }
-    for id in step.inputs { ensure_bytes(mut s, id)? }
+    let recovered_change = false
+    for id in step.inputs {
+        if ensure_bytes(mut s, id)? { recovered_change = true }
+    }
+    if recovered_change {
+        refresh_inputs(mut s, step.inputs, mut inputs, mut pending.edges)?
+        digest = fingerprint(key, spec, inputs, false)
+        pending.digest = digest.clone()
+        if !rerun && s.lookup(mut db, pending.old, digest, spec)? is .Some(cached) {
+            if !spec.outputs.is_empty() {
+                s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), old: pending.old.clone(), remote: cached.remote })
+            }
+            pending.exact_hit = cached.exact
+            s.finish(pending, cached.result, true)?
+            return .Done
+        }
+    }
     if spec.kind is .Download { .. } {
         return .Download { cas: s.cas.clone(), spec, inputs, offline: options.globals.offline, pending }
     }
