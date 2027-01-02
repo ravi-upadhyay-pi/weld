@@ -6,7 +6,7 @@ priv fn owner() -> weld.model.label.ConfiguredLabel {
 }
 
 test "executeJob_parallelCommands_returnsSubmissionOrder" {
-    provide { std.sys.Host, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let root = std.r#test.tmp_root()?
         let jobs: Vec<Job> = []
         for name in ["one", "two", "three"] {

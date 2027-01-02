@@ -29,7 +29,7 @@ pub fn execute(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.mo
                         }
                     }
                 }
-                weld.cache.local.put_bytes(cas, data)?
+                weld.cache.local.put_bytes_with_mode(cas, data, output.executable)?
             }
             .File { digest: blob, executable: output.executable }
         }

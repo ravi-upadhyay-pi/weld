@@ -73,14 +73,20 @@ pub fn immutable_closure(nodes: Map<str, Node>, active: Set<str>) -> Set<str> {
     result
 }
 
+@derive(Copy, Eq)
+pub enum OwnerScope {
+    Active
+    External
+}
+
 /// True when an action's outputs are reconstructible from its inputs (or verified download URL).
-pub fn is_pure_action(spec: weld.model.action.ActionSpec, strict: bool, input_count: u64) -> bool {
+pub fn is_pure_action(spec: weld.model.action.ActionSpec, input_count: u64, scope: OwnerScope = .Active) -> bool {
     if spec.local_only || spec.outputs.is_empty() { return false }
     let has_inputs = input_count > 0
     match spec.kind {
         .Download { .. } => true
-        .Extract { .. } | .Copy { .. } | .Tree { .. } => has_inputs
-        .Run { .. } => strict && has_inputs && spec.host_tools.len() == 0 && spec.runtime.is_empty()
+        .Write { .. } => scope is .External
+        .Extract { .. } | .Copy { .. } | .Tree { .. } | .Run { .. } => has_inputs
         _ => false
     }
 }

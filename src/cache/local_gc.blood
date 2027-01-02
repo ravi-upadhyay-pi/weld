@@ -6,31 +6,52 @@ pub struct SweepStats {
     pub bytes_removed: u64 = 0
 }
 
-/// Extend the live frontier with blob hashes, not the inline symlink targets.
-pub fn mark(mut live: Set<str>, value: weld.model.action.ArtifactValue) {
+pub struct LiveBlobs {
+    pub sha: Set<str>
+    pub exec: Set<str>
+}
+
+pub fn LiveBlobs.new() -> LiveBlobs {
+    LiveBlobs { sha: Set.new(), exec: Set.new() }
+}
+
+pub fn LiveBlobs.insert(mut live: LiveBlobs, hash: str, executable: bool) {
+    if executable && !(std.os.target() is .Windows) {
+        let _ = live.exec.insert(hash.clone())
+    } else {
+        let _ = live.sha.insert(hash.clone())
+    }
+}
+
+pub fn LiveBlobs.contains(live: LiveBlobs, hash: str, executable: bool) -> bool {
+    if executable && !(std.os.target() is .Windows) { live.exec.contains(hash) } else { live.sha.contains(hash) }
+}
+
+/// Extend the live frontier with blob hashes per bucket, not inline symlink targets.
+pub fn mark(mut live: LiveBlobs, value: weld.model.action.ArtifactValue) {
     match value {
-        .File { digest, .. } => { let _ = live.insert(digest.sha256.clone()) }
+        .File { digest, executable } => live.insert(digest.sha256, executable)
         .Directory { manifest } => {
             for entry in manifest.entries {
-                if entry.symlink_target.is_none() { let _ = live.insert(entry.digest.sha256.clone()) }
+                if entry.symlink_target.is_none() { live.insert(entry.digest.sha256, entry.executable) }
             }
         }
     }
 }
 
 /// Run with writers quiescent; leave temporary files and unrelated entries alone.
-pub fn prune_unreferenced(root: str, live: Set<str>) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn prune_unreferenced(root: str, live: LiveBlobs) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
     sweep(root, live, .None)?
 }
 
 pub fn sweep_stale(root: str, days: u64) -> SweepStats needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
-    sweep(root, Set.new(), .Some((std.sys.Clock.wall(), days)))?
+    sweep(root, LiveBlobs.new(), .Some((std.sys.Clock.wall(), days)))?
 }
 
-priv fn sweep(root: str, live: Set<str>, age: Option<(std.time.Timestamp, u64)>) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn sweep(root: str, live: LiveBlobs, age: Option<(std.time.Timestamp, u64)>) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
     let stats = SweepStats {}
-    sweep_bucket("$root/sha256", live, age, mut stats)?
-    sweep_bucket("$root/exec", live, age, mut stats)?
+    sweep_bucket("$root/sha256", live.sha, age, mut stats)?
+    sweep_bucket("$root/exec", live.exec, age, mut stats)?
     stats
 }
 

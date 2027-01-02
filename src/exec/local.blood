@@ -2,7 +2,7 @@ namespace weld.exec.local
 
 /// Execute a trusted local action. Staging is not an OS sandbox. Nonzero exits
 /// return captured streams without publishing any outputs.
-pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
+pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let root = if spec.kind is .Run { .. } {
         std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
     } else { "" }
@@ -10,13 +10,13 @@ pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.mod
 }
 
 /// Use a pre-resolved temporary root so workers need no access to the environment.
-pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str, cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
+pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str, cgroup: Option<str> = .None, cgroup_resolved: bool = false, trash_dir: str = "") -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.os.Libc, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let result = weld.model.action.ActionResult { outputs: Map.new(), stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
     if spec.kind is .Run { cmd, env, cwd, timeout_ms } {
         let work_root = action_tmp_root(cas, tmp_root)
         let temp = std.r#test.TempDir.new_in(work_root, "w") catch { e => fail weld.error.from_io("create execution directory", e) }
         let temp_dir = std.r#test.TempDir.keep(move temp)
-        defer weld.exec.staging.remove_tree_quiet(temp_dir)
+        defer weld.exec.staging.discard_tree(temp_dir, trash_dir)
         let scratch_temp = if !(std.os.target() is .Windows) && !tmp_root.is_empty() && work_root.len() > tmp_root.len() {
             let t = std.r#test.TempDir.new_in(tmp_root, "w") catch { e => fail weld.error.from_io("create scratch directory", e) }
             std.r#test.TempDir.keep(move t)
@@ -58,7 +58,7 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
     result
 }
 
-priv fn action_tmp_root(cas: str, fallback: str) -> str needs { std.sys.Fs } {
+pub fn action_tmp_root(cas: str, fallback: str) -> str needs { std.sys.Fs } {
     if !cas.ends_with("/cas") || cas.len() <= 4 { return fallback.clone() }
     let parent = cas[0..cas.len() - 4]
     let cas_dev = path_dev(cas)

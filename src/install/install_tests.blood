@@ -24,7 +24,8 @@ test "install bundles runtime files and preserves literal arguments after source
         let target = tool([.Str("/bin/sh"), .Str("-c"), .Str(r#"/bin/cat "$1"; echo "$2:$3""#), .Str("sh"), .Artifact(file.clone()), .Str("a'b")])
 
         assert required(target)? == [file.clone()]
-        let _ = install(root, target, weld.cli.Options { bin_dir: bin.clone() })?
+        let installed = install(root, target, weld.cli.Options { bin_dir: bin.clone() })?
+        assert installed.contains("(sandbox: unsandboxed)")
         std.sys.Fs.remove("$root/data")?
         let cmd = std.sys.Command { args: ["two words"], ..std.sys.command("$bin/tool") }
         let output = std.sys.Process.run_status(cmd)?

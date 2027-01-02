@@ -12,7 +12,7 @@ priv struct Recipe {
 /// Ensures `id` has local bytes, returning `true` if replaying an evicted `.Run`
 /// producer yielded different bytes so callers refresh digests and edges.
 priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId) -> bool
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     if s.aliases.lookup(id) is .Some(producer) { return ensure_bytes(mut s, producer)? }
     if id is .Projected { owner, action_idx, short_path, .. } {

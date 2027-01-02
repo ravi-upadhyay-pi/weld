@@ -188,11 +188,6 @@ priv fn storage(mut m: Manifest, call: weld.lang.eval.Call) fails { weld.error.W
     let config = m.storage.clone()
     for (key, value) in call.args {
         match key {
-            "cas_retention" => config.cas_retention = match string(key, value)? {
-                "all" => .All
-                "frontier" => .Frontier
-                _ => fail weld.error.msg("cas_retention must be all or frontier")
-            }
             "upload_scope" => config.upload_scope = match string(key, value)? {
                 "all" => .All
                 "frontier" => .Frontier

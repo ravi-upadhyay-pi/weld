@@ -12,7 +12,7 @@ priv struct Graph {
 
 /// A graph may expose one checkout through several aliases. Conversely an
 /// ambiguous alias cannot be represented by the engine's flat root map.
-priv fn visit(mut g: Graph, dir: str, m: Manifest, scope: str) needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+priv fn visit(mut g: Graph, dir: str, m: Manifest, scope: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { weld.error.WeldError } {
     if !g.visited.insert(dir.clone()) { return }
     let old = if m.deps.is_empty() { Map.new<str, Pin>() } else { pins(dir)? }
     let children: Vec<(str, str)> = []

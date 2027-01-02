@@ -6,25 +6,97 @@ priv struct NodeRow {
     payload: str
 }
 
-/// With writers quiescent, sweep by age for positive days, otherwise by graph references.
-pub fn prune(root: str, mutable_repos: Set<str>, frontier: bool, stale_days: Option<u64>) -> str
+/// With writers quiescent, prune unreferenced/frontier blobs and optionally sweep by age.
+pub fn prune(root: str, mutable_repos: Set<str>, stale_days: Option<u64>) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
+    let stats = prune_inner(root, mutable_repos, stale_days, 0)?
+    let noun = if stats.entries_removed == 1 { "entry" } else { "entries" }
+    "Removed ${stats.entries_removed} cache $noun (${format_bytes(stats.bytes_removed)})\n"
+}
+
+@derive(Copy, Eq)
+pub enum PruneTrigger {
+    Scheduled
+    Force
+}
+
+/// Returns true when a frontier prune is forced or the daily stale sweep interval has elapsed.
+pub fn is_prune_due(root: str, stale_days: u64, force_frontier: bool) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
+    if force_frontier { return true }
+    stale_days > 0 && sweep_due("$root/weld-out/.last_sweep", std.sys.Clock.wall())?
+}
+
+/// Runs frontier pruning and/or daily stale sweeping only when forced or due, avoiding work otherwise.
+pub fn prune_if_due(root: str, mutable_repos: Set<str>, trigger: PruneTrigger, stale_days: u64, min_vacuum_bytes: u64) -> weld.cache.local.SweepStats
+    needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
+    let out = "$root/weld-out"
+    let stamp = "$out/.last_sweep"
+    let now = std.sys.Clock.wall()
+    let stale_due = if stale_days > 0 { sweep_due(stamp, now)? } else { false }
+    if !(trigger is .Force) && !stale_due { return weld.cache.local.SweepStats {} }
+    let days: Option<u64> = if stale_due { .Some(stale_days) } else { .None }
+    let stats = prune_inner(root, mutable_repos, days, min_vacuum_bytes)?
+    if stale_due && (std.sys.Fs.exists("$out/cas") catch { e => fail weld.error.from_io("$out/cas", e) }) {
+        std.sys.Fs.write_atomic(stamp, "${now.ns}") catch { e => fail weld.error.from_io(stamp, e) }
+    }
+    stats
+}
+
+/// Formats `bytes` using binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB"]
+    let unit: u64 = 1024
+    for i in 0..units.len() {
+        let whole = bytes / unit
+        let tenth = ((bytes % unit) * 10 + unit / 2) / unit
+        let w = whole + tenth / 10
+        let t = tenth % 10
+        if w < 1024 || i + 1 == units.len() { return "$w.$t ${units[i]}" }
+        unit *= 1024
+    }
+    "$bytes B"
+}
+
+priv fn sweep_due(stamp: str, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let exists = std.sys.Fs.exists(stamp) catch { e => fail weld.error.from_io(stamp, e) }
+    if !exists { return true }
+    let bytes = std.sys.Fs.read(stamp) catch { e => fail weld.error.from_io(stamp, e) }
+    let .Ok(raw) = try std.text.from_utf8(bytes) else { return true }
+    let parsed: Option<i64> = try std.num.parse_i64(raw.trim())
+    let .Some(prev) = parsed else { return true }
+    now.ns >= prev && now.ns - prev >= 86_400_000_000_000
+}
+
+priv fn prune_inner(root: str, mutable_repos: Set<str>, stale_days: Option<u64>, min_vacuum_bytes: u64) -> weld.cache.local.SweepStats
     needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
     let out = "$root/weld-out"
     let cas = "$out/cas"
     let db_path = "$out/graph.db"
-    let stats = if !managed(out, .Dir)? || !managed(cas, .Dir)? || !has_cas_buckets(cas)? {
-        weld.cache.local.SweepStats {}
-    } else if stale_days is .Some(days) && days > 0 {
-        let swept = weld.cache.local.sweep_stale(cas, days)?
-        prune_action_cache(db_path, cas, .None)?
-        swept
-    } else if frontier || stale_days.is_some() {
-        let live = references(db_path, mutable_repos, frontier)?
-        let swept = weld.cache.local.prune_unreferenced(cas, live)?
-        prune_action_cache(db_path, cas, .Some(live))?
-        swept
-    } else { weld.cache.local.SweepStats {} }
-    "Removed ${stats.entries_removed} cache entries (${stats.bytes_removed} bytes)\n"
+    if !managed(out, .Dir)? || !managed(cas, .Dir)? || !has_cas_buckets(cas)? { return weld.cache.local.SweepStats {} }
+    let stale_limit: Option<u64> = if stale_days is .Some(days) && days > 0 { .Some(days) } else { .None }
+    let stats = weld.cache.local.SweepStats {}
+    if managed(db_path, .File)? {
+        let db = weld.store.graph.open(db_path) catch { e => fail weld.error.msg("open build graph: $e") }
+        defer bsqlite.Database.close(move db)
+        let refs = references(mut db, mutable_repos)?
+        add_stats(mut stats, weld.cache.local.prune_unreferenced(cas, refs)?)
+        let live: Option<weld.cache.local.LiveBlobs> = .Some(move refs)
+        if stale_limit is .Some(days) {
+            add_stats(mut stats, weld.cache.local.sweep_stale(cas, days)?)
+            live = .None
+        }
+        prune_action_cache(mut db, cas, live, min_vacuum_bytes)?
+    } else {
+        add_stats(mut stats, weld.cache.local.prune_unreferenced(cas, weld.cache.local.LiveBlobs.new())?)
+    }
+    stats
+}
+
+priv fn add_stats(mut total: weld.cache.local.SweepStats, delta: weld.cache.local.SweepStats) {
+    total.entries_removed += delta.entries_removed
+    total.bytes_removed += delta.bytes_removed
 }
 
 priv fn has_cas_buckets(cas: str) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -41,18 +113,10 @@ priv fn managed(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } 
     true
 }
 
-priv fn references(path: str, mutable_repos: Set<str>, frontier: bool) -> Set<str> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let live: Set<str> = Set.new()
-    if !managed(path, .File)? { return live }
-    let db = weld.store.graph.open(path) catch { e => fail weld.error.msg("open build graph: $e") }
-    defer bsqlite.Database.close(move db)
+priv fn references(mut db: bsqlite.Database, mutable_repos: Set<str>) -> weld.cache.local.LiveBlobs needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let live = weld.cache.local.LiveBlobs.new()
     let src_kind = weld.model.key.KeyKind.SourceFile.as_i64()
     let act_kind = weld.model.key.KeyKind.ActionExec.as_i64()
-    if !frontier {
-        let rows = query_nodes(mut db, "SELECT id, kind, payload FROM nodes WHERE kind IN (?, ?)", [.Int(src_kind), .Int(act_kind)])?
-        for row in rows { mark_node(mut live, row)? }
-        return move live
-    }
     let pub_kind = weld.model.key.KeyKind.Published.as_i64()
     let ret_kind = weld.model.key.KeyKind.Retention.as_i64()
     let rows = query_nodes(mut db, "SELECT id, kind, payload FROM nodes WHERE kind IN (?, ?, ?, ?)", [.Int(src_kind), .Int(act_kind), .Int(pub_kind), .Int(ret_kind)])?
@@ -91,7 +155,7 @@ priv fn query_action_edges(mut db: bsqlite.Database, act_kind: i64) -> Map<str, 
     move deps
 }
 
-priv fn mark_node(mut live: Set<str>, row: NodeRow) fails { weld.error.WeldError } {
+priv fn mark_node(mut live: weld.cache.local.LiveBlobs, row: NodeRow) fails { weld.error.WeldError } {
     match row.kind {
         .ActionExec => {
             let result = std.json.decode<weld.model.action.ActionResult>(row.payload) ?? fail weld.error.msg("invalid cached action: ${row.id}")
@@ -141,10 +205,7 @@ priv fn frontier_keys(rows: Vec<NodeRow>, deps_by_owner: Map<str, Vec<str>>, act
     weld.engine.frontier.retain(nodes, active, requested)
 }
 
-priv fn prune_action_cache(db_path: str, cas: str, live: Option<Set<str>>) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    if !managed(db_path, .File)? { return }
-    let db = weld.store.graph.open(db_path) catch { e => fail weld.error.msg("open build graph: $e") }
-    defer bsqlite.Database.close(move db)
+priv fn prune_action_cache(mut db: bsqlite.Database, cas: str, live: Option<weld.cache.local.LiveBlobs>, min_vacuum_bytes: u64) needs { std.sys.Fs } fails { weld.error.WeldError } {
     let ac_kind = weld.model.key.KeyKind.ActionCache.as_i64()
     let rows = db.query_params("SELECT id, payload FROM nodes WHERE kind = ?", [.Int(ac_kind)]) catch {
         e => fail weld.error.msg("read action cache: $e")
@@ -164,21 +225,35 @@ priv fn prune_action_cache(db_path: str, cas: str, live: Option<Set<str>>) needs
                 let _ = tx.exec_params("DELETE FROM nodes WHERE id=?", [key])?
             }
         } catch { e => fail weld.error.msg("prune action cache: $e") }
-    } else {
-        let free = db.query("PRAGMA freelist_count") catch { e => fail weld.error.msg("read build graph freelist: $e") }
-        if free.rows.is_empty() || col_i64(free.rows[0], 0)? == 0 { return }
+    }
+    if !(min_vacuum_bytes == 0 && !dead.is_empty()) {
+        let free_pages = pragma_u64(mut db, "PRAGMA freelist_count")?
+        if free_pages == 0 { return }
+        if min_vacuum_bytes > 0 && free_pages * pragma_u64(mut db, "PRAGMA page_size")? < min_vacuum_bytes { return }
     }
     let _ = db.exec("VACUUM") catch { e => fail weld.error.msg("vacuum build graph: $e") }
 }
 
-priv fn action_result_dead(result: weld.model.action.ActionResult, cas: str, live: Option<Set<str>>) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let hashes: Set<str> = Set.new()
+priv fn pragma_u64(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let rows = db.query(sql) catch { e => fail weld.error.msg("read build graph pragma: $e") }
+    if rows.rows.is_empty() { return 0 }
+    let value = col_i64(rows.rows[0], 0)?
+    if value > 0 { value.to_u64() } else { 0 }
+}
+
+priv fn action_result_dead(result: weld.model.action.ActionResult, cas: str, live: Option<weld.cache.local.LiveBlobs>) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let blobs = weld.cache.local.LiveBlobs.new()
     for name in result.outputs.keys_view() {
-        if result.outputs.get_view(name) is .Some(value) { weld.cache.local.mark(mut hashes, value) }
+        if result.outputs.get_view(name) is .Some(value) { weld.cache.local.mark(mut blobs, value) }
     }
+    if bucket_missing(cas, blobs.sha, live, false)? { return true }
+    bucket_missing(cas, blobs.exec, live, true)?
+}
+
+priv fn bucket_missing(cas: str, hashes: Set<str>, live: Option<weld.cache.local.LiveBlobs>, executable: bool) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
     for hash in hashes.items_view() {
         match live {
-            .Some(kept) => if !kept.contains(hash) { return true }
+            .Some(kept) => if !kept.contains(hash, executable) { return true }
             .None => if weld.cache.local.exists_blob(cas, hash, .None)?.is_none() { return true }
         }
     }

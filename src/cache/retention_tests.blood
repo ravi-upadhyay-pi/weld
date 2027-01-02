@@ -70,9 +70,7 @@ test "frontier retains workspace, root and direct external inputs but not transi
             weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
         }
 
-        let _ = prune("/repo", workspace, false, .Some(0))?
-        assert weld.cache.local.available(cas, hidden)?
-        let _ = prune("/repo", workspace, true, .None)?
+        let _ = prune("/repo", workspace, .None)?
 
         assert weld.cache.local.available(cas, app)?
         assert weld.cache.local.available(cas, consumer)?
@@ -82,18 +80,25 @@ test "frontier retains workspace, root and direct external inputs but not transi
     }
 }
 
-test "stale zero prunes orphans immediately while positive days protect fresh blobs" {
+test "prune_dropsOrphansWithoutCreatingGraphAndKeepsFreshLive" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let value = blob("orphan")?
         let repos: Set<str> = Set.new()
         let cas = "/repo/weld-out/cas"
 
-        let _ = prune("/repo", repos, false, .Some(14))?
-        assert weld.cache.local.available(cas, value)?
-        let _ = prune("/repo", repos, false, .Some(0))?
+        let _ = prune("/repo", repos, .Some(14))?
 
         assert !weld.cache.local.available(cas, value)?
         assert !std.sys.Fs.exists("/repo/weld-out/graph.db")?
+
+        let live = blob("live")?
+        let _ = {
+            let db = weld.store.graph.open("/repo/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], [entry(action("", "app"), live, [])], "baseline")?
+        }
+        let _ = prune("/repo", repos, .Some(14))?
+        assert weld.cache.local.available(cas, live)?
     }
 }
 
@@ -106,7 +111,7 @@ test "positive stale age removes old blobs but leaves non-CAS entries alone" {
         std.sys.write_text(extra, "keep")?
         std.sys.Clock.TestControl.advance(std.time.seconds(15 * 86400))
 
-        let _ = prune("/repo", Set.new(), false, .Some(14))?
+        let _ = prune("/repo", Set.new(), .Some(14))?
 
         assert !weld.cache.local.available(cas, value)?
         assert std.sys.Fs.read_text(extra)? == "keep"
@@ -123,7 +128,7 @@ test "prune refuses a symlinked CAS directory" {
         std.sys.Fs.make_dir_all("$root/weld-out")?
         std.sys.Fs.symlink(outside, "$root/weld-out/cas")?
 
-        let result = try prune(root, Set.new(), false, .Some(0))
+        let result = try prune(root, Set.new(), .Some(0))
 
         assert result.is_err()
         assert weld.cache.local.get_bytes(outside, digest)? == std.bytes.of_str("protected")
@@ -149,7 +154,7 @@ test "prune_missingRetentionMetadata_conservativelyRetainsExternalInputs" {
         }
 
         // Act: prune in frontier mode without retention metadata.
-        let _ = prune("/repo", Set.new(), true, .None)?
+        let _ = prune("/repo", Set.new(), .None)?
 
         // Assert: unknown purity conservatively keeps ext:lib and its direct input hidden.
         assert weld.cache.local.available(cas, consumer)?
@@ -184,11 +189,11 @@ test "prune_workspaceRepoRemoved_dropsInternalIntermediatesAndKeepsBoundary" {
         let _ = with_lib.insert("lib")
 
         // Act: prune while lib is active in workspace, then after removing lib from workspace.
-        let _ = prune("/repo", with_lib, true, .None)?
+        let _ = prune("/repo", with_lib, .None)?
         assert weld.cache.local.available(cas, lib_src)?
         assert weld.cache.local.available(cas, lib_mid)?
         assert weld.cache.local.available(cas, lib_out)?
-        let _ = prune("/repo", Set.new(), true, .None)?
+        let _ = prune("/repo", Set.new(), .None)?
 
         // Assert: lib internals are pruned while boundary lib:out and root stay.
         assert !weld.cache.local.available(cas, lib_src)?
@@ -220,7 +225,7 @@ test "prune_publishedPureOutput_retainsOutputAndDirectDepOnly" {
         }
 
         // Act: prune in frontier mode.
-        let _ = prune("/repo", Set.new(), true, .None)?
+        let _ = prune("/repo", Set.new(), .None)?
 
         // Assert: published tool and direct dep ex stay; transitive download drops.
         assert !weld.cache.local.available(cas, dl)?
@@ -265,15 +270,75 @@ test "prune_staleZero_skipsTargetAnalysisPrunesDeadActionCacheAndSweepsExecOnly"
         }
 
         // Act: prune orphans with only exec/ present on POSIX.
-        let msg = prune(root, Set.new(), false, .Some(0))?
+        let msg = prune(root, Set.new(), .Some(0))?
 
         // Assert: orphan exec blob and dead ActionCache row are removed; live pair remains.
-        assert msg == "Removed 1 cache entries (9 bytes)\n"
+        assert msg == "Removed 1 cache entry (9 B)\n"
         assert weld.cache.local.available(cas, live_val)?
         assert !weld.cache.local.available(cas, dead_val)?
         let db = weld.store.graph.open(db_path)?
         defer bsqlite.Database.close(move db)
         assert weld.store.graph.node(mut db, live_ac.encode())?.is_some()
         assert weld.store.graph.node(mut db, dead_ac.encode())?.is_none()
+    }
+}
+
+test "prune_frontierAndPositiveStale_dropsFreshNonFrontierAndOldLive" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // Arrange: create an old live blob, advance 15 days, then create a fresh non-frontier blob.
+        let cas = "/repo/weld-out/cas"
+        let old_live = blob("old-live")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(15 * 86400))
+        let fresh_drop = blob("fresh")?
+        let entries = [
+            entry(action("", "dl"), fresh_drop, []),
+            entry(action("", "ex"), old_live, [action("", "dl")]),
+            entry(action("", "app"), old_live, [action("", "ex")]),
+            retention_entry([action("", "dl"), action("", "ex"), action("", "app")]),
+            published_entry("", "app", ["file"]),
+        ]
+        let _ = {
+            let db = weld.store.graph.open("/repo/weld-out/graph.db")?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
+        }
+
+        // Act: prune with both frontier and stale_days=14.
+        let msg = prune("/repo", Set.new(), .Some(14))?
+
+        // Assert: both blobs are removed (fresh by frontier, old by age).
+        assert msg == "Removed 2 cache entries (13 B)\n"
+        assert !weld.cache.local.available(cas, fresh_drop)?
+        assert !weld.cache.local.available(cas, old_live)?
+    }
+}
+
+test "format_bytes_ranges_usesBinaryUnits" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(1023) == "1023 B"
+    assert format_bytes(1024) == "1.0 KiB"
+    assert format_bytes(1536) == "1.5 KiB"
+    assert format_bytes(1048575) == "1.0 MiB"
+    assert format_bytes(1073741824) == "1.0 GiB"
+}
+
+test "prune_if_due_respectsStampAndRunsWhenDue" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        // Arrange: place an old blob in CAS with a recent .last_sweep stamp.
+        let cas = "/repo/weld-out/cas"
+        let old = blob("stale")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(15 * 86400))
+        std.sys.write_text("/repo/weld-out/.last_sweep", "${std.sys.Clock.wall().ns}")?
+
+        // Act: skip when not forced and not due; advance 1 day and run when due.
+        let skipped = prune_if_due("/repo", Set.new(), .Scheduled, 14, 0)?
+        assert skipped.entries_removed == 0 && weld.cache.local.available(cas, old)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(86400))
+        let swept = prune_if_due("/repo", Set.new(), .Scheduled, 14, 0)?
+
+        // Assert: due sweep removes old blob and refreshes stamp.
+        assert swept.entries_removed == 1 && swept.bytes_removed == 5
+        assert !weld.cache.local.available(cas, old)?
+        assert std.sys.Fs.exists("/repo/weld-out/.last_sweep")?
     }
 }

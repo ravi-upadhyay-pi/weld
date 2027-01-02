@@ -125,7 +125,7 @@ priv fn commit(bin: str, name: str, request: Option<Request>, force: bool) -> st
             std.sys.Fs.link_os(std.path.OsPath.from_str(dest), std.path.OsPath.from_str("$stage/old"))?
         }
         std.sys.Fs.rename("$stage/bin", dest)?
-        "Installed $name at $dest\n"
+        "Installed $name at $dest (sandbox: unsandboxed)\n"
     } else {
         if old.is_none() { fail weld.error.msg("'$name' is not installed") }
         if exists { std.sys.Fs.rename(dest, "$stage/old")? }

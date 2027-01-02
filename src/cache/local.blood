@@ -58,8 +58,18 @@ pub fn stage(root: str, value: weld.model.action.ArtifactValue, path: str) needs
 
 /// Like `stage`, reusing `dirs` to skip redundant `make_dir_all` calls across a staging root.
 pub fn stage_cached(root: str, value: weld.model.action.ArtifactValue, path: str, mut dirs: Set<str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let replacing = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
-    if replacing { return materialize_with(root, value, path)? }
+    stage_into(root, value, path, mut dirs, false)?
+}
+
+/// Like `stage_cached`, skipping `exists` checks when targeting a brand-new empty directory.
+pub fn stage_fresh(root: str, value: weld.model.action.ArtifactValue, path: str, mut dirs: Set<str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    stage_into(root, value, path, mut dirs, true)?
+}
+
+priv fn stage_into(root: str, value: weld.model.action.ArtifactValue, path: str, mut dirs: Set<str>, fresh: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !fresh && (std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }) {
+        return materialize_with(root, value, path)?
+    }
     if value is .File { digest, executable } {
         restore_link(root, digest, executable, path, mut dirs)?
         return
@@ -342,16 +352,10 @@ priv fn restore_link(root: str, digest: weld.model.digest.Digest, executable: bo
     let .Some(source) = ensure_bucket_blob(root, digest, executable)? else {
         return restore_copy(root, digest, executable, path)?
     }
+    let parent = std.path.parent(path) ?? "."
+    if !dirs.contains(parent) { ensure_dir(parent, mut dirs)? }
     match try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path)) {
         .Ok(_) => ()
-        .Err(e) if e.kind is .NotFound => {
-            let parent = std.path.parent(path) ?? "."
-            ensure_dir(parent, mut dirs)?
-            if (try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))) is .Err(err) {
-                if is_link_fallback(err.kind) { return restore_copy(root, digest, executable, path)? }
-                fail weld.error.from_io("link '$source' -> '$path'", err)
-            }
-        }
         .Err(e) if is_link_fallback(e.kind) => return restore_copy(root, digest, executable, path)?
         .Err(e) => fail weld.error.from_io("link '$source' -> '$path'", e)
     }

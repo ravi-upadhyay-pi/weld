@@ -14,11 +14,11 @@ pub fn hydrate(client: weld.cache.reapi.Client, cas: str, value: weld.model.acti
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs }
     fails { weld.error.WeldError } {
     match value {
-        .File { digest, .. } => ensure_blob(client, cas, digest)?
+        .File { digest, executable } => ensure_blob(client, cas, digest, executable)?
         .Directory { manifest } => {
             weld.cache.tree.validate(manifest)?
             for entry in manifest.entries {
-                if entry.symlink_target.is_none() && !ensure_blob(client, cas, entry.digest)? { return false }
+                if entry.symlink_target.is_none() && !ensure_blob(client, cas, entry.digest, entry.executable)? { return false }
             }
             true
         }
@@ -53,11 +53,11 @@ priv fn validate(spec: weld.model.action.ActionSpec, outputs: Map<str, weld.mode
     }
 }
 
-priv fn ensure_blob(client: weld.cache.reapi.Client, cas: str, digest: weld.model.digest.Digest) -> bool
+priv fn ensure_blob(client: weld.cache.reapi.Client, cas: str, digest: weld.model.digest.Digest, executable: bool) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs }
     fails { weld.error.WeldError } {
     if weld.cache.local.find_blob(cas, digest.sha256, .Some(digest.size_bytes))?.is_some() { return true }
     let .Some(bytes) = client.get_blob(digest)? else { return false }
-    let _ = weld.cache.local.put_bytes(cas, bytes)?
+    let _ = weld.cache.local.put_bytes_with_mode(cas, bytes, executable)?
     true
 }

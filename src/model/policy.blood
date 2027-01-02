@@ -53,16 +53,8 @@ pub enum CacheUploadScope {
     All
 }
 
-/// Controls which content-addressed blobs are retained locally.
-@derive(Copy, Eq, Hash, Show)
-pub enum CasRetention {
-    All
-    Frontier
-}
-
 @derive(Eq, Show)
 pub struct StorageConfig {
-    pub cas_retention: CasRetention = .All
     pub upload_scope: CacheUploadScope = .Frontier
     pub stale_days: u64 = 14
     pub remote_endpoint: Option<str> = .None

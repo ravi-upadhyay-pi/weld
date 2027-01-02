@@ -48,18 +48,18 @@ test "is_pure_action_allKinds_matchesContract" {
     let with_tool = weld.model.action.ActionSpec { host_tools: tools, ..run.clone() }
 
     // Act & Assert: only deterministic, non-local, output-producing actions with valid inputs are pure.
-    assert is_pure_action(dl, false, 0)
-    assert !is_pure_action(local, true, 1)
-    assert !is_pure_action(no_out, true, 1)
-    assert is_pure_action(ex, false, 1) && !is_pure_action(ex, true, 0)
-    assert is_pure_action(cp, false, 1) && !is_pure_action(cp, true, 0)
-    assert is_pure_action(tr, false, 1) && !is_pure_action(tr, true, 0)
-    assert is_pure_action(run, true, 1)
-    assert !is_pure_action(run, false, 1)
-    assert !is_pure_action(run, true, 0)
-    assert !is_pure_action(with_runtime, true, 1)
-    assert !is_pure_action(with_tool, true, 1)
-    assert !is_pure_action(wr, true, 1)
+    assert is_pure_action(dl, 0)
+    assert !is_pure_action(local, 1)
+    assert !is_pure_action(no_out, 1)
+    assert is_pure_action(ex, 1) && !is_pure_action(ex, 0)
+    assert is_pure_action(cp, 1) && !is_pure_action(cp, 0)
+    assert is_pure_action(tr, 1) && !is_pure_action(tr, 0)
+    assert is_pure_action(run, 1)
+    assert !is_pure_action(run, 0)
+    assert is_pure_action(with_runtime, 1)
+    assert is_pure_action(with_tool, 1)
+    assert !is_pure_action(wr, 1)
+    assert is_pure_action(wr, 1, .External)
 }
 
 test "retain_diamondPureClosure_keepsBoundaryAndDropsIntermediates" {

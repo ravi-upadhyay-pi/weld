@@ -53,8 +53,20 @@ priv fn dispatch(args: Vec<str>) -> str
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     if opt.command == "daemon" {
         if opt.args[0] == "serve" {
-            return weld.daemon.serve(d.repo_root) { dir, argv =>
-                provide { std.sys.Stdio.Capture } { weld.daemon.capture(try invoke(dir, argv, mut memo, mut res)) }
+            let post: Option<PostWork> = .None
+            return weld.daemon.serve(d.repo_root) { step =>
+                match step {
+                    .Run { cwd: dir, args: argv } => {
+                        provide { std.sys.Stdio.Capture } {
+                            weld.daemon.capture(try invoke_daemon(dir, argv, mut memo, mut res, mut post))
+                        }
+                    }
+                    .After => {
+                        let queued = std.mem.replace(mut post, .None)
+                        if move queued is .Some(work) { finish_post(mut res, move work) }
+                        weld.daemon.Response { output: "" }
+                    }
+                }
             }?
         }
         return weld.daemon.control(d.repo_root, opt.args[0])?
@@ -72,13 +84,37 @@ priv fn dispatch(args: Vec<str>) -> str
     execute(d, opt, mut memo, mut res)?
 }
 
+priv struct PostWork {
+    root: str
+    output_dir: str
+    persistence: str
+    stale_days: u64
+    locals: Map<str, str>
+    external_actions_executed: u64
+    retention_changed: bool
+    trash_dirs: Vec<str>
+}
+
 priv fn invoke(cwd: str, args: Vec<str>, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     execute(weld.repo.discover(cwd)?, weld.cli.parse(args)?, mut memo, mut res)?
 }
 
+priv fn invoke_daemon(cwd: str, args: Vec<str>, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources, mut post: Option<PostWork>) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    execute_with_post(weld.repo.discover(cwd)?, weld.cli.parse(args)?, mut memo, mut res, true, mut post)?
+}
+
 priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    let unused: Option<PostWork> = .None
+    execute_with_post(d, opt, mut memo, mut res, false, mut unused)?
+}
+
+priv fn execute_with_post(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources, defer_flush: bool, mut post: Option<PostWork>) -> str
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
@@ -92,8 +128,8 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
     // A command observes one checkout baseline and publishes one graph checkpoint.
     // The lock survives clean so waiters never end up holding different inodes.
     let output = "${d.repo_root}/weld-out"
-    let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
-    defer std.sys.Fs.close_quiet(move lock)
+    let lock: Option<std.os.Fd> = .Some(acquire(output) catch { e => fail weld.error.from_io(output, e) })
+    defer close_opt_fd(move lock)
     match opt.command {
         "state" if opt.args[0] == "flush" => { res.close_db(); return state(d.repo_root, "flush", "")? }
         "state" => { res.close_db(); return state(d.repo_root, opt.args[0], opt.args[1])? }
@@ -116,11 +152,14 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
         "build" | "test" | "run" | "install" => {}
         _ => fail weld.error.msg("unsupported command: ${opt.command}")
     }
-    let built = build(d, opt, mut memo, mut res)?
+    let can_defer = defer_flush && opt.out.is_empty() && (opt.command == "build" || opt.command == "test")
+    let (built, effective) = build_effective(d, opt, mut memo, mut res, can_defer)?
     if built.runnable is .Some(target) {
         weld.cli.write_stats(opt.globals.stats_json, built.stats)?
         if opt.command == "run" {
-            std.sys.Fs.lock(lock, .Unlock) catch { e => fail weld.error.from_io(output, e) }
+            if lock is .Some(fd) {
+                std.sys.Fs.lock(fd, .Unlock) catch { e => fail weld.error.from_io(output, e) }
+            }
             return weld.install.run(d.repo_root, target, opt.passthrough)?
         }
         return weld.install.install(d.repo_root, target, opt)?
@@ -129,29 +168,69 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
         if built.outputs.len() != 1 { fail weld.error.msg("--out requires one output file") }
         export_file(built.outputs[0].path, opt.out) catch { e => fail weld.error.from_io(opt.out, e) }
     }
-    weld.cli.render(built, opt)?
+    let rendered = try weld.cli.render(built, opt)
+    if can_defer {
+        let held = std.mem.replace(mut lock, .None)
+        if move held is .Some(fd) { res.hold_lock(move fd) }
+        post = .Some(PostWork {
+            root: d.repo_root.clone(), output_dir: output, persistence: opt.globals.persistence.clone(),
+            stale_days: effective.manifest.storage.stale_days,
+            locals: effective.manifest.locals.clone(),
+            external_actions_executed: built.external_actions_executed,
+            retention_changed: built.retention_changed,
+            trash_dirs: built.trash_dirs.clone()
+        })
+    } else {
+        for dir in built.trash_dirs { weld.exec.staging.remove_tree_quiet(dir) }
+    }
+    rendered?
 }
 
-priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> weld.engine.session.Build
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+priv fn close_opt_fd(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn finish_post(mut res: weld.engine.session.Resources, move work: PostWork) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    if (try res.flush_pending("${work.output_dir}/graph.db")) is .Err(e) {
+        std.sys.Stdio.eprintln("deferred flush failed: ${weld.error.format_error(e).trim()}")
+    }
+    if work.persistence != "on-demand" {
+        let force = work.external_actions_executed > 0 || work.retention_changed
+        if (try weld.cache.retention.is_prune_due(work.root, work.stale_days, force)) is .Ok(true) {
+            res.close_db()
+            let trigger: weld.cache.retention.PruneTrigger = if force { .Force } else { .Scheduled }
+            if (try weld.cache.retention.prune_if_due(work.root, weld.engine.frontier.active_repos(work.locals), trigger, work.stale_days, 16_777_216)) is .Err(e) {
+                std.sys.Stdio.eprintln("deferred prune failed: ${weld.error.format_error(e).trim()}")
+            }
+        }
+    }
+    res.release_lock()
+    for dir in work.trash_dirs { weld.exec.staging.remove_tree_quiet(dir) }
+}
+
+priv fn build_effective(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources, defer_flush: bool) -> (weld.engine.session.Build, weld.repo.Discovery)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let effective = apply_overrides(d, opt.globals)?
     let config = weld.engine.plan.Config.new(effective.manifest.config, opt.globals.config, effective.manifest.toolchains)?
     let roots = repositories(effective, opt.globals)?
-    let built = weld.engine.session.execute(effective, roots, opt, config, mut memo, mut res)?
-    if opt.globals.persistence != "on-demand" && effective.manifest.storage.cas_retention is .Frontier && built.stats.actions_executed > 0 { let _ = prune(effective, .None)? }
-    built
+    let built = weld.engine.session.execute(effective, roots, opt, config, mut memo, mut res, defer_flush)?
+    if !defer_flush && opt.globals.persistence != "on-demand" {
+        let trigger: weld.cache.retention.PruneTrigger = if built.external_actions_executed > 0 || built.retention_changed { .Force } else { .Scheduled }
+        let _ = weld.cache.retention.prune_if_due(effective.repo_root, weld.engine.frontier.active_repos(effective.manifest.locals), trigger, effective.manifest.storage.stale_days, 16_777_216)?
+    }
+    (built, effective)
 }
 
 priv fn prepare_run(cwd: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> weld.daemon.Program
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let d = weld.repo.discover(cwd)?
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     let output = "${d.repo_root}/weld-out"
     let lock = acquire(output) catch { e => fail weld.error.from_io(output, e) }
     defer std.sys.Fs.close_quiet(move lock)
-    let built = build(d, opt, mut memo, mut res)?
+    let (built, _) = build_effective(d, opt, mut memo, mut res, false)?
     let .Some(target) = built.runnable else { fail weld.error.msg("missing runnable target") }
     let command = weld.install.command(d.repo_root, target, opt.passthrough)?
     weld.daemon.Program { command, target: target.label.target.format(), outputs: built.outputs.map { entry => entry.path.clone() } }
@@ -186,7 +265,7 @@ priv fn apply_overrides(d: weld.repo.Discovery, globals: weld.cli.Globals) -> we
     changed
 }
 
-priv fn repositories(d: weld.repo.Discovery, globals: weld.cli.Globals) -> Map<str, str> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+priv fn repositories(d: weld.repo.Discovery, globals: weld.cli.Globals) -> Map<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     let roots = weld.repo.resolve(apply_overrides(d, globals)?, globals)?
     roots.insert("", d.repo_root.clone())
@@ -217,5 +296,5 @@ priv fn state(root: str, command: str, path: str) -> str needs { std.sys.Fs } fa
 }
 
 priv fn prune(d: weld.repo.Discovery, days: Option<u64>) -> str needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
-    weld.cache.retention.prune(d.repo_root, weld.engine.frontier.active_repos(d.manifest.locals), d.manifest.storage.cas_retention is .Frontier, days)?
+    weld.cache.retention.prune(d.repo_root, weld.engine.frontier.active_repos(d.manifest.locals), days)?
 }

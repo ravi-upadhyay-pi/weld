@@ -47,13 +47,13 @@ priv fn summary(build: weld.engine.session.Build, options: Options, mode: str, o
         let label = report.label.format()
         if mode == "interactive" || mode == "ci" || !report.passed {
             let status = if report.passed { "PASS" } else { "FAIL" }
-            text.push("$status $label (${report.duration_ms} ms)\n")
+            text.push("$status $label (${format_duration(report.duration_ms)})\n")
         }
         for verdict in report.cases {
             total += 1
             if verdict.passed {
                 if mode == "interactive" {
-                    let detail = if verdict.cached { "cached" } else { "${verdict.duration_ms} ms" }
+                    let detail = if verdict.cached { "cached" } else { format_duration(verdict.duration_ms) }
                     text.push("  PASS ${verdict.key} ($detail)\n")
                 }
                 continue
@@ -70,10 +70,20 @@ priv fn summary(build: weld.engine.session.Build, options: Options, mode: str, o
     if options.command == "test" { text.push(": ${total - failed}/$total passed") }
     if mode != "agent" {
         let stats = build.stats
-        text.push(" (${stats.actions_executed} actions, ${stats.cache_local_hits + stats.cache_remote_hits} cached, ${stats.duration_ms} ms)")
+        text.push(" (${stats.actions_executed} actions, ${stats.cache_local_hits + stats.cache_remote_hits} cached, ${format_duration(stats.duration_ms)})")
     }
     text.push("\n")
     text
+}
+
+priv fn format_duration(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 60000 {
+        let tenths = (ms + 50) / 100
+        if tenths < 600 { return "${tenths / 10}.${tenths % 10} s" }
+    }
+    let secs = (ms + 500) / 1000
+    "${secs / 60}m ${secs % 60}s"
 }
 
 pub fn write_stats(path: str, stats: weld.model.report.Stats) needs { std.sys.Fs } fails { weld.error.WeldError } {

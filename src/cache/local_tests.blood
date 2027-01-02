@@ -20,7 +20,7 @@ test "prune retains live tree blobs and drops unreachable files" {
         std.sys.write_text("/other", "unused")?
         let tree = capture("/cas", "/src")?
         let other = capture("/cas", "/other")?
-        let live: Set<str> = Set.new()
+        let live = LiveBlobs.new()
         mark(mut live, tree)
 
         let stats = prune_unreferenced("/cas", live)?
@@ -140,34 +140,52 @@ test "stage_sameFilesystem_hardlinksReadOnlyAndSeparatesExecMode" {
 
 test "prune_unreferenced_execMirrors_dropsOrphanAndKeepsLive" {
     provide { std.sys.Host } {
-        // Arrange: stage a live and an orphan executable mirror alongside their regular blobs.
+        // Arrange: store a live and an orphan executable blob.
         let temp = std.r#test.TempDir.with_prefix("weld-gc-exec")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.join("cas")?
-        let out = temp.join("out")?
-        let live_digest = put_bytes(root, "keep")?
-        let dead_digest = put_bytes(root, "drop")?
+        let live_digest = put_bytes_with_mode(root, "keep", true)?
+        let dead_digest = put_bytes_with_mode(root, "drop", true)?
         let live_exec = "$root/exec/${live_digest.sha256[0..2]}/${live_digest.sha256}"
         let dead_exec = "$root/exec/${dead_digest.sha256[0..2]}/${dead_digest.sha256}"
-        stage(root, .File { digest: live_digest.clone(), executable: true }, "$out/live")?
-        stage(root, .File { digest: dead_digest.clone(), executable: true }, "$out/dead")?
-        if std.os.target() is .Windows || std.os.target() is .MacOs {
-            let mode: u32 = if std.os.target() is .Windows { 0o644 } else { 0o555 }
-            write_blob_atomic(live_exec, "keep", mode, false)?
-            write_blob_atomic(dead_exec, "drop", mode, false)?
-        }
-        let live: Set<str> = Set.new()
+        let live = LiveBlobs.new()
         mark(mut live, .File { digest: live_digest.clone(), executable: true })
 
         // Act: prune unreferenced blobs.
         let stats = prune_unreferenced(root, live)?
 
-        // Assert: orphan blob and exec mirror are removed; live pair remains.
-        assert stats.entries_removed == 2 && stats.bytes_removed == 8
-        assert std.sys.Fs.exists(live_exec)?
-        assert !std.sys.Fs.exists(dead_exec)?
+        // Assert: orphan executable blob is removed; live remains.
+        assert stats.entries_removed == 1 && stats.bytes_removed == 4
+        if !(std.os.target() is .Windows) {
+            assert std.sys.Fs.exists(live_exec)?
+            assert !std.sys.Fs.exists(dead_exec)?
+        }
         assert available(root, .File { digest: live_digest, executable: true })?
         assert !available(root, .File { digest: dead_digest, executable: true })?
+    }
+}
+
+test "prune_unreferenced_execOnlyReference_dropsShaDuplicateAndKeepsExec" {
+    provide { std.sys.Host } {
+        if std.os.target() is .Windows { return }
+        // Arrange: place the same bytes in both sha256/ and exec/, referenced only as executable.
+        let temp = std.r#test.TempDir.with_prefix("weld-gc-dedup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let digest = put_bytes(root, "tool")?
+        let _ = put_bytes_with_mode(root, "tool", true)?
+        let sha_path = "$root/sha256/${digest.sha256[0..2]}/${digest.sha256}"
+        let exec_path = "$root/exec/${digest.sha256[0..2]}/${digest.sha256}"
+        let live = LiveBlobs.new()
+        mark(mut live, .File { digest, executable: true })
+
+        // Act: prune unreferenced blobs.
+        let stats = prune_unreferenced(root, live)?
+
+        // Assert: unreferenced sha256/ duplicate is dropped while exec/ copy stays.
+        assert stats.entries_removed == 1 && stats.bytes_removed == 4
+        assert !std.sys.Fs.exists(sha_path)?
+        assert std.sys.Fs.exists(exec_path)?
     }
 }
 

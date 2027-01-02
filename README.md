@@ -342,7 +342,7 @@ By default, Weld retains all local artifacts and limits remote uploads to the
 frontier. To prune local intermediates too, add this to the root `BUILD`:
 
 ```text
-storage(cas_retention: "frontier", upload_scope: "frontier", stale_days: 14)
+storage(upload_scope: "frontier", stale_days: 14)
 ```
 
 Pruning saves space but can cause a later rebuild or download. With no other

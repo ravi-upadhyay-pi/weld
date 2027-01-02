@@ -16,7 +16,7 @@ priv layer Checkout: std.sys.Process needs { std.sys.Process } {
 }
 
 test "resolve_offline_rejects_drifted_head_and_dirty_checkout" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Checkout } {
         for (rev, reason) in [("cccccccccccccccccccccccccccccccccccccccc", "expected"), ("dddddddddddddddddddddddddddddddddddddddd", "dirty")] {
             let dir = "/app/weld-out/repos/${weld.model.digest.sha256_hex("example")}/$rev"
             std.sys.Fs.make_dir_all("$dir/.git")?
@@ -74,7 +74,7 @@ test "discover_personal_overrides_win" {
 }
 
 test "lock_fixed_revision_needs_no_lockfile" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Checkout } {
         let rev = "0123456789abcdef0123456789abcdef01234567"
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/BUILD", "repo(\"app\")\ngit_dep(\"lib\", \"example\", rev: \"$rev\")")?
@@ -139,7 +139,7 @@ test "lock_removes_stale_branch_pin_when_revision_is_fixed" {
 }
 
 test "resolve_unpinned_branch_never_mutates_lockfile" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/BUILD", "repo(\"app\")\ngit_dep(\"lib\", \"example\", branch: \"main\")")?
         let d = discover("/app")?
@@ -152,7 +152,7 @@ test "resolve_unpinned_branch_never_mutates_lockfile" {
 }
 
 test "resolve_transitive_paths_rejects_ambiguous_alias" {
-    provide { std.sys.MemFs, std.sys.Process.Test } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/app/lib")?
         std.sys.Fs.make_dir_all("/app/util")?
         std.sys.write_text("/app/BUILD", "repo(\"app\")\nlocal_repo(\"lib\", \"lib\")")?
@@ -196,7 +196,7 @@ test "inspect_declared_metadata_and_conflicting_origins" {
 }
 
 test "resolve_unifies_aliases_and_checks_locked_drift" {
-    provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, Checkout } {
         let rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let dir = "/app/weld-out/repos/${weld.model.digest.sha256_hex("github.com/Org/Shared")}/$rev"
         std.sys.Fs.make_dir_all("$dir/.git")?

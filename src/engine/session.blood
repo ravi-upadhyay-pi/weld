@@ -5,6 +5,14 @@ pub struct Build {
     pub tests: Vec<weld.model.report.TestReport> = []
     pub stats: weld.model.report.Stats = weld.model.report.Stats {}
     pub runnable: Option<weld.model.provider.AnalysisResult> = .None
+    pub external_actions_executed: u64 = 0
+    pub retention_changed: bool = false
+    pub trash_dirs: Vec<str> = []
+}
+
+pub struct PendingFlush {
+    ledger: weld.engine.ledger.Ledger
+    delta: weld.changes.Delta
 }
 
 /// Long-lived linear resources retained across resident daemon requests.
@@ -18,6 +26,8 @@ pub linear struct Resources {
     watcher_baseline: str = ""
     watcher_git: str = ""
     watcher_synced: bool = false
+    pub pending_flush: Option<PendingFlush> = .None
+    lock: Option<std.os.Fd> = .None
 }
 
 pub fn Resources.new(enabled: bool) -> Resources {
@@ -40,10 +50,31 @@ pub fn Resources.close_db(mut r: Resources) needs { std.sys.Fs } {
     r.db_stamp = ""
 }
 
+pub fn Resources.hold_lock(mut r: Resources, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut r.lock, .Some(move fd))
+    if move prev is .Some(old) { std.sys.Fs.close_quiet(move old) }
+}
+
+pub fn Resources.release_lock(mut r: Resources) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut r.lock, .None)
+    if move prev is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+pub fn Resources.flush_pending(mut r: Resources, db_path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let prev = std.mem.replace(mut r.pending_flush, .None)
+    let .Some(pending) = move prev else { return }
+    let reused = false
+    let db = take_db(mut r, db_path, mut reused)?
+    let outcome = try pending.ledger.flush(mut db, pending.delta)
+    return_db(mut r, move db, db_path, outcome.is_ok())
+    if outcome is .Err(e) { fail weld.error.msg("save build graph: $e") }
+}
+
 pub fn Resources.close(move r: Resources) needs { std.sys.Fs } {
-    let Resources { db, watcher, .. } = move r
+    let Resources { db, watcher, lock, .. } = move r
     if move db is .Some(conn) { bsqlite.Database.close(move conn) }
     if move watcher is .Some(w) { watch.Watch.close(move w) }
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
 priv fn close_watcher(mut r: Resources) needs { std.sys.Fs } {
@@ -219,7 +250,6 @@ priv struct Session {
     active_repos: Set<str> = Set.new()
     requested: Set<str> = Set.new()
     plan_nodes: Map<str, weld.engine.frontier.Node> = Map.new()
-    run_keys: Set<str> = Set.new()
     observed_purity: Map<str, bool> = Map.new()
     ledger: weld.engine.ledger.Ledger = weld.engine.ledger.Ledger {}
     values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
@@ -233,6 +263,8 @@ priv struct Session {
     resolved_dirs: Map<str, str> = Map.new()
     cgroup_dir: Option<str> = .None
     cgroup_resolved: bool = false
+    defer_trash: bool = false
+    trash_dir: str = ""
     seen_outputs: Set<str> = Set.new()
     build: Build = Build {}
 }
@@ -249,7 +281,7 @@ priv fn Session.within_root(mut s: Session, root: str, path: str) -> str needs {
     weld.exec.staging.within_cached(base, path, mut s.resolved_dirs)?
 }
 
-pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources) -> Build
+pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources, defer_flush: bool = false) -> Build
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
@@ -258,12 +290,12 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let db_path = "$output/graph.db"
     let db_reused = false
     let db = take_db(mut res, db_path, mut db_reused)?
-    let outcome = try execute_with_db(mut db, db_reused, start, output, d, roots, options, config, mut memo, mut res)
+    let outcome = try execute_with_db(mut db, db_reused, start, output, d, roots, options, config, mut memo, mut res, defer_flush)
     return_db(mut res, move db, db_path, outcome.is_ok())
     outcome?
 }
 
-priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, output: str, d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources) -> Build
+priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, output: str, d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources, defer_flush: bool) -> Build
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let ledger = weld.engine.ledger.Ledger {}
@@ -305,7 +337,7 @@ priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, o
     let session = Session {
         cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict: requested_strict,
         sandbox_caps: if memo.enabled { memo.sandbox_caps } else { .None },
-        cgroup_dir, cgroup_resolved: true
+        cgroup_dir, cgroup_resolved: true, defer_trash: defer_flush
     }
     if memo.enabled && db_reused { session.known_edges = memo.hit_edges.clone() }
     if memo.enabled && !db_reused {
@@ -367,14 +399,20 @@ priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, o
         save_output_stamps(mut db, mut session.ledger, session.stamps_old, session.output_stamps)?
     }
     let cached_ret: Option<weld.engine.frontier.State> = if memo.enabled && db_reused && memo.retention_known { .Some(memo.retention_state.clone()) } else { .None }
-    if save_retention(mut db, mut session.ledger, session.observed_purity, cached_ret)? is .Some(next_ret) && memo.enabled {
-        memo.retention_state = move next_ret
+    let (next_ret, ret_changed) = save_retention(mut db, mut session.ledger, session.observed_purity, cached_ret)?
+    if ret_changed { result.retention_changed = true }
+    if move next_ret is .Some(state) && memo.enabled {
+        memo.retention_state = move state
         memo.retention_known = true
     }
     if db.is_in_transaction() {
         let _ = db.exec("ROLLBACK") catch { e => fail weld.error.msg("end read transaction: $e") }
     }
-    session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
+    if defer_flush {
+        res.pending_flush = .Some(PendingFlush { ledger: move session.ledger, delta: move session.delta })
+    } else {
+        session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
+    }
     if memo.enabled { memo.hit_edges = session.known_edges.clone() }
     result
 }
@@ -509,7 +547,7 @@ priv fn Session.record_output_stamp(mut s: Session, value: weld.model.action.Art
 }
 
 priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roots: Map<str, str>, label: weld.model.label.CanonicalLabel, id: weld.model.action.ArtifactId)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     project(mut s, id)?
     let rel = weld.exec.staging.relative(id)?
     let path = "$root/$rel"
@@ -597,31 +635,38 @@ priv fn step_target(plan: weld.engine.plan.Plan, fallback: Option<weld.model.pro
     plan.targets.get(owner) ?? fail weld.error.msg("unknown owner ${owner.format()}")
 }
 
-priv fn run_local_worker(local_ch: std.sync.Channel<LocalItem>, done: std.sync.Channel<Outcome>, tmp_root: str, cgroup_dir: Option<str>, cgroup_resolved: bool)
-    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } {
+priv fn run_local_worker(local_ch: std.sync.Channel<LocalItem>, done: std.sync.Channel<Outcome>, tmp_root: str, cgroup_dir: Option<str>, cgroup_resolved: bool, trash_dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc, weld.exec.sandbox.LinuxSandbox } {
     while (try local_ch.recv()) is .Ok(item) {
         let msg: Outcome = match move item {
-            .Job { step_id, job } => .Action { step_id, is_download: false, result: try weld.engine.scheduler.execute_job(job, tmp_root) }
+            .Job { step_id, job } => {
+                job.trash_dir = trash_dir.clone()
+                .Action { step_id, is_download: false, result: try weld.engine.scheduler.execute_job(job, tmp_root) }
+            }
             .Mapped { step_id, cas, owner, spec, inputs, scope, discovery, options: opts } => .Mapped { step_id, result: try mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root, cgroup_dir, cgroup_resolved) }
         }
         let _ = done.try_send(move msg)
     }
 }
 
-priv fn Session.run_inline(mut s: Session, move work: Work, tmp_root: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
+priv fn Session.run_inline(mut s: Session, move work: Work, tmp_root: str, trash_dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     match move work {
         .Done => {}
-        .Local { job, pending } => s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
+        .Local { job, pending } => {
+            job.trash_dir = trash_dir.clone()
+            s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
+        }
         .Download { cas, spec, inputs, offline, pending } => s.finish(pending, weld.exec.download.execute(cas, spec, inputs, pending.digest.sha256, offline)?, false)?
         .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root, s.cgroup_dir, s.cgroup_resolved)?)
     }
 }
 
 priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId>, options: weld.cli.Options, plan: weld.engine.plan.Plan, fallback: Option<weld.model.provider.AnalysisResult>)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     if steps.is_empty() { return }
+    errdefer if !s.trash_dir.is_empty() { weld.exec.staging.remove_tree_quiet(s.trash_dir) }
     let queue = weld.engine.scheduler.ReadyQueue.new(steps, captured)?
     let remaining = queue.steps.len()
     // Drain hits and single-ready serial chains inline so warm or serial builds spawn zero workers.
@@ -645,9 +690,20 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
             download_limit = if options.globals.jobs == 1 { 1 } else { weld.engine.scheduler.DOWNLOAD_LIMIT }
             // The environment is not shareable; resolve the temp root only after a miss.
             tmp_root = std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
+            if s.defer_trash && s.trash_dir.is_empty() {
+                let work_root = weld.exec.local.action_tmp_root(s.cas, tmp_root)
+                match try std.r#test.TempDir.new_in(work_root, "wt") {
+                    .Ok(td) => {
+                        let kept = std.r#test.TempDir.keep(move td)
+                        s.build.trash_dirs.push(kept.clone())
+                        s.trash_dir = move kept
+                    }
+                    .Err(_) => {}
+                }
+            }
         }
         if remaining == 1 || queue.ready_len() == 0 || (local_limit == 1 && download_limit == 1) {
-            s.run_inline(move work, tmp_root)?
+            s.run_inline(move work, tmp_root, s.trash_dir)?
             queue.complete(id)
             remaining -= 1
             continue
@@ -671,6 +727,7 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
     let spawned_download: u64 = 0
     let cg = s.cgroup_dir.clone()
     let cg_res = s.cgroup_resolved
+    let trash = s.trash_dir.clone()
     let initial: Option<Work> = .Some(move first_work)
     let status = scope {
         let tasks = Vec.new_linear()
@@ -724,7 +781,7 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
                             let _ = local_ch.try_send(.Job { step_id: id, job })
                             if spawned_local < in_flight_local {
                                 spawned_local += 1
-                                let t = fork { run_local_worker(local_ch, done, tmp_root, cg, cg_res) }
+                                let t = fork { run_local_worker(local_ch, done, tmp_root, cg, cg_res, trash) }
                                 tasks.push_linear(move t)
                             }
                         }
@@ -749,7 +806,7 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
                             let _ = local_ch.try_send(.Mapped { step_id: id, cas, owner, spec, inputs, scope, discovery, options: opts })
                             if spawned_local < in_flight_local {
                                 spawned_local += 1
-                                let t = fork { run_local_worker(local_ch, done, tmp_root, cg, cg_res) }
+                                let t = fork { run_local_worker(local_ch, done, tmp_root, cg, cg_res, trash) }
                                 tasks.push_linear(move t)
                             }
                         }
@@ -796,7 +853,7 @@ priv fn Session.apply_outcome(mut s: Session, move outcome: Outcome, mut pending
 }
 
 priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, step: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, target: weld.model.provider.AnalysisResult, options: weld.cli.Options, plan: weld.engine.plan.Plan) -> Work
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
     let edges: Vec<weld.model.key.Edge> = []
@@ -879,7 +936,8 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         }
     }
     let key_str = key.encode()
-    s.record_purity(key_str, weld.engine.frontier.is_pure_action(spec, spec.strict, step.inputs.len()))
+    let scope: weld.engine.frontier.OwnerScope = if s.active_repos.contains(step.owner.target.repo.name) { .Active } else { .External }
+    s.record_purity(key_str, weld.engine.frontier.is_pure_action(spec, step.inputs.len(), scope))
     let pending = Pending {
         key: key.clone(), old, edges, digest: digest.clone(), started: std.sys.Clock.now(),
         upload: s.upload && !spec.local_only && (s.upload_all || s.frontier.contains(key_str)),
@@ -923,7 +981,12 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
 priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.action.ActionResult, cached: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
     let .ActionExec { owner, action_idx } = pending.key else { fail weld.error.msg("expected action key") }
-    if !cached { s.build.stats.actions_executed += 1 }
+    if !cached {
+        s.build.stats.actions_executed += 1
+        if owner.target.repo.name != "" && !s.active_repos.contains(owner.target.repo.name) {
+            s.build.external_actions_executed += 1
+        }
+    }
     if pending.case_name is .Some(name) {
         let duration_ms = (std.sys.Clock.now() - pending.started) / 1000000
         let passed = result.exit_code == 0
@@ -941,7 +1004,7 @@ priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.acti
             weld.model.key.Edge { dep_key: old_node.key.clone(), ordinal: 0, observed_rev: old_node.value_rev }
         } else {
             s.known_edges.insert(key_str, pending.edges.clone())
-            s.ledger.record(pending.key, pending.old, old_node.value_json.clone(), pending.edges)
+            s.ledger.record(pending.key, pending.old, old_node.value_json, pending.edges)
         }
     } else {
         if result.exit_code == 0 { s.known_edges.insert(pending.key.encode(), pending.edges.clone()) }
@@ -991,8 +1054,8 @@ priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<wel
 }
 
 priv fn Session.init_frontier(mut s: Session, mut db: bsqlite.Database, plan: weld.engine.plan.Plan, d: weld.repo.Discovery, labels: Vec<weld.model.label.CanonicalLabel>, config: str, command: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    if !s.upload || s.upload_all { return }
     s.active_repos = weld.engine.frontier.active_repos(d.manifest.locals)
+    if !s.upload || s.upload_all { return }
     let pub_node = s.ledger.read(mut db, .Published) catch { e => fail weld.error.msg("read publications: $e") }
     let published = if pub_node is .Some(node) { weld.engine.frontier.decode_published(node.value_json) } else { Map.new() }
     for label in labels {
@@ -1003,8 +1066,6 @@ priv fn Session.init_frontier(mut s: Session, mut db: bsqlite.Database, plan: we
             for id in weld.install.required(target)? { let _ = s.requested.insert(weld.engine.frontier.artifact_key(id).encode()) }
         }
     }
-    let strict = s.strict ?? true
-    let resolve_tools = s.upload && !s.upload_all
     for step in plan.actions {
         let .Some(target) = plan.targets.get_view(step.owner) else { continue }
         let spec = target.actions[step.index.to_u64()]
@@ -1012,12 +1073,12 @@ priv fn Session.init_frontier(mut s: Session, mut db: bsqlite.Database, plan: we
         if published.get_view(step.owner.format()) is .Some(names) && (spec.outputs.any { out => names.contains(out.short_path) }) {
             let _ = s.requested.insert(key.clone())
         }
-        s.register_step(mut db, key, spec, step.inputs, strict, resolve_tools)?
+        s.register_step(key, step.owner.target.repo.name, spec, step.inputs)
     }
     s.recompute_frontier()
 }
 
-priv fn Session.register_step(mut s: Session, mut db: bsqlite.Database, key: str, spec: weld.model.action.ActionSpec, inputs: [weld.model.action.ArtifactId], strict: bool, resolve_tools: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn Session.register_step(mut s: Session, key: str, repo: str, spec: weld.model.action.ActionSpec, inputs: [weld.model.action.ArtifactId]) {
     let deps: Vec<str> = []
     for raw in inputs {
         let id = s.aliases.lookup(raw) ?? raw.clone()
@@ -1027,12 +1088,8 @@ priv fn Session.register_step(mut s: Session, mut db: bsqlite.Database, key: str
             s.plan_nodes.insert(dep_key.clone(), weld.engine.frontier.Node { key: dep_key, source_repo: .Some(repo.name.clone()), deps: [], pure: false })
         }
     }
-    if spec.kind is .Run { .. } { let _ = s.run_keys.insert(key.clone()) }
-    let pure = weld.engine.frontier.is_pure_action(spec, strict, inputs.len())
-    if pure && resolve_tools && spec.kind is .Run { .. } {
-        let tools = host_tools(mut db, mut s.ledger, mut s.tools, spec, inputs)?
-        pure = tools.len() == 0
-    }
+    let scope: weld.engine.frontier.OwnerScope = if s.active_repos.contains(repo) { .Active } else { .External }
+    let pure = weld.engine.frontier.is_pure_action(spec, inputs.len(), scope)
     s.plan_nodes.insert(key.clone(), weld.engine.frontier.Node { key: key.clone(), source_repo: .None, deps, pure })
 }
 
@@ -1044,30 +1101,20 @@ priv fn Session.record_purity(mut s: Session, key: str, pure: bool) {
     if changed { s.recompute_frontier() }
 }
 
-priv fn Session.mark_unsandboxed(mut s: Session) {
-    for key in s.run_keys.items_view() {
-        if s.plan_nodes.remove(key) is .Some(node) {
-            s.plan_nodes.insert(key.clone(), weld.engine.frontier.Node { pure: false, ..node })
-        }
-        if s.observed_purity.contains(key) { s.observed_purity.insert(key.clone(), false) }
-    }
-    s.recompute_frontier()
-}
-
 priv fn Session.recompute_frontier(mut s: Session) {
     if !s.upload || s.upload_all { return }
     s.frontier = weld.engine.frontier.retain(s.plan_nodes, s.active_repos, s.requested)
 }
 
-priv fn save_retention(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, observed: Map<str, bool>, cached: Option<weld.engine.frontier.State> = .None) -> Option<weld.engine.frontier.State> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    if observed.len() == 0 { return .None }
-    if cached is .Some(known) && weld.engine.frontier.merge(known, observed) == known { return .None }
+priv fn save_retention(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, observed: Map<str, bool>, cached: Option<weld.engine.frontier.State> = .None) -> (Option<weld.engine.frontier.State>, bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if observed.len() == 0 { return (.None, false) }
+    if cached is .Some(known) && weld.engine.frontier.merge(known, observed) == known { return (.None, false) }
     let old = ledger.read(mut db, .Retention) catch { e => fail weld.error.msg("read retention: $e") }
     let previous = if old is .Some(node) { weld.engine.frontier.decode(node.value_json) } else { weld.engine.frontier.State {} }
     let merged = weld.engine.frontier.merge(previous, observed)
-    if (old.is_some() && merged == previous) || (old.is_none() && merged.pure.is_empty()) { return .Some(merged) }
+    if (old.is_some() && merged == previous) || (old.is_none() && merged.pure.is_empty()) { return (.Some(merged), false) }
     let _ = ledger.record(.Retention, old, std.json.encode(merged), [])
-    .Some(merged)
+    (.Some(merged), true)
 }
 
 priv fn push_field(mut buf: std.bytes.Bytes, value: str) {
@@ -1126,7 +1173,6 @@ priv fn Session.resolve_strict(mut s: Session, loopback: bool) -> bool needs { w
     if s.strict is .Some(forced) { return forced }
     let (available, caps) = weld.exec.sandbox.supported(loopback, s.sandbox_caps)
     s.sandbox_caps = .Some(caps)
-    if !available && !loopback { s.mark_unsandboxed() }
     available
 }
 
@@ -1142,7 +1188,7 @@ priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: wel
 // Each emitted action has its own fingerprint, hit/recovery path and worker slot.
 // The enclosing rule sees only the final action's declared outputs.
 priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, outer: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, expansion: weld.model.provider.AnalysisResult, options: weld.cli.Options)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let captured: Set<weld.model.action.ArtifactId> = Set.new()
     let steps: Vec<weld.engine.plan.Step> = []
@@ -1150,7 +1196,6 @@ priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Ma
     let plan = weld.engine.plan.Plan {}
     let outer_key = weld.model.key.Key.ActionExec { owner: outer.owner.clone(), action_idx: outer.index }.encode()
     let upload = s.upload && (s.upload_all || s.frontier.contains(outer_key))
-    let strict = s.strict ?? true
     for i in 0..expansion.actions.len() {
         let refs = weld.engine.plan.action_inputs(expansion, i)?
         for id in refs {
@@ -1158,7 +1203,7 @@ priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Ma
             if id is .Declared { owner: producer, .. } && producer != owner { let _ = captured.insert(id.clone()) }
         }
         let inner_key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx: i.to_u32() }.encode()
-        s.register_step(mut db, inner_key, expansion.actions[i], refs, strict, upload && !s.upload_all)?
+        s.register_step(inner_key, owner.target.repo.name, expansion.actions[i], refs)
         steps.push(weld.engine.plan.Step { owner: owner.clone(), index: i.to_u32(), inputs: refs })
     }
     if upload && !s.upload_all && !steps.is_empty() {

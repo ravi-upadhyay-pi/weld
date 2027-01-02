@@ -49,3 +49,14 @@ test "render_interactive_lists_cached_cases_while_ci_summarizes" {
         assert interactive.contains("PASS case (cached)") && interactive.contains("1/1 passed")
     }
 }
+
+test "format_duration_ranges_formatsHumanReadable" {
+    assert format_duration(0) == "0 ms"
+    assert format_duration(999) == "999 ms"
+    assert format_duration(1000) == "1.0 s"
+    assert format_duration(44700) == "44.7 s"
+    assert format_duration(59949) == "59.9 s"
+    assert format_duration(59950) == "1m 0s"
+    assert format_duration(60000) == "1m 0s"
+    assert format_duration(125500) == "2m 6s"
+}

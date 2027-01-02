@@ -1,7 +1,12 @@
 namespace weld.daemon
 
+pub enum ServeStep {
+    Run { cwd: str, args: Vec<str> }
+    After
+}
+
 /// Serialize commands per repository. A broken client must not take down the listener.
-pub fn serve(root: str, run: (str, Vec<str>) -> Response) -> str needs {
+pub fn serve(root: str, run: (ServeStep) -> Response) -> str needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc
 } fails { weld.error.WeldError } {
     let binary = binary_id()?
@@ -30,10 +35,11 @@ pub fn serve(root: str, run: (str, Vec<str>) -> Response) -> str needs {
             "status" | "run" if message.binary != binary => Response { output: "daemon binary changed", stale: true }
             "status" => Response { output: "daemon running (pid ${std.sys.Process.pid()})\n" }
             "stop" => Response { output: "daemon stopped\n" }
-            "run" => run(message.cwd, message.args)
+            "run" => run(.Run { cwd: message.cwd, args: message.args })
             _ => Response { output: "unknown daemon operation", failed: true }
         }
         let _ = (try send(fd, reply)).ok()
+        if message.operation == "run" { let _ = run(.After) }
         if reply.stale || message.operation == "stop" { return "" }
     }
 }

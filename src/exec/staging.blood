@@ -15,7 +15,7 @@ pub fn prepare(root: str, cas: str, inputs: Map<weld.model.action.ArtifactId, we
         // A projected child is already included in its enclosing tree.
         if covered(rel, directories) { continue }
         let .Some(value) = inputs.get_view(id) else { fail weld.error.msg("missing input '$rel'") }
-        weld.cache.local.stage_cached(cas, value, "$root/$rel", mut created_dirs)?
+        weld.cache.local.stage_fresh(cas, value, "$root/$rel", mut created_dirs)?
     }
     if outputs.is_empty() { return }
     let base = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
@@ -123,16 +123,26 @@ pub fn checked(output: weld.model.action.DeclaredOutput, value: weld.model.actio
     value.clone()
 }
 
+/// Moves `path` into `trash` when on the same filesystem, otherwise deletes it inline.
+pub fn discard_tree(path: str, trash: str) needs { std.sys.Fs, std.os.Libc } {
+    if !trash.is_empty() && std.path.file_name_view(path) is .Some(name) {
+        if (try std.sys.Fs.rename(path, "$trash/$name")).is_ok() { return }
+    }
+    remove_tree_quiet(path)
+}
+
 /// Removes a directory tree post-order so parents are empty before removal.
-pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+pub fn remove_tree_quiet(path: str) needs { std.sys.Fs, std.os.Libc } {
     let .Ok(entries) = try std.sys.Fs.list(path) else {
-        let _ = try std.sys.Fs.remove(path)
+        let _ = (try std.sys.Fs.remove(path)).ok()
         return
     }
     for entry in entries {
         let child = "$path/${entry.name}"
         if entry.kind is .Dir { remove_tree_quiet(child) }
-        else { let _ = try std.sys.Fs.remove(child) }
+        else { let _ = (try std.sys.Fs.remove(child)).ok() }
     }
-    let _ = try std.sys.Fs.remove(path)
+    if std.os.target() is .Windows || (try std.os.rmdir(path)).is_err() {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
 }

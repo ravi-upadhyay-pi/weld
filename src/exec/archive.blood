@@ -108,8 +108,9 @@ priv fn directory(mut tree: Tree, path: str) fails { weld.error.WeldError } {
 }
 
 priv fn file(mut tree: Tree, path: str, mode: u32, data: [u8]) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let digest = weld.cache.local.put_bytes(tree.cas, data)?
-    add(mut tree, weld.model.digest.TreeEntry { rel_path: path.clone(), digest, executable: (mode & 0o111) != 0 })?
+    let exec = (mode & 0o111) != 0
+    let digest = weld.cache.local.put_bytes_with_mode(tree.cas, data, exec)?
+    add(mut tree, weld.model.digest.TreeEntry { rel_path: path.clone(), digest, executable: exec })?
 }
 
 priv fn link_entry(mut tree: Tree, path: str, target: str) fails { weld.error.WeldError } {
