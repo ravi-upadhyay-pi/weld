@@ -396,6 +396,6 @@ priv fn upgrade_one(src_dir: str, src_name: str, rev: str, name: str, label: str
     fails { weld.error.WeldError } {
     defer { weld.install.clean_source_outputs(src_dir) ?? () }
     let (target, _) = build_source_target(src_dir, label, opt, mut memo, mut res)?
-    let install_opt = weld.cli.Options { name: name.clone(), bin_dir: opt.bin_dir.clone(), force: true, ..opt.clone() }
+    let install_opt = weld.cli.Options { name: name.clone(), bin_dir: opt.bin_dir.clone(), force: opt.force, ..opt.clone() }
     let _ = weld.install.install_source(src_dir, target, install_opt, src_name, rev, new_hash)?
 }

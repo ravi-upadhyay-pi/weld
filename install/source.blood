@@ -138,6 +138,7 @@ pub fn run_source(args: Vec<str>, offline: bool) -> str needs { std.sys.Fs, std.
 priv fn add_source(name: str, url: str, raw_path: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
     validate(name)?
     if url.is_empty() || url.starts_with("-") { fail weld.error.msg("invalid source URL '$url'") }
+    if branch.starts_with("-") { fail weld.error.msg("invalid branch name '$branch'") }
     let path = normalize_source_path(raw_path)?
     let lock = lock_sources()?
     defer { std.sys.Fs.close(move lock) ?? () }
@@ -229,8 +230,8 @@ pub fn clean_source_outputs(src_dir: str) needs { std.sys.Fs, std.sys.Process } 
     if std.sys.Fs.exists(out_dir) catch { e => fail weld.error.from_io(out_dir, e) } {
         for sub in ["cas", "gen", ".last_sweep"] {
             let p = "$out_dir/$sub"
-            if std.sys.Fs.exists(p) catch { e => fail weld.error.from_io(p, e) } {
-                std.sys.Fs.remove_tree(p) catch { e => fail weld.error.from_io(p, e) }
+            if (try std.sys.Fs.stat(p)) is .Ok(info) {
+                remove_entry(p, info.kind) catch { e => fail weld.error.from_io(p, e) }
             }
         }
         let entries = std.sys.Fs.list(out_dir) catch { e => fail weld.error.from_io(out_dir, e) }
@@ -310,7 +311,7 @@ pub fn resolve_package(spec: str, globals: weld.cli.Globals) -> (Source, str, st
         let want = pair.after
         for label in discover_source(src, globals)? {
             let parsed = weld.model.label.parse_label(label, weld.model.label.RepoId.root(), "")?
-            if parsed.name == want || (want.starts_with("//") && label == want) {
+            if parsed.name == want || (want.starts_with("//") && label == want) || "/$want" == label {
                 matches.push((src.clone(), label.clone(), parsed.name))
             }
         }
@@ -369,6 +370,13 @@ pub fn compute_spec_hash(src_dir: str, roots: Map<str, str>, label: str, config:
                 }
             }
         }
+        if target.providers.any({ entry => entry.0 == "RunInfo" }) {
+            for id in launch(target)?.files {
+                if id is .Source { repo, rel_path } && repo.is_root() {
+                    let _ = root_sources.insert(rel_path.clone())
+                }
+            }
+        }
     }
     let repo_names = roots.keys()
     repo_names.sort()
@@ -385,9 +393,21 @@ pub fn compute_spec_hash(src_dir: str, roots: Map<str, str>, label: str, config:
         let oids = weld.repo.tree_blob_oids(src_dir)?
         let paths = root_sources.items()
         paths.sort()
+        let oid_keys = oids.keys()
+        oid_keys.sort()
         for p in paths {
             push_len_str(mut buf, p)
-            push_len_str(mut buf, oids.lookup(p) ?? "")
+            if oids.lookup(p) is .Some(oid) {
+                push_len_str(mut buf, oid)
+            } else {
+                let prefix = "$p/"
+                for k in oid_keys {
+                    if k.starts_with(prefix) {
+                        push_len_str(mut buf, k)
+                        push_len_str(mut buf, oids.lookup(k) ?? "")
+                    }
+                }
+            }
         }
     }
     weld.model.digest.sha256_hex(buf.view_of())
