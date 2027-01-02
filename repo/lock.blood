@@ -102,13 +102,13 @@ pub fn sparse_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { weld.err
 }
 
 priv fn escape_gitignore(path: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
     for i in 0..path.len() {
         let b = path.byte(i)
-        if b == '\\' || b == '*' || b == '?' || b == '[' || b == ']' { out.push("\\") }
-        out.push(path[i..i + 1])
+        if b == '\\' || b == '*' || b == '?' || b == '[' || b == ']' { out.push_byte('\\') }
+        out.push_byte(b)
     }
-    out
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Materialize a file or directory from a sparse external checkout on demand.
@@ -117,7 +117,7 @@ pub fn hydrate_file(root: str, rel_path: str, offline: bool) -> bool needs { std
     let rel = weld.model.label.normalize_rel_path(rel_path)?
     if rel.is_empty() || rel == "." { return false }
     let full = "$root/$rel"
-    if std.sys.Fs.exists(full) catch { e => fail weld.error.from_io(full, e) } { return true }
+    if (try std.sys.Fs.stat(full)) is .Ok(info) && !(info.kind is .Dir) { return true }
     let prefix = "$rel/"
     let matched_file = false
     let matched_dir = false
