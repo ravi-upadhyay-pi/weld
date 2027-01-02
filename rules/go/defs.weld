@@ -1,0 +1,287 @@
+// Native Weldlang rules for offline Go modules and dependency catalogs.
+load("//rules:common.weld", common)
+
+struct GoToolchainInfo {
+    go: Option<File> = None
+    goroot: Option<File> = None
+    go_bin: str = "go"
+    goroot_dir: str = ""
+    cgo: bool = false
+    path: str = "/usr/bin:/bin"
+}
+
+struct GoModule {
+    module: str
+    version: str
+    src: Artifact
+    mod_file: Option<Artifact> = None
+    sum: str
+}
+
+struct GoModuleInfo {
+    modules: Vec<GoModule>
+}
+
+struct GoInfo {
+    go_mods: Vec<Artifact>
+    go_sums: Vec<Artifact>
+    srcs: Vec<Artifact>
+}
+
+struct GoAction {
+    tool: any
+    tools: Vec<Artifact>
+    runtime: Vec<str>
+    env: Map<str, any>
+    mod_dir: str
+    staged_goroot: Option<Artifact>
+    modules: Vec<GoModule>
+    inputs: Vec<Artifact>
+}
+
+const GO_WRAPPER = """
+set -eu
+esc_go() {
+    s="$1"
+    while [ -n "$s" ]; do
+        rest="${s#?}"; ch="${s%"$rest"}"; s="$rest"
+        case "$ch" in
+            A) printf '!a' ;; B) printf '!b' ;; C) printf '!c' ;; D) printf '!d' ;; E) printf '!e' ;;
+            F) printf '!f' ;; G) printf '!g' ;; H) printf '!h' ;; I) printf '!i' ;; J) printf '!j' ;;
+            K) printf '!k' ;; L) printf '!l' ;; M) printf '!m' ;; N) printf '!n' ;; O) printf '!o' ;;
+            P) printf '!p' ;; Q) printf '!q' ;; R) printf '!r' ;; S) printf '!s' ;; T) printf '!t' ;;
+            U) printf '!u' ;; V) printf '!v' ;; W) printf '!w' ;; X) printf '!x' ;; Y) printf '!y' ;;
+            Z) printf '!z' ;; *) printf '%s' "$ch" ;;
+        esac
+    done
+}
+abs() { case "$1" in /*) printf '%s' "$1" ;; *) printf '%s/%s' "$(pwd)" "$1" ;; esac; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        __abs_goroot__) GOROOT="$(abs "$2")"; export GOROOT; shift 2 ;;
+        __mod__)
+            mod="$2"; ver="$3"; src="$(abs "$4")"; mf="$5"; sum="$6"; shift 6
+            case "$sum" in h1:*) ;; *) echo "go_module $mod@$ver: invalid sum" >&2; exit 1 ;; esac
+            em="$(esc_go "$mod")"; ev="$(esc_go "$ver")"; dst="$GOMODCACHE/${em}@${ev}"
+            [ ! -e "$dst" ] && [ ! -L "$dst" ] || { echo "go_module duplicate cache entry: $dst" >&2; exit 1; }
+            mkdir -p "$(dirname "$dst")" "$GOMODCACHE/cache/download/${em}/@v"
+            ln -s "$src" "$dst"
+            vdir="$GOMODCACHE/cache/download/${em}/@v"
+            if [ -n "$mf" ]; then cp "$(abs "$mf")" "$vdir/${ev}.mod"
+            elif [ -f "$src/go.mod" ]; then cp "$src/go.mod" "$vdir/${ev}.mod"
+            else echo "go_module $mod@$ver: missing go.mod" >&2; exit 1; fi
+            printf '%s\n' "$sum" > "$vdir/${ev}.ziphash" ;;
+        __abs_tool__) tool="$(abs "$2")"; shift 3; exec "$tool" "$@" ;;
+        --) shift; exec "$@" ;;
+        *) echo "internal go wrapper error: $1" >&2; exit 1 ;;
+    esac
+done
+echo "internal go wrapper error: missing command" >&2; exit 1
+"""
+
+// Declares a Go toolchain. Omit `go`/`goroot` to use host Go via runtime profile `go`.
+rule toolchain(
+    go: Option<File> = None,
+    goroot: Option<File> = None,
+    go_bin: str = "go",
+    goroot_dir: str = "",
+    cgo: bool = false,
+    path: str = "/usr/bin:/bin",
+) {
+    return [GoToolchainInfo { go: go, goroot: goroot, go_bin: go_bin, goroot_dir: goroot_dir, cgo: cgo, path: path }]
+}
+
+// Declares one verified external Go module archive and its explicit dependencies.
+rule go_module(
+    module: str,
+    version: str,
+    url: str,
+    sha256: str,
+    sum: str,
+    size_bytes: Option<int> = None,
+    go_mod_url: Option<str> = None,
+    go_mod_sha256: Option<str> = None,
+    go_mod_size_bytes: Option<int> = None,
+    deps: Vec<Dep> = [],
+) {
+    if module == "" || version == "" || url == "" || sha256 == "" || sum == "" {
+        fail("go_module requires non-empty module, version, url, sha256, and sum")
+    }
+    if (go_mod_url != None) != (go_mod_sha256 != None) {
+        fail("go_module '${module}@${version}': go_mod_url and go_mod_sha256 must be set together")
+    }
+    if go_mod_size_bytes != None && go_mod_url == None {
+        fail("go_module '${module}@${version}': go_mod_size_bytes requires go_mod_url")
+    }
+    let archive = ctx.actions.download(url: url, sha256: sha256, size_bytes: size_bytes, out: "${ctx.name}.zip")
+    let src = ctx.actions.extract(archive: archive, strip_prefix: "${module}@${version}", out: "src")
+    let mod_file = if go_mod_url != None {
+        ctx.actions.download(url: go_mod_url, sha256: go_mod_sha256, size_bytes: go_mod_size_bytes, out: "go.mod")
+    } else {
+        None
+    }
+    let record = GoModule { module: module, version: version, src: src, mod_file: mod_file, sum: sum }
+    let modules = tset(items: [record], children: [dep.GoModuleInfo.modules for dep in deps])
+    validate_modules(modules)
+    return [
+        DefaultInfo { outputs: [src] },
+        GoInfo { go_mods: [], go_sums: [], srcs: [] },
+        GoModuleInfo { modules: modules },
+    ]
+}
+
+// Declares Go library sources, module files, and transitive Go module deps.
+rule library(
+    srcs: Vec<File>,
+    deps: Vec<Dep> = [],
+    go_mod: Option<File> = None,
+    go_sum: Option<File> = None,
+) {
+    let modules = tset(children: [dep.GoModuleInfo.modules for dep in deps])
+    validate_modules(modules)
+    return [
+        DefaultInfo { outputs: srcs },
+        GoInfo {
+            go_mods: tset(items: common.opt_list(go_mod), children: [dep.GoInfo.go_mods for dep in deps]),
+            go_sums: tset(items: common.opt_list(go_sum), children: [dep.GoInfo.go_sums for dep in deps]),
+            srcs: tset(items: srcs, children: [dep.GoInfo.srcs for dep in deps]),
+        },
+        GoModuleInfo { modules: modules },
+    ]
+}
+
+// Builds a runnable Go binary in offline module mode.
+rule binary(
+    srcs: Vec<File>,
+    deps: Vec<Dep> = [],
+    go_mod: Option<File> = None,
+    go_sum: Option<File> = None,
+    pkg: str = ".",
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let info = prepare(go_mod, go_sum, srcs, deps, tc)
+    let exe = ctx.actions.run(
+        cmd: go_cmd(info, ["build", "-trimpath"] + flags + ["-o", "$(out)", pkg]),
+        env: info.env,
+        cwd: info.mod_dir,
+        inputs: info.inputs,
+        tools: info.tools,
+        runtime: info.runtime,
+        out: ctx.name,
+        executable: true,
+    )
+    return common.exe_binary_providers(exe)
+}
+
+// Runs `go test` for one package in offline module mode.
+test_rule test(
+    srcs: Vec<File>,
+    deps: Vec<Dep> = [],
+    go_mod: Option<File> = None,
+    go_sum: Option<File> = None,
+    pkg: str = ".",
+    flags: Vec<str> = [],
+    tc: Option<ExecDep> = None,
+) {
+    let info = prepare(go_mod, go_sum, srcs, deps, tc)
+    ctx.actions.run(
+        cmd: go_cmd(info, ["test", "-trimpath"] + flags + [pkg]),
+        env: info.env,
+        cwd: info.mod_dir,
+        inputs: info.inputs,
+        tools: info.tools,
+        runtime: info.runtime,
+    )
+}
+
+// Exposes a runnable Python generator tool materialized in the build output tree.
+rule sync_tool(script: File) {
+    let tool = ctx.actions.copy(src: script, out: "sync.py", executable: true)
+    return [DefaultInfo { outputs: [tool] }, RunInfo { args: ["python3", "-B", tool] }]
+}
+
+fn validate_modules(modules: Vec<GoModule>) {
+    for a in modules {
+        for b in modules {
+            if a.module == b.module && (a.version != b.version || a.src != b.src || a.mod_file != b.mod_file || a.sum != b.sum) {
+                fail("go: conflicting module definitions for '${a.module}': ${a.version} vs ${b.version}")
+            }
+        }
+    }
+}
+
+fn go_cmd(info: GoAction, args) {
+    let need_goroot = info.mod_dir == "" && info.staged_goroot != None
+    if !need_goroot && info.modules == [] {
+        return [info.tool] + args
+    }
+    let goroot_args = if need_goroot { ["__abs_goroot__", info.staged_goroot] } else { [] }
+    let mod_args = [["__mod__", m.module, m.version, m.src, if m.mod_file != None { m.mod_file } else { "" }, m.sum] for m in info.modules]
+    let tool_prefix = if need_goroot { ["__abs_tool__", info.tool, "--"] } else { ["--", info.tool] }
+    return ["/bin/sh", "-c", GO_WRAPPER, "go"] + goroot_args + mod_args + tool_prefix + args
+}
+
+// Weldlang has no map merge; omit GOROOT when empty because GOROOT="" disables Go's lookup.
+fn build_env(tc_info, mod_dir: str) {
+    let cgo = if tc_info.cgo { "1" } else { "0" }
+    let goroot = if tc_info.goroot != None {
+        if mod_dir == "" { "" } else { tc_info.goroot }
+    } else {
+        tc_info.goroot_dir
+    }
+    let base = {
+        PATH: tc_info.path,
+        HOME: "$(scratch)/home",
+        GOCACHE: "$(scratch)/gocache",
+        GOPATH: "$(scratch)/gopath",
+        GOMODCACHE: "$(scratch)/gomodcache",
+        GOTOOLCHAIN: "local",
+        GOPROXY: "off",
+        GOSUMDB: "off",
+        GO111MODULE: "on",
+        CGO_ENABLED: cgo,
+    }
+    if goroot == "" { return base }
+    return {
+        PATH: tc_info.path,
+        HOME: "$(scratch)/home",
+        GOCACHE: "$(scratch)/gocache",
+        GOPATH: "$(scratch)/gopath",
+        GOMODCACHE: "$(scratch)/gomodcache",
+        GOTOOLCHAIN: "local",
+        GOPROXY: "off",
+        GOSUMDB: "off",
+        GO111MODULE: "on",
+        CGO_ENABLED: cgo,
+        GOROOT: goroot,
+    }
+}
+
+fn prepare(go_mod: Option<File>, go_sum: Option<File>, srcs: Vec<File>, deps: Vec<Dep>, tc: Option<ExecDep>) -> GoAction {
+    let tc_info = if tc != None { tc.GoToolchainInfo } else { GoToolchainInfo {} }
+    let go_mods = tset(items: common.opt_list(go_mod), children: [dep.GoInfo.go_mods for dep in deps])
+    let go_sums = tset(items: common.opt_list(go_sum), children: [dep.GoInfo.go_sums for dep in deps])
+    let all_srcs = tset(items: srcs, children: [dep.GoInfo.srcs for dep in deps])
+    let modules = tset(children: [dep.GoModuleInfo.modules for dep in deps])
+    validate_modules(modules)
+    if go_mods == [] {
+        fail("go target requires go_mod or a dependency that provides GoInfo.go_mods")
+    }
+    if go_mod == None && go_mods != [go_mods[0]] {
+        fail("multiple go.mod files inherited from deps; pass go_mod explicitly")
+    }
+    let mod_dir = (if go_mod != None { go_mod } else { go_mods[0] }).dirname
+    let profiles = (if tc_info.go != None && tc_info.goroot != None { [] } else { ["go"] }) + (if tc_info.cgo { ["gcc"] } else { [] })
+    let mod_inputs = [m.src for m in modules] + [m.mod_file for m in modules if m.mod_file != None]
+    return GoAction {
+        tool: if tc_info.go != None { tc_info.go } else { tc_info.go_bin },
+        tools: common.opt_list(tc_info.go) + common.opt_list(tc_info.goroot),
+        runtime: profiles,
+        env: build_env(tc_info, mod_dir),
+        mod_dir: mod_dir,
+        staged_goroot: tc_info.goroot,
+        modules: modules,
+        inputs: tset(items: mod_inputs, children: [go_mods, go_sums, all_srcs]),
+    }
+}

@@ -4,7 +4,7 @@ This directory contains `BUILD.example` instead of `BUILD` so repository-wide
 `//...` commands do not assume Go is installed.
 
 To run it in a temporary copy of this repository (or a workspace root with
-`repo(name: "weld")` and `rules/go.weld`), copy `BUILD.example` to `BUILD`:
+`repo(name: "weld")` and `rules/go/defs.weld`), copy `BUILD.example` to `BUILD`:
 
 ```sh
 cp examples/languages/go/BUILD.example examples/languages/go/BUILD

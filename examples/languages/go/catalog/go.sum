@@ -1,0 +1,4 @@
+example.com/MyDep v1.2.3 h1:7ET9i/UE6cEh1RTK8PjDckKmHfdufLQNIRjJ3XoX1gQ=
+example.com/MyDep v1.2.3/go.mod h1:LRG1XUgOFXaaaxzo+ZcthX18rjZ3LX1friQRWsvfCQY=
+example.com/sub v1.0.0 h1:xrwnHjXAsXKJDjWgHzOGmxXHhWV+YxNVeA4ymoiiQo4=
+example.com/sub v1.0.0/go.mod h1:jo7/JO8h6kzOVVgznxWjWMtoUxYVq0+4YLDGGF0UQnE=
