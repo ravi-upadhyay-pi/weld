@@ -156,14 +156,18 @@ priv fn prune_action_cache(db_path: str, cas: str, live: Option<Set<str>>) needs
         let .Ok(result) = try std.json.decode<weld.model.action.ActionResult>(payload) else { continue }
         if action_result_dead(result, cas, live)? { dead.push(move id) }
     }
-    if dead.is_empty() { return }
-    db.transaction() { mut tx =>
-        for id in dead {
-            let key = bsqlite.OwnedVal.text(id)
-            let _ = tx.exec_params("DELETE FROM edges WHERE owner=?", [key.clone()])?
-            let _ = tx.exec_params("DELETE FROM nodes WHERE id=?", [key])?
-        }
-    } catch { e => fail weld.error.msg("prune action cache: $e") }
+    if !dead.is_empty() {
+        db.transaction() { mut tx =>
+            for id in dead {
+                let key = bsqlite.OwnedVal.text(id)
+                let _ = tx.exec_params("DELETE FROM edges WHERE owner=?", [key.clone()])?
+                let _ = tx.exec_params("DELETE FROM nodes WHERE id=?", [key])?
+            }
+        } catch { e => fail weld.error.msg("prune action cache: $e") }
+    } else {
+        let free = db.query("PRAGMA freelist_count") catch { e => fail weld.error.msg("read build graph freelist: $e") }
+        if free.rows.is_empty() || col_i64(free.rows[0], 0)? == 0 { return }
+    }
     let _ = db.exec("VACUUM") catch { e => fail weld.error.msg("vacuum build graph: $e") }
 }
 
