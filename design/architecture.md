@@ -50,7 +50,7 @@ A valid mixed test report preserves passing verdicts locally and retries failure
 
 The repository uses flattened top-level module directories with explicit per-folder `BUILD` files (no `src/` wrapper):
 
-1. [Dispatch](../main.blood) parses [CLI options](../cli/args.blood), discovers the checkout, and optionally forwards the request to the [Unix daemon](../daemon/client.blood). [Watch mode](../daemon/watch.blood) repeats the command on filesystem events.
+1. [Dispatch](../app/main.blood) parses [CLI options](../cli/args.blood), discovers the checkout, and optionally forwards the request to the [Unix daemon](../daemon/client.blood). [Watch mode](../daemon/watch.blood) repeats the command on filesystem events.
 2. [Discovery](../repo/discover.blood) walks upward through `BUILD` files. The [language front end](../lang/cone.blood) separates repository headers from target declarations. [Resolution](../repo/resolve.blood) applies local overrides before Git pins. Only [lock and update](../repo/lock.blood) write `BUILD.lock`. [Workspace commands](../ws/commands.blood) manage multi-repo checkouts.
 3. [Loading](../engine/loading.blood) evaluates packages and `.weld` imports. [Analysis](../engine/analysis.blood) turns rule calls into providers and actions. The [planner](../engine/plan.blood) orders actions. [Queries](../engine/query.blood) inspect targets and actions without executing them.
 4. The [session](../engine/session.blood) reconciles the [checkout baseline](../changes/reconcile.blood), checks the [plan cache](../engine/plan_cache.blood), and visits actions. The [scheduler](../engine/scheduler.blood) dispatches independent actions from a ready queue ordered by remaining critical-path depth.

@@ -40,6 +40,7 @@ blood.toolchain(
 alias(name: "blood_manifests", actual: "//third_party/blood:manifests")
 
 const WELD_MODULES = [
+    "app",
     "cache",
     "changes",
     "cli",
@@ -54,18 +55,13 @@ const WELD_MODULES = [
     "ws",
 ]
 
-const WELD_ROOT_FILES = ["error.blood", "main.blood", "session_tests.blood"]
-
 const WELD_SRC_GROUPS = ["//$m:srcs" for m in WELD_MODULES]
-
-const WELD_TARGETS = WELD_ROOT_FILES + WELD_MODULES
 
 blood.binary(
     name: "weld",
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: WELD_ROOT_FILES,
     src_groups: WELD_SRC_GROUPS,
 )
 
@@ -74,7 +70,6 @@ blood.binary(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: WELD_ROOT_FILES,
     src_groups: WELD_SRC_GROUPS,
     release: true,
 )
@@ -84,9 +79,8 @@ blood.check(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: WELD_ROOT_FILES,
     src_groups: WELD_SRC_GROUPS,
-    targets: WELD_TARGETS,
+    targets: WELD_MODULES,
 )
 
 blood.lint(
@@ -94,9 +88,8 @@ blood.lint(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: WELD_ROOT_FILES,
     src_groups: WELD_SRC_GROUPS,
-    targets: WELD_TARGETS,
+    targets: WELD_MODULES,
 )
 
 blood.test(
@@ -104,10 +97,9 @@ blood.test(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: WELD_ROOT_FILES,
     src_groups: WELD_SRC_GROUPS,
     engine: "native",
-    targets: WELD_TARGETS,
+    targets: WELD_MODULES,
 )
 
 blood.test(
@@ -115,7 +107,6 @@ blood.test(
     toolchain: ":blood",
     manifests: ":blood_manifests",
     deps_dir: ".blood/bootstrap",
-    srcs: WELD_ROOT_FILES,
     src_groups: WELD_SRC_GROUPS,
     engine: "native",
     targets: [
