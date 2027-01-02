@@ -240,7 +240,7 @@ priv struct Session {
     sandbox_caps: Option<weld.exec.sandbox.Caps> = .None
     aliases: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactId> = Map.new()
     tools: Map<str, str> = Map.new()
-    sources: Map<weld.model.action.ArtifactId, str> = Map.new()
+    sources: Map<weld.model.action.ArtifactId, (str, str)> = Map.new()
     deferred: Map<weld.model.key.Key, Recipe> = Map.new()
     ready: Set<weld.model.action.ArtifactId> = Set.new()
     client: Option<weld.cache.reapi.Client> = .None
@@ -271,7 +271,7 @@ priv struct Session {
     build: Build = Build {}
 }
 
-priv fn Session.within_root(mut s: Session, root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn within_root(mut s: Session, root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
     let base = if s.resolved_roots.get_view(root) is .Some(hit) {
         hit.to_owned()
     } else {
@@ -571,16 +571,18 @@ priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roo
     let entry = weld.model.report.BuiltOutput { label: label_text, path: path.clone() }
     if id is .Source { repo, rel_path } {
         let dir = roots.get(repo.name) ?? fail weld.error.msg("unknown repository ${repo.name}")
-        let src = s.within_root(dir, "$dir/$rel_path")?
+        let raw = "$dir/$rel_path"
+        if !repo.is_root() { let _ = weld.repo.hydrate_file(dir, rel_path, s.offline)? }
+        let src = within_root(mut s, dir, raw)?
         if !(std.sys.Fs.exists(src) catch { e => fail weld.error.from_io(src, e) }) { fail weld.error.msg("missing source $src") }
         if !repo.is_root() {
-            let _ = s.within_root("$root/weld-out", path)?
+            let _ = within_root(mut s, "$root/weld-out", path)?
             weld.cache.local.materialize(s.cas, weld.cache.local.capture(s.cas, src)?, path)?
         }
     } else {
         let _ = ensure_bytes(mut s, id)?
         let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
-        let _ = s.within_root("$root/weld-out", path)?
+        let _ = within_root(mut s, "$root/weld-out", path)?
         s.load_output_stamps(mut db)?
         if !s.current_output(value, path, rel) {
             weld.cache.local.materialize(s.cas, value, path)?
@@ -908,14 +910,23 @@ priv fn prepare_step(mut s: Session, mut db: bsqlite.Database, roots: Map<str, s
             let key = weld.model.key.Key.SourceFile { repo: repo.clone(), rel_path: rel_path.clone() }
             let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read source: $e") }
             let path = "$root/$rel_path"
-            let resolved = s.within_root(root, path)?
+            let sparse_unhydrated = !repo.is_root() && weld.repo.is_sparse(root)? && !(std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) })
+            let resolved = if sparse_unhydrated {
+                let _ = weld.model.label.normalize_rel_path(rel_path)?
+                std.path.normalize(path)
+            } else { within_root(mut s, root, path)? }
             // Git reports changes to a symlink's destination under its real name.
             if resolved == std.path.normalize(path) && old is .Some(record) && record.state is .Valid && !s.delta.affects(repo.name, rel_path)
                 && (try std.json.decode<weld.model.action.ArtifactValue>(record.value_json)) is .Ok(hit) {
-                s.sources.insert(id.clone(), path)
+                s.sources.insert(id.clone(), (root.clone(), path))
                 s.revisions.insert(id.clone(), weld.model.key.Edge { dep_key: record.key.clone(), ordinal: 0, observed_rev: record.value_rev })
                 s.values.insert(id.clone(), hit)
             } else {
+                if !repo.is_root() && weld.repo.hydrate_file(root, rel_path, s.offline)? {
+                    resolved = within_root(mut s, root, path)?
+                } else if sparse_unhydrated {
+                    resolved = within_root(mut s, root, path)?
+                }
                 let value = weld.cache.local.capture(s.cas, resolved)?
                 s.revisions.insert(id.clone(), s.ledger.record(key, old, std.json.encode(value), []))
                 s.values.insert(id.clone(), move value)

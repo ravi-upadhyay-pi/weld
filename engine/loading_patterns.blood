@@ -30,9 +30,94 @@ priv enum Search {
     Files
 }
 
+priv fn find_sparse_root(start: str) -> Option<(str, str)> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let cur = std.path.normalize(start)
+    let parts: Vec<str> = []
+    loop {
+        if weld.repo.is_sparse(cur)? {
+            let suffix = ""
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                if !suffix.is_empty() { suffix.push("/") }
+                suffix.push(parts[i])
+            }
+            return .Some((cur, suffix))
+        }
+        let git_dir = std.path.join(cur, ".git")
+        if std.sys.Fs.exists(git_dir) catch { e => fail weld.error.from_io(git_dir, e) } { return .None }
+        let parent = std.path.parent(cur) catch { NotFound {} => return .None }
+        if parent == cur { return .None }
+        let name = std.path.file_name(cur) catch { NotFound {} => return .None }
+        parts.push(name)
+        cur = parent
+    }
+}
+
+priv fn has_ignored_segment(path: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".git" || seg == ".weld" || seg == "weld-out" { return true }
+    }
+    false
+}
+
+priv fn join_rel(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    "$a/$b"
+}
+
+priv fn strip_prefix_dir(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() { return .Some(path.clone()) }
+    let full = "$prefix/"
+    if path.starts_with(full) { .Some(path[full.len()..path.len()].clone()) } else { .None }
+}
+
+priv fn is_enclosed(sub: str, build_dirs: Set<str>) -> bool {
+    for i in 0..sub.len() {
+        if sub.byte(i) == '/' && build_dirs.contains(sub[0..i]) { return true }
+    }
+    false
+}
+
+priv fn walk_sparse(root: str, norm_prefix: str, search: Search) -> Option<Vec<str>> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let .Some((repo_root, root_suffix)) = find_sparse_root(root)? else { return .None }
+    let base_prefix = join_rel(root_suffix, norm_prefix)
+    let entries = weld.repo.sparse_files(repo_root)?
+    let build_dirs: Set<str> = Set.new()
+    if search is .Files {
+        for entry in entries {
+            if has_ignored_segment(entry) { continue }
+            if strip_prefix_dir(entry, base_prefix) is .Some(sub) && sub.ends_with("/BUILD") {
+                let _ = build_dirs.insert(sub[0..sub.len() - 6].clone())
+            }
+        }
+    }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if has_ignored_segment(entry) { continue }
+        match search {
+            .Packages => {
+                let .Some(rel) = strip_prefix_dir(entry, root_suffix) else { continue }
+                let pkg = if rel == "BUILD" { "" } else if rel.ends_with("/BUILD") { rel[0..rel.len() - 6].clone() } else { continue }
+                if !norm_prefix.is_empty() && pkg != norm_prefix && !pkg.starts_with("$norm_prefix/") { continue }
+                paths.push(move pkg)
+            }
+            .Files => {
+                let .Some(sub) = strip_prefix_dir(entry, base_prefix) else { continue }
+                if !is_enclosed(sub, build_dirs) { paths.push(move sub) }
+            }
+        }
+    }
+    paths.sort()
+    .Some(paths)
+}
+
 // Package globs stop at child BUILD files; recursive target patterns cross them.
 priv fn walk_paths(root: str, prefix: str, search: Search) -> Vec<str> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let pending: Vec<str> = [weld.model.label.normalize_package(prefix)?]
+    let norm_prefix = weld.model.label.normalize_package(prefix)?
+    if walk_sparse(root, norm_prefix, search)? is .Some(found) { return found }
+    let pending: Vec<str> = [norm_prefix]
     let paths: Vec<str> = []
     while !pending.is_empty() {
         let rel = pending.pop() ?? break

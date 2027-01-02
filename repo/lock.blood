@@ -57,11 +57,90 @@ priv fn checkout(root: str, url: str, rev: str, offline: bool) -> str needs { st
     errdefer { std.sys.Fs.remove_tree(stage) ?? () }
     let short = rev[0..std.num.min(rev.len(), 12)]
     std.sys.Stdio.eprintln("Fetching $url ($short)...")
-    let _ = git(root, ["clone", "--no-checkout", "--", url.clone(), stage.clone()])?
+    if (try git(root, ["clone", "--filter=blob:none", "--no-checkout", "--", url.clone(), stage.clone()])).is_err() {
+        if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
+        std.sys.Fs.create_dir(stage)?
+        let _ = git(root, ["clone", "--no-checkout", "--", url.clone(), stage.clone()])?
+    }
+    let _ = git(stage, ["sparse-checkout", "init", "--no-cone"])?
+    let _ = git(stage, ["sparse-checkout", "set", "--", "**/BUILD", "**/*.weld", "/BUILD.lock"])?
     let _ = git(stage, ["checkout", "--detach", rev.clone()])?
+    let index = git(stage, ["ls-tree", "-r", "-z", "--name-only", "HEAD"])?
+    let marker = "$stage/.git/weld-files"
+    std.sys.Fs.write_atomic(marker, index) catch { e => fail weld.error.from_io(marker, e) }
     verify_checkout(stage, rev)?
     std.sys.Fs.rename(stage, dir)?
     dir
+}
+
+/// Returns true when `root` is a sparse external checkout created by Weld.
+pub fn is_sparse(root: str) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let marker = "$root/.git/weld-files"
+    std.sys.Fs.exists(marker) catch { e => fail weld.error.from_io(marker, e) }
+}
+
+/// Read the NUL-delimited file index recorded at checkout for a sparse repo.
+pub fn sparse_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let marker = "$root/.git/weld-files"
+    let raw = std.sys.Fs.read(marker) catch { e => fail weld.error.from_io(marker, e) }
+    let files: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            if i > start {
+                let entry = std.text.from_utf8_slice(raw[start..i]) catch { _ => fail weld.error.msg("invalid UTF-8 in $marker") }
+                files.push(move entry)
+            }
+            start = i + 1
+        }
+    }
+    if raw.len() > start {
+        let entry = std.text.from_utf8_slice(raw[start..raw.len()]) catch { _ => fail weld.error.msg("invalid UTF-8 in $marker") }
+        files.push(move entry)
+    }
+    files
+}
+
+priv fn escape_gitignore(path: str) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '*' || b == '?' || b == '[' || b == ']' { out.push("\\") }
+        out.push(path[i..i + 1])
+    }
+    out
+}
+
+/// Materialize a file or directory from a sparse external checkout on demand.
+pub fn hydrate_file(root: str, rel_path: str, offline: bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if !is_sparse(root)? { return false }
+    let rel = weld.model.label.normalize_rel_path(rel_path)?
+    if rel.is_empty() || rel == "." { return false }
+    let full = "$root/$rel"
+    if std.sys.Fs.exists(full) catch { e => fail weld.error.from_io(full, e) } { return true }
+    let prefix = "$rel/"
+    let matched_file = false
+    let matched_dir = false
+    for entry in sparse_files(root)? {
+        if entry == rel { matched_file = true; break }
+        if entry.starts_with(prefix) { matched_dir = true }
+    }
+    if !matched_file && !matched_dir { return false }
+    let escaped = escape_gitignore(rel)
+    let pattern = if matched_dir && !matched_file { "/$escaped/" } else { "/$escaped" }
+    let args: Vec<str> = if offline {
+        ["--no-lazy-fetch", "-c", "remote.origin.promisor=false", "sparse-checkout", "add", "--", pattern]
+    } else {
+        ["sparse-checkout", "add", "--", pattern]
+    }
+    let sparse_cfg = "$root/.git/info/sparse-checkout"
+    let prev_cfg: Option<Vec<u8>> = if offline { (try std.sys.Fs.read(sparse_cfg)).ok() } else { .None }
+    let _ = git(root, args) catch { e => {
+        if prev_cfg is .Some(saved) { std.sys.Fs.write_atomic(sparse_cfg, saved.view_of()) ?? () }
+        if offline { fail weld.error.msg("offline: missing sparse file '$rel' in $root") }
+        fail e
+    } }
+    std.sys.Fs.exists(full) catch { e => fail weld.error.from_io(full, e) }
 }
 
 /// Never repair a checkout in place: a dirty tree may contain user work.

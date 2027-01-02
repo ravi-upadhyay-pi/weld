@@ -216,3 +216,64 @@ test "resolve_unifies_aliases_and_checks_locked_drift" {
         assert (try resolve(d, weld.cli.Globals { locked: true, offline: true })).is_err()
     }
 }
+
+priv layer IsolatedGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let next = cmd.clone()
+        next.env = .Some(["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TEMPLATE_DIR="])
+        std.sys.Process.run_status(next)?
+    }
+    ..
+}
+
+test "checkout_sparseBlobless_hydratesLazilyAndRespectsOffline" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        provide { IsolatedGit } {
+        let temp = std.r#test.TempDir.with_prefix("weld-sparse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let upstream = temp.join("upstream")?
+        let work = temp.join("work")?
+        std.sys.Fs.make_dir_all("$upstream/sub")?
+        std.sys.Fs.make_dir_all(work)?
+        let _ = git(upstream, ["init", "-q", "-b", "main"])?
+        let _ = git(upstream, ["config", "user.name", "Test"])?
+        let _ = git(upstream, ["config", "user.email", "test@example.com"])?
+        let _ = git(upstream, ["config", "uploadpack.allowFilter", "true"])?
+        let _ = git(upstream, ["config", "uploadpack.allowAnySHA1InWant", "true"])?
+        std.sys.write_text("$upstream/BUILD", "repo(\"dep\")\ngenrule(name: \"a\", srcs: glob([\"*.txt\"]), cmd: \"true\")\n")?
+        std.sys.write_text("$upstream/BUILD.lock", "[]\n")?
+        std.sys.write_text("$upstream/defs.weld", "const x = 1\n")?
+        std.sys.write_text("$upstream/sub/BUILD", "genrule(name: \"b\", cmd: \"true\")\n")?
+        std.sys.write_text("$upstream/sub/helper.weld", "const y = 2\n")?
+        std.sys.write_text("$upstream/used.txt", "used-payload")?
+        std.sys.write_text("$upstream/unused.txt", "unused-payload")?
+        std.sys.write_text("$upstream/sub/nested.txt", "nested-payload")?
+        let _ = git(upstream, ["add", "-A"])?
+        let _ = git(upstream, ["commit", "-q", "-m", "init"])?
+        let rev = git(upstream, ["rev-parse", "HEAD"])?.trim()
+
+        let dir = checkout(work, "file://$upstream", rev, false)?
+
+        assert is_sparse(dir)?
+        assert std.sys.Fs.exists("$dir/BUILD")?
+        assert std.sys.Fs.exists("$dir/BUILD.lock")?
+        assert std.sys.Fs.exists("$dir/defs.weld")?
+        assert std.sys.Fs.exists("$dir/sub/BUILD")?
+        assert std.sys.Fs.exists("$dir/sub/helper.weld")?
+        assert std.sys.Fs.exists("$dir/.git/weld-files")?
+        assert !std.sys.Fs.exists("$dir/used.txt")?
+        assert !std.sys.Fs.exists("$dir/unused.txt")?
+        assert !std.sys.Fs.exists("$dir/sub/nested.txt")?
+        verify_checkout(dir, rev)?
+
+        assert (try hydrate_file(dir, "used.txt", true)).is_err()
+        assert !std.sys.Fs.exists("$dir/used.txt")?
+        assert hydrate_file(dir, "used.txt", false)?
+        assert std.sys.Fs.exists("$dir/used.txt")?
+        assert !std.sys.Fs.exists("$dir/unused.txt")?
+        assert !(hydrate_file(dir, "nope.txt", false)?)
+        verify_checkout(dir, rev)?
+        }
+    }
+}
