@@ -1,0 +1,13 @@
+repo(name: "demo", toolchains: ["//:rustc"])
+
+load("@weld_rules//rules/rust:defs.weld", rust)
+
+rust.toolchain(
+    name: "rustc",
+    toolchain_type: "rust",
+    compiler: "toolchain/bin/rustc",
+    lib: "toolchain/lib",
+)
+
+rust.library(name: "words", root: "src/words.rs", deps: ["//catalog:itertools"])
+rust.binary(name: "hello", root: "src/main.rs", deps: [":words"])

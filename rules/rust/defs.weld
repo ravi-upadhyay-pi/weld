@@ -1,0 +1,205 @@
+// Cargo is only needed by :sync. Compilation uses the registered rustc sysroot.
+rule sync_tool(script: File) {
+    let tool = ctx.actions.copy(src: script, out: "sync.py")
+    return [DefaultInfo { outputs: [tool] }, RunInfo { args: ["python3", "-B", tool] }]
+}
+
+const ENV = { PATH: "/usr/bin" }
+
+struct RustToolchain {
+    compiler: Artifact
+    lib: Artifact
+    driver: Option<Artifact> = None
+    cfg: Option<Artifact> = None
+}
+
+rule toolchain(compiler: Option<File> = None, lib: Option<File> = None, driver_src: Option<File> = None, sysroot: Option<Dep> = None) {
+    if sysroot != None {
+        let tree = sysroot.outputs[0]
+        return bootstrap(ctx, tree.project("bin/rustc"), tree.project("lib"), driver_src)
+    }
+    if compiler == None || lib == None { fail("rust.toolchain requires sysroot or compiler and lib") }
+    return bootstrap(ctx, compiler, lib, driver_src)
+}
+
+fn bootstrap(ctx, compiler, lib, driver_src) {
+    if driver_src == None {
+        return [RustToolchain { compiler: compiler, lib: lib }]
+    }
+    let driver = ctx.actions.run(
+        cmd: [compiler, driver_src, "--edition", "2024", "-o", "$(out)"],
+        tools: [lib], env: ENV, runtime: ["gcc"], out: "rust_driver", executable: true,
+    )
+    let cfg = ctx.actions.run(
+        cmd: [driver, "probe-cfg", "--rustc", compiler, "--sysroot", lib.dirname, "--out", "$(out)"],
+        tools: [lib], env: ENV, out: "rust.cfg",
+    )
+    return [
+        DefaultInfo { outputs: [driver], sub_targets: { "cfg": [cfg] } },
+        RustToolchain { compiler: compiler, lib: lib, driver: driver, cfg: cfg },
+    ]
+}
+
+struct RustInfo {
+    crate: str
+    artifact: Artifact
+    proc_macro: bool
+    closure: Vec<Artifact>
+    scripts: Vec<Artifact>
+    script: Option<Artifact> = None
+    links: str = ""
+}
+
+rule library(
+    root: File,
+    crate: Option<str> = None,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    edition: str = "2021",
+    flags: Vec<str> = [],
+    env: Map<str, Cmd> = ENV,
+    tc: ExecDep = toolchain_dep("rust"),
+) {
+    let name = if crate == None { ctx.name } else { crate }
+    return library_outputs(ctx, tc.RustToolchain, name, edition, root.path, [root] + srcs, deps, flags, env)
+}
+
+rule binary(
+    root: File,
+    crate: Option<str> = None,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    edition: str = "2021",
+    flags: Vec<str> = [],
+    env: Map<str, Cmd> = ENV,
+    tc: ExecDep = toolchain_dep("rust"),
+) {
+    let name = if crate == None { ctx.name } else { crate }
+    let out = compile(ctx, tc.RustToolchain, name, edition, root.path, [root] + srcs, deps, "bin", ctx.name, flags, env)
+    return [DefaultInfo { outputs: [out] }, RunInfo { args: [out] }]
+}
+
+test_rule test(
+    root: File,
+    test_env: Map<str, Cmd> = {},
+    data: Vec<File> = [],
+    runtime: Vec<str> = [],
+    crate: Option<str> = None,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    edition: str = "2021",
+    flags: Vec<str> = [],
+    env: Map<str, Cmd> = ENV,
+    tc: ExecDep = toolchain_dep("rust"),
+) {
+    let name = if crate == None { ctx.name } else { crate }
+    let out = compile(ctx, tc.RustToolchain, name, edition, root.path, [root] + srcs, deps, "bin", ctx.name, ["--test"] + flags, env)
+    return [DefaultInfo { outputs: [out] }, RunInfo { args: [out] }, TestInfo { command: [out], env: test_env, hidden: data, runtime: runtime }]
+}
+
+rule cargo_crate(
+    package: str,
+    version: str,
+    version_parts: Vec<str>,
+    sha256: str,
+    url: str,
+    crate: str,
+    edition: str,
+    root: str,
+    features: Vec<str>,
+    deps: Vec<Dep>,
+    externs: Map<str, str> = {},
+    proc_macro: bool = false,
+    build_script: str = "",
+    build_deps: Vec<Dep> = [],
+    build_externs: Map<str, str> = {},
+    links: str = "",
+    tc: ExecDep = toolchain_dep("rust"),
+) {
+    let tool = tc.RustToolchain
+    let archive = ctx.actions.download(out: "source.crate", url: url, sha256: sha256)
+    let tree = ctx.actions.extract(archive: archive, out: "source", strip_prefix: "$package-$version")
+    let flags = ["--cap-lints=allow"] + [["--cfg", "feature=\"$feature\""] for feature in features]
+    let env = {
+        PATH: "/usr/bin", CARGO_PKG_NAME: package, CARGO_PKG_VERSION: version, CARGO_CRATE_NAME: crate,
+        CARGO_PKG_VERSION_MAJOR: version_parts[0], CARGO_PKG_VERSION_MINOR: version_parts[1],
+        CARGO_PKG_VERSION_PATCH: version_parts[2], CARGO_PKG_VERSION_PRE: version_parts[3],
+    }
+    let script = if build_script == "" { None } else {
+        build(ctx, tool, tree, build_script, edition, flags, env, features, build_deps, build_externs, deps, links)
+    }
+    return library_outputs(ctx, tool, crate, edition, "${tree.path}/$root", [tree], deps, flags, env, externs, proc_macro, script, links, tree.path)
+}
+
+// Stage OUT_DIR and all directive files as one tree so later actions can
+// relocate build-script paths using the driver's original spec protocol.
+fn build(ctx, tool, tree, path, edition, flags, env, features, build_deps, externs, deps, links) {
+    if tool.driver == None { fail("build scripts require rust.toolchain(driver_src: ...)") }
+    let script = compile(ctx, tool, "build_script_build", edition, "${tree.path}/$path", [tree], build_deps,
+                         "bin", "build_script", flags, env, externs, manifest: tree.path)
+    let metadata = [dep.RustInfo for dep in deps if dep.RustInfo.links != ""]
+    let spec = ctx.actions.write(out: "build.spec", content: [
+        "SCRIPT\t${script.path}\nMANIFEST_DIR\t${tree.path}\nCFG_FILE\t${tool.cfg.path}\n",
+        "RUSTC\t${tool.compiler.path}\nSYSROOT\t${tool.lib.dirname}\nCC\t/usr/bin/gcc\nCXX\t/usr/bin/g++\nAR\t/usr/bin/ar\n",
+        if links == "" { "" } else { "LINKS\t$links\n" },
+    ] + ["FEATURE\t$f\n" for f in features] +
+        ["DEP_METADATA_FILE\t${m.links}\t${m.script.path}/metadata\t${m.script.path}/out\n" for m in metadata])
+    return ctx.actions.run(
+        cmd: [tool.driver, "buildscript", "--spec", spec,
+            "--out-dir", cmd_args(["$(out)"], format: "{}/out"),
+            "--rustc-flags-out", cmd_args(["$(out)"], format: "{}/flags"),
+            "--rustc-env-out", cmd_args(["$(out)"], format: "{}/env"),
+            "--link-flags-out", cmd_args(["$(out)"], format: "{}/link"),
+            "--link-args-out", cmd_args(["$(out)"], format: "{}/args"),
+            "--metadata-out", cmd_args(["$(out)"], format: "{}/metadata")],
+        inputs: [tree, script, tool.cfg] + [m.script for m in metadata],
+        tools: [tool.compiler, tool.lib], env: env, runtime: ["gcc"], is_dir: true, out: "generated",
+    )
+}
+
+fn library_outputs(ctx, tool, crate, edition, root, srcs, deps, flags = [], env = ENV, externs = {}, proc_macro = false, script = None, links = "", manifest = "") {
+    let kind = if proc_macro { "proc-macro" } else { "rlib" }
+    let ext = if proc_macro { "so" } else { "rlib" }
+    let out = compile(ctx, tool, crate, edition, root, srcs, deps, kind, "lib$crate-${ctx.name}.$ext", flags, env, externs, script, manifest)
+    // Keep proc-macro dylibs for re-exports; their own host deps stop at the dylib.
+    let children = if proc_macro { [] } else { deps }
+    let scripts = if proc_macro || script == None { [] } else { [script] }
+    return [DefaultInfo { outputs: [out] }, RustInfo {
+        crate: crate, artifact: out, proc_macro: proc_macro, script: script, links: links,
+        closure: tset(items: [out], children: [dep.RustInfo.closure for dep in children]),
+        scripts: tset(items: scripts, children: [dep.RustInfo.scripts for dep in children]),
+    }]
+}
+
+// Only direct edges enter the extern prelude. The linker also needs transitive
+// rlibs and the native search paths supplied by dependency build scripts.
+fn compile(ctx, tool, crate, edition, root, srcs, deps, kind, out, flags = [], env = ENV, externs = {}, script = None, manifest = "") {
+    let libs = tset(children: [dep.RustInfo.closure for dep in deps])
+    let scripts = if kind == "rlib" { [] } else { tset(children: [dep.RustInfo.scripts for dep in deps]) }
+    let macro_flags = if kind == "proc-macro" { ["--extern", "proc_macro"] } else { [] }
+    let args = [root, "--crate-name", crate, "--edition", edition, "--crate-type", kind,
+                "-C", "metadata=${ctx.label.raw_target}", "-C", "linker=/usr/bin/gcc"] + flags + macro_flags +
+        [extern_arg(dep, externs) for dep in deps] + ["-Ldependency=${lib.dirname}" for lib in libs]
+    let cmd = compile_cmd(ctx, tool, args, out, manifest, script, scripts)
+    let own = if script == None { [] } else { [script] }
+    return ctx.actions.run(cmd: cmd, env: env, tools: [tool.compiler, tool.lib],
+        inputs: srcs + libs + scripts + own, runtime: ["gcc"], out: out, executable: kind == "bin")
+}
+
+fn compile_cmd(ctx, tool, args, out, manifest, script, scripts) {
+    if tool.driver == None { return [tool.compiler] + args + ["-o", "$(out)"] }
+    let spec = ctx.actions.write(out: "${out}.spec", content: [
+        "RUSTC\t${tool.compiler.path}\n",
+        if manifest == "" { "" } else { "MANIFEST_DIR\t$manifest\n" },
+        if script == None { "" } else {
+            "OUT_DIR\t${script.path}/out\nBUILD_FLAGS_FILE\t${script.path}/flags\nBUILD_ENV_FILE\t${script.path}/env\nBUILD_LINK_ARGS_FILE\t${script.path}/args\n"
+        },
+        cmd_args(args, format: "FLAG\t{}\n"),
+    ] + ["BUILD_FLAGS_FILE\t${s.path}/link\t${s.path}/out\n" for s in scripts])
+    return [tool.driver, "compile", "--spec", spec, "--out", "$(out)"]
+}
+
+fn extern_arg(dep, externs) {
+    let name = if externs == {} { dep.RustInfo.crate } else { externs[dep.label.name] }
+    return ["--extern", "$name=${dep.RustInfo.artifact.path}"]
+}
