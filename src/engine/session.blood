@@ -245,7 +245,6 @@ priv struct Session {
     ready: Set<weld.model.action.ArtifactId> = Set.new()
     client: Option<weld.cache.reapi.Client> = .None
     upload: bool = false
-    upload_all: bool = false
     frontier: Set<str> = Set.new()
     active_repos: Set<str> = Set.new()
     requested: Set<str> = Set.new()
@@ -367,7 +366,6 @@ priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, o
     if !options.globals.offline && !endpoint.is_empty() {
         session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, d.manifest.tls)?)
         session.upload = options.globals.upload || d.manifest.upload
-        session.upload_all = options.globals.upload_scope == "all" || (options.globals.upload_scope.is_empty() && d.manifest.storage.upload_scope is .All)
     }
     plan.actions = weld.engine.plan.prune(plan, labels, config.id, options.command)?
     session.init_frontier(mut db, plan, d, labels, config.id, options.command)?
@@ -940,7 +938,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     s.record_purity(key_str, weld.engine.frontier.is_pure_action(spec, step.inputs.len(), scope))
     let pending = Pending {
         key: key.clone(), old, edges, digest: digest.clone(), started: std.sys.Clock.now(),
-        upload: s.upload && !spec.local_only && (s.upload_all || s.frontier.contains(key_str)),
+        upload: s.upload && !spec.local_only && s.frontier.contains(key_str),
         case_name: if is_test { .Some(spec.identifier.clone()) } else { .None }
     }
     if hit is .Some(cached) {
@@ -1055,7 +1053,7 @@ priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<wel
 
 priv fn Session.init_frontier(mut s: Session, mut db: bsqlite.Database, plan: weld.engine.plan.Plan, d: weld.repo.Discovery, labels: Vec<weld.model.label.CanonicalLabel>, config: str, command: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
     s.active_repos = weld.engine.frontier.active_repos(d.manifest.locals)
-    if !s.upload || s.upload_all { return }
+    if !s.upload { return }
     let pub_node = s.ledger.read(mut db, .Published) catch { e => fail weld.error.msg("read publications: $e") }
     let published = if pub_node is .Some(node) { weld.engine.frontier.decode_published(node.value_json) } else { Map.new() }
     for label in labels {
@@ -1102,7 +1100,7 @@ priv fn Session.record_purity(mut s: Session, key: str, pure: bool) {
 }
 
 priv fn Session.recompute_frontier(mut s: Session) {
-    if !s.upload || s.upload_all { return }
+    if !s.upload { return }
     s.frontier = weld.engine.frontier.retain(s.plan_nodes, s.active_repos, s.requested)
 }
 
@@ -1195,7 +1193,7 @@ priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Ma
     let owner = expansion.label
     let plan = weld.engine.plan.Plan {}
     let outer_key = weld.model.key.Key.ActionExec { owner: outer.owner.clone(), action_idx: outer.index }.encode()
-    let upload = s.upload && (s.upload_all || s.frontier.contains(outer_key))
+    let upload = s.upload && s.frontier.contains(outer_key)
     for i in 0..expansion.actions.len() {
         let refs = weld.engine.plan.action_inputs(expansion, i)?
         for id in refs {
@@ -1206,7 +1204,7 @@ priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Ma
         s.register_step(inner_key, owner.target.repo.name, expansion.actions[i], refs)
         steps.push(weld.engine.plan.Step { owner: owner.clone(), index: i.to_u32(), inputs: refs })
     }
-    if upload && !s.upload_all && !steps.is_empty() {
+    if upload && !steps.is_empty() {
         let last_key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx: (steps.len() - 1).to_u32() }.encode()
         let _ = s.requested.insert(last_key)
         s.recompute_frontier()

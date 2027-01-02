@@ -231,7 +231,7 @@ new bytes match the recorded digest.
 ### Sizing the CI cache
 
 Measure stored bytes and transfers for your own workload. Compare the default
-`frontier` upload scope with `--remote-cache-upload-scope all` on separate
+`frontier` upload scope on separate
 cold runs. Budget for graph snapshots separately.
 
 ## 4. Branch-tracked dependencies and `BUILD.lock`
@@ -342,7 +342,7 @@ By default, Weld retains all local artifacts and limits remote uploads to the
 frontier. To prune local intermediates too, add this to the root `BUILD`:
 
 ```text
-storage(upload_scope: "frontier", stale_days: 14)
+storage(stale_days: 14)
 ```
 
 Pruning saves space but can cause a later rebuild or download. With no other

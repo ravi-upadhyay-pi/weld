@@ -53,21 +53,30 @@ priv fn dispatch(args: Vec<str>) -> str
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     if opt.command == "daemon" {
         if opt.args[0] == "serve" {
+            let trash_ch: std.sync.Channel<str> = std.sync.Channel.new(64)
             let post: Option<PostWork> = .None
-            return weld.daemon.serve(d.repo_root) { step =>
-                match step {
-                    .Run { cwd: dir, args: argv } => {
-                        provide { std.sys.Stdio.Capture } {
-                            weld.daemon.capture(try invoke_daemon(dir, argv, mut memo, mut res, mut post))
+            let served = scope {
+                let worker = fork { trash_worker(trash_ch) }
+                let outcome = try weld.daemon.serve(d.repo_root) { step =>
+                    match step {
+                        .Run { cwd: dir, args: argv } => {
+                            provide { std.sys.Stdio.Capture } {
+                                weld.daemon.capture(try invoke_daemon(dir, argv, mut memo, mut res, mut post))
+                            }
+                        }
+                        .After => {
+                            let queued = std.mem.replace(mut post, .None)
+                            if move queued is .Some(work) { finish_post(mut res, move work, trash_ch) }
+                            weld.daemon.Response { output: "" }
                         }
                     }
-                    .After => {
-                        let queued = std.mem.replace(mut post, .None)
-                        if move queued is .Some(work) { finish_post(mut res, move work) }
-                        weld.daemon.Response { output: "" }
-                    }
                 }
-            }?
+                std.sync.Channel.close(trash_ch)
+                std.tasks.Task.join_ok(move worker)
+                outcome
+            }
+            std.sync.Channel.release(move trash_ch)
+            return served?
         }
         return weld.daemon.control(d.repo_root, opt.args[0])?
     }
@@ -190,7 +199,11 @@ priv fn close_opt_fd(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
     if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
-priv fn finish_post(mut res: weld.engine.session.Resources, move work: PostWork) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+priv fn trash_worker(ch: std.sync.Channel<str>) needs { std.sys.Fs, std.os.Libc } {
+    while (try ch.recv()) is .Ok(dir) { weld.exec.staging.remove_tree_quiet(dir) }
+}
+
+priv fn finish_post(mut res: weld.engine.session.Resources, move work: PostWork, trash_ch: std.sync.Channel<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     if (try res.flush_pending("${work.output_dir}/graph.db")) is .Err(e) {
         std.sys.Stdio.eprintln("deferred flush failed: ${weld.error.format_error(e).trim()}")
     }
@@ -205,7 +218,9 @@ priv fn finish_post(mut res: weld.engine.session.Resources, move work: PostWork)
         }
     }
     res.release_lock()
-    for dir in work.trash_dirs { weld.exec.staging.remove_tree_quiet(dir) }
+    for dir in work.trash_dirs {
+        if trash_ch.try_send(dir.clone()).is_err() { weld.exec.staging.remove_tree_quiet(dir) }
+    }
 }
 
 priv fn build_effective(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources, defer_flush: bool) -> (weld.engine.session.Build, weld.repo.Discovery)

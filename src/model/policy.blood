@@ -46,16 +46,8 @@ pub fn executable(path: str, info: std.sys.Stat) -> bool {
     (info.mode & 0o111) != 0
 }
 
-/// Controls which action outputs are uploaded to remote caches.
-@derive(Copy, Eq, Hash, Show)
-pub enum CacheUploadScope {
-    Frontier
-    All
-}
-
 @derive(Eq, Show)
 pub struct StorageConfig {
-    pub upload_scope: CacheUploadScope = .Frontier
     pub stale_days: u64 = 14
     pub remote_endpoint: Option<str> = .None
     pub remote_instance: str = ""
