@@ -135,3 +135,22 @@ test "launcher_cgroupV2Root_keepsUnshareAll" {
         assert !cmd.args.contains("/sys/fs/cgroup")
     }
 }
+
+test "runtimePaths_nodeProfile_includesUsrLocalBinNode" {
+    let paths = weld.model.policy.runtime_paths("node")?
+
+    assert paths.contains("/usr/local/bin/node")
+    assert paths.contains("/usr/bin/node")
+}
+
+test "launcher_cachedCgroup_skipsProcLookup" {
+    provide { std.sys.MemFs } {
+        let with_cg = launcher("/staged/tool", [], .Some("/sys/fs/cgroup/leaf"), true)?
+        let without_cg = launcher("/staged/tool", [], .None, true)?
+
+        assert with_cg.args.contains("--unshare-user-try")
+        assert with_cg.args.contains("/sys/fs/cgroup/leaf")
+        assert without_cg.args.contains("--unshare-all")
+        assert !without_cg.args.contains("/sys/fs/cgroup/leaf")
+    }
+}

@@ -22,7 +22,7 @@ pub fn runtime_paths(profile: str) -> Vec<str> fails { weld.error.WeldError } {
         "zig" => ["/usr/bin/zig", "/usr/local/bin/zig", "/usr/local/lib/zig", "/opt/zig"]
         "jvm" => ["/usr/bin/java", "/usr/bin/javac", "/usr/bin/jar", "/usr/bin/kotlinc", "/usr/share/java", "/usr/share/kotlin", "/etc/java-17-openjdk", "/etc/java-21-openjdk", "/etc/java-25-openjdk"]
         "ghc" => ["/usr/bin/ghc", "/usr/bin/ghc-pkg", "/var/lib/ghc"]
-        "node" => ["/usr/bin/node", "/usr/share/nodejs"]
+        "node" => ["/usr/bin/node", "/usr/local/bin/node", "/usr/share/nodejs"]
         "chrome" => ["/opt/google/chrome", "/usr/share/fonts", "/usr/share/fontconfig", "/etc/fonts"]
         _ => fail weld.error.msg("unknown system runtime '$profile'")
     }

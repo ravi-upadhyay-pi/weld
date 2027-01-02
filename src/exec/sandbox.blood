@@ -1,16 +1,20 @@
 namespace weld.exec.sandbox
 
+pub fn has_bwrap() -> bool needs { std.sys.Fs } {
+    std.os.target() is .Linux && executable("/usr/bin/bwrap")
+}
+
 /// An unresolved automatic policy can still reuse a previously isolated hit.
-pub fn requested(policy: weld.model.policy.SandboxMode, flag: str) -> Option<bool> needs { std.sys.Fs } {
+pub fn requested(policy: weld.model.policy.SandboxMode, flag: str, bwrap_available: Option<bool> = .None) -> Option<bool> needs { std.sys.Fs } {
     if policy is .Strict || flag == "strict" { return .Some(true) }
     if flag == "off" || (flag.is_empty() && policy is .Off) { return .Some(false) }
-    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return .Some(false) }
+    if !(std.os.target() is .Linux) || !(bwrap_available ?? executable("/usr/bin/bwrap")) { return .Some(false) }
     .None
 }
 
 /// Probe namespace support at most once, never after an action launch failure.
-pub fn supported() -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
-    let probe = launcher("/bin/true", [])?
+pub fn supported(cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
+    let probe = launcher("/bin/true", [], cgroup, cgroup_resolved)?
     probe.args.push("--")
     probe.args.push("/bin/true")
     let out = std.sys.Process.run_status(probe) catch { e => fail weld.error.from_io(probe.program, e) }
@@ -21,7 +25,7 @@ pub fn supported() -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.er
 
 /// Set the working directory, scratch paths and explicit environment without
 /// inheriting the host's PATH. Strict actions always launch through bubblewrap.
-pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, strict: bool = false, runtime: Vec<str> = []) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, strict: bool = false, runtime: Vec<str> = [], cgroup: Option<str> = .None, cgroup_resolved: bool = false, bwrap_verified: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
     let dir = root.clone()
     if cwd is .Some(path) && path != "." && !path.is_empty() {
@@ -44,7 +48,7 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
     }
     let tool = program(root, argv[0], vars.lookup("PATH") ?? "")?
     let cmd = if strict {
-        isolated(root, scratch, dir, argv, tool, vars, runtime)?
+        isolated(root, scratch, dir, argv, tool, vars, runtime, cgroup, cgroup_resolved, bwrap_verified)?
     } else {
         let entries: Vec<str> = []
         vars.for_each { key, value => entries.push("$key=$value") }
@@ -65,10 +69,10 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
     cmd
 }
 
-priv fn launcher(tool: str, runtime: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn launcher(tool: str, runtime: Vec<str>, cgroup_cached: Option<str> = .None, cgroup_resolved: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
     let cmd = std.sys.command("/usr/bin/bwrap")
     cmd.env = .Some([])
-    let cgroup = cgroup_v2_dir()
+    let cgroup = if cgroup_resolved { cgroup_cached.clone() } else { cgroup_v2_dir() }
     // Keep the cgroup namespace when a non-root cgroup v2 directory is present
     // so runtimes can read their own cgroup dir instead of falling back to a
     // tight worker-pool cap (62 threads) when /proc/self/cgroup is "/". Mount
@@ -108,11 +112,11 @@ priv fn launcher(tool: str, runtime: Vec<str>) -> std.sys.Command needs { std.sy
 }
 
 // Keep action environment variables out of the host launcher's process.
-priv fn isolated(root: str, scratch: str, dir: str, argv: Vec<str>, tool: str, vars: Map<str, str>, runtime: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
-    if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") {
+priv fn isolated(root: str, scratch: str, dir: str, argv: Vec<str>, tool: str, vars: Map<str, str>, runtime: Vec<str>, cgroup: Option<str> = .None, cgroup_resolved: bool = false, bwrap_verified: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !(std.os.target() is .Linux) || (!bwrap_verified && !executable("/usr/bin/bwrap")) {
         fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
     }
-    let cmd = launcher(tool, runtime)?
+    let cmd = launcher(tool, runtime, cgroup, cgroup_resolved)?
     for path in [root.clone(), scratch.clone()] {
         cmd.args.push("--bind")
         cmd.args.push(path.clone())
@@ -153,7 +157,7 @@ pub fn host_program(name: str, search: str) -> Option<str> needs { std.sys.Fs } 
     .None
 }
 
-priv fn cgroup_v2_dir() -> Option<str> needs { std.sys.Fs } {
+pub fn cgroup_v2_dir() -> Option<str> needs { std.sys.Fs } {
     let raw: Option<str> = try std.sys.Fs.read_text("/proc/self/cgroup")
     let .Some(raw) = raw else { return .None }
     for line in raw.split("\n") {
