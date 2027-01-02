@@ -70,26 +70,17 @@ priv fn launcher(tool: str, runtime: Vec<str>) -> std.sys.Command needs { std.sy
     cmd.env = .Some([])
     let cgroup = cgroup_v2_dir()
     // Keep the cgroup namespace when a non-root cgroup v2 directory is present
-    // so runtimes can read their own pids.max/cpu.max instead of falling back
-    // to a tight worker-pool cap (62 threads) when /proc/self/cgroup is "/".
-    // Only the current cgroup dir and ancestor limit files are mounted read-only.
+    // so runtimes can read their own cgroup dir instead of falling back to a
+    // tight worker-pool cap (62 threads) when /proc/self/cgroup is "/". Mount
+    // only the leaf directory (one bind mount; ancestor files stay omitted to
+    // avoid per-mount bwrap overhead and keep sibling cgroups hidden).
     cmd.args = if cgroup.is_some() {
         ["--die-with-parent", "--new-session", "--unshare-user-try", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     } else {
         ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     }
     let paths: Set<str> = Set.new()
-    if cgroup is .Some(dir) {
-        let _ = paths.insert(dir.clone())
-        let cur = dir
-        loop {
-            let parent = std.path.parent(cur) ?? break
-            if !parent.starts_with("/sys/fs/cgroup/") { break }
-            let _ = paths.insert("$parent/pids.max")
-            let _ = paths.insert("$parent/cpu.max")
-            cur = parent
-        }
-    }
+    if cgroup is .Some(dir) { let _ = paths.insert(dir) }
     for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] { let _ = paths.insert(path.clone()) }
     let shell = tool == "/bin/sh" || tool == "/bin/bash" || tool == "/usr/bin/bash" || tool == "/usr/bin/sh" || runtime.contains("shell")
     if shell {

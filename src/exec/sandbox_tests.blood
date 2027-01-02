@@ -91,7 +91,7 @@ test "requested_manifest_strict_is_a_minimum_and_auto_checks_availability" {
     }
 }
 
-test "launcher_cgroupV2Present_exposesOnlySelfDirAndAncestorLimits" {
+test "launcher_cgroupV2Present_exposesOnlySelfDir" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proc/self")?
         std.sys.write_text("/proc/self/cgroup", "0::/user.slice/app.service/leaf\n")?
@@ -105,9 +105,8 @@ test "launcher_cgroupV2Present_exposesOnlySelfDirAndAncestorLimits" {
             assert cmd.args.contains(flag)
         }
         assert cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/leaf")
-        assert cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/pids.max")
-        assert cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/cpu.max")
-        assert cmd.args.contains("/sys/fs/cgroup/user.slice/pids.max")
+        assert !cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/pids.max")
+        assert !cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/cpu.max")
         assert !cmd.args.contains("/sys/fs/cgroup")
         assert !cmd.args.contains("/sys/fs/cgroup/user.slice/sibling.service")
     }
