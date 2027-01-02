@@ -23,6 +23,18 @@ blood.toolchain(
         "@weld//os:windows": read_config("blood", "python", "python"),
         "DEFAULT": read_config("blood", "python", "python3"),
     }),
+    lib: select({
+        "@weld//os:windows": read_config("blood", "lib", ""),
+        "DEFAULT": "",
+    }),
+    include: select({
+        "@weld//os:windows": read_config("blood", "include", ""),
+        "DEFAULT": "",
+    }),
+    system_root: select({
+        "@weld//os:windows": read_config("blood", "system_root", ""),
+        "DEFAULT": "",
+    }),
 )
 
 alias(name: "blood_manifests", actual: "//third_party/blood:manifests")

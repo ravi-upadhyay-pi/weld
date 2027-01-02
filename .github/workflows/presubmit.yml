@@ -74,17 +74,19 @@ jobs:
           POST_JOB_STATUS: ${{ job.status }}
         with:
           weld-version: v0.3.0
+      - uses: ilammy/msvc-dev-cmd@v1
       - name: Bootstrap Blood toolchain and packages
         run: weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap
       - name: Check, lint, and test Weld
-        run: weld -c "blood.path=$env:PATH" test //:check //:lint //:test_windows
+        run: |
+          weld -c "blood.path=$env:PATH" -c "blood.lib=$env:LIB" -c "blood.include=$env:INCLUDE" -c "blood.system_root=$env:SystemRoot" test //:check //:lint //:test_windows
       - name: Build and exercise the Windows binary
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $asset = 'weld-windows-x86_64.exe'
           $binary = "$env:RUNNER_TEMP/$asset"
-          weld -c "blood.path=$env:PATH" build //:weld_release --out $binary
+          weld -c "blood.path=$env:PATH" -c "blood.lib=$env:LIB" -c "blood.include=$env:INCLUDE" -c "blood.system_root=$env:SystemRoot" build //:weld_release --out $binary
           $version = & $binary --version
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag does not match Weld version' }
           $fixture = New-Item -ItemType Directory "$env:RUNNER_TEMP/weld smoke"

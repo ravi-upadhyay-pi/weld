@@ -82,6 +82,9 @@ env = os.environ.copy()
 env["HOME"] = home
 env["BLOOD_PKG_CACHE"] = cache
 env["BLOOD_OFFLINE"] = "1"
+for k in ("BLOOD_CC", "LIB", "INCLUDE", "SystemRoot"):
+    if env.get(k) == "":
+        env.pop(k, None)
 if not env.get("BLOOD_CC"):
     candidates = ["clang"] + [f"clang-{v}" for v in range(23, 15, -1)]
     for cand in candidates:
@@ -107,6 +110,9 @@ struct BloodInfo {
     runtime: Vec<str> = ["clang", "shell"]
     is_windows: bool = false
     python: str = "python3"
+    lib: str = ""
+    include: str = ""
+    system_root: str = ""
 }
 
 struct BloodGrant {
@@ -201,6 +207,9 @@ rule toolchain(
     runtime: Vec<str> = ["clang", "shell"],
     is_windows: bool = false,
     python: str = "python3",
+    lib: str = "",
+    include: str = "",
+    system_root: str = "",
 ) {
     return [BloodInfo {
         compiler: compiler,
@@ -210,6 +219,9 @@ rule toolchain(
         runtime: runtime,
         is_windows: is_windows,
         python: python,
+        lib: lib,
+        include: include,
+        system_root: system_root,
     }]
 }
 
@@ -497,6 +509,18 @@ fn require_dep_src(d: BloodDepRecord) -> File {
 }
 
 fn build_env(blood: BloodInfo) -> Map<str, str> {
+    if blood.is_windows {
+        return {
+            PATH: blood.path,
+            HOME: "$(scratch)/home",
+            BLOOD_PKG_CACHE: "$(scratch)/pkg-cache",
+            BLOOD_OFFLINE: "1",
+            BLOOD_CC: blood.cc,
+            LIB: blood.lib,
+            INCLUDE: blood.include,
+            SystemRoot: blood.system_root,
+        }
+    }
     if blood.cc != "" {
         return {
             PATH: blood.path,
