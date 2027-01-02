@@ -120,3 +120,42 @@ test "dirty sources skip the database for an empty delta" {
         assert dirty_sources(mut db, weld.changes.Delta {})?.is_empty()
     }
 }
+
+test "open_newDatabase_setsDeleteModeAndSchemaVersion" {
+    provide { std.sys.MemFs } {
+        let db = open("/fresh.db")?
+        defer bsqlite.Database.close(move db)
+
+        let mode = db.query("PRAGMA journal_mode")?
+        let ver = db.query("PRAGMA user_version")?
+
+        assert mode.rows[0].vals[0].as_str() == .Some("delete")
+        assert ver.rows[0].vals[0].as_i64() == .Some(1)
+    }
+}
+
+test "checkpoint_largeTargetAnalysis_compressesBlobAndRoundtrips" {
+    provide { std.sys.MemFs } {
+        let db = open("/zstd.db")?
+        defer bsqlite.Database.close(move db)
+        let body = ""
+        for _ in 0..80 { body.push("{\"action\":\"compile\",\"output\":\"gen/foo.o\"},") }
+        let payload = "[$body\"end\"]"
+        let rec = weld.model.key.NodeRecord { key: "tgt", kind: .TargetAnalysis, state: .Valid, value_rev: 1, value_json: payload.clone(), updated_run_id: 1 }
+
+        checkpoint(mut db, [], [Entry { node: rec, edges: [dep("d", 0)] }], "b1")?
+        let raw = db.query("SELECT typeof(payload), length(payload), payload FROM nodes WHERE id='tgt'")?
+        let loaded = node(mut db, "tgt")?
+
+        assert raw.rows[0].vals[0].as_str() == .Some("blob")
+        assert (raw.rows[0].vals[1].as_i64() ?? 999999) < payload.len().to_i64()
+        assert loaded is .Some(found) && found.value_json == payload
+
+        checkpoint(mut db, [], [], "b2", ["tgt"])?
+        assert node(mut db, "tgt")?.is_none()
+        assert edges(mut db, "tgt")?.is_empty()
+
+        let _ = db.exec_params("INSERT INTO nodes VALUES('bad',?,?,?,?,?)", [.Int(1), .Int(0), .Int(1), .Blob([1, 2, 3, 4]), .Int(1)])?
+        assert (try node(mut db, "bad")).is_err()
+    }
+}

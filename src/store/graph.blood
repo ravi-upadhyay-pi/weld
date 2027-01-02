@@ -13,6 +13,8 @@ pub struct Snapshot {
 }
 
 priv const SCHEMA_VERSION: u64 = 1
+priv const ZSTD_MIN_BYTES: u64 = 1024
+priv const ZSTD_MAX_BYTES: u64 = 134_217_728
 
 pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
@@ -21,7 +23,9 @@ pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.
     let ver = db.query("PRAGMA user_version")?
     let current = if ver.get(0) is .Some(row) { number(row, 0)? } else { 0 }
     if current == SCHEMA_VERSION { return move db }
-    let _ = db.exec("PRAGMA journal_mode = DELETE;")?
+    let mode = db.query("PRAGMA journal_mode")?
+    let journal = if mode.get(0) is .Some(row) { row.vals[0].as_str() ?? "" } else { "" }
+    if journal != "delete" && journal != "DELETE" { let _ = db.exec("PRAGMA journal_mode = DELETE;")? }
     db.transaction() { mut tx =>
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind INTEGER, state INTEGER, rev INTEGER, payload TEXT, run INTEGER)")?
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS node_keys ON nodes(kind, id)")?
@@ -29,8 +33,8 @@ pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS consumers ON edges(dep)")?
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS baseline (id INTEGER PRIMARY KEY, value TEXT)")?
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY, delta TEXT)")?
+        let _ = tx.exec("PRAGMA user_version = $SCHEMA_VERSION;")?
     }?
-    let _ = db.exec("PRAGMA user_version = $SCHEMA_VERSION;")?
     move db
 }
 
@@ -64,10 +68,25 @@ pub fn dirty_sources(mut db: bsqlite.Database, delta: weld.changes.Delta) -> Vec
     move result
 }
 
+/// List TargetAnalysis keys in oldest-first write order without loading payloads.
+pub fn list_target_analysis_keys(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let kind = weld.model.key.KeyKind.TargetAnalysis.as_i64()
+    let rows = db.query_params("SELECT id FROM nodes WHERE kind=? ORDER BY rowid ASC", [.Int(kind)])?
+    let result: Vec<str> = []
+    for row in rows.rows { result.push(text(row, 0)?) }
+    move result
+}
+
+pub fn delete_where_ids(mut db: bsqlite.Database, ids: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ids.len == 0 { return }
+    db.transaction() { mut tx => delete_ids(mut tx, ids)? }?
+}
+
 /// Publish a command's change marks, recomputed entries and checkout baseline atomically.
-pub fn checkpoint(mut db: bsqlite.Database, roots: [str], updates: [Entry], baseline: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn checkpoint(mut db: bsqlite.Database, roots: [str], updates: [Entry], baseline: str, deletes: Vec<str> = []) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction() { mut tx =>
         mark(mut tx, roots)?
+        delete_ids(mut tx, deletes)?
         publish(mut tx, updates, baseline)?
     }?
 }
@@ -100,18 +119,28 @@ pub fn restore(mut db: bsqlite.Database, saved: Snapshot) needs { std.sys.Fs } f
     }?
 }
 
+priv fn delete_ids(mut db: bsqlite.Database, ids: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for raw in ids {
+        let id = bsqlite.OwnedVal.text(raw)
+        let _ = db.exec_params("DELETE FROM edges WHERE owner=?", [id.clone()])?
+        let _ = db.exec_params("DELETE FROM nodes WHERE id=?", [id])?
+    }
+}
+
 priv fn publish(mut db: bsqlite.Database, updates: [Entry], value: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for entry in updates { write(mut db, entry.node, entry.edges)? }
+    let scratch: Option<std.compress.zstd.CompressScratch> = .None
+    for entry in updates { write(mut db, entry.node, entry.edges, mut scratch)? }
     let _ = db.exec_params("INSERT OR REPLACE INTO baseline VALUES(1, ?)", [bsqlite.OwnedVal.text(value)])?
 }
 
 /// Always replace observations, even when the value revision is unchanged.
-priv fn write(mut db: bsqlite.Database, record: weld.model.key.NodeRecord, deps: [weld.model.key.Edge]) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn write(mut db: bsqlite.Database, record: weld.model.key.NodeRecord, deps: [weld.model.key.Edge], mut scratch: Option<std.compress.zstd.CompressScratch>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let id = bsqlite.OwnedVal.text(record.key)
     let state: i64 = match record.state { .Valid => 0, .Suspect => 1, .Dirty => 2 }
+    let payload = encode_payload(record, mut scratch)
     let _ = db.exec_params("INSERT OR REPLACE INTO nodes VALUES(?,?,?,?,?,?)", [
         id.clone(), .Int(record.kind.as_i64()), .Int(state), integer(record.value_rev)?,
-        bsqlite.OwnedVal.text(record.value_json), integer(record.updated_run_id)?
+        payload, integer(record.updated_run_id)?
     ])?
     let _ = db.exec_params("DELETE FROM edges WHERE owner=?", [id.clone()])?
     for edge in deps {
@@ -119,6 +148,16 @@ priv fn write(mut db: bsqlite.Database, record: weld.model.key.NodeRecord, deps:
             id.clone(), bsqlite.OwnedVal.text(edge.dep_key), integer(edge.ordinal)?, integer(edge.observed_rev)?
         ])?
     }
+}
+
+priv fn encode_payload(record: weld.model.key.NodeRecord, mut scratch: Option<std.compress.zstd.CompressScratch>) -> bsqlite.OwnedVal {
+    if record.kind is .TargetAnalysis && record.value_json.len() >= ZSTD_MIN_BYTES {
+        let sc = std.mem.take(mut scratch) ?? std.compress.zstd.CompressScratch.new()
+        let compressed = std.compress.zstd.compress_with_scratch(record.value_json, mut sc)
+        scratch = .Some(move sc)
+        if compressed.len() < record.value_json.len() { return .Blob(move compressed) }
+    }
+    bsqlite.OwnedVal.text(record.value_json)
 }
 
 /// Mark roots dirty and their transitive consumers suspect without weakening existing marks.
@@ -152,8 +191,18 @@ priv fn decode(row: bsqlite.OutRow) -> weld.model.key.NodeRecord fails { bsqlite
     }
     weld.model.key.NodeRecord {
         key: text(row, 0)?, kind, state, value_rev: number(row, 3)?,
-        value_json: text(row, 4)?, updated_run_id: number(row, 5)?
+        value_json: decode_payload(row, 4)?, updated_run_id: number(row, 5)?
     }
+}
+
+priv fn decode_payload(row: bsqlite.OutRow, index: u64) -> str fails { bsqlite.Error } {
+    if row.vals[index].as_str() is .Some(value) { return move value }
+    let .Some(bytes) = row.vals[index].as_blob() else { fail .Corrupt }
+    if bytes.len >= 4 && bytes[0] == 0x28 && bytes[1] == 0xb5 && bytes[2] == 0x2f && bytes[3] == 0xfd {
+        let raw = std.compress.zstd.decompress(bytes, ZSTD_MAX_BYTES) catch { _ => fail .Corrupt }
+        return std.text.from_utf8(raw) catch { _ => fail .Corrupt }
+    }
+    fail .Corrupt
 }
 
 priv fn text(row: bsqlite.OutRow, index: u64) -> str fails { bsqlite.Error } {

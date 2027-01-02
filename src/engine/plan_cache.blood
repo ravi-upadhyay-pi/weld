@@ -1,9 +1,19 @@
 namespace weld.engine.plan
 
+priv const PLAN_PREFIX: str = "plan-v4:"
+priv const LEGACY_PLAN_PREFIX: str = "plan-v3:"
+priv const TARGET_PREFIX: str = "plan-tgt-v4:"
+priv const MAX_PLANS: u64 = 4
+
 /// One entry bounds memory even when a daemon serves many configurations.
 pub struct Memo {
     pub enabled: bool = false
     pub sandbox_supported: Option<bool> = .None
+    pub bwrap_available: Option<bool> = .None
+    pub cgroup_dir: Option<str> = .None
+    pub cgroup_resolved: bool = false
+    pub retention_known: bool = false
+    pub retention_state: weld.engine.frontier.State = weld.engine.frontier.State {}
     pub selection_key: str = ""
     pub selection_baseline: str = ""
     pub selection_labels: Vec<weld.model.label.CanonicalLabel> = []
@@ -17,44 +27,66 @@ pub struct Memo {
     plan: Plan = Plan {}
 }
 
+pub fn Memo.definitions_exist(memo: Memo) -> bool needs { std.sys.Fs } {
+    memo.inputs.definitions_exist()
+}
+
 /// Reuse only the immutable analysis and schedule. Always reevaluate action hits.
-pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config, mut memo: Memo, baseline: str = "", clean: bool = false) -> Plan
+pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config, mut memo: Memo, baseline: str = "", clean: bool = false, delta: weld.changes.Delta = weld.changes.Delta {}, prev_baseline: str = "") -> Plan
     needs { std.sys.Fs } fails { weld.error.WeldError } {
     if labels.is_empty() { return Plan {} }
     let request = weld.lang.cone.blake3_hex("${std.json.encode(roots)}:${std.json.encode(labels)}:${config.id}")
     let unchanged = clean && !baseline.is_empty() && memo.plan_baseline == baseline
-    if memo.enabled && memo.request == request && (unchanged || memo.inputs.current()) {
-        memo.plan_baseline = baseline.clone()
-        return memo.plan.clone()
+    if memo.enabled && memo.request == request {
+        let valid = if unchanged { true }
+            else if !prev_baseline.is_empty() && memo.plan_baseline == prev_baseline && !delta.baseline.is_empty() { memo.inputs.current_for_delta(roots, delta) }
+            else { memo.inputs.current() }
+        if valid {
+            memo.plan_baseline = baseline.clone()
+            return memo.plan.clone()
+        }
     }
-    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v3:$request" } }
+    let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "$PLAN_PREFIX$request" } }
     let old = ledger.read(mut db, key) catch { e => fail weld.error.msg("read analysis: $e") }
     if old is .Some(node) && node.state is .Valid {
-        if (try std.json.decode<Snapshot>(node.value_json)) is .Ok(saved) && saved.inputs.current() {
-            return restore(mut memo, request, move saved, baseline)?
+        if load_manifest(mut db, mut ledger, node.value_json)? is .Some((inputs, targets)) {
+            return restore(mut memo, request, inputs, move targets, baseline)?
         }
     }
     let graph = resolve(roots, labels, config)?
     if graph.plan.modules.len() != 0 { return remember(mut memo, request, graph.inputs, graph.plan, baseline)? }
-    let saved = Snapshot { inputs: graph.inputs, targets: [] }
+    let targets: Vec<SavedTarget> = []
+    let target_keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
     // Drain in reverse order so restore can move each target into the plan with pop().
     while graph.plan.targets.len() != 0 {
         let label = graph.plan.targets.keys_view()[graph.plan.targets.len() - 1].clone()
         let result = graph.plan.targets.remove(label) ?? fail weld.error.msg("missing analysis for ${label.format()}")
-        saved.targets.push(SavedTarget {
+        let saved = SavedTarget {
             is_test: graph.plan.tests.contains(label), label, actions: result.actions,
             providers: save_fields(result.providers)?,
             outputs: result.default_outputs, tsets: result.tsets, compatible: result.compatible
-        })
+        }
+        let encoded = std.json.encode(saved)
+        let tgt_key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: saved.label.target.clone(), config_id: "$TARGET_PREFIX${weld.lang.cone.blake3_hex(encoded)}" } }
+        let tgt_id = tgt_key.encode()
+        target_keys.push(tgt_id.clone())
+        if seen.insert(tgt_id) {
+            let prev = ledger.read(mut db, tgt_key) catch { e => fail weld.error.msg("read target analysis: $e") }
+            if !(prev is .Some(n) && n.state is .Valid) { let _ = ledger.record(tgt_key, prev, encoded, []) }
+        }
+        targets.push(move saved)
     }
-    let _ = ledger.record(key, old, std.json.encode(saved), [])
-    restore(mut memo, request, move saved, baseline)?
+    let plan_id = key.encode()
+    let _ = ledger.record(key, old, std.json.encode(Manifest { inputs: graph.inputs.clone(), target_keys: target_keys.clone() }), [])
+    prune_plans(mut db, mut ledger, plan_id, target_keys)?
+    restore(mut memo, request, graph.inputs, move targets, baseline)?
 }
 
 @derive(std.Json)
-priv struct Snapshot {
+priv struct Manifest {
     inputs: weld.engine.loading.Inputs
-    targets: Vec<SavedTarget>
+    target_keys: Vec<str>
 }
 
 @derive(std.Json)
@@ -68,17 +100,64 @@ priv struct SavedTarget {
     providers: Vec<SavedField>
 }
 
-priv fn restore(mut memo: Memo, request: str, move saved: Snapshot, baseline: str) -> Plan fails { weld.error.WeldError } {
+priv fn load_manifest(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, raw: str) -> Option<(weld.engine.loading.Inputs, Vec<SavedTarget>)>
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let .Ok(manifest) = try std.json.decode<Manifest>(raw) else { return .None }
+    if !manifest.inputs.current() { return .None }
+    let targets: Vec<SavedTarget> = []
+    for tgt_id in manifest.target_keys {
+        let .Ok(tgt_key) = try weld.model.key.Key.decode(tgt_id) else { return .None }
+        let node = ledger.read(mut db, tgt_key) catch { e => fail weld.error.msg("read target analysis: $e") }
+        let .Some(row) = node else { return .None }
+        if !(row.state is .Valid) { return .None }
+        let .Ok(saved) = try std.json.decode<SavedTarget>(row.value_json) else { return .None }
+        targets.push(move saved)
+    }
+    .Some((manifest.inputs, move targets))
+}
+
+priv fn prune_plans(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, current_id: str, current_targets: Vec<str>)
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let all_keys = weld.store.graph.list_target_analysis_keys(mut db) catch { e => fail weld.error.msg("list analysis: $e") }
+    let other_plans: Vec<(str, weld.model.key.Key)> = []
+    let all_targets: Vec<str> = []
+    let to_delete: Vec<str> = []
+    for id in all_keys {
+        let .Ok(decoded) = try weld.model.key.Key.decode(id) else { continue }
+        let .TargetAnalysis { label } = decoded else { continue }
+        if label.config_id.starts_with(LEGACY_PLAN_PREFIX) { to_delete.push(id.clone()) }
+        else if label.config_id.starts_with(PLAN_PREFIX) && id != current_id { other_plans.push((id.clone(), decoded)) }
+        else if label.config_id.starts_with(TARGET_PREFIX) { all_targets.push(id.clone()) }
+    }
+    let keep_others = MAX_PLANS - 1
+    let drop_count = if other_plans.len() > keep_others { other_plans.len() - keep_others } else { 0 }
+    for i in 0..drop_count { to_delete.push(other_plans[i].0.clone()) }
+    let referenced: Set<str> = Set.new()
+    for tgt_id in current_targets { let _ = referenced.insert(tgt_id.clone()) }
+    for i in drop_count..other_plans.len() {
+        let (plan_id, plan_key) = other_plans[i]
+        let node = ledger.read(mut db, plan_key) catch { e => fail weld.error.msg("read retained analysis: $e") }
+        if node is .Some(row) && (try std.json.decode<Manifest>(row.value_json)) is .Ok(manifest) {
+            for tgt_id in manifest.target_keys { let _ = referenced.insert(tgt_id.clone()) }
+        } else { to_delete.push(plan_id.clone()) }
+    }
+    for tgt_id in all_targets {
+        if !referenced.contains(tgt_id) { to_delete.push(tgt_id.clone()) }
+    }
+    for id in to_delete { ledger.delete(id) }
+}
+
+priv fn restore(mut memo: Memo, request: str, move inputs: weld.engine.loading.Inputs, move targets: Vec<SavedTarget>, baseline: str) -> Plan fails { weld.error.WeldError } {
     let plan = Plan {}
-    while !saved.targets.is_empty() {
-        let result = saved.targets.pop() ?? break
+    while !targets.is_empty() {
+        let result = targets.pop() ?? break
         if result.is_test { let _ = plan.tests.insert(result.label.clone()) }
         plan.targets.insert(result.label.clone(), weld.model.provider.AnalysisResult {
             label: result.label, providers: load_fields(result.providers), actions: result.actions,
             default_outputs: result.outputs, tsets: result.tsets, compatible: result.compatible
         })
     }
-    remember(mut memo, request, saved.inputs, move plan, baseline)?
+    remember(mut memo, request, inputs, move plan, baseline)?
 }
 
 priv fn remember(mut memo: Memo, request: str, move inputs: weld.engine.loading.Inputs, move plan: Plan, baseline: str) -> Plan fails { weld.error.WeldError } {

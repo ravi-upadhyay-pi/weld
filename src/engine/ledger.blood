@@ -8,10 +8,12 @@ pub struct Ledger {
     deferred: bool = false
     unchanged: Set<str> = Set.new()
     entries: Map<str, weld.store.graph.Entry> = Map.new()
+    deletes: Set<str> = Set.new()
 }
 
 pub fn Ledger.read(mut ledger: Ledger, mut db: bsqlite.Database, key: weld.model.key.Key) -> Option<weld.model.key.NodeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
     let id = key.encode()
+    if ledger.deletes.contains(id) { return .None }
     if ledger.entries.get_view(id) is .Some(entry) { return .Some(entry.node.clone()) }
     let saved = if ledger.staged.get_view(id) is .Some(entry) { .Some(entry.node.clone()) } else { weld.store.graph.node(mut db, id)? }
     if ledger.invalid.contains(id) && saved is .Some(node) { return .Some(weld.model.key.NodeRecord { state: .Dirty, ..node.clone() }) }
@@ -27,10 +29,18 @@ pub fn Ledger.record(mut ledger: Ledger, key: weld.model.key.Key, previous: Opti
         key: id.clone(), kind: key.kind(), state: .Valid, value_rev: revision,
         value_json: payload.clone(), updated_run_id: 0
     }
+    let _ = ledger.deletes.remove(id)
     if !ledger.entries.contains(id) && previous == .Some(node.clone()) { let _ = ledger.unchanged.insert(id.clone()) }
     else { let _ = ledger.unchanged.remove(id) }
     ledger.entries.insert(id.clone(), weld.store.graph.Entry { node, edges: deps.clone() })
     weld.model.key.Edge { dep_key: id, ordinal: 0, observed_rev: revision }
+}
+
+pub fn Ledger.delete(mut ledger: Ledger, id: str) {
+    let _ = ledger.entries.remove(id)
+    let _ = ledger.unchanged.remove(id)
+    let _ = ledger.staged.remove(id)
+    let _ = ledger.deletes.insert(id.clone())
 }
 
 pub fn Ledger.flush(move ledger: Ledger, mut db: bsqlite.Database, delta: weld.changes.Delta) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -56,10 +66,14 @@ pub fn Ledger.flush(move ledger: Ledger, mut db: bsqlite.Database, delta: weld.c
         updates.push(move entry)
     }
     let baseline = if ledger.deferred { ledger.baseline.clone() } else { weld.store.graph.baseline(mut db)? }
-    if updates.is_empty() && dirty.is_empty() && baseline == delta.baseline { return }
+    let deletes = ledger.deletes.items()
+    if updates.is_empty() && dirty.is_empty() && deletes.is_empty() && baseline == delta.baseline { return }
     if ledger.deferred {
-        weld.store.graph.stage(mut db, weld.store.graph.Change { dirty, updates, baseline: delta.baseline.clone() })?
-    } else { weld.store.graph.checkpoint(mut db, dirty, updates, delta.baseline)? }
+        if !updates.is_empty() || !dirty.is_empty() || baseline != delta.baseline {
+            weld.store.graph.stage(mut db, weld.store.graph.Change { dirty, updates, baseline: delta.baseline.clone() })?
+        }
+        weld.store.graph.delete_where_ids(mut db, deletes)?
+    } else { weld.store.graph.checkpoint(mut db, dirty, updates, delta.baseline, deletes)? }
 }
 
 /// Rebuild only the pending overlay, never a copy of the committed graph.

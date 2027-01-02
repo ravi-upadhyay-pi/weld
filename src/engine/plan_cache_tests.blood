@@ -26,7 +26,7 @@ test "cached_reopen_restores_dependency_order_and_tests" {
         let db = weld.store.graph.open("/graph.db")?
         defer bsqlite.Database.close(move db)
         let ledger = weld.engine.ledger.Ledger {}
-        assert weld.store.graph.snapshot(mut db)?.entries.len() == 1
+        assert weld.store.graph.snapshot(mut db)?.entries.len() == 3
         let left = cold.actions[1].owner.target.clone()
         let memo = Memo {}
         let warm = cached(mut db, mut ledger, roots, [left], Config { id: "cfg" }, mut memo)?
@@ -102,7 +102,7 @@ test "cached_restores_nested_providers_and_invalidates_resident_analysis" {
         let cold = request(roots, "app", "cfg")?
         let db = weld.store.graph.open("/graph.db")?
         defer bsqlite.Database.close(move db)
-        assert weld.store.graph.snapshot(mut db)?.entries.len() == 1
+        assert weld.store.graph.snapshot(mut db)?.entries.len() == 2
         let memo = Memo { enabled: true }
         let ledger = weld.engine.ledger.Ledger {}
         let owner = cold.actions[0].owner
@@ -163,5 +163,58 @@ test "cached_cleanMatchingBaseline_skipsRereadingMemoInputs" {
 
         assert hit.actions.len() == 1
         assert (try cached(mut db, mut ledger, roots, [label], Config { id: "cfg" }, mut memo, "b2", true)).is_err()
+    }
+}
+
+test "cached_planV4_deduplicatesTargetsPrunesLegacyAndCapsToFour" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", """
+            rule make(tag: str) { return ctx.actions.write(out: tag, content: tag) }
+            make(name: "shared", tag: "s")
+            make(name: "a", tag: "a")
+            make(name: "b", tag: "b")
+            make(name: "c", tag: "c")
+            make(name: "d", tag: "d")
+            make(name: "e", tag: "e")
+            """)?
+        let db = weld.store.graph.open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        let shared = weld.model.label.parse_label("shared", weld.model.label.RepoId.root(), "")?
+        let legacy = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: shared.clone(), config_id: "plan-v3:old" } }
+        weld.store.graph.checkpoint(mut db, [], [weld.store.graph.Entry { node: weld.model.key.NodeRecord { key: legacy.encode(), kind: .TargetAnalysis, state: .Valid, value_rev: 1, value_json: "{}", updated_run_id: 1 } }], "b0")?
+
+        for name in ["a", "b", "c", "d", "e"] {
+            let label = weld.model.label.parse_label(name, weld.model.label.RepoId.root(), "")?
+            let ledger = weld.engine.ledger.Ledger {}
+            let memo = Memo {}
+            let _ = cached(mut db, mut ledger, roots, [shared.clone(), label], Config { id: "cfg" }, mut memo)?
+            ledger.flush(mut db, weld.changes.Delta { baseline: name.clone() })?
+        }
+
+        let keys = weld.store.graph.list_target_analysis_keys(mut db)?
+        let v3: u64 = 0
+        let v4: u64 = 0
+        let tgts: u64 = 0
+        let shared_tgts: u64 = 0
+        for raw in keys {
+            let .TargetAnalysis { label } = weld.model.key.Key.decode(raw)? else { continue }
+            if label.config_id.starts_with("plan-v3:") { v3 += 1 }
+            else if label.config_id.starts_with("plan-v4:") { v4 += 1 }
+            else if label.config_id.starts_with("plan-tgt-v4:") {
+                tgts += 1
+                if label.target.name == "shared" { shared_tgts += 1 }
+            }
+        }
+        assert v3 == 0 && v4 == 4 && shared_tgts == 1 && tgts == 5
+
+        // Removing a referenced target forces clean re-resolution.
+        weld.store.graph.delete_where_ids(mut db, keys.filter { k => k.contains("plan-tgt-v4:") && k.contains("\"name\":\"e\"") })?
+        let e_label = weld.model.label.parse_label("e", weld.model.label.RepoId.root(), "")?
+        let ledger = weld.engine.ledger.Ledger {}
+        let memo = Memo {}
+        assert cached(mut db, mut ledger, roots, [shared, e_label], Config { id: "cfg" }, mut memo)?.actions.len() == 2
     }
 }
