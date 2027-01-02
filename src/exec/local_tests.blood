@@ -11,7 +11,7 @@ priv fn action(kind: weld.model.action.ActionKind) -> weld.model.action.ActionSp
 }
 
 test "execute stages a written input and captures the declared output" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-cas")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let cas = temp.path()
@@ -32,7 +32,7 @@ test "execute stages a written input and captures the declared output" {
 }
 
 test "execute returns failure streams without publishing outputs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal("echo failure >&2; exit 9")] }
 
         let result = execute("", test_owner(), action(.Run { cmd, env: [] }), Map.new(), Map.new(), "run")?
@@ -44,7 +44,7 @@ test "execute returns failure streams without publishing outputs" {
 }
 
 test "execute copies a file by digest and sets executable mode" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let src = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "source" }
         let digest = weld.model.digest.digest_bytes("hello")
         let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()

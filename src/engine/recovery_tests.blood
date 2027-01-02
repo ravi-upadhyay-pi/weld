@@ -1,7 +1,7 @@
 namespace weld.engine.session
 
 test "ensure_bytes_projectedPresent_skipsParentAndMissingSibling" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         provide { std.sys.MemFs } {
             // Arrange: parent directory has a present file `a` and a missing sibling `b`, with no producer recipe.
             let cas = "/cas"
@@ -38,7 +38,7 @@ test "ensure_bytes_projectedPresent_skipsParentAndMissingSibling" {
 
 test "ensure_bytes_nondeterministicRun_updatesValueAndReturnsTrue" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         // Arrange: a cached `.Run` action whose CAS blob is missing and whose replay outputs new bytes.
         let temp = std.r#test.TempDir.with_prefix("weld-recover-nondet")?
         defer std.r#test.TempDir.close_quiet(move temp)

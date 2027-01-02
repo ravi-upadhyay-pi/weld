@@ -33,8 +33,8 @@ priv struct Batch { results: Vec<Entry> }
 /// The caller scopes cache_dir by runner and shared
 /// inputs; discovery fingerprints identify individual case revisions.
 /// Use a pre-resolved temporary root so workers need no access to the environment.
-pub fn run_in(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, tmp_root: str, discovery: str = "", values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()) -> weld.model.report.TestReport
-    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+pub fn run_in(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, tmp_root: str, discovery: str = "", values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new(), cgroup_dir: Option<str> = .None, cgroup_resolved: bool = false) -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let .Map { discover_cmd, env, timeout_ms, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
     let temp = std.r#test.TempDir.new_in(tmp_root, "weld-map") catch { e => fail weld.error.from_io("create map scratch", e) }
     defer std.r#test.TempDir.close_quiet(move temp)
@@ -44,7 +44,7 @@ pub fn run_in(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.A
     let path = "$scratch/discover/manifest.json"
     let saved = "$cache_dir/discovery-$discovery.json"
     let cached = !discovery.is_empty() && !options.rerun
-    let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
+    let context = Runner { strict: spec.strict, loopback: spec.loopback, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms, cgroup_dir: cgroup_dir.clone(), cgroup_resolved }
     let manifest = if cached && (try read_json<Manifest>(saved)) is .Ok(hit) { hit } else {
         let dirs = Dirs { cwd: cwd.clone(), root: scratch.clone(), step: "$scratch/discover", shared: shared.clone() }
         let _ = invoke(dirs, discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, context)?
@@ -55,12 +55,12 @@ pub fn run_in(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.A
         }
         fresh
     }
-    evaluate(owner, spec, cwd, scratch, cache_dir, options, move manifest, known_digests(values)?)? ?? fail weld.error.msg("missing mapped runner")
+    evaluate(owner, spec, cwd, scratch, cache_dir, options, move manifest, known_digests(values)?, cgroup_dir, cgroup_resolved)? ?? fail weld.error.msg("missing mapped runner")
 }
 
 /// A saved discovery document and matching pass files need neither staged
 /// inputs nor a process probe. Never consult this path on an explicit rerun.
-pub fn cached(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cache_dir: str, options: weld.cli.Options, discovery: str, values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+pub fn cached(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cache_dir: str, options: weld.cli.Options, discovery: str, values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     if options.rerun { return .None }
     let manifest = read_json<Manifest>("$cache_dir/discovery-$discovery.json") ?? return .None
     evaluate(owner, spec, "", "", cache_dir, options, move manifest, known_digests(values)?)?
@@ -75,9 +75,9 @@ priv fn known_digests(values: Map<weld.model.action.ArtifactId, weld.model.actio
     digests
 }
 
-priv fn evaluate(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, scratch: str, cache_dir: str, options: weld.cli.Options, move manifest: Manifest, move digests: Map<str, str>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+priv fn evaluate(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, scratch: str, cache_dir: str, options: weld.cli.Options, move manifest: Manifest, move digests: Map<str, str>, cgroup_dir: Option<str> = .None, cgroup_resolved: bool = false) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let .Map { batch_cmd, inputs, env, timeout_ms, covered, max_batch_size, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
-    let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
+    let context = Runner { strict: spec.strict, loopback: spec.loopback, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms, cgroup_dir: cgroup_dir.clone(), cgroup_resolved }
     let known: Set<str> = Set.new()
     for input in covered { let _ = known.insert(weld.exec.staging.relative(input)?) }
     for input in inputs { let _ = known.insert(weld.exec.staging.relative(input)?) }
@@ -189,7 +189,7 @@ priv struct Dirs {
 }
 
 priv fn execute_batch(dirs: Dirs, cmd: weld.model.action.CmdSpec, request: Request, context: Runner) -> Map<str, Entry>
-    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(dirs.step) catch { e => fail weld.error.from_io(dirs.step, e) }
     let path = "${dirs.step}/request.json"
     let report = "${dirs.step}/report.json"
@@ -219,13 +219,16 @@ priv fn literal(value: str) -> weld.model.action.CmdSpec {
 priv struct Runner {
     runtime: Vec<str>
     strict: bool
+    loopback: bool = false
     env: Vec<weld.model.action.EnvVar>
     timeout_ms: Option<u64>
+    cgroup_dir: Option<str> = .None
+    cgroup_resolved: bool = false
 }
 
 // Bind the outer map scratch so strict sandboxes see both step scratch and shared scratch.
 priv fn invoke(dirs: Dirs, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], batch: bool, context: Runner) -> bool
-    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(dirs.step) catch { e => fail weld.error.from_io(dirs.step, e) }
     let variables: Vec<weld.model.action.EnvVar> = []
     if std.os.target() is .Windows {
@@ -237,11 +240,11 @@ priv fn invoke(dirs: Dirs, cmd: weld.model.action.CmdSpec, env: [weld.model.acti
     variables.push(weld.model.action.EnvVar { name: "WELD_MAP_SCRATCH", value: literal(dirs.shared) })
     for variable in context.env { variables.push(variable.clone()) }
     for variable in env { variables.push(variable.clone()) }
-    let command = weld.exec.sandbox.command(dirs.cwd, dirs.root, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict, context.runtime)?
-    let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
+    let opts = weld.exec.sandbox.RunOpts { strict: context.strict, loopback: context.loopback, runtime: context.runtime.clone(), cgroup: context.cgroup_dir.clone(), cgroup_resolved: context.cgroup_resolved }
+    let out = weld.exec.sandbox.run(dirs.cwd, dirs.root, cmd, variables, .None, context.timeout_ms, Map.new(), opts)?
     if out.status == .Code(0) { return false }
     if batch && out.status == .Code(1) && (std.sys.Fs.exists("${dirs.step}/report.json") ?? false) { return true }
-    fail weld.error.msg("map tool '${command.program}' failed: ${out.stderr}")
+    fail weld.error.msg("map tool failed: ${out.stderr}")
 }
 
 priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { weld.error.WeldError } {

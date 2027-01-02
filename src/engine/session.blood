@@ -206,6 +206,7 @@ priv struct Session {
     delta: weld.changes.Delta
     offline: bool
     strict: Option<bool>
+    sandbox_caps: Option<weld.exec.sandbox.Caps> = .None
     aliases: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactId> = Map.new()
     tools: Map<str, str> = Map.new()
     sources: Map<weld.model.action.ArtifactId, str> = Map.new()
@@ -249,7 +250,7 @@ priv fn Session.within_root(mut s: Session, root: str, path: str) -> str needs {
 }
 
 pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources) -> Build
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
     let output = "${d.repo_root}/weld-out"
@@ -263,7 +264,7 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
 }
 
 priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, output: str, d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.Options, config: weld.engine.plan.Config, mut memo: weld.engine.plan.Memo, mut res: Resources) -> Build
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let ledger = weld.engine.ledger.Ledger {}
     let baseline = ledger.begin(mut db, options.globals.persistence == "on-demand") catch { e => fail weld.error.msg("load baseline: $e") }
@@ -290,20 +291,21 @@ priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, o
         found
     }
     if labels.is_empty() { return Build {} }
-    let bwrap_avail: Option<bool> = if memo.enabled {
-        if memo.bwrap_available.is_none() { memo.bwrap_available = .Some(weld.exec.sandbox.has_bwrap()) }
-        memo.bwrap_available
-    } else { .None }
-    let requested_strict = weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox, bwrap_avail)
-    let strict = if requested_strict.is_none() && memo.enabled { memo.sandbox_supported } else { requested_strict }
-    if memo.enabled && !memo.cgroup_resolved {
-        memo.cgroup_dir = weld.exec.sandbox.cgroup_v2_dir()
-        memo.cgroup_resolved = true
+    let requested_strict = weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox)
+    let cgroup_dir = if memo.enabled && memo.cgroup_resolved {
+        memo.cgroup_dir.clone()
+    } else {
+        let dir = weld.exec.sandbox.cgroup_v2_dir()
+        if memo.enabled {
+            memo.cgroup_dir = dir.clone()
+            memo.cgroup_resolved = true
+        }
+        dir
     }
     let session = Session {
-        cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict,
-        cgroup_dir: if memo.enabled { memo.cgroup_dir.clone() } else { .None },
-        cgroup_resolved: memo.enabled && memo.cgroup_resolved
+        cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict: requested_strict,
+        sandbox_caps: if memo.enabled { memo.sandbox_caps } else { .None },
+        cgroup_dir, cgroup_resolved: true
     }
     if memo.enabled && db_reused { session.known_edges = memo.hit_edges.clone() }
     if memo.enabled && !db_reused {
@@ -338,9 +340,7 @@ priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, o
     plan.actions = weld.engine.plan.prune(plan, labels, config.id, options.command)?
     session.init_frontier(mut db, plan, d, labels, config.id, options.command)?
     session.run_steps(mut db, roots, plan.actions, Set.new(), options, plan, .None)?
-    if memo.enabled && requested_strict.is_none() && session.strict.is_some() {
-        memo.sandbox_supported = session.strict
-    }
+    if memo.enabled && session.sandbox_caps.is_some() { memo.sandbox_caps = session.sandbox_caps }
     for label in labels {
         let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
         let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
@@ -509,7 +509,7 @@ priv fn Session.record_output_stamp(mut s: Session, value: weld.model.action.Art
 }
 
 priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roots: Map<str, str>, label: weld.model.label.CanonicalLabel, id: weld.model.action.ArtifactId)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     project(mut s, id)?
     let rel = weld.exec.staging.relative(id)?
     let path = "$root/$rel"
@@ -597,29 +597,29 @@ priv fn step_target(plan: weld.engine.plan.Plan, fallback: Option<weld.model.pro
     plan.targets.get(owner) ?? fail weld.error.msg("unknown owner ${owner.format()}")
 }
 
-priv fn run_local_worker(local_ch: std.sync.Channel<LocalItem>, done: std.sync.Channel<Outcome>, tmp_root: str)
-    needs { std.sys.Fs, std.sys.Process } {
+priv fn run_local_worker(local_ch: std.sync.Channel<LocalItem>, done: std.sync.Channel<Outcome>, tmp_root: str, cgroup_dir: Option<str>, cgroup_resolved: bool)
+    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } {
     while (try local_ch.recv()) is .Ok(item) {
         let msg: Outcome = match move item {
             .Job { step_id, job } => .Action { step_id, is_download: false, result: try weld.engine.scheduler.execute_job(job, tmp_root) }
-            .Mapped { step_id, cas, owner, spec, inputs, scope, discovery, options: opts } => .Mapped { step_id, result: try mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root) }
+            .Mapped { step_id, cas, owner, spec, inputs, scope, discovery, options: opts } => .Mapped { step_id, result: try mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root, cgroup_dir, cgroup_resolved) }
         }
         let _ = done.try_send(move msg)
     }
 }
 
 priv fn Session.run_inline(mut s: Session, move work: Work, tmp_root: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     match move work {
         .Done => {}
         .Local { job, pending } => s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
         .Download { cas, spec, inputs, offline, pending } => s.finish(pending, weld.exec.download.execute(cas, spec, inputs, pending.digest.sha256, offline)?, false)?
-        .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root)?)
+        .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root, s.cgroup_dir, s.cgroup_resolved)?)
     }
 }
 
 priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId>, options: weld.cli.Options, plan: weld.engine.plan.Plan, fallback: Option<weld.model.provider.AnalysisResult>)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     if steps.is_empty() { return }
     let queue = weld.engine.scheduler.ReadyQueue.new(steps, captured)?
@@ -669,6 +669,8 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
     let in_flight_download: u64 = 0
     let spawned_local: u64 = 0
     let spawned_download: u64 = 0
+    let cg = s.cgroup_dir.clone()
+    let cg_res = s.cgroup_resolved
     let initial: Option<Work> = .Some(move first_work)
     let status = scope {
         let tasks = Vec.new_linear()
@@ -722,7 +724,7 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
                             let _ = local_ch.try_send(.Job { step_id: id, job })
                             if spawned_local < in_flight_local {
                                 spawned_local += 1
-                                let t = fork { run_local_worker(local_ch, done, tmp_root) }
+                                let t = fork { run_local_worker(local_ch, done, tmp_root, cg, cg_res) }
                                 tasks.push_linear(move t)
                             }
                         }
@@ -747,7 +749,7 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
                             let _ = local_ch.try_send(.Mapped { step_id: id, cas, owner, spec, inputs, scope, discovery, options: opts })
                             if spawned_local < in_flight_local {
                                 spawned_local += 1
-                                let t = fork { run_local_worker(local_ch, done, tmp_root) }
+                                let t = fork { run_local_worker(local_ch, done, tmp_root, cg, cg_res) }
                                 tasks.push_linear(move t)
                             }
                         }
@@ -794,7 +796,7 @@ priv fn Session.apply_outcome(mut s: Session, move outcome: Outcome, mut pending
 }
 
 priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, step: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, target: weld.model.provider.AnalysisResult, options: weld.cli.Options, plan: weld.engine.plan.Plan) -> Work
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
     let edges: Vec<weld.model.key.Edge> = []
@@ -835,7 +837,8 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     let spec = declared.clone()
     spec.host_tools = host_tools(mut db, mut s.ledger, mut s.tools, spec, step.inputs)?
     if spec.kind is .Map { .. } {
-        spec.strict = s.strict ?? true
+        spec.loopback = true
+        spec.strict = s.tentative_strict(true)
         let key = weld.model.key.Key.MapDiscover { owner: step.owner.clone(), map_name: spec.identifier.clone() }
         let scope = fingerprint(key, spec, inputs, true)
         let discovery = fingerprint(key, spec, inputs, false)
@@ -843,15 +846,10 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
             s.build.tests.push(hit)
             return .Done
         }
-        if s.strict.is_none() {
-            let available = weld.exec.sandbox.supported(s.cgroup_dir, s.cgroup_resolved)?
-            s.strict = .Some(available)
-            if !available {
-                s.mark_unsandboxed()
-                spec.strict = false
-                scope = fingerprint(key, spec, inputs, true)
-                discovery = fingerprint(key, spec, inputs, false)
-            }
+        if s.strict.is_none() && s.sandbox_caps.is_none() && !s.resolve_strict(true) {
+            spec.strict = false
+            scope = fingerprint(key, spec, inputs, true)
+            discovery = fingerprint(key, spec, inputs, false)
         }
         let map_changed = false
         for id in step.inputs {
@@ -866,18 +864,16 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     }
     let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
     let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read action: $e") }
-    spec.strict = spec.kind is .Run { .. } && (s.strict ?? true)
-    let digest = fingerprint(key, spec, inputs, false)
     let is_test = plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty()
+    spec.loopback = spec.kind is .Run { .. } && is_test
+    spec.strict = spec.kind is .Run { .. } && s.tentative_strict(spec.loopback)
+    let digest = fingerprint(key, spec, inputs, false)
     let rerun = is_test && options.rerun
     let hit: Option<Hit> = .None
     if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
-    if hit.is_none() && spec.strict && s.strict.is_none() {
-        let available = weld.exec.sandbox.supported(s.cgroup_dir, s.cgroup_resolved)?
-        s.strict = .Some(available)
-        if !available {
+    if hit.is_none() && spec.strict && s.strict.is_none() && s.sandbox_caps.is_none() {
+        if !s.resolve_strict(spec.loopback) {
             spec.strict = false
-            s.mark_unsandboxed()
             digest = fingerprint(key, spec, inputs, false)
             if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
         }
@@ -921,7 +917,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     if spec.kind is .Run { .. } {
         for node in target.tsets { tsets.insert(node.id.clone(), node.clone()) }
     }
-    .Local { job: weld.engine.scheduler.Job { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, digest: digest.sha256 }, pending }
+    .Local { job: weld.engine.scheduler.Job { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, digest: digest.sha256, cgroup_dir: s.cgroup_dir.clone(), cgroup_resolved: s.cgroup_resolved }, pending }
 }
 
 priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.action.ActionResult, cached: bool)
@@ -1116,19 +1112,33 @@ priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec,
     weld.model.digest.digest_bytes(buf.view_of())
 }
 
-priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options, tmp_root: str) -> weld.model.report.TestReport
-    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+priv fn Session.tentative_strict(s: Session, loopback: bool) -> bool {
+    if s.strict is .Some(forced) { return forced }
+    if s.sandbox_caps is .Some(caps) { return if loopback { caps.test_loopback } else { caps.build } }
+    true
+}
+
+priv fn Session.resolve_strict(mut s: Session, loopback: bool) -> bool needs { weld.exec.sandbox.LinuxSandbox } {
+    if s.strict is .Some(forced) { return forced }
+    let (available, caps) = weld.exec.sandbox.supported(loopback, s.sandbox_caps)
+    s.sandbox_caps = .Some(caps)
+    if !available { s.mark_unsandboxed() }
+    available
+}
+
+priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options, tmp_root: str, cgroup_dir: Option<str>, cgroup_resolved: bool) -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let tmp = std.r#test.TempDir.new_in(tmp_root, "weld-batch") catch { e => fail weld.error.from_io("batch staging", e) }
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = "${tmp.path()}/root"
     weld.exec.staging.prepare(root, cas, inputs, owner, [])?
-    weld.engine.mapped.run_in(owner, spec, root, "$cas/tests/$scope", options, tmp_root, discovery, inputs)?
+    weld.engine.mapped.run_in(owner, spec, root, "$cas/tests/$scope", options, tmp_root, discovery, inputs, cgroup_dir, cgroup_resolved)?
 }
 
 // Each emitted action has its own fingerprint, hit/recovery path and worker slot.
 // The enclosing rule sees only the final action's declared outputs.
 priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, outer: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, expansion: weld.model.provider.AnalysisResult, options: weld.cli.Options)
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let captured: Set<weld.model.action.ArtifactId> = Set.new()
     let steps: Vec<weld.engine.plan.Step> = []

@@ -31,108 +31,66 @@ test "render deduplicates transitive set nodes in preorder" {
     assert args == ["first", "src"]
 }
 
-test "strict_missing_launcher_refuses_process" {
+test "allowedPaths_stagedTools_omitHostProgramsAndConfiguration" {
     provide { std.sys.MemFs } {
-        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/true")] }
-        let result = try command("/work", "/scratch", cmd, [], .None, .None, Map.new(), true)
-        assert result is .Err(e) && weld.error.format_error(e).contains("/usr/bin/bwrap")
-    }
-}
-
-test "strict_isolates_parent_and_child_or_refuses_launch" {
-    provide { std.sys.Host } {
-        if !(std.os.target() is .Linux) || !executable("/usr/bin/bwrap") { return }
-        let temp = std.r#test.TempDir.with_prefix("weld-isolation")?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let root = temp.path()
-        std.sys.Fs.make_dir_all("$root/work")?
-        std.sys.Fs.make_dir_all("$root/private")?
-        std.sys.write_text("$root/private/input", "private")?
-        let script = """
-            test ! -r '$root/private/input' || exit 22
-            /bin/sh -c 'echo invalid > "$root/private/escaped"' && exit 23
-            echo done > result
-            """
-        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(script)] }
-        let isolated = command("$root/work", "$root/scratch", cmd, [], .None, .None, Map.new(), true)?
-        assert isolated.program == "/usr/bin/bwrap" && isolated.env == .Some([])
-        let result = std.sys.Process.run_status(isolated)?
-        assert !std.sys.Fs.exists("$root/private/escaped")?
-        if result.status == .Code(0) { assert std.sys.Fs.read_text("$root/work/result")? == "done\n" }
-        else {
-            // Restricted Linux builders may disallow user namespaces.
-            assert (result.stderr.contains("namespace") || result.stderr.contains("Operation not permitted")) && !std.sys.Fs.exists("$root/work/result")?
-        }
-    }
-}
-
-test "launcher_staged_tools_do_not_mount_host_programs_or_configuration" {
-    provide { std.sys.MemFs } {
-        let staged = launcher("/staged/tool", [])?
-        let compiler = launcher("/staged/tool", ["clang"])?
-        let shell = launcher("/bin/sh", [])?
+        let staged = allowed_paths("/work", "/scratch", "/staged/tool", [])?
+        let compiler = allowed_paths("/work", "/scratch", "/staged/tool", ["clang"])?
+        let shell = allowed_paths("/work", "/scratch", "/bin/sh", [])?
 
         for path in ["/usr/bin", "/bin", "/etc", "/usr/share", "/usr/include", "/usr/bin/clang-19"] {
-            assert !staged.args.contains(path)
+            assert !staged.ro_exec.contains(path) && !staged.ro.contains(path) && !staged.rw_exec.contains(path)
         }
-        assert !compiler.args.contains("/usr/bin") && !compiler.args.contains("/bin")
-        assert compiler.args.contains("/usr/bin/clang-19") && compiler.args.contains("/usr/bin/ld")
-        assert shell.args.contains("/bin") && shell.args.contains("/usr/bin")
-        assert (try launcher("/staged/tool", ["/arbitrary"])).is_err()
+        assert !compiler.ro_exec.contains("/usr/bin") && !compiler.ro_exec.contains("/bin")
+        assert compiler.ro_exec.contains("/usr/bin/clang-19") && compiler.ro_exec.contains("/usr/bin/ld")
+        assert shell.ro_exec.contains("/bin") && shell.ro_exec.contains("/usr/bin")
+        assert (try allowed_paths("/work", "/scratch", "/staged/tool", ["/arbitrary"])).is_err()
     }
 }
 
-test "requested_manifest_strict_is_a_minimum_and_auto_checks_availability" {
-    provide { std.sys.MemFs } {
-        assert requested(.Strict, "off") == .Some(true)
-        assert requested(.Off, "strict") == .Some(true)
-        assert requested(.Auto, "off") == .Some(false)
-        assert requested(.Auto, "auto") == .Some(false)
-    }
+test "requested_manifestStrict_isMinimumAndAutoDefersOnLinux" {
+    assert requested(.Strict, "off") == .Some(true)
+    assert requested(.Off, "strict") == .Some(true)
+    assert requested(.Auto, "off") == .Some(false)
+    assert requested(.Auto, "auto") == (if std.os.target() is .Linux { .None } else { .Some(false) })
 }
 
-test "launcher_cgroupV2Present_exposesOnlySelfDir" {
+test "allowedPaths_cgroupV2Present_exposesOnlySelfDir" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proc/self")?
         std.sys.write_text("/proc/self/cgroup", "0::/user.slice/app.service/leaf\n")?
         std.sys.Fs.make_dir_all("/sys/fs/cgroup/user.slice/app.service/leaf")?
         std.sys.Fs.make_dir_all("/sys/fs/cgroup/user.slice/sibling.service")?
 
-        let cmd = launcher("/staged/tool", [])?
+        let paths = allowed_paths("/work", "/scratch", "/staged/tool", [])?
 
-        assert !cmd.args.contains("--unshare-all")
-        for flag in ["--unshare-user-try", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts"] {
-            assert cmd.args.contains(flag)
-        }
-        assert cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/leaf")
-        assert !cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/pids.max")
-        assert !cmd.args.contains("/sys/fs/cgroup/user.slice/app.service/cpu.max")
-        assert !cmd.args.contains("/sys/fs/cgroup")
-        assert !cmd.args.contains("/sys/fs/cgroup/user.slice/sibling.service")
+        assert paths.ro.contains("/sys/fs/cgroup/user.slice/app.service/leaf")
+        assert !paths.ro.contains("/sys/fs/cgroup")
+        assert !paths.ro.contains("/sys/fs/cgroup/user.slice/sibling.service")
     }
 }
 
-test "launcher_chromeRuntime_exposesBrowserAndFonts" {
+test "allowedPaths_chromeRuntime_exposesBrowserFontsAndShm" {
     provide { std.sys.MemFs } {
-        let chrome = launcher("/staged/tool", ["chrome"])?
-        let plain = launcher("/staged/tool", [])?
+        let chrome = allowed_paths("/work", "/scratch", "/staged/tool", ["chrome"])?
+        let plain = allowed_paths("/work", "/scratch", "/staged/tool", [])?
 
         for path in ["/opt/google/chrome", "/usr/share/fonts", "/usr/share/fontconfig", "/etc/fonts"] {
-            assert chrome.args.contains(path)
-            assert !plain.args.contains(path)
+            assert chrome.ro_exec.contains(path)
+            assert !plain.ro_exec.contains(path)
         }
+        assert chrome.rw_exec.contains("/dev/shm")
+        assert !plain.rw_exec.contains("/dev/shm")
     }
 }
 
-test "launcher_cgroupV2Root_keepsUnshareAll" {
+test "allowedPaths_cgroupV2Root_omitsCgroupMount" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proc/self")?
         std.sys.write_text("/proc/self/cgroup", "0::/\n")?
 
-        let cmd = launcher("/staged/tool", [])?
+        let paths = allowed_paths("/work", "/scratch", "/staged/tool", [])?
 
-        assert cmd.args.contains("--unshare-all")
-        assert !cmd.args.contains("/sys/fs/cgroup")
+        assert !paths.ro.contains("/sys/fs/cgroup")
     }
 }
 
@@ -143,14 +101,110 @@ test "runtimePaths_nodeProfile_includesUsrLocalBinNode" {
     assert paths.contains("/usr/bin/node")
 }
 
-test "launcher_cachedCgroup_skipsProcLookup" {
+test "allowedPaths_cachedCgroup_skipsProcLookup" {
     provide { std.sys.MemFs } {
-        let with_cg = launcher("/staged/tool", [], .Some("/sys/fs/cgroup/leaf"), true)?
-        let without_cg = launcher("/staged/tool", [], .None, true)?
+        let with_cg = allowed_paths("/work", "/scratch", "/staged/tool", [], .Some("/sys/fs/cgroup/leaf"), true)?
+        let without_cg = allowed_paths("/work", "/scratch", "/staged/tool", [], .None, true)?
 
-        assert with_cg.args.contains("--unshare-user-try")
-        assert with_cg.args.contains("/sys/fs/cgroup/leaf")
-        assert without_cg.args.contains("--unshare-all")
-        assert !without_cg.args.contains("/sys/fs/cgroup/leaf")
+        assert with_cg.ro.contains("/sys/fs/cgroup/leaf")
+        assert !without_cg.ro.contains("/sys/fs/cgroup/leaf")
+    }
+}
+
+test "strictBuild_blocksPrivateFileAndAllSockets" {
+    provide { std.sys.Host, LinuxSandbox } {
+        if !(std.os.target() is .Linux) || !probe().build { return }
+        let temp = std.r#test.TempDir.with_prefix("weld-ll-build")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.make_dir_all("$root/private")?
+        std.sys.write_text("$root/private/input", "secret")?
+        let script = """
+            cat '$root/private/input' >/dev/null 2>&1 && exit 21
+            /bin/sh -c 'echo bad > "$root/private/escaped"' 2>/dev/null && exit 22
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import socket; socket.socket()' 2>/dev/null && exit 23
+            fi
+            echo done > result
+            """
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(script)] }
+
+        let out = run("$root/work", "$root/scratch", cmd, [], .None, .None, Map.new(), RunOpts { strict: true })?
+
+        assert out.status == .Code(0)
+        assert !std.sys.Fs.exists("$root/private/escaped")?
+        assert std.sys.Fs.read_text("$root/work/result")? == "done\n"
+    }
+}
+
+test "strictBuild_allowsStagedHardlinkWithoutExposingSourceDir" {
+    provide { std.sys.Host, LinuxSandbox } {
+        if !(std.os.target() is .Linux) || !probe().build { return }
+        let temp = std.r#test.TempDir.with_prefix("weld-ll-link")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.Fs.make_dir_all("$root/private")?
+        std.sys.write_text("$root/private/secret", "payload")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/private/secret"), std.path.OsPath.from_str("$root/work/in"))?
+        let script = "cat in && ! cat '$root/private/secret' 2>/dev/null"
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(script)] }
+
+        let out = run("$root/work", "$root/scratch", cmd, [], .None, .None, Map.new(), RunOpts { strict: true })?
+
+        assert out.status == .Code(0) && out.stdout == "payload"
+    }
+}
+
+test "strictTest_allowsPrivateLoopbackAndBlocksExternal" {
+    provide { std.sys.Host, LinuxSandbox } {
+        if !(std.os.target() is .Linux) || !probe().test_loopback || !executable("/usr/bin/python3") { return }
+        let temp = std.r#test.TempDir.with_prefix("weld-ll-lo")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/work")?
+        let py = """
+import errno, socket, threading
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+def accept_one():
+    c, _ = srv.accept()
+    c.sendall(b"pong")
+    c.close()
+t = threading.Thread(target=accept_one)
+t.start()
+cli = socket.create_connection(("127.0.0.1", port), timeout=2)
+assert cli.recv(4) == b"pong"
+cli.close(); t.join(); srv.close()
+ext = socket.socket(); ext.settimeout(1)
+try:
+    ext.connect(("1.1.1.1", 80))
+    raise SystemExit(24)
+except OSError as e:
+    assert e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES)
+"""
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/usr/bin/python3"), .Literal("-c"), .Literal(py)] }
+
+        let out = run("$root/work", "$root/scratch", cmd, [], .None, .Some(5000), Map.new(), RunOpts { strict: true, loopback: true })?
+
+        assert out.status == .Code(0)
+    }
+}
+
+test "strictBuild_enforcesTimeout" {
+    provide { std.sys.Host, LinuxSandbox } {
+        if !(std.os.target() is .Linux) || !probe().build { return }
+        let temp = std.r#test.TempDir.with_prefix("weld-ll-to")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/work")?
+        let cmd = weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal("sleep 5")] }
+
+        let out = run("$root/work", "$root/scratch", cmd, [], .None, .Some(100), Map.new(), RunOpts { strict: true })?
+
+        assert out.timed_out && out.status == .Signal(9)
     }
 }

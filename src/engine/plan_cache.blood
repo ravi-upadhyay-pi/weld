@@ -8,8 +8,7 @@ priv const MAX_PLANS: u64 = 4
 /// One entry bounds memory even when a daemon serves many configurations.
 pub struct Memo {
     pub enabled: bool = false
-    pub sandbox_supported: Option<bool> = .None
-    pub bwrap_available: Option<bool> = .None
+    pub sandbox_caps: Option<weld.exec.sandbox.Caps> = .None
     pub cgroup_dir: Option<str> = .None
     pub cgroup_resolved: bool = false
     pub retention_known: bool = false

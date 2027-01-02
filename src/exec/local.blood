@@ -2,15 +2,15 @@ namespace weld.exec.local
 
 /// Execute a trusted local action. Staging is not an OS sandbox. Nonzero exits
 /// return captured streams without publishing any outputs.
-pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let root = if spec.kind is .Run { .. } {
         std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
     } else { "" }
-    execute_in(cas, owner, spec, inputs, tsets, digest, root)?
+    execute_in(cas, owner, spec, inputs, tsets, digest, root, cgroup, cgroup_resolved)?
 }
 
 /// Use a pre-resolved temporary root so workers need no access to the environment.
-pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str, cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let result = weld.model.action.ActionResult { outputs: Map.new(), stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
     if spec.kind is .Run { cmd, env, cwd, timeout_ms } {
         let work_root = action_tmp_root(cas, tmp_root)
@@ -19,14 +19,14 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
         defer weld.exec.staging.remove_tree_quiet(temp_dir)
         let root = "$temp_dir/root"
         weld.exec.staging.prepare(root, cas, inputs, owner, spec.outputs)?
-        let command = weld.exec.sandbox.command(root, "$temp_dir/tmp", cmd, env, cwd, timeout_ms, tsets, spec.strict, spec.runtime)?
-        let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
+        let opts = weld.exec.sandbox.RunOpts { strict: spec.strict, loopback: spec.loopback, runtime: spec.runtime.clone(), cgroup: cgroup.clone(), cgroup_resolved }
+        let out = weld.exec.sandbox.run(root, "$temp_dir/tmp", cmd, env, cwd, timeout_ms, tsets, opts)?
         result.stdout = out.stdout.clone()
         result.stderr = out.stderr.clone()
         result.exit_code = match out.status {
             .Code(n) => n.to_i32()
             .Signal(n) => 128 + n.to_i32()
-            .Unknown => fail weld.error.msg("unknown exit status for '${command.program}'")
+            .Unknown => fail weld.error.msg("unknown exit status for '${spec.identifier}'")
         }
         if result.exit_code == 0 { result.outputs = weld.exec.staging.capture(root, cas, owner, spec.outputs)? }
         return result

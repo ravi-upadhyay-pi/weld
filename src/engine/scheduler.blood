@@ -7,17 +7,19 @@ pub struct Job {
     pub inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>
     pub tsets: Map<str, weld.model.action.TSetNode>
     pub digest: str
+    pub cgroup_dir: Option<str> = .None
+    pub cgroup_resolved: bool = false
 }
 
 pub const DOWNLOAD_LIMIT: u64 = 16
 
 /// Execute a local or archive-extraction job without requiring network or env access.
 pub fn execute_job(job: Job, tmp_root: str) -> weld.model.action.ActionResult
-    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     if job.spec.kind is .Extract { archive, strip_prefix } {
         return execute_extract(job.cas, job.spec, job.inputs, job.digest, archive, strip_prefix)?
     }
-    weld.exec.local.execute_in(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest, tmp_root)?
+    weld.exec.local.execute_in(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest, tmp_root, job.cgroup_dir, job.cgroup_resolved)?
 }
 
 priv fn execute_extract(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, digest: str, archive: weld.model.action.ArtifactId, strip_prefix: str) -> weld.model.action.ActionResult

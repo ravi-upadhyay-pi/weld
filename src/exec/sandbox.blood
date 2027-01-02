@@ -1,31 +1,174 @@
 namespace weld.exec.sandbox
 
-pub fn has_bwrap() -> bool needs { std.sys.Fs } {
-    std.os.target() is .Linux && executable("/usr/bin/bwrap")
+@derive(Copy)
+@repr(C)
+priv struct SandboxOut {
+    exit_kind: i32 = 0
+    exit_code: i32 = 0
+    err_stage: i32 = 0
+    err_no: i32 = 0
+    stdout_len: u64 = 0
+    stderr_len: u64 = 0
+}
+
+pub shareable extern service LinuxSandbox {
+    @target(os: "linux")
+    priv fn probe() -> i32 = "weld_sandbox_probe";
+    @target(os: "linux")
+    priv fn run(
+        prog: [u8], cwd: [u8], argv: [u8], envp: [u8],
+        ro_exec: [u8], ro: [u8], dev_rw: [u8], rw_exec: [u8],
+        timeout_ns: u64, loopback: i32,
+        mut inline_out: [u8], mut inline_err: [u8], mut out: SandboxOut,
+    ) -> u64 = "weld_sandbox_run";
+    @target(os: "linux")
+    priv fn take(handle: u64, mut out_buf: [u8], mut err_buf: [u8]) = "weld_sandbox_take";
+    @target(os: "linux")
+    priv fn free(handle: u64) = "weld_sandbox_free";
+}
+
+@derive(Copy, Eq)
+pub struct Caps {
+    pub build: bool = false
+    pub test_loopback: bool = false
+}
+
+pub struct RunOpts {
+    pub strict: bool = false
+    pub loopback: bool = false
+    pub runtime: Vec<str> = []
+    pub cgroup: Option<str> = .None
+    pub cgroup_resolved: bool = false
+}
+
+pub struct AllowedPaths {
+    pub ro_exec: Vec<str> = []
+    pub ro: Vec<str> = []
+    pub dev_rw: Vec<str> = []
+    pub rw_exec: Vec<str> = []
+}
+
+priv struct Prepared {
+    tool: str
+    dir: str
+    argv: Vec<str>
+    vars: Map<str, str>
+}
+
+pub fn probe() -> Caps needs { LinuxSandbox } {
+    if !(std.os.target() is .Linux) { return Caps {} }
+    let bits = LinuxSandbox.probe()
+    Caps { build: (bits & 1) != 0, test_loopback: (bits & 3) == 3 }
 }
 
 /// An unresolved automatic policy can still reuse a previously isolated hit.
-pub fn requested(policy: weld.model.policy.SandboxMode, flag: str, bwrap_available: Option<bool> = .None) -> Option<bool> needs { std.sys.Fs } {
+pub fn requested(policy: weld.model.policy.SandboxMode, flag: str) -> Option<bool> {
     if policy is .Strict || flag == "strict" { return .Some(true) }
     if flag == "off" || (flag.is_empty() && policy is .Off) { return .Some(false) }
-    if !(std.os.target() is .Linux) || !(bwrap_available ?? executable("/usr/bin/bwrap")) { return .Some(false) }
+    if !(std.os.target() is .Linux) { return .Some(false) }
     .None
 }
 
-/// Probe namespace support at most once, never after an action launch failure.
-pub fn supported(cgroup: Option<str> = .None, cgroup_resolved: bool = false) -> bool needs { std.sys.Process, std.sys.Fs } fails { weld.error.WeldError } {
-    let probe = launcher("/bin/true", [], cgroup, cgroup_resolved)?
-    probe.args.push("--")
-    probe.args.push("/bin/true")
-    let out = std.sys.Process.run_status(probe) catch { e => fail weld.error.from_io(probe.program, e) }
-    if out.status == .Code(0) { return true }
-    if out.stderr.contains("namespace") || out.stderr.contains("Operation not permitted") || out.stderr.contains("Permission denied") { return false }
-    fail weld.error.msg("cannot determine sandbox support: ${out.stderr}")
+/// Probe Linux isolation capabilities at most once and report whether the requested mode works.
+pub fn supported(loopback: bool, cached: Option<Caps>) -> (bool, Caps) needs { LinuxSandbox } {
+    let caps = cached ?? probe()
+    (if loopback { caps.test_loopback } else { caps.build }, caps)
 }
 
-/// Set the working directory, scratch paths and explicit environment without
-/// inheriting the host's PATH. Strict actions always launch through bubblewrap.
-pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, strict: bool = false, runtime: Vec<str> = [], cgroup: Option<str> = .None, cgroup_resolved: bool = false, bwrap_verified: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+/// Build an unsandboxed command with explicit environment and resolved executable.
+pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let prep = prepare_exec(root, scratch, spec, env, cwd, tsets)?
+    let entries: Vec<str> = []
+    prep.vars.for_each { key, value => entries.push("$key=$value") }
+    let cmd = std.sys.command(prep.tool)
+    cmd.args = prep.argv.slice(1, prep.argv.len())
+    cmd.cwd = prep.dir
+    cmd.env = .Some(entries)
+    if std.os.target() is .Windows && cmd.program == "C:/Windows/System32/cmd.exe" && cmd.args.len() == 3 && cmd.args[0] == "/d" && cmd.args[1] == "/c" {
+        cmd.raw_win_args = .Some("/d /s /c \"${cmd.args[2]}\"")
+        cmd.args = []
+    }
+    cmd.timeout_ns = to_timeout_ns(timeout_ms)?
+    cmd
+}
+
+/// Run a command directly or inside the in-process Linux Landlock/seccomp/netns sandbox.
+pub fn run(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, timeout_ms: Option<u64>, tsets: Map<str, weld.model.action.TSetNode>, opts: RunOpts = RunOpts {}) -> std.sys.Output
+    needs { std.sys.Fs, std.sys.Process, LinuxSandbox } fails { weld.error.WeldError } {
+    if !opts.strict {
+        let cmd = command(root, scratch, spec, env, cwd, timeout_ms, tsets)?
+        return std.sys.Process.run_status(cmd) catch { e => fail weld.error.from_io(cmd.program, e) }
+    }
+    if !(std.os.target() is .Linux) { fail weld.error.msg("strict isolation requires Linux with Landlock") }
+    let prep = prepare_exec(root, scratch, spec, env, cwd, tsets)?
+    let timeout_ns = to_timeout_ns(timeout_ms)?
+    let paths = allowed_paths(root, scratch, prep.tool, opts.runtime, opts.cgroup, opts.cgroup_resolved)?
+    let prog_b = pack_cstr(prep.tool, "program")?
+    let cwd_b = pack_cstr(prep.dir, "working directory")?
+    let exec_argv: Vec<str> = [prep.tool.clone()]
+    for i in 1..prep.argv.len() { exec_argv.push(prep.argv[i].clone()) }
+    let env_entries: Vec<str> = []
+    prep.vars.for_each { key, value => env_entries.push("$key=$value") }
+    let argv_b = pack_nul_list(exec_argv, "argument")?
+    let envp_b = pack_nul_list(env_entries, "environment")?
+    let ro_exec_b = pack_nul_list(paths.ro_exec, "path")?
+    let ro_b = pack_nul_list(paths.ro, "path")?
+    let dev_rw_b = pack_nul_list(paths.dev_rw, "path")?
+    let rw_exec_b = pack_nul_list(paths.rw_exec, "path")?
+    let inline_out = [0u8; 4096]
+    let inline_err = [0u8; 4096]
+    let out = SandboxOut {}
+    let handle = LinuxSandbox.run(prog_b, cwd_b, argv_b, envp_b, ro_exec_b, ro_b, dev_rw_b, rw_exec_b, timeout_ns, if opts.loopback { 1 } else { 0 }, mut inline_out, mut inline_err, mut out)
+    errdefer if handle != 0 { LinuxSandbox.free(handle) }
+    let ob: Vec<u8> = []
+    let eb: Vec<u8> = []
+    if handle != 0 {
+        if out.stdout_len > 4096 { ob.resize_u8(out.stdout_len, 0) }
+        if out.stderr_len > 4096 { eb.resize_u8(out.stderr_len, 0) }
+        LinuxSandbox.take(handle, mut ob, mut eb)
+        handle = 0
+    }
+    let stdout = if out.stdout_len > 4096 { std.text.from_utf8_lossy(ob) } else { std.text.from_utf8_lossy(inline_out[0..out.stdout_len]) }
+    let stderr = if out.stderr_len > 4096 { std.text.from_utf8_lossy(eb) } else { std.text.from_utf8_lossy(inline_err[0..out.stderr_len]) }
+    match out.exit_kind {
+        0 => std.sys.Output { status: .Code(out.exit_code.to_u8()), stdout, stderr }
+        1 => std.sys.Output { status: .Signal(out.exit_code.to_u8()), stdout, stderr }
+        2 => std.sys.Output { status: .Signal(9), stdout, stderr, timed_out: true }
+        _ => fail weld.error.msg("sandbox ${stage_name(out.err_stage)} failed for '${prep.tool}' (errno ${out.err_no})")
+    }
+}
+
+priv fn allowed_paths(root: str, scratch: str, tool: str, runtime: Vec<str>, cgroup_cached: Option<str> = .None, cgroup_resolved: bool = false) -> AllowedPaths
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let ro_exec_set: Set<str> = Set.new()
+    for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] { let _ = ro_exec_set.insert(path.clone()) }
+    let shell = tool == "/bin/sh" || tool == "/bin/bash" || tool == "/usr/bin/bash" || tool == "/usr/bin/sh" || runtime.contains("shell")
+    if shell {
+        for path in weld.model.policy.runtime_paths("shell")? { let _ = ro_exec_set.insert(path.clone()) }
+    } else {
+        // A staged binary gets no host bin directory. A named system tool exposes only itself.
+        let parent = std.path.parent(tool) ?? ""
+        if (parent == "/bin" || parent == "/usr/bin") && executable(tool) && std.path.normalize(tool) == tool {
+            let _ = ro_exec_set.insert(tool.clone())
+        }
+    }
+    for profile in runtime {
+        for path in weld.model.policy.runtime_paths(profile)? {
+            if shell && (path.starts_with("/usr/bin/") || path.starts_with("/bin/")) { continue }
+            let _ = ro_exec_set.insert(path.clone())
+        }
+    }
+    let ro: Vec<str> = ["/proc", "/sys/devices/system/cpu", "/sys/devices/system/node", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/usr/share/zoneinfo"]
+    let cgroup = if cgroup_resolved { cgroup_cached.clone() } else { cgroup_v2_dir() }
+    if cgroup is .Some(dir) { ro.push(dir) }
+    let dev_rw: Vec<str> = ["/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd"]
+    let rw_exec: Vec<str> = [root.clone(), scratch.clone()]
+    if runtime.contains("chrome") { rw_exec.push("/dev/shm") }
+    AllowedPaths { ro_exec: ro_exec_set.items(), ro, dev_rw, rw_exec }
+}
+
+priv fn prepare_exec(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, tsets: Map<str, weld.model.action.TSetNode>) -> Prepared
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
     let dir = root.clone()
     if cwd is .Some(path) && path != "." && !path.is_empty() {
@@ -47,92 +190,51 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
         vars.insert(name.clone(), std.text.join(render(entry.value, prefix, tsets)?, "\n").replace(r"$(scratch)", scratch))
     }
     let tool = program(root, argv[0], vars.lookup("PATH") ?? "")?
-    let cmd = if strict {
-        isolated(root, scratch, dir, argv, tool, vars, runtime, cgroup, cgroup_resolved, bwrap_verified)?
-    } else {
-        let entries: Vec<str> = []
-        vars.for_each { key, value => entries.push("$key=$value") }
-        let direct = std.sys.command(tool)
-        direct.args = argv.slice(1, argv.len())
-        direct.cwd = dir
-        direct.env = .Some(entries)
-        direct
-    }
-    if std.os.target() is .Windows && cmd.program == "C:/Windows/System32/cmd.exe" && cmd.args.len() == 3 && cmd.args[0] == "/d" && cmd.args[1] == "/c" {
-        cmd.raw_win_args = .Some("/d /s /c \"${cmd.args[2]}\"")
-        cmd.args = []
-    }
-    if timeout_ms is .Some(ms) {
-        if ms > std.u64.MAX / 1000000 { fail weld.error.msg("action timeout too large") }
-        cmd.timeout_ns = ms * 1000000
-    }
-    cmd
+    Prepared { tool, dir, argv, vars }
 }
 
-priv fn launcher(tool: str, runtime: Vec<str>, cgroup_cached: Option<str> = .None, cgroup_resolved: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let cmd = std.sys.command("/usr/bin/bwrap")
-    cmd.env = .Some([])
-    let cgroup = if cgroup_resolved { cgroup_cached.clone() } else { cgroup_v2_dir() }
-    // Keep the cgroup namespace when a non-root cgroup v2 directory is present
-    // so runtimes can read their own cgroup dir instead of falling back to a
-    // tight worker-pool cap (62 threads) when /proc/self/cgroup is "/". Mount
-    // only the leaf directory (one bind mount; ancestor files stay omitted to
-    // avoid per-mount bwrap overhead and keep sibling cgroups hidden).
-    cmd.args = if cgroup.is_some() {
-        ["--die-with-parent", "--new-session", "--unshare-user-try", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    } else {
-        ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    }
-    let paths: Set<str> = Set.new()
-    if cgroup is .Some(dir) { let _ = paths.insert(dir) }
-    for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] { let _ = paths.insert(path.clone()) }
-    let shell = tool == "/bin/sh" || tool == "/bin/bash" || tool == "/usr/bin/bash" || tool == "/usr/bin/sh" || runtime.contains("shell")
-    if shell {
-        for path in weld.model.policy.runtime_paths("shell")? { let _ = paths.insert(path.clone()) }
-    } else {
-        // A staged binary gets no host bin directory. A named system tool
-        // exposes only that executable, never arbitrary PATH entries.
-        let parent = std.path.parent(tool) ?? ""
-        if (parent == "/bin" || parent == "/usr/bin") && executable(tool) && std.path.normalize(tool) == tool {
-            let _ = paths.insert(tool.clone())
-        }
-    }
-    for profile in runtime {
-        for path in weld.model.policy.runtime_paths(profile)? {
-            if shell && (path.starts_with("/usr/bin/") || path.starts_with("/bin/")) { continue }
-            let _ = paths.insert(path.clone())
-        }
-    }
-    for path in paths.items_view() {
-        cmd.args.push("--ro-bind-try")
-        cmd.args.push(path.clone())
-        cmd.args.push(path.clone())
-    }
-    cmd
+priv fn to_timeout_ns(timeout_ms: Option<u64>) -> u64 fails { weld.error.WeldError } {
+    let .Some(ms) = timeout_ms else { return 0 }
+    if ms > std.u64.MAX / 1000000 { fail weld.error.msg("action timeout too large") }
+    ms * 1000000
 }
 
-// Keep action environment variables out of the host launcher's process.
-priv fn isolated(root: str, scratch: str, dir: str, argv: Vec<str>, tool: str, vars: Map<str, str>, runtime: Vec<str>, cgroup: Option<str> = .None, cgroup_resolved: bool = false, bwrap_verified: bool = false) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
-    if !(std.os.target() is .Linux) || (!bwrap_verified && !executable("/usr/bin/bwrap")) {
-        fail weld.error.msg("strict isolation requires Linux and /usr/bin/bwrap")
+priv fn pack_cstr(value: str, label: str) -> std.bytes.Bytes fails { weld.error.WeldError } {
+    if value.contains("\0") { fail weld.error.msg("NUL byte in sandbox $label") }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(value)
+    buf.push_byte(0)
+    buf
+}
+
+priv fn pack_nul_list(items: Vec<str>, label: str) -> std.bytes.Bytes fails { weld.error.WeldError } {
+    let buf = std.bytes.Bytes.new()
+    for item in items {
+        if item.contains("\0") { fail weld.error.msg("NUL byte in sandbox $label") }
+        buf.push_bytes(item)
+        buf.push_byte(0)
     }
-    let cmd = launcher(tool, runtime, cgroup, cgroup_resolved)?
-    for path in [root.clone(), scratch.clone()] {
-        cmd.args.push("--bind")
-        cmd.args.push(path.clone())
-        cmd.args.push(path.clone())
+    buf
+}
+
+priv fn stage_name(stage: i32) -> str {
+    match stage {
+        1 => "landlock_create_ruleset"
+        2 => "landlock_add_rule"
+        3 => "pipe2"
+        4 => "fork"
+        5 => "alloc"
+        6 => "unshare"
+        7 => "userns_map"
+        8 => "loopback_up"
+        9 => "no_new_privs"
+        10 => "seccomp"
+        11 => "landlock_restrict_self"
+        12 => "stdio"
+        13 => "chdir"
+        14 => "execve"
+        _ => "unknown"
     }
-    cmd.args.push("--chdir")
-    cmd.args.push(dir.clone())
-    vars.for_each { key, value =>
-        cmd.args.push("--setenv")
-        cmd.args.push(key.clone())
-        cmd.args.push(value.clone())
-    }
-    cmd.args.push("--")
-    cmd.args.push(tool.clone())
-    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
-    cmd
 }
 
 priv fn program(root: str, name: str, search: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {

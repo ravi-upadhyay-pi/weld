@@ -1,7 +1,7 @@
 namespace weld.engine.mapped
 
 priv fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, discovery: str = "", values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()) -> weld.model.report.TestReport
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, weld.exec.sandbox.LinuxSandbox } fails { weld.error.WeldError } {
     let tmp_root = std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
     run_in(owner, spec, cwd, cache_dir, options, tmp_root, discovery, values)?
 }
@@ -22,7 +22,7 @@ priv fn test_owner() -> weld.model.label.ConfiguredLabel {
 }
 
 test "run retries failed cases without rerunning passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"if /usr/bin/grep -q '"a"' "$WELD_REQUEST"; then
@@ -41,7 +41,7 @@ test "run retries failed cases without rerunning passes" {
 }
 
 test "run scopes cached passes to the configured owner" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
@@ -58,7 +58,7 @@ test "run scopes cached passes to the configured owner" {
 }
 
 test "run rejects incomplete batches before caching any pass" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"echo '{"results":[{"id":"a","outcome":"pass"}]}' > "$WELD_REPORT""#)
@@ -71,7 +71,7 @@ test "run rejects incomplete batches before caching any pass" {
 }
 
 test "run invalidates only cases whose fingerprint or input changed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let batch = shell(r#"if /usr/bin/grep -q '"a"' "$WELD_REQUEST"; then
@@ -102,7 +102,7 @@ test "run invalidates only cases whose fingerprint or input changed" {
 }
 
 test "run exact case overrides substring filter and rejects unknown cases" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"echo '{"results":[{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
@@ -119,7 +119,7 @@ test "run exact case overrides substring filter and rejects unknown cases" {
 }
 
 test "run substring filter skips nonmatching cases and allows no matches" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let discover_cmd = shell(r#"echo '{"cases":[{"id":"suite.one","fingerprint":"1"},{"id":"suite.two","fingerprint":"1"}]}' > "$WELD_MANIFEST""#)
@@ -136,7 +136,7 @@ test "run substring filter skips nonmatching cases and allows no matches" {
 }
 
 test "run forced failure invalidates previous pass" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"if [ -f fail ]; then
@@ -159,7 +159,7 @@ test "run forced failure invalidates previous pass" {
 }
 
 test "run aborted rerun invalidates only selected passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-mapped")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"if [ -f abort ]; then exit 2; fi
@@ -177,7 +177,7 @@ test "run aborted rerun invalidates only selected passes" {
 }
 
 test "run_failed_batch_without_report_preserves_runner_diagnostic" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-map-crash")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action("echo child-crashed >&2; exit 1")
@@ -189,7 +189,7 @@ test "run_failed_batch_without_report_preserves_runner_diagnostic" {
 }
 
 test "run_rejects_discovery_symlink_outside_scratch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-map-link")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -204,7 +204,7 @@ test "run_rejects_discovery_symlink_outside_scratch" {
 }
 
 test "run_limits_batch_size_and_reuses_discovery_with_environment" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-map-options")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let cwd = temp.path()
@@ -228,7 +228,7 @@ test "run_limits_batch_size_and_reuses_discovery_with_environment" {
 }
 
 test "cached_full_verdict_needs_no_worktree_or_runner_and_honors_rerun" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-verdict")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let spec = mapped_action(r#"echo '{"results":[{"id":"a","outcome":"pass"},{"id":"b","outcome":"pass"}]}' > "$WELD_REPORT""#)
@@ -242,7 +242,7 @@ test "cached_full_verdict_needs_no_worktree_or_runner_and_honors_rerun" {
 }
 
 test "run_sharesWeldMapScratch_betweenDiscoverAndBatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-map-shared")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let discover_cmd = shell(r#"echo "warm" > "$WELD_MAP_SCRATCH/state"
@@ -259,7 +259,7 @@ test "run_sharesWeldMapScratch_betweenDiscoverAndBatch" {
 }
 
 test "run_reusesPassedDigests_withoutReadingInputs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-map-digest")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let input = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "missing_on_disk" }

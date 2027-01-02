@@ -22,7 +22,7 @@ priv fn session_args(root: str, command: str, target: str) -> Vec<str> {
 }
 
 priv fn successful_report(args: Vec<str>) -> SessionReport
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError, std.json.Bad } {
     let json = dispatch(args) catch { e => {
         std.sys.Stdio.eprintln(weld.error.format_error(e))
@@ -32,7 +32,7 @@ priv fn successful_report(args: Vec<str>) -> SessionReport
 }
 
 test "dispatch_build_reuses_valid_outputs_and_recovers_evicted_blobs" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         // Arrange: build a real source-backed output.
         let temp = std.r#test.TempDir.with_prefix("weld-build")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -60,7 +60,7 @@ test "dispatch_build_reuses_valid_outputs_and_recovers_evicted_blobs" {
 }
 
 test "dispatch_test_source_edit_invalidates_passing_verdict" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         // Arrange: cache a passing test of the generated file.
         let temp = std.r#test.TempDir.with_prefix("weld-test")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -88,7 +88,7 @@ test "dispatch_test_source_edit_invalidates_passing_verdict" {
 }
 
 test "dispatch_cached_consumer_does_not_recreate_its_inputs" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         // Arrange: the test consumes a generated file; its verdict needs no bytes.
         let temp = std.r#test.TempDir.with_prefix("weld-demand")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -109,7 +109,7 @@ test "dispatch_cached_consumer_does_not_recreate_its_inputs" {
 }
 
 test "dispatch_config_switch_changes_dependencies_actions_and_outputs" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-select")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -144,7 +144,7 @@ test "dispatch_config_switch_changes_dependencies_actions_and_outputs" {
 }
 
 test "dispatch_empty_test_wildcard_succeeds_but_explicit_nontest_fails" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-empty")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -158,7 +158,7 @@ test "dispatch_empty_test_wildcard_succeeds_but_explicit_nontest_fails" {
 }
 
 test "dispatch_export_preserves_executable_and_clean_keeps_state_lock" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-out")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -179,7 +179,7 @@ test "dispatch_export_preserves_executable_and_clean_keeps_state_lock" {
 }
 
 test "dispatch_registered_toolchain_skips_incompatible_candidate_and_reads_overlays" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-tools")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -204,7 +204,7 @@ test "dispatch_registered_toolchain_skips_incompatible_candidate_and_reads_overl
 }
 
 test "dispatch_tree_actions_project_files_and_directories_without_rebuilding" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-tree")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -231,7 +231,7 @@ test "dispatch_tree_actions_project_files_and_directories_without_rebuilding" {
 }
 
 test "dispatch_rule_helpers_encode_json_and_track_formatted_arguments" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-json")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -258,7 +258,7 @@ test "dispatch_rule_helpers_encode_json_and_track_formatted_arguments" {
 }
 
 test "dispatch_dynamic_pipeline_captures_static_artifact_and_binds_named_outputs" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-dynamic")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -286,7 +286,7 @@ test "dispatch_dynamic_pipeline_captures_static_artifact_and_binds_named_outputs
 }
 
 test "dispatch_selects_subtarget_by_label_and_prints_owner" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-subtarget")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -309,7 +309,7 @@ test "dispatch_selects_subtarget_by_label_and_prints_owner" {
 }
 
 test "dispatch_reuses_displaced_action_and_removes_only_previous_owned_outputs" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-revert")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -332,7 +332,7 @@ test "dispatch_reuses_displaced_action_and_removes_only_previous_owned_outputs" 
 }
 
 test "dispatch_native_prelude_resolves_groups_aliases_and_test_suites" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-prelude")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -355,7 +355,7 @@ test "dispatch_native_prelude_resolves_groups_aliases_and_test_suites" {
 }
 
 test "dispatch_dynamic_projection_reuses_unmodified_shard_after_input_edit" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-shards")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -388,7 +388,7 @@ test "dispatch_dynamic_projection_reuses_unmodified_shard_after_input_edit" {
 }
 
 test "dispatch_validates_build_and_runs_test_provider_only_for_tests" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-validation")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -414,7 +414,7 @@ test "dispatch_validates_build_and_runs_test_provider_only_for_tests" {
 }
 
 test "dispatch_replacing_a_path_tool_invalidates_a_passing_test" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let temp = std.r#test.TempDir.with_prefix("weld-host-tool")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -434,7 +434,7 @@ test "dispatch_replacing_a_path_tool_invalidates_a_passing_test" {
 }
 
 test "dispatch_on_demand_reuses_pending_deltas_without_advancing_checkpoint" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-pending")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -459,7 +459,7 @@ test "dispatch_on_demand_reuses_pending_deltas_without_advancing_checkpoint" {
 }
 
 test "dispatch_on_demand_snapshot_promotes_before_save_and_clean_discards_pending" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-snapshot")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -476,7 +476,7 @@ test "dispatch_on_demand_snapshot_promotes_before_save_and_clean_discards_pendin
 }
 
 test "dispatch_on_success_does_not_checkpoint_failed_verdicts" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let tmp = std.r#test.TempDir.with_prefix("weld-success")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()

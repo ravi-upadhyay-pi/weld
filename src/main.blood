@@ -1,7 +1,7 @@
 namespace weld
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, weld.exec.sandbox.LinuxSandbox } {
         let output = dispatch(std.os.args()) catch {
             err => {
                 std.sys.Stdio.eprintln(weld.error.format_error(err).trim())
@@ -19,7 +19,7 @@ pub fn main() -> u8 {
 }
 
 priv fn dispatch(args: Vec<str>) -> str
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let opt = weld.cli.parse(args)?
     let memo = weld.engine.plan.Memo { enabled: opt.watch || opt.command == "daemon" }
@@ -73,13 +73,13 @@ priv fn dispatch(args: Vec<str>) -> str
 }
 
 priv fn invoke(cwd: str, args: Vec<str>, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     execute(weld.repo.discover(cwd)?, weld.cli.parse(args)?, mut memo, mut res)?
 }
 
 priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }
     if opt.command.ends_with("query") {
@@ -133,7 +133,7 @@ priv fn execute(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.en
 }
 
 priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> weld.engine.session.Build
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let effective = apply_overrides(d, opt.globals)?
     let config = weld.engine.plan.Config.new(effective.manifest.config, opt.globals.config, effective.manifest.toolchains)?
@@ -144,7 +144,7 @@ priv fn build(d: weld.repo.Discovery, opt: weld.cli.Options, mut memo: weld.engi
 }
 
 priv fn prepare_run(cwd: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> weld.daemon.Program
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
     fails { weld.error.WeldError } {
     let d = weld.repo.discover(cwd)?
     if d.repo_root.is_empty() { fail weld.error.msg("no BUILD with repo() found") }

@@ -95,6 +95,7 @@ pub struct ActionSpec {
     pub runtime: Vec<str> = []
     pub host_tools: Map<str, str> = Map.new()
     pub strict: bool = false
+    pub loopback: bool = false
     pub hidden: Vec<ArtifactId> = []
     pub validation: bool = false
 }

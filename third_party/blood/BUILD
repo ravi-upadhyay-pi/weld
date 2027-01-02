@@ -18,6 +18,8 @@ blood.locked_manifest(
     name: "manifests",
     pkg_name: "weld",
     entry: "weld.main",
+    ffi_symbols: ["weld_sandbox_probe", "weld_sandbox_run", "weld_sandbox_take", "weld_sandbox_free"],
+    ffi_linux_c_sources: ["src/exec/sandbox_linux.c"],
     url: "https://github.com/anomalyco/blood.git",
     version: "0.1.0",
     ref: "refs/tags/v0.0.22",
