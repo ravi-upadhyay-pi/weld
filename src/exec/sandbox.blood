@@ -68,8 +68,28 @@ pub fn command(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [w
 priv fn launcher(tool: str, runtime: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { weld.error.WeldError } {
     let cmd = std.sys.command("/usr/bin/bwrap")
     cmd.env = .Some([])
-    cmd.args = ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    let cgroup = cgroup_v2_dir()
+    // Keep the cgroup namespace when a non-root cgroup v2 directory is present
+    // so runtimes can read their own pids.max/cpu.max instead of falling back
+    // to a tight worker-pool cap (62 threads) when /proc/self/cgroup is "/".
+    // Only the current cgroup dir and ancestor limit files are mounted read-only.
+    cmd.args = if cgroup.is_some() {
+        ["--die-with-parent", "--new-session", "--unshare-user-try", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    } else {
+        ["--die-with-parent", "--new-session", "--unshare-all", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    }
     let paths: Set<str> = Set.new()
+    if cgroup is .Some(dir) {
+        let _ = paths.insert(dir.clone())
+        let cur = dir
+        loop {
+            let parent = std.path.parent(cur) ?? break
+            if !parent.starts_with("/sys/fs/cgroup/") { break }
+            let _ = paths.insert("$parent/pids.max")
+            let _ = paths.insert("$parent/cpu.max")
+            cur = parent
+        }
+    }
     for path in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] { let _ = paths.insert(path.clone()) }
     let shell = tool == "/bin/sh" || tool == "/bin/bash" || tool == "/usr/bin/bash" || tool == "/usr/bin/sh" || runtime.contains("shell")
     if shell {
@@ -138,6 +158,22 @@ pub fn host_program(name: str, search: str) -> Option<str> needs { std.sys.Fs } 
             if executable("$dir/$name") { return .Some("$dir/$name") }
             if std.os.target() is .Windows && executable("$dir/$name.exe") { return .Some("$dir/$name.exe") }
         }
+    }
+    .None
+}
+
+priv fn cgroup_v2_dir() -> Option<str> needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text("/proc/self/cgroup")
+    let .Some(raw) = raw else { return .None }
+    for line in raw.split("\n") {
+        if !line.starts_with("0::") { continue }
+        let rel = line[3..line.len()]
+        if !rel.starts_with("/") || rel == "/" { return .None }
+        let .Ok(clean) = try weld.model.label.normalize_rel_path(rel[1..rel.len()]) else { return .None }
+        let .Ok(dir) = try weld.exec.staging.within("/sys/fs/cgroup", "/sys/fs/cgroup/$clean") else { return .None }
+        let stat = std.sys.Fs.stat(dir) catch { std.sys.IoError { .. } => return .None }
+        if stat.kind is .Dir { return .Some(dir) }
+        return .None
     }
     .None
 }
