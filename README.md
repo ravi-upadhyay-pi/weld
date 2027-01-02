@@ -1,4 +1,4 @@
-# Weld
+# <img src="assets/icon.svg" alt="" width="36" height="36" align="absmiddle">&nbsp;Weld
 
 **A single-binary build system with a persisted graph, Git-native invalidation, and zero-helper Linux sandboxing.**
 
@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/ravi-upadhyay-pi/weld/main/install.
 
 ## A quick tour
 
-Weld ships built-in rules for Rust, C/C++, Go, TypeScript/npm, Java/Kotlin, Zig, Haskell, and Blood (see [Supported languages](#supported-languages--package-generators)). When you need a custom rule, you write it in **Weldlang** — a small language with typed rule attributes and per-symbol BLAKE3 hashing, so editing a comment or an unrelated helper never invalidates untouched targets.
+The core `weld` binary is completely language-agnostic — it contains **zero** hardcoded language rules. Standalone `.weld` rule sets for Rust, C/C++, Go, npm, Java/Kotlin, Zig, Haskell, Blood, TypeScript/Rolldown, and Protobuf are available as ordinary Weldlang code (see [Language rules & package generators](#supported-languages--package-generators)). When you need a custom rule, you write it in **Weldlang** — a small language with typed rule attributes and per-symbol BLAKE3 hashing, so editing a comment or an unrelated helper never invalidates untouched targets.
 
 ### 1. Define a rule in `.weld`
 

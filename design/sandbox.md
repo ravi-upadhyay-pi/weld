@@ -29,7 +29,7 @@ Because every test and map runner receives its own private loopback interface, 2
 
 ### Policies and probing
 
-`sandbox(mode: "strict")` (or `"auto"`, the default) in root `BUILD` sets the repository minimum; disabling the sandbox is only allowed per invocation via CLI `--sandbox off` (for local debugging or benchmarking) or per action via `local_only`.
+`sandbox(mode: "strict")` (or `"auto"`, the default) in root `BUILD` sets the repository minimum; when the repo uses `"auto"`, disabling the sandbox is only allowed per invocation via CLI `--sandbox off` (for local debugging or benchmarking). Setting `sandbox(mode: "strict")` refuses `--sandbox off` as well. (`local_only` skips remote execution, remote cache upload, and local caching — it does **not** disable the local sandbox.)
 
 - `strict`: requires Linux isolation for the requested mode. If the kernel blocks the required primitive (for example, unprivileged user namespaces for a test), Weld fails with the exact stage and `errno` and never retries unsandboxed.
 - `auto` (default): lazily probes build mode and test-loopback mode separately on the first cache miss that needs each mode, caching the results across a daemon session. A host that permits the file gate and network off-switch but blocks user namespaces still sandboxes every build action.
