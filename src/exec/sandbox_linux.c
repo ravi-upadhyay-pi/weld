@@ -6,8 +6,10 @@
 #include <linux/if.h>
 #include <linux/seccomp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -115,8 +117,47 @@ struct stream_buf {
     size_t len;
 };
 
+#define MAX_PATH_CACHE    128
+#define MAX_SEEN_INODES   64
+
+struct cached_path {
+    char *path;
+    int fd;
+    int is_dir;
+    dev_t dev;
+    ino_t ino;
+};
+
+struct inode_set {
+    dev_t dev[MAX_SEEN_INODES];
+    ino_t ino[MAX_SEEN_INODES];
+    size_t len;
+};
+
+static _Atomic long g_abi = -2;
+static struct cached_path g_paths[MAX_PATH_CACHE];
+static _Atomic size_t g_paths_len = 0;
+static pthread_mutex_t g_paths_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int inode_seen(struct inode_set *seen, dev_t dev, ino_t ino) {
+    for (size_t i = 0; i < seen->len; i++) {
+        if (seen->dev[i] == dev && seen->ino[i] == ino) return 1;
+    }
+    if (seen->len < MAX_SEEN_INODES) {
+        seen->dev[seen->len] = dev;
+        seen->ino[seen->len] = ino;
+        seen->len++;
+    }
+    return 0;
+}
+
 static long ll_abi_fs(uint64_t *fs_out, uint64_t *scoped_out, size_t *sz_out) {
-    long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LL_CREATE_VERSION);
+    long abi = atomic_load_explicit(&g_abi, memory_order_acquire);
+    if (abi == -2) {
+        abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LL_CREATE_VERSION);
+        if (abi < 1) abi = -1;
+        atomic_store_explicit(&g_abi, abi, memory_order_release);
+    }
     if (abi < 1) return -1;
     uint64_t fs = LL_FS_V1_ALL;
     if (abi >= 2) fs |= LL_FS_REFER;
@@ -128,9 +169,17 @@ static long ll_abi_fs(uint64_t *fs_out, uint64_t *scoped_out, size_t *sz_out) {
     return abi;
 }
 
-static int add_rule(int rs_fd, const char *path, uint64_t access, uint64_t abi_fs) {
+static int apply_path_rule(int rs_fd, int fd, int is_dir, uint64_t access, uint64_t abi_fs) {
+    uint64_t rights = access & abi_fs;
+    if (!is_dir) rights &= LL_FS_FILE_ONLY;
+    if (rights == 0) return 0;
+    struct ll_path_beneath_attr attr = { .allowed_access = rights, .parent_fd = fd };
+    return (int)syscall(__NR_landlock_add_rule, rs_fd, LL_RULE_PATH_BENEATH, &attr, 0);
+}
+
+static int open_path_info(const char *path, int *fd_out, int *is_dir_out, dev_t *dev_out, ino_t *ino_out) {
     int fd = open(path, O_PATH | O_CLOEXEC);
-    if (fd < 0) return (errno == ENOENT || errno == ENOTDIR || errno == ENXIO) ? 0 : -1;
+    if (fd < 0) return (errno == ENOENT || errno == ENOTDIR || errno == ENXIO) ? 1 : -1;
     struct stat st;
     if (fstat(fd, &st) != 0) {
         int e = errno;
@@ -140,27 +189,73 @@ static int add_rule(int rs_fd, const char *path, uint64_t access, uint64_t abi_f
     }
     if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode) && !S_ISBLK(st.st_mode)) {
         close(fd);
-        return 0;
+        return 1;
     }
-    uint64_t rights = access & abi_fs;
-    if (!S_ISDIR(st.st_mode)) rights &= LL_FS_FILE_ONLY;
-    int rc = 0;
-    if (rights != 0) {
-        struct ll_path_beneath_attr attr = { .allowed_access = rights, .parent_fd = fd };
-        rc = (int)syscall(__NR_landlock_add_rule, rs_fd, LL_RULE_PATH_BENEATH, &attr, 0);
+    *fd_out = fd;
+    *is_dir_out = S_ISDIR(st.st_mode) ? 1 : 0;
+    *dev_out = st.st_dev;
+    *ino_out = st.st_ino;
+    return 0;
+}
+
+static int is_dynamic_dev_path(const char *path) {
+    return strcmp(path, "/dev/stdin") == 0 || strcmp(path, "/dev/stdout") == 0 ||
+           strcmp(path, "/dev/stderr") == 0 || strcmp(path, "/dev/fd") == 0;
+}
+
+static int add_rule(int rs_fd, const char *path, uint64_t access, uint64_t abi_fs, int cacheable, struct inode_set *seen) {
+    if (cacheable && !is_dynamic_dev_path(path)) {
+        size_t n = atomic_load_explicit(&g_paths_len, memory_order_acquire);
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(g_paths[i].path, path) == 0) {
+                if (g_paths[i].fd < 0 || (seen && inode_seen(seen, g_paths[i].dev, g_paths[i].ino))) return 0;
+                return apply_path_rule(rs_fd, g_paths[i].fd, g_paths[i].is_dir, access, abi_fs);
+            }
+        }
+        int fd = -1, is_dir = 0;
+        dev_t dev = 0;
+        ino_t ino = 0;
+        int st = open_path_info(path, &fd, &is_dir, &dev, &ino);
+        if (st < 0) return -1;
+        pthread_mutex_lock(&g_paths_mu);
+        size_t cur = atomic_load_explicit(&g_paths_len, memory_order_relaxed);
+        int stored = 0;
+        for (size_t i = 0; i < cur; i++) {
+            if (strcmp(g_paths[i].path, path) == 0) { stored = 2; break; }
+        }
+        if (stored == 0 && cur < MAX_PATH_CACHE) {
+            char *dup = strdup(path);
+            if (dup) {
+                g_paths[cur] = (struct cached_path){ dup, (st == 0) ? fd : -1, is_dir, dev, ino };
+                atomic_store_explicit(&g_paths_len, cur + 1, memory_order_release);
+                stored = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_paths_mu);
+        int rc = (st == 0 && !(seen && inode_seen(seen, dev, ino))) ? apply_path_rule(rs_fd, fd, is_dir, access, abi_fs) : 0;
+        int e = errno;
+        if (st == 0 && stored != 1) close(fd);
+        errno = e;
+        return rc;
     }
+    int fd = -1, is_dir = 0;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    int st = open_path_info(path, &fd, &is_dir, &dev, &ino);
+    if (st != 0) return (st > 0) ? 0 : -1;
+    int rc = (seen && inode_seen(seen, dev, ino)) ? 0 : apply_path_rule(rs_fd, fd, is_dir, access, abi_fs);
     int e = errno;
     close(fd);
     errno = e;
     return rc;
 }
 
-static int add_rules_buf(int rs_fd, const uint8_t *buf, size_t len, uint64_t access, uint64_t abi_fs) {
+static int add_rules_buf(int rs_fd, const uint8_t *buf, size_t len, uint64_t access, uint64_t abi_fs, int cacheable, struct inode_set *seen) {
     size_t i = 0;
     while (i < len) {
         const char *p = (const char *)(buf + i);
         size_t n = strnlen(p, len - i);
-        if (n > 0 && add_rule(rs_fd, p, access, abi_fs) != 0) return -1;
+        if (n > 0 && add_rule(rs_fd, p, access, abi_fs, cacheable, seen) != 0) return -1;
         i += n + 1;
     }
     return 0;
@@ -297,34 +392,96 @@ static uint64_t fail_out(struct weld_sandbox_out *out, int32_t stage, int32_t er
     return 0;
 }
 
-int32_t weld_sandbox_probe(void) {
-    char uid_buf[64], gid_buf[64];
-    int uid_len = snprintf(uid_buf, sizeof(uid_buf), "%u %u 1\n", (unsigned)geteuid(), (unsigned)geteuid());
-    int gid_len = snprintf(gid_buf, sizeof(gid_buf), "%u %u 1\n", (unsigned)getegid(), (unsigned)getegid());
+static int probe_child(int loopback, const char *uid_buf, size_t uid_len, const char *gid_buf, size_t gid_len) {
     pid_t pid = fork();
     if (pid < 0) return 0;
     if (pid == 0) {
-        int bits = 0;
-        if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) == 0 &&
-            setup_userns(uid_buf, (size_t)uid_len, gid_buf, (size_t)gid_len) == 0 &&
-            bring_up_lo() == 0) {
-            bits |= 2;
+        if (loopback) {
+            if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) != 0 ||
+                setup_userns(uid_buf, uid_len, gid_buf, gid_len) != 0 ||
+                bring_up_lo() != 0) {
+                _exit(0);
+            }
         }
         uint64_t fs = 0, scoped = 0;
         size_t sz = 0;
-        if (ll_abi_fs(&fs, &scoped, &sz) >= 1 && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) {
-            struct ll_ruleset_attr attr = { fs, 0, scoped };
-            int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, sz, 0);
-            if (rs >= 0) {
-                if (install_seccomp() == 0 && syscall(__NR_landlock_restrict_self, rs, 0) == 0) bits |= 1;
-                close(rs);
-            }
-        }
-        _exit(bits);
+        if (ll_abi_fs(&fs, &scoped, &sz) < 1 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(0);
+        struct ll_ruleset_attr attr = { fs, 0, scoped };
+        int rs = (int)syscall(__NR_landlock_create_ruleset, &attr, sz, 0);
+        if (rs < 0) _exit(0);
+        if (!loopback && install_seccomp() != 0) _exit(0);
+        int ok = (syscall(__NR_landlock_restrict_self, rs, 0) == 0) ? 1 : 0;
+        close(rs);
+        _exit(ok);
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 1) ? 1 : 0;
+}
+
+int32_t weld_sandbox_probe(int32_t loopback) {
+    if (!loopback) return probe_child(0, NULL, 0, NULL, 0);
+    char uid_buf[64], gid_buf[64];
+    int uid_len = snprintf(uid_buf, sizeof(uid_buf), "%u %u 1\n", (unsigned)geteuid(), (unsigned)geteuid());
+    int gid_len = snprintf(gid_buf, sizeof(gid_buf), "%u %u 1\n", (unsigned)getegid(), (unsigned)getegid());
+    return probe_child(1, uid_buf, (size_t)uid_len, gid_buf, (size_t)gid_len);
+}
+
+struct spawn_ctx {
+    pid_t parent_pid;
+    int rs_fd;
+    int out_w;
+    int err_w;
+    int ctl_w;
+    int loopback;
+    const char *uid_buf;
+    size_t uid_len;
+    const char *gid_buf;
+    size_t gid_len;
+    const char *cwd;
+    const char *prog;
+    char *const *argv;
+    char *const *envp;
+    volatile int32_t err_stage;
+    volatile int32_t err_no;
+};
+
+static int spawn_child(void *arg) {
+    struct spawn_ctx *c = (struct spawn_ctx *)arg;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != c->parent_pid) _exit(127);
+    setsid();
+    int stage = STAGE_STDIO;
+    int dn = open("/dev/null", O_RDONLY);
+    if (dn < 0 || dup2(dn, 0) < 0 || dup2(c->out_w, 1) < 0 || dup2(c->err_w, 2) < 0) goto fail;
+    if (dn > 2) close(dn);
+    if (c->out_w > 2) close(c->out_w);
+    if (c->err_w > 2) close(c->err_w);
+    if (c->loopback) {
+        stage = STAGE_UNSHARE;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) != 0) goto fail;
+        stage = STAGE_UIDMAP;
+        if (setup_userns(c->uid_buf, c->uid_len, c->gid_buf, c->gid_len) != 0) goto fail;
+        stage = STAGE_LOOPBACK;
+        if (bring_up_lo() != 0) goto fail;
+    }
+    stage = STAGE_NNP;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) goto fail;
+    if (!c->loopback) {
+        stage = STAGE_SECCOMP;
+        if (install_seccomp() != 0) goto fail;
+    }
+    stage = STAGE_RESTRICT;
+    if (syscall(__NR_landlock_restrict_self, c->rs_fd, 0) != 0) goto fail;
+    stage = STAGE_CHDIR;
+    if (chdir(c->cwd) != 0) goto fail;
+    stage = STAGE_EXEC;
+    execve(c->prog, c->argv, c->envp);
+fail:
+    if (c->ctl_w >= 0) child_fail(c->ctl_w, stage, errno);
+    c->err_stage = stage;
+    c->err_no = errno;
+    _exit(127);
 }
 
 uint64_t weld_sandbox_run(
@@ -353,13 +510,14 @@ uint64_t weld_sandbox_run(
     int rs_fd = (int)syscall(__NR_landlock_create_ruleset, &attr, attr_sz, 0);
     if (rs_fd < 0) return fail_out(out, STAGE_RULESET, errno);
     fcntl(rs_fd, F_SETFD, FD_CLOEXEC);
+    struct inode_set seen_ro = { .len = 0 };
     uint64_t ro_exec_m = LL_FS_READ_FILE | LL_FS_READ_DIR | LL_FS_EXECUTE;
     uint64_t ro_m = LL_FS_READ_FILE | LL_FS_READ_DIR;
     uint64_t dev_m = LL_FS_READ_FILE | LL_FS_WRITE_FILE | LL_FS_IOCTL_DEV;
-    if (add_rules_buf(rs_fd, ro_exec_ptr, ro_exec_len, ro_exec_m, abi_fs) != 0 ||
-        add_rules_buf(rs_fd, ro_ptr, ro_len, ro_m, abi_fs) != 0 ||
-        add_rules_buf(rs_fd, dev_rw_ptr, dev_rw_len, dev_m, abi_fs) != 0 ||
-        add_rules_buf(rs_fd, rw_exec_ptr, rw_exec_len, abi_fs, abi_fs) != 0) {
+    if (add_rules_buf(rs_fd, ro_exec_ptr, ro_exec_len, ro_exec_m, abi_fs, 1, &seen_ro) != 0 ||
+        add_rules_buf(rs_fd, ro_ptr, ro_len, ro_m, abi_fs, 1, &seen_ro) != 0 ||
+        add_rules_buf(rs_fd, dev_rw_ptr, dev_rw_len, dev_m, abi_fs, 1, NULL) != 0 ||
+        add_rules_buf(rs_fd, rw_exec_ptr, rw_exec_len, abi_fs, abi_fs, 0, NULL) != 0) {
         int e = errno;
         close(rs_fd);
         return fail_out(out, STAGE_RULE, e);
@@ -373,7 +531,7 @@ uint64_t weld_sandbox_run(
         return fail_out(out, STAGE_ALLOC, ENOMEM);
     }
     int out_p[2] = {-1, -1}, err_p[2] = {-1, -1}, ctl_p[2] = {-1, -1};
-    if (pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0 || pipe2(ctl_p, O_CLOEXEC) != 0) {
+    if (pipe2(out_p, O_CLOEXEC) != 0 || pipe2(err_p, O_CLOEXEC) != 0 || (loopback && pipe2(ctl_p, O_CLOEXEC) != 0)) {
         int e = errno;
         if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
         if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
@@ -383,59 +541,61 @@ uint64_t weld_sandbox_run(
         return fail_out(out, STAGE_PIPE, e);
     }
     char uid_buf[64], gid_buf[64];
-    int uid_len = snprintf(uid_buf, sizeof(uid_buf), "%u %u 1\n", (unsigned)geteuid(), (unsigned)geteuid());
-    int gid_len = snprintf(gid_buf, sizeof(gid_buf), "%u %u 1\n", (unsigned)getegid(), (unsigned)getegid());
-    pid_t parent_pid = getpid();
-    pid_t pid = fork();
+    size_t uid_len = 0, gid_len = 0;
+    if (loopback) {
+        uid_len = (size_t)snprintf(uid_buf, sizeof(uid_buf), "%u %u 1\n", (unsigned)geteuid(), (unsigned)geteuid());
+        gid_len = (size_t)snprintf(gid_buf, sizeof(gid_buf), "%u %u 1\n", (unsigned)getegid(), (unsigned)getegid());
+    }
+    struct spawn_ctx ctx = {
+        .parent_pid = getpid(), .rs_fd = rs_fd, .out_w = out_p[1], .err_w = err_p[1],
+        .ctl_w = ctl_p[1], .loopback = loopback ? 1 : 0,
+        .uid_buf = uid_buf, .uid_len = uid_len, .gid_buf = gid_buf, .gid_len = gid_len,
+        .cwd = (const char *)cwd_ptr, .prog = (const char *)prog_ptr, .argv = argv, .envp = envp,
+        .err_stage = 0, .err_no = 0,
+    };
+    pid_t pid;
+    if (loopback) {
+        pid = fork();
+        if (pid == 0) spawn_child(&ctx);
+    } else {
+        _Alignas(16) uint8_t vfork_stack[32768];
+        pid = clone(spawn_child, vfork_stack + sizeof(vfork_stack), CLONE_VM | CLONE_VFORK | SIGCHLD, &ctx);
+    }
     if (pid < 0) {
         int e = errno;
-        close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]); close(ctl_p[0]); close(ctl_p[1]);
+        close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
+        if (ctl_p[0] >= 0) { close(ctl_p[0]); close(ctl_p[1]); }
         free(argv); free(envp); close(rs_fd);
         return fail_out(out, STAGE_FORK, e);
-    }
-    if (pid == 0) {
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (getppid() != parent_pid) _exit(127);
-        setsid();
-        int dn = open("/dev/null", O_RDONLY);
-        if (dn < 0) child_fail(ctl_p[1], STAGE_STDIO, errno);
-        if (dup2(dn, 0) < 0 || dup2(out_p[1], 1) < 0 || dup2(err_p[1], 2) < 0) child_fail(ctl_p[1], STAGE_STDIO, errno);
-        if (dn > 2) close(dn);
-        if (out_p[1] > 2) close(out_p[1]);
-        if (err_p[1] > 2) close(err_p[1]);
-        if (loopback) {
-            if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS) != 0) child_fail(ctl_p[1], STAGE_UNSHARE, errno);
-            if (setup_userns(uid_buf, (size_t)uid_len, gid_buf, (size_t)gid_len) != 0) child_fail(ctl_p[1], STAGE_UIDMAP, errno);
-            if (bring_up_lo() != 0) child_fail(ctl_p[1], STAGE_LOOPBACK, errno);
-        }
-        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) child_fail(ctl_p[1], STAGE_NNP, errno);
-        if (!loopback && install_seccomp() != 0) child_fail(ctl_p[1], STAGE_SECCOMP, errno);
-        if (syscall(__NR_landlock_restrict_self, rs_fd, 0) != 0) child_fail(ctl_p[1], STAGE_RESTRICT, errno);
-        if (chdir((const char *)cwd_ptr) != 0) child_fail(ctl_p[1], STAGE_CHDIR, errno);
-        execve((const char *)prog_ptr, argv, envp);
-        child_fail(ctl_p[1], STAGE_EXEC, errno);
     }
     close(rs_fd);
     close(out_p[1]);
     close(err_p[1]);
-    close(ctl_p[1]);
     free(argv);
     free(envp);
-    struct child_err ce;
-    size_t ce_got = 0;
-    while (ce_got < sizeof(ce)) {
-        ssize_t n = read(ctl_p[0], ((uint8_t *)&ce) + ce_got, sizeof(ce) - ce_got);
-        if (n > 0) ce_got += (size_t)n;
-        else if (n == 0) break;
-        else if (errno != EINTR) break;
+    int32_t err_stage = 0, err_no = 0;
+    if (loopback) {
+        close(ctl_p[1]);
+        struct child_err ce;
+        size_t ce_got = 0;
+        while (ce_got < sizeof(ce)) {
+            ssize_t n = read(ctl_p[0], ((uint8_t *)&ce) + ce_got, sizeof(ce) - ce_got);
+            if (n > 0) ce_got += (size_t)n;
+            else if (n == 0) break;
+            else if (errno != EINTR) break;
+        }
+        close(ctl_p[0]);
+        if (ce_got == sizeof(ce)) { err_stage = ce.stage; err_no = ce.err_no; }
+    } else {
+        err_stage = ctx.err_stage;
+        err_no = ctx.err_no;
     }
-    close(ctl_p[0]);
-    if (ce_got == sizeof(ce)) {
+    if (err_stage != 0) {
         close(out_p[0]);
         close(err_p[0]);
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        return fail_out(out, ce.stage, ce.err_no);
+        return fail_out(out, err_stage, err_no);
     }
     fcntl(out_p[0], F_SETFL, O_NONBLOCK);
     fcntl(err_p[0], F_SETFL, O_NONBLOCK);
@@ -509,20 +669,18 @@ uint64_t weld_sandbox_run(
     return (uint64_t)(uintptr_t)ov;
 }
 
-void weld_sandbox_take(uint64_t handle, uint8_t *out_buf, size_t out_cap, uint8_t *err_buf, size_t err_cap) {
-    struct overflow_buf *ov = (struct overflow_buf *)(uintptr_t)handle;
-    if (!ov) return;
-    if (ov->out && out_buf && out_cap >= ov->out_len) memcpy(out_buf, ov->out, ov->out_len);
-    if (ov->err && err_buf && err_cap >= ov->err_len) memcpy(err_buf, ov->err, ov->err_len);
-    free(ov->out);
-    free(ov->err);
-    free(ov);
-}
-
 void weld_sandbox_free(uint64_t handle) {
     struct overflow_buf *ov = (struct overflow_buf *)(uintptr_t)handle;
     if (!ov) return;
     free(ov->out);
     free(ov->err);
     free(ov);
+}
+
+void weld_sandbox_take(uint64_t handle, uint8_t *out_buf, size_t out_cap, uint8_t *err_buf, size_t err_cap) {
+    struct overflow_buf *ov = (struct overflow_buf *)(uintptr_t)handle;
+    if (!ov) return;
+    if (ov->out && out_buf && out_cap >= ov->out_len) memcpy(out_buf, ov->out, ov->out_len);
+    if (ov->err && err_buf && err_cap >= ov->err_len) memcpy(err_buf, ov->err, ov->err_len);
+    weld_sandbox_free(handle);
 }

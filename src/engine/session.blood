@@ -846,7 +846,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
             s.build.tests.push(hit)
             return .Done
         }
-        if s.strict.is_none() && s.sandbox_caps.is_none() && !s.resolve_strict(true) {
+        if s.strict.is_none() && s.mode_cached(true).is_none() && !s.resolve_strict(true) {
             spec.strict = false
             scope = fingerprint(key, spec, inputs, true)
             discovery = fingerprint(key, spec, inputs, false)
@@ -871,7 +871,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     let rerun = is_test && options.rerun
     let hit: Option<Hit> = .None
     if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
-    if hit.is_none() && spec.strict && s.strict.is_none() && s.sandbox_caps.is_none() {
+    if hit.is_none() && spec.strict && s.strict.is_none() && s.mode_cached(spec.loopback).is_none() {
         if !s.resolve_strict(spec.loopback) {
             spec.strict = false
             digest = fingerprint(key, spec, inputs, false)
@@ -1112,17 +1112,21 @@ priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec,
     weld.model.digest.digest_bytes(buf.view_of())
 }
 
+priv fn Session.mode_cached(s: Session, loopback: bool) -> Option<bool> {
+    let .Some(caps) = s.sandbox_caps else { return .None }
+    if loopback { caps.test_loopback } else { caps.build }
+}
+
 priv fn Session.tentative_strict(s: Session, loopback: bool) -> bool {
     if s.strict is .Some(forced) { return forced }
-    if s.sandbox_caps is .Some(caps) { return if loopback { caps.test_loopback } else { caps.build } }
-    true
+    s.mode_cached(loopback) ?? true
 }
 
 priv fn Session.resolve_strict(mut s: Session, loopback: bool) -> bool needs { weld.exec.sandbox.LinuxSandbox } {
     if s.strict is .Some(forced) { return forced }
     let (available, caps) = weld.exec.sandbox.supported(loopback, s.sandbox_caps)
     s.sandbox_caps = .Some(caps)
-    if !available { s.mark_unsandboxed() }
+    if !available && !loopback { s.mark_unsandboxed() }
     available
 }
 

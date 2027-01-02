@@ -113,7 +113,7 @@ test "allowedPaths_cachedCgroup_skipsProcLookup" {
 
 test "strictBuild_blocksPrivateFileAndAllSockets" {
     provide { std.sys.Host, LinuxSandbox } {
-        if !(std.os.target() is .Linux) || !probe().build { return }
+        if !(std.os.target() is .Linux) || !supported(false, .None).0 { return }
         let temp = std.r#test.TempDir.with_prefix("weld-ll-build")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -140,7 +140,7 @@ test "strictBuild_blocksPrivateFileAndAllSockets" {
 
 test "strictBuild_allowsStagedHardlinkWithoutExposingSourceDir" {
     provide { std.sys.Host, LinuxSandbox } {
-        if !(std.os.target() is .Linux) || !probe().build { return }
+        if !(std.os.target() is .Linux) || !supported(false, .None).0 { return }
         let temp = std.r#test.TempDir.with_prefix("weld-ll-link")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -159,7 +159,7 @@ test "strictBuild_allowsStagedHardlinkWithoutExposingSourceDir" {
 
 test "strictTest_allowsPrivateLoopbackAndBlocksExternal" {
     provide { std.sys.Host, LinuxSandbox } {
-        if !(std.os.target() is .Linux) || !probe().test_loopback || !executable("/usr/bin/python3") { return }
+        if !(std.os.target() is .Linux) || !supported(true, .None).0 || !executable("/usr/bin/python3") { return }
         let temp = std.r#test.TempDir.with_prefix("weld-ll-lo")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()
@@ -196,7 +196,7 @@ except OSError as e:
 
 test "strictBuild_enforcesTimeout" {
     provide { std.sys.Host, LinuxSandbox } {
-        if !(std.os.target() is .Linux) || !probe().build { return }
+        if !(std.os.target() is .Linux) || !supported(false, .None).0 { return }
         let temp = std.r#test.TempDir.with_prefix("weld-ll-to")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = temp.path()

@@ -13,7 +13,7 @@ priv struct SandboxOut {
 
 pub shareable extern service LinuxSandbox {
     @target(os: "linux")
-    priv fn probe() -> i32 = "weld_sandbox_probe";
+    priv fn probe(loopback: i32) -> i32 = "weld_sandbox_probe";
     @target(os: "linux")
     priv fn run(
         prog: [u8], cwd: [u8], argv: [u8], envp: [u8],
@@ -29,8 +29,8 @@ pub shareable extern service LinuxSandbox {
 
 @derive(Copy, Eq)
 pub struct Caps {
-    pub build: bool = false
-    pub test_loopback: bool = false
+    pub build: Option<bool> = .None
+    pub test_loopback: Option<bool> = .None
 }
 
 pub struct RunOpts {
@@ -55,12 +55,6 @@ priv struct Prepared {
     vars: Map<str, str>
 }
 
-pub fn probe() -> Caps needs { LinuxSandbox } {
-    if !(std.os.target() is .Linux) { return Caps {} }
-    let bits = LinuxSandbox.probe()
-    Caps { build: (bits & 1) != 0, test_loopback: (bits & 3) == 3 }
-}
-
 /// An unresolved automatic policy can still reuse a previously isolated hit.
 pub fn requested(policy: weld.model.policy.SandboxMode, flag: str) -> Option<bool> {
     if policy is .Strict || flag == "strict" { return .Some(true) }
@@ -69,10 +63,19 @@ pub fn requested(policy: weld.model.policy.SandboxMode, flag: str) -> Option<boo
     .None
 }
 
-/// Probe Linux isolation capabilities at most once and report whether the requested mode works.
+/// Probe the requested Linux isolation mode lazily and cache its result in `Caps`.
 pub fn supported(loopback: bool, cached: Option<Caps>) -> (bool, Caps) needs { LinuxSandbox } {
-    let caps = cached ?? probe()
-    (if loopback { caps.test_loopback } else { caps.build }, caps)
+    let caps = cached ?? Caps {}
+    if loopback {
+        if caps.test_loopback is .Some(ok) { return (ok, caps) }
+        let ok = std.os.target() is .Linux && LinuxSandbox.probe(1) != 0
+        caps.test_loopback = .Some(ok)
+        return (ok, caps)
+    }
+    if caps.build is .Some(ok) { return (ok, caps) }
+    let ok = std.os.target() is .Linux && LinuxSandbox.probe(0) != 0
+    caps.build = .Some(ok)
+    (ok, caps)
 }
 
 /// Build an unsandboxed command with explicit environment and resolved executable.
@@ -158,7 +161,7 @@ priv fn allowed_paths(root: str, scratch: str, tool: str, runtime: Vec<str>, cgr
             let _ = ro_exec_set.insert(path.clone())
         }
     }
-    let ro: Vec<str> = ["/proc", "/sys/devices/system/cpu", "/sys/devices/system/node", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/usr/share/zoneinfo"]
+    let ro: Vec<str> = ["/proc", "/sys/devices/system/cpu", "/sys/devices/system/node", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/usr/share/zoneinfo", "/etc/ssl/openssl.cnf", "/etc/ssl/openssl.cnf.d"]
     let cgroup = if cgroup_resolved { cgroup_cached.clone() } else { cgroup_v2_dir() }
     if cgroup is .Some(dir) { ro.push(dir) }
     let dev_rw: Vec<str> = ["/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd"]
