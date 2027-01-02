@@ -15,7 +15,18 @@ priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
     fails { weld.error.WeldError } {
     if s.aliases.lookup(id) is .Some(producer) { return ensure_bytes(mut s, producer)? }
     if id is .Projected { owner, action_idx, short_path, .. } {
-        return ensure_bytes(mut s, .Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() })?
+        if s.ready.contains(id) { return }
+        let parent = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: short_path.clone() }
+        if s.ready.contains(parent) { return }
+        let present = if s.values.get_view(id) is .Some(value) {
+            let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
+            bytes_available(s, key, value)?
+        } else { false }
+        if present {
+            let _ = s.ready.insert(id.clone())
+            return
+        }
+        return ensure_bytes(mut s, parent)?
     }
     if id is .Source { .. } {
         // A source cache hit needs no bytes until a consuming action actually runs.
@@ -30,11 +41,8 @@ priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
     let .Declared { owner, action_idx, .. } = id else { fail weld.error.msg("expected declared artifact") }
     let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
     let value = s.values.get_view(id) ?? fail weld.error.msg("missing output ${id.canonical_rel_path()}")
-    let recipe = s.deferred.get_view(key) ?? fail weld.error.msg("missing producer ${key.display_short()}")
-    let available = if !recipe.spec.local_only && s.client is .Some(client) {
-        weld.cache.remote.hydrate(client, s.cas, value)?
-    } else { weld.cache.local.available(s.cas, value)? }
-    if available {
+    let _ = s.deferred.get_view(key) ?? fail weld.error.msg("missing producer ${key.display_short()}")
+    if bytes_available(s, key, value)? {
         let _ = s.ready.insert(id.clone())
         return
     }
@@ -65,6 +73,15 @@ priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId)
     if s.upload && (s.upload_all || s.frontier.contains(key.encode())) && !job.spec.local_only && s.client is .Some(client) {
         weld.cache.remote.upload(client, s.cas, job.digest, result)?
     }
+}
+
+priv fn bytes_available(s: Session, key: weld.model.key.Key, value: weld.model.action.ArtifactValue) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    if s.deferred.get_view(key) is .Some(recipe) && !recipe.spec.local_only && s.client is .Some(client) {
+        return weld.cache.remote.hydrate(client, s.cas, value)?
+    }
+    weld.cache.local.available(s.cas, value)?
 }
 
 /// Project metadata without materializing the parent directory or rereading the CAS.

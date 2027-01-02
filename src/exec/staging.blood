@@ -1,6 +1,6 @@
 namespace weld.exec.staging
 
-/// Stages independent copies so a tool cannot mutate the cached input tree.
+/// Stages read-only hardlinks (or copies as fallback) so a tool cannot mutate the cached input tree.
 pub fn prepare(root: str, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, owner: weld.model.label.ConfiguredLabel, outputs: [weld.model.action.DeclaredOutput]) needs { std.sys.Fs } fails { weld.error.WeldError } {
     std.sys.Fs.make_dir_all(root) catch { e => fail weld.error.from_io(root, e) }
     let directories: Set<str> = Set.new()
@@ -14,7 +14,7 @@ pub fn prepare(root: str, cas: str, inputs: Map<weld.model.action.ArtifactId, we
         // A projected child is already included in its enclosing tree.
         if covered(rel, directories) { continue }
         let .Some(value) = inputs.get_view(id) else { fail weld.error.msg("missing input '$rel'") }
-        weld.cache.local.materialize(cas, value, "$root/$rel")?
+        weld.cache.local.stage(cas, value, "$root/$rel")?
     }
     for output in outputs {
         let path = output_path(root, owner, output.short_path)?

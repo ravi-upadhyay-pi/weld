@@ -45,6 +45,10 @@ pub fn TreeManifest.canonical_digest(manifest: TreeManifest) -> Digest {
     Digest { sha256: std.enc.hex_32(hasher.finish()), size_bytes: total_bytes }
 }
 
+pub fn TreeManifest.digest_hex(manifest: TreeManifest) -> str {
+    TreeManifest.canonical_digest(manifest).sha256
+}
+
 priv fn hash_entry(mut hasher: std.crypto.Sha256, entry: TreeEntry) {
     hash_field(mut hasher, entry.rel_path)
     hash_field(mut hasher, entry.digest.sha256)

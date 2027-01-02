@@ -1,0 +1,37 @@
+namespace weld.engine.session
+
+test "ensure_bytes_projectedPresent_skipsParentAndMissingSibling" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            // Arrange: parent directory has a present file `a` and a missing sibling `b`, with no producer recipe.
+            let cas = "/cas"
+            let present = weld.cache.local.put_bytes(cas, "alpha")?
+            let missing = weld.model.digest.digest_bytes("beta")
+            let owner = weld.model.label.ConfiguredLabel {
+                target: weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "gen" },
+                config_id: "cfg",
+            }
+            let parent = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: 0, short_path: "tree" }
+            let proj_a = weld.model.action.ArtifactId.Projected { owner: owner.clone(), action_idx: 0, short_path: "tree", sub_path: "a" }
+            let proj_b = weld.model.action.ArtifactId.Projected { owner, action_idx: 0, short_path: "tree", sub_path: "b" }
+            let manifest = weld.model.digest.TreeManifest { entries: [
+                weld.model.digest.TreeEntry { rel_path: "a", digest: present, executable: false },
+                weld.model.digest.TreeEntry { rel_path: "b", digest: missing, executable: false },
+            ] }
+            let session = Session { cas, delta: weld.changes.Delta {}, offline: true, strict: .None }
+            session.values.insert(parent.clone(), .Directory { manifest })
+            session.revisions.insert(parent.clone(), weld.model.key.Edge { dep_key: "k", ordinal: 0, observed_rev: 1 })
+            project(mut session, proj_a)?
+            project(mut session, proj_b)?
+
+            // Act: ensure bytes for the present projection, then the missing projection.
+            ensure_bytes(mut session, proj_a)?
+            let missing_result = try ensure_bytes(mut session, proj_b)
+
+            // Assert: present projection succeeds without recursing to parent; missing falls back and fails.
+            assert session.ready.contains(proj_a)
+            assert !session.ready.contains(parent)
+            assert missing_result.is_err()
+        }
+    }
+}

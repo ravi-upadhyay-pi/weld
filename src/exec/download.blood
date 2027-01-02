@@ -9,8 +9,8 @@ pub fn execute(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.mo
     let value: weld.model.action.ArtifactValue = match spec.kind {
         .Download { url, mirrors, sha256, size_bytes } => {
             if output.is_dir { fail weld.error.msg("download requires a file output") }
-            let blob = if weld.cache.local.find_blob(cas, sha256, size_bytes)? is .Some(hit) {
-                weld.model.digest.Digest { sha256: sha256.clone(), size_bytes: hit.len() }
+            let blob = if weld.cache.local.exists_blob(cas, sha256, size_bytes)? is .Some(len) {
+                weld.model.digest.Digest { sha256: sha256.clone(), size_bytes: len }
             } else {
                 if offline { fail weld.error.msg("download '$sha256' missed cache while --offline is set") }
                 let source = url.clone()

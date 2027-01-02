@@ -41,7 +41,8 @@ test "materialize rejects same-size corruption without replacing previous output
         let result = try materialize("/cas", value, "/data")
 
         assert result.is_err()
-        assert !available("/cas", value)?
+        assert find_blob("/cas", hash, .Some(2))?.is_none()
+        assert available("/cas", value)?
         assert std.sys.Fs.read_text("/data")? == "ok"
     }
 }
@@ -72,4 +73,62 @@ test "validate rejects escape through a chained link" {
     ] }
 
     assert (try weld.cache.tree.validate(links)).is_err()
+}
+
+test "put_bytes_existingBlob_skipsRewriteAndStoresReadOnly" {
+    provide { std.sys.Host } {
+        // Arrange: write a blob once into a temporary CAS.
+        let temp = std.r#test.TempDir.with_prefix("weld-cas-ro")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let digest = put_bytes(root, "hello")?
+        let blob = "$root/sha256/${digest.sha256[0..2]}/${digest.sha256}"
+        let first = std.sys.Fs.stat(blob)?
+
+        // Act: store the same bytes again.
+        let again = put_bytes(root, "hello")?
+        let second = std.sys.Fs.stat(blob)?
+
+        // Assert: digest matches, inode is preserved, and mode is read-only on POSIX.
+        assert again == digest
+        assert first.file_id() == second.file_id()
+        if !(std.os.target() is .Windows) { assert (first.mode & 0o222) == 0 }
+        assert exists_blob(root, digest.sha256, .Some(5))? == .Some(5)
+        assert exists_blob(root, digest.sha256, .Some(4))?.is_none()
+        assert !available(root, .File { digest: weld.model.digest.Digest { sha256: digest.sha256, size_bytes: 4 }, executable: false })?
+    }
+}
+
+test "stage_sameFilesystem_hardlinksReadOnlyAndSeparatesExecMode" {
+    provide { std.sys.Host } {
+        // Arrange: populate one blob in a temporary CAS.
+        let temp = std.r#test.TempDir.with_prefix("weld-cas-link")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let out = temp.join("out")?
+        let digest = put_bytes(root, "shared")?
+        let blob = "$root/sha256/${digest.sha256[0..2]}/${digest.sha256}"
+
+        // Act: stage the same blob as non-executable and executable.
+        stage(root, .File { digest: digest.clone(), executable: false }, "$out/plain")?
+        stage(root, .File { digest: digest.clone(), executable: true }, "$out/exec1")?
+        stage(root, .File { digest: digest.clone(), executable: true }, "$out/exec2")?
+
+        // Assert: plain shares the read-only blob inode; exec uses a separate inode.
+        let blob_stat = std.sys.Fs.stat(blob)?
+        let plain_stat = std.sys.Fs.stat("$out/plain")?
+        let exec1_stat = std.sys.Fs.stat("$out/exec1")?
+        let exec2_stat = std.sys.Fs.stat("$out/exec2")?
+        if !(std.os.target() is .Windows) {
+            assert plain_stat.file_id() == blob_stat.file_id()
+            assert (plain_stat.mode & 0o222) == 0 && (plain_stat.mode & 0o111) == 0
+            assert (blob_stat.mode & 0o222) == 0 && (blob_stat.mode & 0o111) == 0
+            assert (exec1_stat.mode & 0o111) != 0
+            assert exec1_stat.file_id() != blob_stat.file_id()
+            if !(std.os.target() is .MacOs) {
+                assert (exec1_stat.mode & 0o222) == 0
+                assert exec2_stat.file_id() == exec1_stat.file_id()
+            }
+        }
+    }
 }
