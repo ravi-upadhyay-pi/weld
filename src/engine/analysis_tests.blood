@@ -128,3 +128,19 @@ test "tools and data stage artifacts separately from source arguments" {
     assert env[0].name == "TOOLS" && env[0].value.parts == [.Artifact(dep.default_outputs[0].clone())]
     assert env[1].name == "DATA" && env[1].value.parts == [.Artifact(.Source { repo: weld.model.label.RepoId.root(), rel_path: "lib/file" })]
 }
+
+test "run_argvCommand_tracksInputsInHiddenWithoutEnvVars" {
+    let module = weld.lang.parser.parse_module("BUILD", """
+        rule r(srcs: Vec<File>) { return ctx.actions.run(cmd: ["/bin/true"], inputs: srcs, out: "o") }
+        r(name: "t", srcs: ["a", "b"])
+        """)?
+    let calls = weld.lang.eval.calls(module, [])?
+
+    let result = analyze(owner_for("t"), calls[0], module, [], Map.new())?
+
+    let spec = result.actions[0]
+    let .Run { env, .. } = spec.kind else { assert false; return }
+    assert env.is_empty()
+    assert spec.hidden.contains(.Source { repo: weld.model.label.RepoId.root(), rel_path: "lib/a" })
+    assert spec.hidden.contains(.Source { repo: weld.model.label.RepoId.root(), rel_path: "lib/b" })
+}

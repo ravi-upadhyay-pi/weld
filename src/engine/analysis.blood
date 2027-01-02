@@ -236,7 +236,10 @@ pub fn lower(owner: weld.model.label.ConfiguredLabel, index: u32, call: weld.lan
         }
     }
     let hidden: Set<weld.model.action.ArtifactId> = Set.new()
-    for id in files(owner, a, ["hidden"], deps)? { let _ = hidden.insert(id.clone()) }
+    let hidden_keys: Vec<str> = if (name == "run" || name == "genrule" || name == "test") && !(a.get("cmd") is .Str(_)) {
+        ["hidden", "inputs", "srcs", "tools", "data"]
+    } else { ["hidden"] }
+    for id in files(owner, a, hidden_keys, deps)? { let _ = hidden.insert(id.clone()) }
     for (key, value) in call.args {
         let track = (key == "content" && a.flag("with_inputs")?) || key == "cmd" || key == "env"
         if track { references(mut hidden, value) }
@@ -296,13 +299,15 @@ priv fn environment(a: Args, refs: Map<str, weld.model.action.ArtifactId>) -> Ve
 
 priv fn run_action(owner: weld.model.label.ConfiguredLabel, a: Args, refs: Map<str, weld.model.action.ArtifactId>, deps: Map<str, weld.model.provider.AnalysisResult>) -> weld.model.action.ActionKind fails { weld.error.WeldError } {
     let env = environment(a, refs)?
-    let groups: Vec<(str, Vec<str>)> = [("SRCS", ["inputs", "srcs"]), ("TOOLS", ["tools"]), ("DATA", ["data"])]
-    for (variable, keys) in groups {
-        let parts: Vec<weld.model.action.CmdArgPart> = []
-        for id in files(owner, a, keys, deps)? { parts.push(.Artifact(id.clone())) }
-        if !parts.is_empty() { env.push(weld.model.action.EnvVar { name: variable.clone(), value: weld.model.action.CmdSpec { parts } }) }
-    }
     let value = a.get("cmd")
+    if value is .Str(_) {
+        let groups: Vec<(str, Vec<str>)> = [("SRCS", ["inputs", "srcs"]), ("TOOLS", ["tools"]), ("DATA", ["data"])]
+        for (variable, keys) in groups {
+            let parts: Vec<weld.model.action.CmdArgPart> = []
+            for id in files(owner, a, keys, deps)? { parts.push(.Artifact(id.clone())) }
+            if !parts.is_empty() { env.push(weld.model.action.EnvVar { name: variable.clone(), value: weld.model.action.CmdSpec { parts } }) }
+        }
+    }
     let cmd = if value is .Str(script) {
         // Use quoted environment references so paths are data, never shell syntax.
         let text = script.clone()
