@@ -21,15 +21,16 @@ pub fn lock(d: Discovery, update: bool, names: Vec<str>) -> str needs { std.sys.
     let old = pins(d.repo_root)?
     let next: Vec<Pin> = []
     for dep in deps {
+        if !dep.rev.is_empty() { continue }
         let refresh = update && (names.is_empty() || names.contains(dep.name))
-        let rev = if !dep.rev.is_empty() { dep.rev.clone() }
-        else if !refresh && pinned(old, dep) is .Some(existing) { existing }
+        let rev = if !refresh && pinned(old, dep) is .Some(existing) { existing }
         else { upstream(d.repo_root, dep)? }
         next.push(Pin { name: dep.name.clone(), url: dep.url.clone(), rev })
     }
-    let path = std.path.join(d.repo_root, "WELD.lock")
+    let path = std.path.join(d.repo_root, "BUILD.lock")
     let text = "${std.json.encode(next)}\n"
-    if read(path)? != text {
+    let before = read(path)?
+    if before != text && !(before.is_empty() && next.is_empty()) {
         std.sys.Fs.write_atomic(path, text) catch { e => fail weld.error.from_io(path, e) }
     }
     text
@@ -71,10 +72,10 @@ priv fn verify_checkout(dir: str, rev: str) needs { std.sys.Fs, std.sys.Process 
 }
 
 priv fn pins(root: str) -> Map<str, Pin> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let text = read(std.path.join(root, "WELD.lock"))?
+    let text = read(std.path.join(root, "BUILD.lock"))?
     let result: Map<str, Pin> = Map.new()
     if text.is_empty() { return result }
-    let values = std.json.decode<Vec<Pin>>(text) catch { e => fail weld.error.msg("invalid WELD.lock: $e") }
+    let values = std.json.decode<Vec<Pin>>(text) catch { e => fail weld.error.msg("invalid BUILD.lock: $e") }
     for pin in values {
         if !valid_rev(pin.rev) || result.contains(pin.name) { fail weld.error.msg("invalid pin for ${pin.name}") }
         result.insert(pin.name.clone(), pin.clone())
@@ -84,7 +85,7 @@ priv fn pins(root: str) -> Map<str, Pin> needs { std.sys.Fs } fails { weld.error
 
 priv fn pinned(old: Map<str, Pin>, dep: GitDep) -> Option<str> {
     let .Some(pin) = old.lookup(dep.name) else { return .None }
-    if origin(dep.url) != origin(pin.url) || (!dep.rev.is_empty() && dep.rev != pin.rev) { return .None }
+    if origin(dep.url) != origin(pin.url) { return .None }
     .Some(pin.rev)
 }
 

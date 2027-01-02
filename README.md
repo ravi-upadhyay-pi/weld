@@ -236,7 +236,7 @@ Measure stored bytes and transfers for your own workload. Compare the default
 `frontier` upload scope with `--remote-cache-upload-scope all` on separate
 cold runs. Budget for graph snapshots separately.
 
-## 4. Branch-tracked dependencies and `WELD.lock`
+## 4. Branch-tracked dependencies and `BUILD.lock`
 
 Put repository settings and target declarations in the **same root `BUILD`**.
 For each `git_dep`, choose a full commit hash (`rev`), one upstream `branch`,
@@ -269,7 +269,11 @@ weld update            # Refresh all branch-tracked dependencies.
 weld --locked build //...
 ```
 
-Commit `WELD.lock` with `BUILD`. Builds never write missing branch pins.
+Commit the root `BUILD.lock` when tracking branches. Builds never write missing
+branch pins. A fixed Git revision needs no duplicate record. Generated package
+catalogs pin archives and transitive edges directly in their own `BUILD` files.
+When migrating from 0.3.0, rename `WELD.lock` to `BUILD.lock` before running
+`weld lock` to preserve existing branch pins.
 An explicit `rev` works without a lock entry, but `--locked` rejects a
 conflicting pin. Local overrides do not change what `weld lock` resolves.
 
@@ -404,6 +408,9 @@ the exact compiler setup and build, run and test commands used in CI.
 
 ### Rule building blocks
 
+- `load(path, sym_a, sym_b)` imports named rules, functions, and constants for
+  bare use; wildcards and duplicates are rejected. Single-name `load(path, alias)`
+  keeps `alias.member` and also resolves `alias` bare when exported.
 - `export_file`, `filegroup` and `alias` expose existing inputs. `http_file`
   and `http_archive` require a SHA-256 and accept a `url` or ordered `urls`.
 - `ctx.actions.run(outs: ["a", "b"], ...)` returns ordered artifact handles.

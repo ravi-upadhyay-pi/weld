@@ -71,7 +71,7 @@ Follow a build of `//examples/catalog:index` through the Blood implementation:
    The [language front end](src/lang/cone.blood) separates repository settings
    from target declarations. [Resolution](src/repo/resolve.blood) applies local
    overrides before Git pins. Only [lock and update](src/repo/lock.blood)
-   write `WELD.lock`. [Workspace commands](src/ws/commands.blood) manage checkouts.
+   write `BUILD.lock`. [Workspace commands](src/ws/commands.blood) manage checkouts.
 3. [Loading](src/engine/loading.blood) evaluates the catalog package and its
    `.weld` imports. [Analysis](src/engine/analysis.blood) turns rule calls into
    providers and actions. The [planner](src/engine/plan.blood) orders the tool

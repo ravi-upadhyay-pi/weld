@@ -73,7 +73,7 @@ test "discover_personal_overrides_win" {
     }
 }
 
-test "lock_explicit_pin_round_trip" {
+test "lock_fixed_revision_needs_no_lockfile" {
     provide { std.sys.MemFs, std.sys.Process.Test, Checkout } {
         let rev = "0123456789abcdef0123456789abcdef01234567"
         std.sys.Fs.make_dir_all("/app")?
@@ -84,11 +84,11 @@ test "lock_explicit_pin_round_trip" {
         let dir = "/app/weld-out/repos/${weld.model.digest.sha256_hex("example")}/$rev"
         std.sys.Fs.make_dir_all("$dir/.git")?
         assert resolve(d, weld.cli.Globals { locked: true, offline: true })?.get("lib")? == dir
-        assert !std.sys.Fs.exists("/app/WELD.lock")?
+        assert !std.sys.Fs.exists("/app/BUILD.lock")?
         let text = lock(d, false, [])?
 
-        assert text.contains(rev)
-        assert pins("/app")?.get("lib")?.rev == rev
+        assert text == "[]\n"
+        assert !std.sys.Fs.exists("/app/BUILD.lock")?
         assert text == lock(d, true, ["lib"])?
         assert (try lock(d, true, ["unknown"])).is_err()
     }
@@ -115,12 +115,26 @@ test "lock_preserves_existing_branch_pins_after_failed_update" {
             """)?
         let saved: Vec<Pin> = [Pin { name: "lib", url: "example", rev }]
         let text = "${std.json.encode(saved)}\n"
-        std.sys.write_text("/app/WELD.lock", text)?
+        std.sys.write_text("/app/BUILD.lock", text)?
         let d = discover("/app")?
 
         assert lock(d, false, [])? == text
         assert (try lock(d, true, ["lib"])).is_err()
-        assert read("/app/WELD.lock")? == text
+        assert read("/app/BUILD.lock")? == text
+    }
+}
+
+test "lock_removes_stale_branch_pin_when_revision_is_fixed" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let rev = "0123456789abcdef0123456789abcdef01234567"
+        let saved: Vec<Pin> = [Pin { name: "lib", url: "example", rev: rev.clone() }]
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD.lock", std.json.encode(saved))?
+        std.sys.write_text("/app/BUILD", "repo(\"app\")\ngit_dep(\"lib\", \"example\", rev: \"$rev\")")?
+
+        let _ = lock(discover("/app")?, false, [])?
+
+        assert pins("/app")?.len() == 0
     }
 }
 
@@ -133,7 +147,7 @@ test "resolve_unpinned_branch_never_mutates_lockfile" {
         let result = try resolve(d, weld.cli.Globals {})
         assert result.is_err()
         if result is .Err(e) { assert weld.error.format_error(e).contains("run weld lock") }
-        assert !std.sys.Fs.exists("/app/WELD.lock")?
+        assert !std.sys.Fs.exists("/app/BUILD.lock")?
     }
 }
 
@@ -192,13 +206,13 @@ test "resolve_unifies_aliases_and_checks_locked_drift" {
             git_dep("second", "git@github.com:Org/Shared.git", branch: "main")
             """)?
         let saved: Vec<Pin> = [Pin { name: "first", url: "https://github.com/Org/Shared.git", rev: rev.clone() }]
-        std.sys.write_text("/app/WELD.lock", std.json.encode(saved))?
+        std.sys.write_text("/app/BUILD.lock", std.json.encode(saved))?
         let d = discover("/app")?
 
         let resolved = resolve(d, weld.cli.Globals { locked: true, offline: true })?
 
         assert resolved.get("first")? == resolved.get("second")?
-        std.sys.write_text("/app/WELD.lock", std.json.encode(saved).replace(rev, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))?
+        std.sys.write_text("/app/BUILD.lock", std.json.encode(saved).replace(rev, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))?
         assert (try resolve(d, weld.cli.Globals { locked: true, offline: true })).is_err()
     }
 }

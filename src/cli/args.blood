@@ -109,7 +109,7 @@ priv enum Command {
         @cli.Command(default_missing: "config", value_name: "DAYS") stale: Option<str>
         @cli.Command(positional: true, require: "stale") days: Option<str>
     }
-    /// Resolve dependencies and write WELD.lock.
+    /// Resolve dependencies and write BUILD.lock.
     Lock
     /// Refresh branch-tracked dependencies.
     Update { @cli.Command(positional: true) deps: Vec<str> }
