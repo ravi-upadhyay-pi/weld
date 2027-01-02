@@ -112,6 +112,18 @@ test "launcher_cgroupV2Present_exposesOnlySelfDir" {
     }
 }
 
+test "launcher_chromeRuntime_exposesBrowserAndFonts" {
+    provide { std.sys.MemFs } {
+        let chrome = launcher("/staged/tool", ["chrome"])?
+        let plain = launcher("/staged/tool", [])?
+
+        for path in ["/opt/google/chrome", "/usr/share/fonts", "/usr/share/fontconfig", "/etc/fonts"] {
+            assert chrome.args.contains(path)
+            assert !plain.args.contains(path)
+        }
+    }
+}
+
 test "launcher_cgroupV2Root_keepsUnshareAll" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/proc/self")?
