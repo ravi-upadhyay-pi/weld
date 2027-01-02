@@ -276,6 +276,7 @@ rule manifest(
     pkg_name: str,
     entry: str = "",
     ffi_symbols: Vec<str> = [],
+    ffi_linux_c_sources: Vec<str> = [],
     deps: Vec<Dep> = [],
     test_deps: Vec<Dep> = [],
     grants: Vec<BloodGrant> = [],
@@ -286,7 +287,7 @@ rule manifest(
         items: [],
         children: [d.BloodDepInfo.all_deps for d in deps] + [d.BloodDepInfo.all_deps for d in test_deps],
     )
-    return emit_manifest(ctx, pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, all_deps, grants)
+    return emit_manifest(ctx, pkg_name, entry, ffi_symbols, ffi_linux_c_sources, direct_deps, direct_test_deps, all_deps, grants)
 }
 
 fn to_dep_record(p: BloodPkgSpec, url: str, version: str, ref: str, commit: str) -> BloodDepRecord {
@@ -316,12 +317,13 @@ rule locked_manifest(
     packages: Vec<BloodPkgSpec>,
     entry: str = "",
     ffi_symbols: Vec<str> = [],
+    ffi_linux_c_sources: Vec<str> = [],
     grants: Vec<BloodGrant> = [],
 ) {
     let all_deps = [to_dep_record(p, url, version, ref, commit) for p in packages]
     let direct_deps = [d for d in all_deps if d.ref != "" && !d.test_only]
     let direct_test_deps = [d for d in all_deps if d.ref != "" && d.test_only]
-    return emit_manifest(ctx, pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, all_deps, grants)
+    return emit_manifest(ctx, pkg_name, entry, ffi_symbols, ffi_linux_c_sources, direct_deps, direct_test_deps, all_deps, grants)
 }
 
 fn emit_manifest(
@@ -329,6 +331,7 @@ fn emit_manifest(
     pkg_name: str,
     entry: str,
     ffi_symbols: Vec<str>,
+    ffi_linux_c_sources: Vec<str>,
     direct_deps: Vec<BloodDepRecord>,
     direct_test_deps: Vec<BloodDepRecord>,
     all_deps: Vec<BloodDepRecord>,
@@ -336,11 +339,11 @@ fn emit_manifest(
 ) {
     let pkg_file = ctx.actions.write(
         out: "package.blood",
-        content: render_package(pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, grants, false),
+        content: render_package(pkg_name, entry, ffi_symbols, ffi_linux_c_sources, direct_deps, direct_test_deps, grants, false),
     )
     let pkg_ws_file = ctx.actions.write(
         out: "package.ws.blood",
-        content: render_package(pkg_name, entry, ffi_symbols, direct_deps, direct_test_deps, [], true),
+        content: render_package(pkg_name, entry, ffi_symbols, ffi_linux_c_sources, direct_deps, direct_test_deps, [], true),
     )
     let ws_file = ctx.actions.write(
         out: "workspace.blood",
@@ -570,17 +573,19 @@ fn render_package(
     pkg_name: str,
     entry: str,
     ffi_symbols: Vec<str>,
+    ffi_linux_c_sources: Vec<str>,
     deps: Vec<BloodDepRecord>,
     test_deps: Vec<BloodDepRecord>,
     grants: Vec<BloodGrant>,
     use_path: bool,
 ) -> Vec<any> {
     let entry_lines = if entry != "" { ["    entry: ${json.encode(entry)}\n"] } else { [] }
-    let ffi_lines = if ffi_symbols != [] {
-        ["    ffi: .Some { value: Ffi { symbols: ["] + render_str_list(ffi_symbols) + ["] } }\n"]
+    let linux_c = if ffi_linux_c_sources != [] {
+        [", linux: Link { c_sources: ["] + render_str_list(ffi_linux_c_sources) + ["] }"]
     } else {
-        ["    ffi: .Some { value: Ffi { symbols: [] } }\n"]
+        []
     }
+    let ffi_lines = ["    ffi: .Some { value: Ffi { symbols: ["] + render_str_list(ffi_symbols) + ["]"] + linux_c + [" } }\n"]
     let dep_lines = if deps != [] {
         ["    deps: [\n"] + [render_dep_line(d, use_path) for d in deps] + ["    ]\n"]
     } else {

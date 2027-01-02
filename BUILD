@@ -13,7 +13,7 @@ blood.toolchain(
     path: read_config("blood", "path", "/usr/bin:/bin"),
     runtime: select({
         "@weld//os:windows": [],
-        "DEFAULT": ["clang", "shell"],
+        "DEFAULT": ["clang", "gcc", "shell"],
     }),
     is_windows: select({
         "@weld//os:windows": true,
