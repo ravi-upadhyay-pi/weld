@@ -31,9 +31,8 @@ weld --no-daemon --sandbox auto test //examples/languages/go:greet_test
   `go.toolchain(cgo: true)`) and per-action `$(scratch)` directories with
   `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOSUMDB=off`, and `GO111MODULE=on`.
 - On Debian/Ubuntu, `/usr/bin/go` is a symlink to `/usr/lib/go-*/bin/go`;
-  `bwrap` mounts it as a regular file, so pass `goroot_dir: "/usr/lib/go"` (or
-  `"/usr/local/go"` for tarball installs) when using a host Go binary under
-  strict sandboxing.
+  pass `goroot_dir: "/usr/lib/go"` (or `"/usr/local/go"` for tarball installs)
+  when using a host Go binary under strict sandboxing.
 - To hash the compiler bytes directly, pass staged `go` and `goroot` `File`
   inputs to `go.toolchain(name: "go", go: ..., goroot: ...)`. Without staged
   files, the host Go toolchain is mounted read-only and not hashed.

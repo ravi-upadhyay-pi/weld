@@ -478,19 +478,22 @@ keep the entire build graph in memory.
 
 Choose another tool if you need a stable Starlark ecosystem, remote execution,
 TLS to the cache, or isolation for untrusted code. The default `auto` mode
-uses bubblewrap on Linux when a namespace probe succeeds, and staging
+uses Weld's native Linux sandbox (Landlock filesystem allowlists plus seccomp
+or isolated private loopback) when supported by the kernel, and staging
 otherwise. `--sandbox off` requests staging only unless the project requires
 strict mode. Weld never retries a failed action without isolation.
 
 For stricter declared-input checking, use `sandbox(mode: "strict")` in
-`BUILD` or pass `--sandbox strict`. Either setting requires Linux,
-`/usr/bin/bwrap`, and permission to create namespaces. Launch failures never
-fall back to direct execution. Run actions (including dynamic actions), map
-discovery and batch runners see the writable staged worktree and scratch,
-private `/tmp`, `/dev`, `/proc`, isolated networking and read-only shared
-libraries. A staged executable does not get host command directories. A host
-program under `/bin` or `/usr/bin` gets its own executable. Shell commands
-get `/bin` and `/usr/bin` for helpers.
+`BUILD` or pass `--sandbox strict`. On Linux this requires Landlock (and, for
+test/map actions, unprivileged user and network namespaces for private
+loopback) with no external sandbox helper binary. Launch failures never
+fall back to direct execution. Build actions see the writable staged worktree
+and scratch, minimal read-only system libraries and `/proc`/`/dev` entries, and
+no IP networking (only `AF_UNIX`/`AF_NETLINK`). Test and map actions receive the
+same filesystem allowlist plus an isolated private loopback interface
+(`127.0.0.1`/`::1`) with no external network access. A staged executable does
+not get host command directories. A host program under `/bin` or `/usr/bin` gets
+its own executable. Shell commands get `/bin` and `/usr/bin` for helpers.
 
 For additional read-only system tools, declare `runtime: ["clang"]` (or
 `gcc`, `go`, `zig`, `jvm`, `ghc`, `node`, `chrome`, `shell`) on `ctx.actions.run`

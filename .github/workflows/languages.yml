@@ -28,7 +28,7 @@ jobs:
       - name: Install native compilers and verified toolchains
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential golang-go ghc bubblewrap
+          sudo apt-get install -y --no-install-recommends build-essential golang-go ghc
           for tool in python3 cargo rustc node npm; do
             command -v "$tool" >/dev/null
             "$tool" --version
