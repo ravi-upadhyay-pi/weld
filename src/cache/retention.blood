@@ -1,19 +1,36 @@
 namespace weld.cache.retention
 
+priv struct NodeRow {
+    id: str
+    kind: weld.model.key.KeyKind
+    payload: str
+}
+
 /// With writers quiescent, sweep by age for positive days, otherwise by graph references.
 pub fn prune(root: str, mutable_repos: Set<str>, frontier: bool, stale_days: Option<u64>) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
     let out = "$root/weld-out"
     let cas = "$out/cas"
-    let stats = if !managed(out, .Dir)? || !managed(cas, .Dir)? || !managed("$cas/sha256", .Dir)? {
+    let db_path = "$out/graph.db"
+    let stats = if !managed(out, .Dir)? || !managed(cas, .Dir)? || !has_cas_buckets(cas)? {
         weld.cache.local.SweepStats {}
     } else if stale_days is .Some(days) && days > 0 {
-        weld.cache.local.sweep_stale(cas, days)?
+        let swept = weld.cache.local.sweep_stale(cas, days)?
+        prune_action_cache(db_path, cas, .None)?
+        swept
     } else if frontier || stale_days.is_some() {
-        let live = references("$out/graph.db", mutable_repos, frontier)?
-        weld.cache.local.prune_unreferenced(cas, live)?
+        let live = references(db_path, mutable_repos, frontier)?
+        let swept = weld.cache.local.prune_unreferenced(cas, live)?
+        prune_action_cache(db_path, cas, .Some(live))?
+        swept
     } else { weld.cache.local.SweepStats {} }
     "Removed ${stats.entries_removed} cache entries (${stats.bytes_removed} bytes)\n"
+}
+
+priv fn has_cas_buckets(cas: str) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let has_sha = managed("$cas/sha256", .Dir)?
+    let has_exec = managed("$cas/exec", .Dir)?
+    has_sha || has_exec
 }
 
 priv fn managed(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -29,58 +46,147 @@ priv fn references(path: str, mutable_repos: Set<str>, frontier: bool) -> Set<st
     if !managed(path, .File)? { return live }
     let db = weld.store.graph.open(path) catch { e => fail weld.error.msg("open build graph: $e") }
     defer bsqlite.Database.close(move db)
-    let graph = weld.store.graph.snapshot(mut db) catch { e => fail weld.error.msg("read build graph: $e") }
-    let keep = if frontier { frontier_keys(graph.entries, mutable_repos)? } else { Set.new() }
-    for entry in graph.entries {
-        if frontier && !keep.contains(entry.node.key) { continue }
-        match entry.node.kind {
-            .ActionExec => {
-                let result = std.json.decode<weld.model.action.ActionResult>(entry.node.value_json) ?? fail weld.error.msg("invalid cached action: ${entry.node.key}")
-                for name in result.outputs.keys_view() {
-                    if result.outputs.get_view(name) is .Some(value) { weld.cache.local.mark(mut live, value) }
-                }
-            }
-            .SourceFile => {
-                let value = std.json.decode<weld.model.action.ArtifactValue>(entry.node.value_json) ?? fail weld.error.msg("invalid cached source: ${entry.node.key}")
-                weld.cache.local.mark(mut live, value)
-            }
-            _ => ()
-        }
+    let src_kind = weld.model.key.KeyKind.SourceFile.as_i64()
+    let act_kind = weld.model.key.KeyKind.ActionExec.as_i64()
+    if !frontier {
+        let rows = query_nodes(mut db, "SELECT id, kind, payload FROM nodes WHERE kind IN (?, ?)", [.Int(src_kind), .Int(act_kind)])?
+        for row in rows { mark_node(mut live, row)? }
+        return move live
+    }
+    let pub_kind = weld.model.key.KeyKind.Published.as_i64()
+    let ret_kind = weld.model.key.KeyKind.Retention.as_i64()
+    let rows = query_nodes(mut db, "SELECT id, kind, payload FROM nodes WHERE kind IN (?, ?, ?, ?)", [.Int(src_kind), .Int(act_kind), .Int(pub_kind), .Int(ret_kind)])?
+    let deps_by_owner = query_action_edges(mut db, act_kind)?
+    let keep = frontier_keys(rows, deps_by_owner, mutable_repos)?
+    for row in rows {
+        if keep.contains(row.id) { mark_node(mut live, row)? }
     }
     move live
 }
 
-priv fn frontier_keys(entries: Vec<weld.store.graph.Entry>, active: Set<str>) -> Set<str> fails { weld.error.WeldError } {
+priv fn query_nodes(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<NodeRow> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let result = db.query_params(sql, params) catch { e => fail weld.error.msg("read build graph: $e") }
+    let rows: Vec<NodeRow> = []
+    for row in result.rows {
+        let id = col_text(row, 0)?
+        let raw_kind = col_i64(row, 1)?
+        let .Some(kind) = weld.model.key.KeyKind.from_i64(raw_kind) else { fail weld.error.msg("invalid node kind: $raw_kind") }
+        rows.push(NodeRow { id, kind, payload: col_text(row, 2)? })
+    }
+    move rows
+}
+
+priv fn query_action_edges(mut db: bsqlite.Database, act_kind: i64) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let result = db.query_params("SELECT e.owner, e.dep FROM edges e JOIN nodes n ON n.id = e.owner WHERE n.kind = ? ORDER BY e.owner, e.ordinal", [.Int(act_kind)]) catch {
+        e => fail weld.error.msg("read build graph edges: $e")
+    }
+    let deps: Map<str, Vec<str>> = Map.new()
+    for row in result.rows {
+        let owner = col_text(row, 0)?
+        let dep = col_text(row, 1)?
+        let list = deps.remove(owner) ?? []
+        list.push(move dep)
+        deps.insert(move owner, move list)
+    }
+    move deps
+}
+
+priv fn mark_node(mut live: Set<str>, row: NodeRow) fails { weld.error.WeldError } {
+    match row.kind {
+        .ActionExec => {
+            let result = std.json.decode<weld.model.action.ActionResult>(row.payload) ?? fail weld.error.msg("invalid cached action: ${row.id}")
+            for name in result.outputs.keys_view() {
+                if result.outputs.get_view(name) is .Some(value) { weld.cache.local.mark(mut live, value) }
+            }
+        }
+        .SourceFile => {
+            let value = std.json.decode<weld.model.action.ArtifactValue>(row.payload) ?? fail weld.error.msg("invalid cached source: ${row.id}")
+            weld.cache.local.mark(mut live, value)
+        }
+        _ => ()
+    }
+}
+
+priv fn frontier_keys(rows: Vec<NodeRow>, deps_by_owner: Map<str, Vec<str>>, active: Set<str>) -> Set<str> fails { weld.error.WeldError } {
     let pure: Set<str> = Set.new()
     let published: Map<str, Vec<str>> = Map.new()
-    for entry in entries {
-        if entry.node.kind == .Retention {
-            for key in weld.engine.frontier.decode(entry.node.value_json).pure { let _ = pure.insert(key.clone()) }
-        } else if entry.node.kind == .Published {
-            published = weld.engine.frontier.decode_published(entry.node.value_json)
+    for row in rows {
+        if row.kind == .Retention {
+            for key in weld.engine.frontier.decode(row.payload).pure { let _ = pure.insert(key.clone()) }
+        } else if row.kind == .Published {
+            published = weld.engine.frontier.decode_published(row.payload)
         }
     }
     let nodes: Map<str, weld.engine.frontier.Node> = Map.new()
     let requested: Set<str> = Set.new()
-    for entry in entries {
-        if entry.node.kind != .ActionExec && entry.node.kind != .SourceFile { continue }
-        let key = weld.model.key.Key.decode(entry.node.key)?
-        let id = entry.node.key.clone()
+    for row in rows {
+        if row.kind != .ActionExec && row.kind != .SourceFile { continue }
+        let key = weld.model.key.Key.decode(row.id)?
+        let id = row.id.clone()
         match key {
             .SourceFile { repo, .. } => {
                 nodes.insert(id.clone(), weld.engine.frontier.Node { key: id, source_repo: .Some(repo.name), deps: [], pure: false })
             }
             .ActionExec { owner, .. } => {
                 if published.get_view(owner.format()) is .Some(names) && !names.is_empty() {
-                    let result = std.json.decode<weld.model.action.ActionResult>(entry.node.value_json) ?? fail weld.error.msg("invalid cached action: $id")
+                    let result = std.json.decode<weld.model.action.ActionResult>(row.payload) ?? fail weld.error.msg("invalid cached action: $id")
                     if (names.any { name => result.outputs.contains(name) }) { let _ = requested.insert(id.clone()) }
                 }
-                let deps: Vec<str> = []
-                for edge in entry.edges { deps.push(edge.dep_key.clone()) }
+                let deps = deps_by_owner.get(id) ?? []
                 nodes.insert(id.clone(), weld.engine.frontier.Node { key: id.clone(), source_repo: .None, deps, pure: pure.contains(id) })
             }
             _ => fail weld.error.msg("unexpected cache key: $id")
         }
     }
     weld.engine.frontier.retain(nodes, active, requested)
+}
+
+priv fn prune_action_cache(db_path: str, cas: str, live: Option<Set<str>>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !managed(db_path, .File)? { return }
+    let db = weld.store.graph.open(db_path) catch { e => fail weld.error.msg("open build graph: $e") }
+    defer bsqlite.Database.close(move db)
+    let ac_kind = weld.model.key.KeyKind.ActionCache.as_i64()
+    let rows = db.query_params("SELECT id, payload FROM nodes WHERE kind = ?", [.Int(ac_kind)]) catch {
+        e => fail weld.error.msg("read action cache: $e")
+    }
+    let dead: Vec<str> = []
+    for row in rows.rows {
+        let id = col_text(row, 0)?
+        let payload = col_text(row, 1)?
+        let .Ok(result) = try std.json.decode<weld.model.action.ActionResult>(payload) else { continue }
+        if action_result_dead(result, cas, live)? { dead.push(move id) }
+    }
+    if dead.is_empty() { return }
+    db.transaction() { mut tx =>
+        for id in dead {
+            let key = bsqlite.OwnedVal.text(id)
+            let _ = tx.exec_params("DELETE FROM edges WHERE owner=?", [key.clone()])?
+            let _ = tx.exec_params("DELETE FROM nodes WHERE id=?", [key])?
+        }
+    } catch { e => fail weld.error.msg("prune action cache: $e") }
+    let _ = db.exec("VACUUM") catch { e => fail weld.error.msg("vacuum build graph: $e") }
+}
+
+priv fn action_result_dead(result: weld.model.action.ActionResult, cas: str, live: Option<Set<str>>) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let hashes: Set<str> = Set.new()
+    for name in result.outputs.keys_view() {
+        if result.outputs.get_view(name) is .Some(value) { weld.cache.local.mark(mut hashes, value) }
+    }
+    for hash in hashes.items_view() {
+        match live {
+            .Some(kept) => if !kept.contains(hash) { return true }
+            .None => if weld.cache.local.exists_blob(cas, hash, .None)?.is_none() { return true }
+        }
+    }
+    false
+}
+
+priv fn col_text(row: bsqlite.OutRow, index: u64) -> str fails { weld.error.WeldError } {
+    let .Some(value) = row.vals[index].as_str() else { fail weld.error.msg("corrupt build graph row") }
+    move value
+}
+
+priv fn col_i64(row: bsqlite.OutRow, index: u64) -> i64 fails { weld.error.WeldError } {
+    let .Some(value) = row.vals[index].as_i64() else { fail weld.error.msg("corrupt build graph row") }
+    value
 }

@@ -228,3 +228,52 @@ test "prune_publishedPureOutput_retainsOutputAndDirectDepOnly" {
         assert weld.cache.local.available(cas, tool)?
     }
 }
+
+test "prune_staleZero_skipsTargetAnalysisPrunesDeadActionCacheAndSweepsExecOnly" {
+    provide { std.sys.Host } {
+        // Arrange: store one live and one orphan exec-only blob, an invalid TargetAnalysis row, and two ActionCache rows.
+        let temp = std.r#test.TempDir.with_prefix("weld-ret-ac")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let cas = "$root/weld-out/cas"
+        let db_path = "$root/weld-out/graph.db"
+        let live_digest = weld.cache.local.put_bytes_with_mode(cas, "live-tool", true)?
+        let dead_digest = weld.cache.local.put_bytes_with_mode(cas, "dead-tool", true)?
+        let live_val = weld.model.action.ArtifactValue.File { digest: live_digest.clone(), executable: true }
+        let dead_val = weld.model.action.ArtifactValue.File { digest: dead_digest.clone(), executable: true }
+        let live_ac = weld.model.key.Key.ActionCache { digest: "live-ac" }
+        let dead_ac = weld.model.key.Key.ActionCache { digest: "dead-ac" }
+        let analysis = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel {
+            target: weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "t" },
+            config_id: "test",
+        } }
+        let live_out: Map<str, weld.model.action.ArtifactValue> = Map.new()
+        live_out.insert("tool", live_val.clone())
+        let dead_out: Map<str, weld.model.action.ArtifactValue> = Map.new()
+        dead_out.insert("tool", dead_val.clone())
+        let entries = [
+            entry(action("", "live"), live_val, []),
+            weld.store.graph.Entry { node: weld.model.key.NodeRecord { key: analysis.encode(), kind: .TargetAnalysis, state: .Valid, value_rev: 1, value_json: "not-json-and-never-read", updated_run_id: 0 } },
+            weld.store.graph.Entry { node: weld.model.key.NodeRecord { key: live_ac.encode(), kind: .ActionCache, state: .Valid, value_rev: 1, value_json: std.json.encode(weld.model.action.ActionResult { outputs: live_out, stdout: "", stderr: "", exit_code: 0, digest: "live-ac" }), updated_run_id: 0 } },
+            weld.store.graph.Entry { node: weld.model.key.NodeRecord { key: dead_ac.encode(), kind: .ActionCache, state: .Valid, value_rev: 1, value_json: std.json.encode(weld.model.action.ActionResult { outputs: dead_out, stdout: "", stderr: "", exit_code: 0, digest: "dead-ac" }), updated_run_id: 0 } },
+        ]
+        std.sys.Fs.make_dir_all("$root/weld-out")?
+        let _ = {
+            let db = weld.store.graph.open(db_path)?
+            defer bsqlite.Database.close(move db)
+            weld.store.graph.checkpoint(mut db, [], entries, "baseline")?
+        }
+
+        // Act: prune orphans with only exec/ present on POSIX.
+        let msg = prune(root, Set.new(), false, .Some(0))?
+
+        // Assert: orphan exec blob and dead ActionCache row are removed; live pair remains.
+        assert msg == "Removed 1 cache entries (9 bytes)\n"
+        assert weld.cache.local.available(cas, live_val)?
+        assert !weld.cache.local.available(cas, dead_val)?
+        let db = weld.store.graph.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        assert weld.store.graph.node(mut db, live_ac.encode())?.is_some()
+        assert weld.store.graph.node(mut db, dead_ac.encode())?.is_none()
+    }
+}
