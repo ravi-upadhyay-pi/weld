@@ -68,11 +68,11 @@ def link_or_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> st
 
 def find_toolchain_files(root: Path) -> tuple[Path, Path]:
     exe = "blood.exe" if platform.system() == "Windows" else "blood"
-    for candidate in (root / exe, root / "bin" / exe):
-        std = root / "std-store"
-        if candidate.is_file() and std.is_dir():
-            return candidate, std
-    raise FileNotFoundError(f"expected {exe} (or bin/{exe}) and std-store under {root}")
+    compilers = [p for p in (root / exe, root / "bin" / exe) if p.is_file()]
+    stds = [p for p in (root / "std-store", root / "share" / "blood" / "std-store") if p.is_dir()]
+    if compilers and stds:
+        return compilers[0], stds[0]
+    raise FileNotFoundError(f"expected {exe} (or bin/{exe}) and std-store (or share/blood/std-store) under {root}")
 
 
 def download_toolchain(dest: Path) -> tuple[Path, Path]:

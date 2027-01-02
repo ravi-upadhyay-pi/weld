@@ -10,7 +10,7 @@ blood.toolchain(
     }),
     std: ".blood/bootstrap/toolchain/std-store",
     cc: read_config("blood", "cc", ""),
-    path: read_config("blood", "path", "/usr/bin"),
+    path: read_config("blood", "path", "/usr/bin:/bin"),
     runtime: select({
         "@weld//os:windows": [],
         "DEFAULT": ["clang", "shell"],

@@ -21,7 +21,7 @@ test "install bundles runtime files and preserves literal arguments after source
         let bin = "$root/bin dir"
         std.sys.write_text("$root/data", "hello")?
         let file = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "data" }
-        let target = tool([.Str("/bin/sh"), .Str("-c"), .Str(r#"cat "$1"; echo "$2:$3""#), .Str("sh"), .Artifact(file.clone()), .Str("a'b")])
+        let target = tool([.Str("/bin/sh"), .Str("-c"), .Str(r#"/bin/cat "$1"; echo "$2:$3""#), .Str("sh"), .Artifact(file.clone()), .Str("a'b")])
 
         assert required(target)? == [file.clone()]
         let _ = install(root, target, weld.cli.Options { bin_dir: bin.clone() })?
