@@ -29,6 +29,10 @@ priv struct Session {
     ledger: weld.engine.ledger.Ledger = weld.engine.ledger.Ledger {}
     values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
     revisions: Map<weld.model.action.ArtifactId, weld.model.key.Edge> = Map.new()
+    stamps_loaded: bool = false
+    stamps_dirty: bool = false
+    stamps_old: Option<weld.model.key.NodeRecord> = .None
+    output_stamps: Map<str, str> = Map.new()
     build: Build = Build {}
 }
 
@@ -36,9 +40,6 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     let start = std.sys.Clock.now()
-    let explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
-    let labels = selected(roots, d.current_pkg, options, config, mut explicit)?
-    if labels.is_empty() { return Build {} }
     let output = "${d.repo_root}/weld-out"
     std.sys.Fs.make_dir_all(output) catch { e => fail weld.error.from_io(output, e) }
     let db = weld.store.graph.open("$output/graph.db") catch { e => fail weld.error.msg("open build graph: $e") }
@@ -46,8 +47,34 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let ledger = weld.engine.ledger.Ledger {}
     let baseline = ledger.begin(mut db, options.globals.persistence == "on-demand") catch { e => fail weld.error.msg("load baseline: $e") }
     let delta = weld.changes.reconcile(roots, baseline)?
-    let session = Session { cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict: weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox) }
-    let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo)?
+    let clean = !delta.baseline.is_empty() && delta.changed.is_empty() && delta.cold.is_empty()
+    let save_baseline = if delta.changed.is_empty() { delta.baseline.clone() } else { "" }
+    let explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
+    let sel_key = if memo.enabled {
+        weld.lang.cone.blake3_hex("${std.json.encode(roots)}:${d.current_pkg}:${options.command == "test"}:${std.json.encode(options.args)}:${config.id}")
+    } else { "" }
+    let labels = if clean && memo.enabled && memo.selection_baseline == delta.baseline && memo.selection_key == sel_key {
+        explicit = memo.selection_explicit.clone()
+        memo.selection_labels.clone()
+    } else {
+        let found = selected(roots, d.current_pkg, options, config, mut explicit)?
+        if memo.enabled {
+            memo.selection_key = sel_key
+            memo.selection_baseline = save_baseline.clone()
+            memo.selection_labels = found.clone()
+            memo.selection_explicit = explicit.clone()
+        }
+        found
+    }
+    if labels.is_empty() { return Build {} }
+    let requested_strict = weld.exec.sandbox.requested(d.manifest.sandbox, options.globals.sandbox)
+    let strict = if requested_strict.is_none() && memo.enabled { memo.sandbox_supported } else { requested_strict }
+    let session = Session { cas: "$output/cas", delta, ledger, offline: options.globals.offline, strict }
+    if memo.enabled && !baseline.is_empty() && memo.stamps_root == d.repo_root {
+        session.stamps_loaded = true
+        session.output_stamps = memo.output_stamps.clone()
+    }
+    let plan = weld.engine.plan.cached(mut db, mut session.ledger, roots, labels, config, mut memo, save_baseline, clean)?
     let active: Vec<weld.model.label.CanonicalLabel> = []
     for label in labels {
         let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
@@ -69,17 +96,24 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     plan.actions = weld.engine.plan.prune(plan, labels, config.id, options.command)?
     session.init_frontier(mut db, plan, d, labels, config.id, options.command)?
     session.run_steps(mut db, roots, plan.actions, Set.new(), options, plan, .None)?
+    if memo.enabled && requested_strict.is_none() && session.strict.is_some() {
+        memo.sandbox_supported = session.strict
+    }
     for label in labels {
         let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
         let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
         if options.command == "run" || options.command == "install" {
             if labels.len() != 1 { fail weld.error.msg("expected exactly one runnable target") }
-            for id in weld.install.required(target)? { session.publish(d.repo_root, roots, label, id)? }
+            for id in weld.install.required(target)? { session.publish(mut db, d.repo_root, roots, label, id)? }
             session.build.runnable = plan.targets.lookup(owner)
         }
         if options.materialize {
-            for id in target.default_outputs { session.publish(d.repo_root, roots, label, id)? }
+            for id in target.default_outputs { session.publish(mut db, d.repo_root, roots, label, id)? }
         }
+    }
+    if memo.enabled && session.stamps_loaded {
+        memo.stamps_root = d.repo_root.clone()
+        memo.output_stamps = session.output_stamps.clone()
     }
     if options.materialize && options.command == "build" {
         prune_outputs(mut db, mut session.ledger, d.repo_root, plan, labels, config.id)?
@@ -87,6 +121,9 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
     let result = session.build
     result.stats.duration_ms = (std.sys.Clock.now() - start) / 1000000
     if options.globals.persistence == "on-success" && (result.tests.any { report => !report.passed }) { return result }
+    if session.stamps_dirty {
+        save_output_stamps(mut db, mut session.ledger, session.stamps_old, session.output_stamps)?
+    }
     save_retention(mut db, mut session.ledger, session.observed_purity)?
     session.ledger.flush(mut db, session.delta) catch { e => fail weld.error.msg("save build graph: $e") }
     result
@@ -152,10 +189,45 @@ priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options, conf
     labels.items()
 }
 
-priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, label: weld.model.label.CanonicalLabel, id: weld.model.action.ArtifactId)
+const PUBLISHED_STAMPS_KEY: str = "published-stamps-v1"
+
+priv fn stampable(info: std.sys.Stat) -> bool {
+    info.changed.ns != 0 && info.dev != 0 && (info.inode != 0 || info.inode_hi != 0)
+}
+
+priv fn output_stamp(info: std.sys.Stat, sha256: str) -> str {
+    "${info.dev}:${info.inode}:${info.inode_hi}:${info.mode}:${info.len}:${info.modified.ns}:${info.changed.ns}:$sha256"
+}
+
+priv fn Session.load_output_stamps(mut s: Session, mut db: bsqlite.Database) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if s.stamps_loaded { return }
+    s.stamps_loaded = true
+    let old = s.ledger.read(mut db, .HostTool { path: PUBLISHED_STAMPS_KEY }) catch { e => fail weld.error.msg("read output stamps: $e") }
+    if old is .Some(node) { s.output_stamps = std.json.decode<Map<str, str>>(node.value_json) ?? Map.new() }
+    s.stamps_old = old
+}
+
+priv fn save_output_stamps(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, cached_old: Option<weld.model.key.NodeRecord>, stamps: Map<str, str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let key = weld.model.key.Key.HostTool { path: PUBLISHED_STAMPS_KEY }
+    let old = if cached_old.is_some() { cached_old } else { ledger.read(mut db, key) catch { e => fail weld.error.msg("read output stamps: $e") } }
+    let _ = ledger.record(key, old, std.json.encode(stamps), [])
+}
+
+priv fn Session.record_output_stamp(mut s: Session, value: weld.model.action.ArtifactValue, path: str, rel: str) needs { std.sys.Fs } {
+    let .File { digest, .. } = value else { return }
+    let info = std.sys.Fs.stat(path) ?? return
+    if !stampable(info) { return }
+    let stamp = output_stamp(info, digest.sha256)
+    if s.output_stamps.get_view(rel) is .Some(prev) && prev == stamp { return }
+    s.output_stamps.insert(rel.clone(), stamp)
+    s.stamps_dirty = true
+}
+
+priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roots: Map<str, str>, label: weld.model.label.CanonicalLabel, id: weld.model.action.ArtifactId)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
     project(mut s, id)?
-    let path = "$root/${weld.exec.staging.relative(id)?}"
+    let rel = weld.exec.staging.relative(id)?
+    let path = "$root/$rel"
     let entry = weld.model.report.BuiltOutput { label: label.format(), path: path.clone() }
     if s.build.outputs.contains(entry) { return }
     if id is .Source { repo, rel_path } {
@@ -170,18 +242,29 @@ priv fn Session.publish(mut s: Session, root: str, roots: Map<str, str>, label: 
         ensure_bytes(mut s, id)?
         let value = s.values.get_view(id) ?? fail weld.error.msg("output was not produced: $path")
         let _ = weld.exec.staging.within("$root/weld-out", path)?
-        if !current_output(value, path) { weld.cache.local.materialize(s.cas, value, path)? }
+        s.load_output_stamps(mut db)?
+        if !s.current_output(value, path, rel) {
+            weld.cache.local.materialize(s.cas, value, path)?
+            s.record_output_stamp(value, path, rel)
+        }
     }
     s.build.outputs.push(move entry)
 }
 
-// Published files are user-editable. A size or timestamp match alone is insufficient.
-priv fn current_output(value: weld.model.action.ArtifactValue, path: str) -> bool needs { std.sys.Fs } {
+// Fast-path unchanged published files using the full stat stamp; verify SHA-256 on any mismatch.
+priv fn Session.current_output(mut s: Session, value: weld.model.action.ArtifactValue, path: str, rel: str) -> bool needs { std.sys.Fs } {
     let .File { digest, executable } = value else { return false }
     let info = std.sys.Fs.stat(path) ?? return false
     let mode: u32 = if executable { 0o755 } else { 0o644 }
     if info.kind != .File || info.len != digest.size_bytes || (!(std.os.target() is .Windows) && (info.mode & 0o7777) != mode) { return false }
-    weld.model.digest.digest_bytes(std.sys.Fs.read(path) ?? return false) == digest
+    let stamp = output_stamp(info, digest.sha256)
+    if stampable(info) && s.output_stamps.get_view(rel) is .Some(prev) && prev == stamp { return true }
+    if weld.model.digest.digest_bytes(std.sys.Fs.read(path) ?? return false) != digest { return false }
+    if stampable(info) {
+        s.output_stamps.insert(rel.clone(), stamp)
+        s.stamps_dirty = true
+    }
+    true
 }
 
 priv enum Work {
@@ -225,43 +308,67 @@ priv fn step_target(plan: weld.engine.plan.Plan, fallback: Option<weld.model.pro
     plan.targets.get(owner) ?? fail weld.error.msg("unknown owner ${owner.format()}")
 }
 
+priv fn run_local_worker(local_ch: std.sync.Channel<LocalItem>, done: std.sync.Channel<Outcome>, tmp_root: str)
+    needs { std.sys.Fs, std.sys.Process } {
+    while (try local_ch.recv()) is .Ok(item) {
+        let msg: Outcome = match move item {
+            .Job { step_id, job } => .Action { step_id, is_download: false, result: try weld.engine.scheduler.execute_job(job, tmp_root) }
+            .Mapped { step_id, cas, owner, spec, inputs, scope, discovery, options: opts } => .Mapped { step_id, result: try mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root) }
+        }
+        let _ = done.try_send(move msg)
+    }
+}
+
+priv fn Session.run_inline(mut s: Session, move work: Work, tmp_root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { weld.error.WeldError } {
+    match move work {
+        .Done => {}
+        .Local { job, pending } => s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
+        .Download { cas, spec, inputs, offline, pending } => s.finish(pending, weld.exec.download.execute(cas, spec, inputs, pending.digest.sha256, offline)?, false)?
+        .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root)?)
+    }
+}
+
 priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId>, options: weld.cli.Options, plan: weld.engine.plan.Plan, fallback: Option<weld.model.provider.AnalysisResult>)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     if steps.is_empty() { return }
     let queue = weld.engine.scheduler.ReadyQueue.new(steps, captured)?
+    let remaining = queue.steps.len()
+    // Drain ready cache hits inline so warm builds spawn zero worker threads or channels.
+    let seed_id: u64 = 0
+    let seed_work: Option<Work> = .None
+    while queue.pop() is .Some(id) {
+        let step = queue.steps[id].clone()
+        let target = step_target(plan, fallback, step.owner)?
+        let spec = target.actions[step.index.to_u64()]
+        let work = s.prepare(mut db, roots, step, spec, target, options, plan)?
+        if work is .Done {
+            queue.complete(id)
+            remaining -= 1
+            continue
+        }
+        seed_id = id
+        seed_work = .Some(move work)
+        break
+    }
+    let .Some(first_work) = move seed_work else { return }
     let local_limit = if options.globals.jobs == 0 { std.num.max(1, std.tasks.Tasks.width()) } else { options.globals.jobs }
     let download_limit = if options.globals.jobs == 1 { 1 } else { weld.engine.scheduler.DOWNLOAD_LIMIT }
-    // The environment is not shareable; resolve the temp root before dispatch.
-    let needs_tmp = false
-    let local_count: u64 = 0
-    let download_count: u64 = 0
-    for step in queue.steps.view_of() {
-        let target = step_target(plan, fallback, step.owner)?
-        let kind = target.actions[step.index.to_u64()].kind
-        if kind is .Run { .. } || kind is .Map { .. } { needs_tmp = true }
-        if kind is .Download { .. } { download_count += 1 } else if !(kind is .Dynamic { .. }) { local_count += 1 }
-    }
-    let tmp_root = if needs_tmp {
-        std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
-    } else { "" }
-    if local_limit == 1 && download_limit == 1 {
+    // The environment is not shareable; resolve the temp root only after a miss.
+    let tmp_root = std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
+    if remaining == 1 || (local_limit == 1 && download_limit == 1) {
+        s.run_inline(move first_work, tmp_root)?
+        queue.complete(seed_id)
         while queue.pop() is .Some(id) {
             let step = queue.steps[id].clone()
             let target = step_target(plan, fallback, step.owner)?
             let spec = target.actions[step.index.to_u64()]
-            match s.prepare(mut db, roots, step, spec, target, options, plan)? {
-                .Done => {}
-                .Local { job, pending } => s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
-                .Download { cas, spec, inputs, offline, pending } => s.finish(pending, weld.exec.download.execute(cas, spec, inputs, pending.digest.sha256, offline)?, false)?
-                .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root)?)
-            }
+            s.run_inline(s.prepare(mut db, roots, step, spec, target, options, plan)?, tmp_root)?
             queue.complete(id)
         }
         return
     }
-    let local_workers = std.num.min(local_limit, local_count)
-    let download_workers = std.num.min(download_limit, download_count)
     let local_ch: std.sync.Channel<LocalItem> = std.sync.Channel.new(0)
     let download_ch: std.sync.Channel<DownloadItem> = std.sync.Channel.new(0)
     let done: std.sync.Channel<Outcome> = std.sync.Channel.new(0)
@@ -272,80 +379,89 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
     let download_head: u64 = 0
     let in_flight_local: u64 = 0
     let in_flight_download: u64 = 0
+    let spawned_local: u64 = 0
+    let spawned_download: u64 = 0
+    let initial: Option<Work> = .Some(move first_work)
     let status = scope {
         let tasks = Vec.new_linear()
-        for _ in 0..local_workers {
-            let t = fork {
-                while (try local_ch.recv()) is .Ok(item) {
-                    let msg: Outcome = match move item {
-                        .Job { step_id, job } => .Action { step_id, is_download: false, result: try weld.engine.scheduler.execute_job(job, tmp_root) }
-                        .Mapped { step_id, cas, owner, spec, inputs, scope, discovery, options: opts } => .Mapped { step_id, result: try mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root) }
-                    }
-                    let _ = done.try_send(move msg)
-                }
-            }
-            tasks.push_linear(move t)
-        }
-        for _ in 0..download_workers {
-            let t = fork {
-                while (try download_ch.recv()) is .Ok(item) {
-                    let result = try weld.exec.download.execute(item.cas, item.spec, item.inputs, item.digest, item.offline)
-                    let _ = done.try_send(.Action { step_id: item.step_id, is_download: true, result })
-                }
-            }
-            tasks.push_linear(move t)
-        }
         let outcome = try {
             while !queue.done() {
-                while in_flight_local < local_limit || in_flight_download < download_limit {
-                    let next_id: Option<u64> = .None
-                    if in_flight_download < download_limit && download_head < waiting_download.len() {
-                        next_id = .Some(waiting_download[download_head])
-                        download_head += 1
-                        if download_head == waiting_download.len() { waiting_download.clear(); download_head = 0 }
-                    } else if in_flight_local < local_limit && local_head < waiting_local.len() {
-                        next_id = .Some(waiting_local[local_head])
-                        local_head += 1
-                        if local_head == waiting_local.len() { waiting_local.clear(); local_head = 0 }
-                    } else if queue.pop() is .Some(id) {
-                        let step = queue.steps[id]
-                        let target = step_target(plan, fallback, step.owner)?
-                        let is_download = target.actions[step.index.to_u64()].kind is .Download { .. }
-                        if is_download && in_flight_download >= download_limit {
-                            waiting_download.push(id)
-                            if in_flight_local >= local_limit { break }
-                            continue
-                        }
-                        if !is_download && in_flight_local >= local_limit {
-                            waiting_local.push(id)
-                            if in_flight_download >= download_limit { break }
-                            continue
-                        }
-                        next_id = .Some(id)
+                while initial.is_some() || in_flight_local < local_limit || in_flight_download < download_limit {
+                    let id: u64 = 0
+                    let work = if (std.mem.take(mut initial)) is .Some(ready_work) {
+                        id = seed_id
+                        ready_work
                     } else {
-                        break
+                        let next_id: Option<u64> = .None
+                        if in_flight_download < download_limit && download_head < waiting_download.len() {
+                            next_id = .Some(waiting_download[download_head])
+                            download_head += 1
+                            if download_head == waiting_download.len() { waiting_download.clear(); download_head = 0 }
+                        } else if in_flight_local < local_limit && local_head < waiting_local.len() {
+                            next_id = .Some(waiting_local[local_head])
+                            local_head += 1
+                            if local_head == waiting_local.len() { waiting_local.clear(); local_head = 0 }
+                        } else if queue.pop() is .Some(popped) {
+                            let step = queue.steps[popped]
+                            let target = step_target(plan, fallback, step.owner)?
+                            let is_download = target.actions[step.index.to_u64()].kind is .Download { .. }
+                            if is_download && in_flight_download >= download_limit {
+                                waiting_download.push(popped)
+                                if in_flight_local >= local_limit { break }
+                                continue
+                            }
+                            if !is_download && in_flight_local >= local_limit {
+                                waiting_local.push(popped)
+                                if in_flight_download >= download_limit { break }
+                                continue
+                            }
+                            next_id = .Some(popped)
+                        } else {
+                            break
+                        }
+                        let .Some(chosen) = next_id else { break }
+                        id = chosen
+                        let step = queue.steps[id].clone()
+                        let target = step_target(plan, fallback, step.owner)?
+                        let spec = target.actions[step.index.to_u64()]
+                        s.prepare(mut db, roots, step, spec, target, options, plan)?
                     }
-                    let .Some(id) = next_id else { break }
-                    let step = queue.steps[id].clone()
-                    let target = step_target(plan, fallback, step.owner)?
-                    let spec = target.actions[step.index.to_u64()]
-                    let work = s.prepare(mut db, roots, step, spec, target, options, plan)?
                     match move work {
                         .Done => queue.complete(id)
                         .Local { job, pending } => {
                             pending_map.insert(id, move pending)
                             in_flight_local += 1
                             let _ = local_ch.try_send(.Job { step_id: id, job })
+                            if spawned_local < in_flight_local {
+                                spawned_local += 1
+                                let t = fork { run_local_worker(local_ch, done, tmp_root) }
+                                tasks.push_linear(move t)
+                            }
                         }
                         .Download { cas, spec, inputs, offline, pending } => {
                             let digest = pending.digest.sha256.clone()
                             pending_map.insert(id, move pending)
                             in_flight_download += 1
                             let _ = download_ch.try_send(DownloadItem { step_id: id, cas, spec, inputs, digest, offline })
+                            if spawned_download < in_flight_download {
+                                spawned_download += 1
+                                let t = fork {
+                                    while (try download_ch.recv()) is .Ok(item) {
+                                        let result = try weld.exec.download.execute(item.cas, item.spec, item.inputs, item.digest, item.offline)
+                                        let _ = done.try_send(.Action { step_id: item.step_id, is_download: true, result })
+                                    }
+                                }
+                                tasks.push_linear(move t)
+                            }
                         }
                         .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => {
                             in_flight_local += 1
                             let _ = local_ch.try_send(.Mapped { step_id: id, cas, owner, spec, inputs, scope, discovery, options: opts })
+                            if spawned_local < in_flight_local {
+                                spawned_local += 1
+                                let t = fork { run_local_worker(local_ch, done, tmp_root) }
+                                tasks.push_linear(move t)
+                            }
                         }
                     }
                 }
@@ -552,6 +668,7 @@ priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<wel
 }
 
 priv fn Session.init_frontier(mut s: Session, mut db: bsqlite.Database, plan: weld.engine.plan.Plan, d: weld.repo.Discovery, labels: Vec<weld.model.label.CanonicalLabel>, config: str, command: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if !s.upload || s.upload_all { return }
     s.active_repos = weld.engine.frontier.active_repos(d.manifest.locals)
     let pub_node = s.ledger.read(mut db, .Published) catch { e => fail weld.error.msg("read publications: $e") }
     let published = if pub_node is .Some(node) { weld.engine.frontier.decode_published(node.value_json) } else { Map.new() }

@@ -143,3 +143,25 @@ test "journal_unrelated_unchanged_entries_are_not_written_on_an_edit" {
         assert pending[1].updates[0].node.key == key.encode()
     }
 }
+
+test "cached_cleanMatchingBaseline_skipsRereadingMemoInputs" {
+    provide { std.sys.MemFs } {
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/BUILD", "rule make() { return ctx.actions.write(out: \"x\", content: \"ok\") }\nmake(name: \"a\")")?
+        let db = weld.store.graph.open("/graph.db")?
+        defer bsqlite.Database.close(move db)
+        let ledger = weld.engine.ledger.Ledger {}
+        let label = weld.model.label.parse_label("a", weld.model.label.RepoId.root(), "")?
+        let memo = Memo { enabled: true }
+        let _ = cached(mut db, mut ledger, roots, [label.clone()], Config { id: "cfg" }, mut memo, "b1", false)?
+
+        // Remove BUILD without changing the clean baseline to prove the fast path skips disk reads.
+        std.sys.Fs.remove("/app/BUILD")?
+        let hit = cached(mut db, mut ledger, roots, [label.clone()], Config { id: "cfg" }, mut memo, "b1", true)?
+
+        assert hit.actions.len() == 1
+        assert (try cached(mut db, mut ledger, roots, [label], Config { id: "cfg" }, mut memo, "b2", true)).is_err()
+    }
+}

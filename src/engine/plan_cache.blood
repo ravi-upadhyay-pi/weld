@@ -3,26 +3,38 @@ namespace weld.engine.plan
 /// One entry bounds memory even when a daemon serves many configurations.
 pub struct Memo {
     pub enabled: bool = false
+    pub sandbox_supported: Option<bool> = .None
+    pub selection_key: str = ""
+    pub selection_baseline: str = ""
+    pub selection_labels: Vec<weld.model.label.CanonicalLabel> = []
+    pub selection_explicit: Set<weld.model.label.CanonicalLabel> = Set.new()
+    pub stamps_root: str = ""
+    pub output_stamps: Map<str, str> = Map.new()
     request: str = ""
+    plan_baseline: str = ""
     inputs: weld.engine.loading.Inputs = weld.engine.loading.Inputs {}
     plan: Plan = Plan {}
 }
 
 /// Reuse only the immutable analysis and schedule. Always reevaluate action hits.
-pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config, mut memo: Memo) -> Plan
+pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, roots: Map<str, str>, labels: Vec<weld.model.label.CanonicalLabel>, config: Config, mut memo: Memo, baseline: str = "", clean: bool = false) -> Plan
     needs { std.sys.Fs } fails { weld.error.WeldError } {
     if labels.is_empty() { return Plan {} }
     let request = weld.lang.cone.blake3_hex("${std.json.encode(roots)}:${std.json.encode(labels)}:${config.id}")
-    if memo.enabled && memo.request == request && memo.inputs.current() { return memo.plan.clone() }
+    let unchanged = clean && !baseline.is_empty() && memo.plan_baseline == baseline
+    if memo.enabled && memo.request == request && (unchanged || memo.inputs.current()) {
+        memo.plan_baseline = baseline.clone()
+        return memo.plan.clone()
+    }
     let key = weld.model.key.Key.TargetAnalysis { label: weld.model.label.ConfiguredLabel { target: labels[0].clone(), config_id: "plan-v3:$request" } }
     let old = ledger.read(mut db, key) catch { e => fail weld.error.msg("read analysis: $e") }
     if old is .Some(node) && node.state is .Valid {
         if (try std.json.decode<Snapshot>(node.value_json)) is .Ok(saved) && saved.inputs.current() {
-            return restore(mut memo, request, move saved)?
+            return restore(mut memo, request, move saved, baseline)?
         }
     }
     let graph = resolve(roots, labels, config)?
-    if graph.plan.modules.len() != 0 { return remember(mut memo, request, graph.inputs, graph.plan)? }
+    if graph.plan.modules.len() != 0 { return remember(mut memo, request, graph.inputs, graph.plan, baseline)? }
     let saved = Snapshot { inputs: graph.inputs, targets: [] }
     // Drain in reverse order so restore can move each target into the plan with pop().
     while graph.plan.targets.len() != 0 {
@@ -35,7 +47,7 @@ pub fn cached(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.Ledger, r
         })
     }
     let _ = ledger.record(key, old, std.json.encode(saved), [])
-    restore(mut memo, request, move saved)?
+    restore(mut memo, request, move saved, baseline)?
 }
 
 @derive(std.Json)
@@ -55,7 +67,7 @@ priv struct SavedTarget {
     providers: Vec<SavedField>
 }
 
-priv fn restore(mut memo: Memo, request: str, move saved: Snapshot) -> Plan fails { weld.error.WeldError } {
+priv fn restore(mut memo: Memo, request: str, move saved: Snapshot, baseline: str) -> Plan fails { weld.error.WeldError } {
     let plan = Plan {}
     while !saved.targets.is_empty() {
         let result = saved.targets.pop() ?? break
@@ -65,13 +77,14 @@ priv fn restore(mut memo: Memo, request: str, move saved: Snapshot) -> Plan fail
             default_outputs: result.outputs, tsets: result.tsets, compatible: result.compatible
         })
     }
-    remember(mut memo, request, saved.inputs, move plan)?
+    remember(mut memo, request, saved.inputs, move plan, baseline)?
 }
 
-priv fn remember(mut memo: Memo, request: str, move inputs: weld.engine.loading.Inputs, move plan: Plan) -> Plan fails { weld.error.WeldError } {
+priv fn remember(mut memo: Memo, request: str, move inputs: weld.engine.loading.Inputs, move plan: Plan, baseline: str) -> Plan fails { weld.error.WeldError } {
     let scheduled = schedule(move plan)?
     if memo.enabled {
         memo.request = request.clone()
+        memo.plan_baseline = baseline.clone()
         memo.inputs = inputs
         memo.plan = scheduled.clone()
     }
