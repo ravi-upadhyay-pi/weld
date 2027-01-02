@@ -29,9 +29,14 @@ pub fn sweep_stale(root: str, days: u64) -> SweepStats needs { std.sys.Fs, std.s
 
 priv fn sweep(root: str, live: Set<str>, age: Option<(std.time.Timestamp, u64)>) -> SweepStats needs { std.sys.Fs } fails { weld.error.WeldError } {
     let stats = SweepStats {}
-    let blobs = "$root/sha256"
+    sweep_bucket("$root/sha256", live, age, mut stats)?
+    sweep_bucket("$root/exec", live, age, mut stats)?
+    stats
+}
+
+priv fn sweep_bucket(blobs: str, live: Set<str>, age: Option<(std.time.Timestamp, u64)>, mut stats: SweepStats) needs { std.sys.Fs } fails { weld.error.WeldError } {
     let exists = std.sys.Fs.exists(blobs) catch { e => fail weld.error.from_io(blobs, e) }
-    if !exists { return stats }
+    if !exists { return }
     let shards = std.sys.Fs.list(blobs) catch { e => fail weld.error.from_io(blobs, e) }
     for shard in shards {
         if shard.kind != .Dir || shard.name.len() != 2 { continue }
@@ -52,5 +57,4 @@ priv fn sweep(root: str, live: Set<str>, age: Option<(std.time.Timestamp, u64)>)
             stats.bytes_removed += info.len
         }
     }
-    stats
 }

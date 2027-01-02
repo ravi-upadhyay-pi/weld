@@ -132,3 +132,72 @@ test "stage_sameFilesystem_hardlinksReadOnlyAndSeparatesExecMode" {
         }
     }
 }
+
+test "prune_unreferenced_execMirrors_dropsOrphanAndKeepsLive" {
+    provide { std.sys.Host } {
+        // Arrange: stage a live and an orphan executable mirror alongside their regular blobs.
+        let temp = std.r#test.TempDir.with_prefix("weld-gc-exec")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let out = temp.join("out")?
+        let live_digest = put_bytes(root, "keep")?
+        let dead_digest = put_bytes(root, "drop")?
+        let live_exec = "$root/exec/${live_digest.sha256[0..2]}/${live_digest.sha256}"
+        let dead_exec = "$root/exec/${dead_digest.sha256[0..2]}/${dead_digest.sha256}"
+        stage(root, .File { digest: live_digest.clone(), executable: true }, "$out/live")?
+        stage(root, .File { digest: dead_digest.clone(), executable: true }, "$out/dead")?
+        if std.os.target() is .Windows || std.os.target() is .MacOs {
+            let mode: u32 = if std.os.target() is .Windows { 0o644 } else { 0o555 }
+            write_blob_atomic(live_exec, "keep", mode, false)?
+            write_blob_atomic(dead_exec, "drop", mode, false)?
+        }
+        let live: Set<str> = Set.new()
+        mark(mut live, .File { digest: live_digest.clone(), executable: true })
+
+        // Act: prune unreferenced blobs.
+        let stats = prune_unreferenced(root, live)?
+
+        // Assert: orphan blob and exec mirror are removed; live pair remains.
+        assert stats.entries_removed == 2 && stats.bytes_removed == 8
+        assert std.sys.Fs.exists(live_exec)?
+        assert !std.sys.Fs.exists(dead_exec)?
+        assert available(root, .File { digest: live_digest, executable: true })?
+        assert !available(root, .File { digest: dead_digest, executable: true })?
+    }
+}
+
+test "stage_concurrentColdExecMirror_allSucceedWithoutUnlinkRace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Arrange: populate one regular blob and repeatedly race 16 workers on a cold exec/ bucket.
+        let temp = std.r#test.TempDir.with_prefix("weld-cas-race")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let payload = "#!/bin/sh\necho ok\n"
+        let digest = put_bytes(root, payload)?
+        let value = weld.model.action.ArtifactValue.File { digest, executable: true }
+        for round in 0..8 {
+            let exec_dir = "$root/exec"
+            if std.sys.Fs.exists(exec_dir)? { std.sys.Fs.remove_tree(exec_dir)? }
+            let out = "${temp.path()}/r$round"
+
+            // Act: stage the same executable blob concurrently into 16 distinct directories.
+            let _ = std.tasks.all_n(16, 16) { i =>
+                try stage(root, value, "$out/$i/tool")
+            }?
+
+            // Assert: every worker succeeded and shares one read-only executable inode on Linux.
+            let first = std.sys.Fs.stat("$out/0/tool")?
+            for i in 0..16 {
+                let st = std.sys.Fs.stat("$out/$i/tool")?
+                assert st.len == payload.len()
+                if !(std.os.target() is .Windows) {
+                    assert (st.mode & 0o111) != 0
+                    if !(std.os.target() is .MacOs) {
+                        assert (st.mode & 0o222) == 0
+                        assert st.file_id() == first.file_id()
+                    }
+                }
+            }
+        }
+    }
+}

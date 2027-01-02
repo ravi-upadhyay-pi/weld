@@ -134,25 +134,36 @@ priv fn ingest(root: str, path: str) -> weld.model.digest.Digest needs { std.sys
 pub fn put_bytes(root: str, bytes: [u8]) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
     let digest = weld.model.digest.digest_bytes(bytes)
     let blob = blob_path(root, digest.sha256)?
-    if (try std.sys.Fs.stat(blob)) is .Ok(info) && info.kind == .File && info.len == bytes.len() && is_readonly(info.mode) {
-        return digest
-    }
+    let replace = if (try std.sys.Fs.stat(blob)) is .Ok(info) {
+        if info.kind == .File && info.len == bytes.len() && is_readonly(info.mode) { return digest }
+        true
+    } else { false }
     let mode: u32 = if std.os.target() is .Windows { 0o644 } else { 0o444 }
-    write_blob_atomic(blob, bytes, mode)?
+    write_blob_atomic(blob, bytes, mode, replace)?
     digest
 }
 
-priv fn write_blob_atomic(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { weld.error.WeldError } {
+/// Publishes an immutable blob without replacing an already-present target when `replace` is false.
+/// Using `link_os` avoids unlinking a peer's inode while another worker is hardlinking it (`ENOENT` on Linux `vfs_link`).
+priv fn write_blob_atomic(path: str, bytes: [u8], mode: u32, replace: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
     let parent = std.path.parent(path) ?? "."
     std.sys.Fs.make_dir_all(parent) catch { e => fail weld.error.from_io(parent, e) }
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
     let tmp = "$path.tmp-$pid-$nonce"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode) catch { e => fail weld.error.from_io(tmp, e) }
-    errdefer { let _ = try std.sys.Fs.remove(tmp) }
+    defer { let _ = try std.sys.Fs.remove(tmp) }
     let result = try std.sys.Fs.write_all(fd, bytes)
     std.sys.Fs.close(move fd) catch { e => fail weld.error.from_io(tmp, e) }
     if result is .Err(e) { fail weld.error.from_io(tmp, e) }
-    std.sys.Fs.rename(tmp, path) catch { e => fail weld.error.from_io(path, e) }
+    if !replace && !(std.os.target() is .Windows) {
+        match try std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path)) {
+            .Ok(_) => return
+            .Err(e) if e.kind is .Exists => return
+            .Err(e) if is_link_fallback(e.kind) => ()
+            .Err(e) => fail weld.error.from_io("link '$tmp' -> '$path'", e)
+        }
+    }
+    std.sys.Fs.rename(tmp, path) catch { e => fail weld.error.from_io("rename '$tmp' -> '$path'", e) }
 }
 
 priv fn is_readonly(mode: u16) -> bool {
@@ -194,17 +205,20 @@ priv fn restore_link(root: str, digest: weld.model.digest.Digest, executable: bo
     }
     if (try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))) is .Err(e) {
         if is_link_fallback(e.kind) { return restore_copy(root, digest, executable, path)? }
-        fail weld.error.from_io(path, e)
+        fail weld.error.from_io("link '$source' -> '$path'", e)
     }
 }
 
 priv fn ensure_exec_blob(root: str, digest: weld.model.digest.Digest) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
     let exec_blob = cas_path(root, "exec", digest.sha256)?
-    if (try std.sys.Fs.stat(exec_blob)) is .Ok(info) && info.kind == .File && info.len == digest.size_bytes && is_readonly(info.mode) && (info.mode == 0 || (info.mode & 0o111) != 0) {
-        return exec_blob
-    }
+    let replace = if (try std.sys.Fs.stat(exec_blob)) is .Ok(info) {
+        if info.kind == .File && info.len == digest.size_bytes && is_readonly(info.mode) && (info.mode == 0 || (info.mode & 0o111) != 0) {
+            return exec_blob
+        }
+        true
+    } else { false }
     let bytes = get_bytes(root, digest)?
-    write_blob_atomic(exec_blob, bytes, 0o555)?
+    write_blob_atomic(exec_blob, bytes, 0o555, replace)?
     exec_blob
 }
 
