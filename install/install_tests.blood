@@ -160,3 +160,30 @@ test "runinfo_groups_format_artifacts_after_relocation_and_track_hidden_files" {
     assert render(plan, "/root dir")? == ["java", "-cp", "[/root dir/some file]:[lib]"]
     assert render(plan, "/bundle")? == ["java", "-cp", "[/bundle/some file]:[lib]"]
 }
+
+test "install_sweepsOrphanedBundlesAndEmptyStateDirs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-install")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let bin = "$root/bin"
+        std.sys.write_text("$root/data", "v1")?
+        let file = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "data" }
+        let target = tool([.Str("/bin/cat"), .Artifact(file.clone())])
+        let _ = install(root, target, weld.cli.Options { bin_dir: bin.clone() })?
+        std.sys.Fs.make_dir_all("$bin/.weld/bundles/tool/orphan-sha")?
+        std.sys.Fs.make_dir_all("$bin/.weld/bundles/stale-tool/dead")?
+        std.sys.Fs.make_dir_all("$bin/.weld/tmp-crashed-123")?
+        std.sys.write_text("$root/data", "v2")?
+
+        let _ = install(root, target, weld.cli.Options { bin_dir: bin.clone() })?
+
+        assert std.sys.Fs.list("$bin/.weld/bundles/tool")?.len() == 1
+        assert !std.sys.Fs.exists("$bin/.weld/bundles/tool/orphan-sha")?
+        assert !std.sys.Fs.exists("$bin/.weld/bundles/stale-tool")?
+        assert !std.sys.Fs.exists("$bin/.weld/tmp-crashed-123")?
+        let _ = uninstall("tool", bin)?
+        assert !std.sys.Fs.exists("$bin/.weld/bundles")?
+        assert !std.sys.Fs.exists("$bin/.weld/manifest.json")?
+    }
+}
