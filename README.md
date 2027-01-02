@@ -1,235 +1,376 @@
 # Weld
 
-**One native, reproducible build graph across your Git repositories.**
+**A single-binary build system with a persisted graph, Git-native invalidation, and zero-helper Linux sandboxing.**
 
-Weld is a single native binary written in Blood — no JVM, **`10.96 MiB`** (`11,496,120 B`) on Linux x86_64 (`13.04×` smaller than Buck2's `142.95 MiB`). Like Buck2 and Bazel, it gives you hermetic, cross-language builds with content-addressed caching and early cutoff, while being built from the ground up for Git, ephemeral CI/CD runners, global binary installs, and declarative persistent services\* (configs, sandboxing\*, and secrets\*).
+Weld brings Bazel and Buck2's core superpowers — hermetic, cross-language builds, content-addressed caching, early cutoff, and REAPI v2 remote caching and execution — into one standalone ~11 MiB native binary. Unlike daemon-only engines whose graph lives strictly in volatile RAM, Weld saves its dependency graph and Git baseline to SQLite so restarted laptops and ephemeral CI runners skip cold re-analysis and local re-execution without an external remote-execution cluster.
 
-> \* Items marked with `*` are planned and not yet implemented.
+| **245 ms** | **10.96 MiB** | **~48 µs/action** | **0 external daemons** |
+| :---: | :---: | :---: | :---: |
+| Post-restart warm build<br>*(vs 7.61 s local Buck2, no RE — [details](#benchmarks-vs-buck2))* | Standalone native binary<br>*(vs 142.95 MiB Buck2)* | In-process Linux sandbox<br>*(+4.8 ms across 100 actions)* | Links only libc/libm<br>*(no JVM or Watchman)* |
 
----
+<sub>Early release (v0.5, Linux-first). Written in <a href="https://github.com/anomalyco/blood">Blood</a> (a compiled systems language). Local actions run unsandboxed on macOS and Windows. Items marked <code>*</code> are planned and not yet implemented.</sub>
 
-## 1. Persisted build graph & Git-integrated watcher
+## Install
 
-Instead of holding the computation graph solely in volatile daemon RAM and rebuilding from the bottom up after every restart, Weld persists its graph and baseline in SQLite (`weld-out/graph.db`).
+Run the installer (resolves the latest release and checks `SHA256SUMS.txt` over HTTPS on Linux x86_64/arm64 and macOS arm64), or download the prebuilt binary directly from the [releases page](https://github.com/ravi-upadhyay-pi/weld/releases) (including Windows x86_64):
 
-- **Top-down Git invalidation:** On restart or in CI, Weld checks the saved Git baseline and previously dirty paths directly — no external Watchman daemon required. In daemon mode, a resident OS watcher plus `.git` metadata stamps skip `git status` entirely when nothing changed.
-- **CI/CD-first without losing local speed:** On a `1,500`-target graph (`mixed_1500_unique`), post-restart warm no-op finishes in **`245.0 ms`** vs Buck2's **`7,614.7 ms`** (**`31.1×` faster**). Locally, post-reply `Ledger.flush()` and an async background trash worker keep interactive incremental builds fast (`62.6 ms` on `N=100` vs Buck2 `71.4 ms`).
+```sh
+curl -fsSL https://raw.githubusercontent.com/ravi-upadhyay-pi/weld/main/install.sh | sh
+```
 
-Details: [design/persisted-graph.md](design/persisted-graph.md).
+<sub>Installs to `~/.local/bin/weld` (add it to `PATH`, then verify with `weld --version`). Override with `curl -fsSL ... | WELD_VERSION=v0.5.1 WELD_INSTALL_DIR=/custom/bin sh`. Linux binaries are built on Ubuntu 24.04 (glibc). Once installed, manage tools — including `weld` itself — with `weld install` (REAPI remote execution, sparse external checkouts, and `weld source` / `upgrade` are on `main` ahead of the next release).</sub>
 
----
+## A quick tour
 
-## 2. Batched granular computation (`ctx.actions.map`)
+Weld ships built-in rules for Rust, C/C++, Go, TypeScript/npm, Java/Kotlin, Zig, Haskell, and Blood (see [Supported languages](#supported-languages--package-generators)). When you need a custom rule, you write it in **Weldlang** — a small language with typed rule attributes and per-symbol BLAKE3 hashing, so editing a comment or an unrelated helper never invalidates untouched targets.
 
-Standard build tools force a bad choice for large test suites: run one monolithic action (rerunning all `N` tests on any edit) or emit `N` separate actions (paying process startup, runtime boot, or compilation setup `K` times for `K` dirty tests).
+### 1. Define a rule in `.weld`
 
-Weld's `ctx.actions.map` caches verdicts **per individual test case** while executing only the `K` dirty cases together in **one** batched process (or bounded batches).
+```rust
+// cc.weld — `ctx` is implicit inside rule/test_rule; File values in `cmd` are tracked as inputs.
+fn compile(ctx, srcs, hdrs) {
+    return ctx.actions.run(
+        cmd: ["gcc", "-O2", "-Wall"] + srcs + ["-o", "$(out)"],
+        inputs: hdrs,
+        env: { PATH: "/usr/bin" },
+        runtime: ["gcc"],  // Host-tool allowlist for this minimal rule; built-in rules support pinned toolchains.
+        out: ctx.name,
+        executable: true,
+    )
+}
 
-- **Analytical example (`N = 100`, `15 s` shared startup + `5 s`/test, `K = 10` dirty):** **`65 s`** batched vs `200 s` unbatched (`3.1×` faster) and `515 s` monolithic (`7.9×` faster). At `K = 26`, naive unbatched actions already exceed the monolithic cost (`520` vs `515` CPU-s).
+rule binary(srcs: Vec<File>, hdrs: Vec<File> = []) {
+    let bin = compile(ctx, srcs, hdrs)
+    return [DefaultInfo { outputs: [bin] }, RunInfo { args: [bin] }]
+}
 
-Details: [design/batched-actions.md](design/batched-actions.md).
+test_rule test(srcs: Vec<File>, hdrs: Vec<File> = []) {
+    let bin = compile(ctx, srcs, hdrs)
+    return [DefaultInfo { outputs: [bin] }, RunInfo { args: [bin] }, TestInfo { command: [bin] }]
+}
+```
 
----
+### 2. Declare targets and tests in `BUILD`
 
-## 3. Stricter native sandbox (and parallel tests without port clashes)
+Repository metadata and targets live in the same root `BUILD` — no separate `WORKSPACE` or `MODULE.bazel`. Create a `hello/` directory containing `cc.weld` above plus:
 
-On Linux, Weld isolates every action in-process with no external `bwrap` helper and no mount namespace overhead (`+4.76 ms` across `100` actions — `48 µs`/action):
+```rust
+// BUILD
+repo(name: "hello")
+load("//:cc.weld", cc)
 
-- **`weld build`:** Locks each process to a kernel-enforced **file allowlist** (`Landlock`) covering only declared inputs, outputs, `$TMPDIR`, and runtime libraries, plus a kernel **socket filter** (`seccomp-bpf`) blocking all IP and loopback networking.
-- **`weld test` / `map`:** Applies the same file allowlist plus a **private loopback-only virtual network** (`CLONE_NEWUSER` / `CLONE_NEWNET`). Tests cannot reach the internet or host `localhost`, and **parallel tests can bind the exact same port** (`20/20` binding `127.0.0.1:18080` in `245.2 ms`) with zero port collisions or port-picker boilerplate.
+cc.binary(name: "hello", srcs: ["hello.c"], hdrs: ["math.h"])
+cc.test(name: "hello_test", srcs: ["hello_test.c"], hdrs: ["math.h"])
+```
 
-Details: [design/sandbox.md](design/sandbox.md).
+<details>
+<summary>One-paste setup for the entire <code>hello/</code> directory (all 5 files)</summary>
 
----
+```sh
+mkdir -p hello && cd hello
+cat > cc.weld <<'EOF'
+fn compile(ctx, srcs, hdrs) {
+    return ctx.actions.run(
+        cmd: ["gcc", "-O2", "-Wall"] + srcs + ["-o", "$(out)"],
+        inputs: hdrs,
+        env: { PATH: "/usr/bin" },
+        runtime: ["gcc"],
+        out: ctx.name,
+        executable: true,
+    )
+}
+rule binary(srcs: Vec<File>, hdrs: Vec<File> = []) {
+    let bin = compile(ctx, srcs, hdrs)
+    return [DefaultInfo { outputs: [bin] }, RunInfo { args: [bin] }]
+}
+test_rule test(srcs: Vec<File>, hdrs: Vec<File> = []) {
+    let bin = compile(ctx, srcs, hdrs)
+    return [DefaultInfo { outputs: [bin] }, RunInfo { args: [bin] }, TestInfo { command: [bin] }]
+}
+EOF
+cat > BUILD <<'EOF'
+repo(name: "hello")
+load("//:cc.weld", cc)
+cc.binary(name: "hello", srcs: ["hello.c"], hdrs: ["math.h"])
+cc.test(name: "hello_test", srcs: ["hello_test.c"], hdrs: ["math.h"])
+EOF
+cat > math.h <<'EOF'
+static inline int add(int a, int b) { return a + b; }
+EOF
+cat > hello.c <<'EOF'
+#include "math.h"
+#include <stdio.h>
+int main(void) { printf("2 + 3 = %d\n", add(2, 3)); return 0; }
+EOF
+cat > hello_test.c <<'EOF'
+#include "math.h"
+#include <assert.h>
+int main(void) { assert(add(2, 3) == 5); return 0; }
+EOF
+```
 
-## 4. CI/CD scalability & REAPI v2
+</details>
 
-Weld includes a standard REAPI v2 client supporting **remote caching**, **remote execution** (`--remote-exec`, `--remote-platform`), **TLS** (`grpcs://`, `https://`, `--remote-tls`, `--remote-ca-cert`; never downgrades to cleartext), and CLI-only `--remote-header` auth metadata.
+```sh
+weld build //:hello   # `//:` = root package; `//...` = all packages below root
+# build ok (1 actions, 0 cached, 82 ms)
 
-- **Build-without-the-Bytes (BwtB) & lazy recovery:** Remote hits return digests only and hydrate blobs on demand (including remote-to-remote BwtB via `FindMissingBlobs`). If a backing cache evicts a blob mid-build, Weld replays only that single producer inside the same invocation — so unchanged base layers stay skipped without pinning evicted intermediates forever.
-- **GitHub Actions integration:** Pair with [`ravi-upadhyay-pi/setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) and [`ravi-upadhyay-pi/reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) to stay well inside GitHub's `10 GiB` cap and `100` calls/min metadata limit.
-  - Real `kids-learning` webapp (`523` targets): warm `v0.5.1` CI build ran in **`8.8 s`** (`1,522` cached, `413` executed), `15/15` tests in **`16.9 s`**, adding only **`4.43 MiB`** (`0.07 MiB` delta pack) to the cache (down from `2m 43s` cold baseline).
-- **Sparse external Git checkouts:** External `git_dep` repositories clone blobless (`--filter=blob:none`), checking out only `**/BUILD`, `**/*.weld`, and `/BUILD.lock` initially and fetching individual source files lazily only when needed.
+weld run //:hello
+# 2 + 3 = 5
 
-Details: [design/remote-cache-ci.md](design/remote-cache-ci.md).
+weld test //...
+# PASS //:hello_test (7 ms)          # test binary runtime
+#   PASS hello_test-1 (7 ms)
+# test ok: 1/1 passed (2 actions, 0 cached, 66 ms)  # includes compile
+```
 
----
+Edit `math.h` and both targets rebuild. Edit `hello.c` and `hello_test` stays cached. Edit an unrelated helper or comment in `cc.weld` and both stay cached.
 
-## 5. Light local disk usage
+### 3. Sandboxed by default (Linux) — parallel tests for free
 
-- **Read-only hardlinks & split executable store:** Materialized outputs in `weld-out/gen/` hardlink directly to read-only CAS blobs (`50 identical 1 MiB outputs` take **`1.42 MiB`** on `1` inode vs Buck2's `53.54 MiB`). Executables live directly in `cas/exec/` (`0o555`) with zero cross-bucket duplication.
-- **Always-on frontier retention & daily auto-prune:** Weld keeps active repos, requested outputs, and their direct boundary inputs from pinned external repos, dropping reconstructible upstream intermediates automatically (decoupled from sandbox mode, so macOS and Windows get it too). Daily `prune_if_due` cleans blobs older than `stale_days` (default `14`) and runs `VACUUM` automatically when SQLite freelist bytes reach `16 MiB`.
-- **Real numbers:**
-  - `100` Rust rebuilds (`rust_100x_rebuilds`): **`7.49 MiB`** after `weld clean --stale 0` vs Cargo `11.14 MiB` (single profile, `-32.7%`) and `29.04 MiB` (4 `RUSTFLAGS`, `-74.2%`, no built-in GC).
-  - `rules-rolldown`: `19.68 GiB` → **`5.60 GiB`** (`-71.5%`).
-  - `kids-learning`: `6.88 GiB` → **`3.01 GiB`** (`525.5 MiB` exact single-config frontier, `13.4×` smaller).
+Buck2 runs local actions unsandboxed by default. Bazel's `linux-sandbox` spawns an external helper that bind-mounts `/` read-only by default (and also isolates test networking unless tagged `requires-network`, plus adds macOS Seatbelt support). Weld applies isolation **in-process** with no external sandbox helper (`+4.8 ms` across 100 actions vs unsandboxed Weld, ~48 µs/action):
 
-Details: [design/storage-and-frontier.md](design/storage-and-frontier.md).
+- **`weld build`:** Enforces a kernel file allowlist (`Landlock`, Linux 5.13+) restricting opens, writes, and execs to declared inputs, outputs, `$TMPDIR`, declared `runtime` paths, and minimal read-only system paths, plus a socket filter (`seccomp-bpf`) blocking IP/raw sockets with `EACCES` (local Unix/netlink sockets stay allowed). Because build mode needs no user namespaces, it works inside Docker and on Ubuntu 24.04+ with `kernel.apparmor_restrict_unprivileged_userns=1`.
+- **`weld test`:** Applies the same file allowlist plus a private loopback-only virtual network (`CLONE_NEWUSER`/`CLONE_NEWNET`). Tests cannot reach the internet or host `localhost`, and **every test gets its own `127.0.0.1`**.
 
----
+Hardcode `127.0.0.1:8080` in your integration tests and run them all concurrently — no port pickers, no "address already in use" flakes. In our test-isolation check, 20 parallel tests all binding `127.0.0.1:18080` passed in 245.2 ms.
 
-## 6. Branch-tracked dependencies & `BUILD.lock`
+> [!NOTE]
+> The sandbox catches undeclared inputs and accidental network calls (it does not defend against hostile code or hide outside path existence from `stat`). In `auto` mode, if a Linux kernel lacks `Landlock` or disables unprivileged user namespaces, Weld runs the affected mode unsandboxed (when only user namespaces are blocked, `build` stays sandboxed); pass `--sandbox strict` (or set `sandbox(mode: "strict")`) to fail closed instead. macOS and Windows currently run unsandboxed. See [design/sandbox.md](design/sandbox.md).
 
-Declare repository metadata and targets in the **same root `BUILD`**. Each `git_dep` accepts a fixed `rev`, one `branch`, or a `branches` map keyed by the active Git branch (exact match, `*` wildcard, or `default` fallback):
+### 4. Multi-repo workspaces that feel like a monorepo
 
-```text
+Monorepos make cross-repo edits effortless and adding a new service a single `mkdir`, while separate Git repos keep ownership clean. Weld gives you both without symlinks, vendoring, or editing dependency pins.
+
+Declare remote Git dependencies in a repo's root `BUILD` using a fixed `rev`, a `branch`, or a `branches` map. `BUILD.lock` pins the exact commit SHA so builds stay reproducible (only `weld lock` and `weld update [name]` contact remotes; `weld --locked` rejects drift in CI):
+
+```rust
 repo(name: "my_app")
 git_dep(
     name: "shared_ui",
     url: "https://github.com/alice/shared-ui.git",
+    // Exact branch wins; "*" tries the same branch name upstream; "default" is the fallback.
     branches: {"dev": "dev", "release": "stable", "*": "*", "default": "main"},
 )
 ```
 
-An existing pin in `BUILD.lock` **always wins** during builds — only `weld lock` and `weld update [name]` query remotes and rewrite `BUILD.lock`. Use `weld --locked` in CI to reject drift.
-
----
-
-## 7. Multi-repo workspaces (`BUILD` + `weld ws`)
-
-Weld uses no separate `WORKSPACE` or `MODULE.bazel` file. Put `workspace(...)` in the parent directory's `BUILD` file (or generate it with `weld ws init`):
+Create a parent workspace with `weld ws init` (which writes a `workspace(...)` block into `my-ws/BUILD`) and clone repos inside it:
 
 ```text
-workspace(
-    vcs: "git",
-    main_branch: "main",
-    ws_branch: "dev",
-    gh: Gh {
-        owner: "alice",
-        host: "github.com",
-        protocol: "ssh",
-        visibility: "private",
-        license: "Apache-2.0",
-        template: "repo-template",
-    },
+my-ws/
+├── BUILD             # workspace(vcs: "git", main_branch: "main", ws_branch: "dev")
+├── my-app/BUILD      # repo(name: "my_app"), depends on git_dep "shared_ui"
+└── shared-ui/BUILD   # repo(name: "shared_ui")  ← linked by repo name, not folder
+```
+
+- **Automatic local linking:** Add `shared-ui` to `my-ws/` and every repo in the workspace depending on `shared_ui` immediately builds and tests against your local checkout — zero edits to `BUILD` or `BUILD.lock` (`weld lock` still ignores local overlays). Remove the checkout and every repo snaps back to its pinned commit.
+- **New repos as easy as `mkdir` (on GitHub):** With the `gh` CLI authenticated and `gh: Gh { owner, ... }` configured, `weld ws gh add` creates the remote repo from your template, initializes its `BUILD`, and clones it straight into the workspace (paired with `gh rename` and `gh remove --yes`).
+
+```sh
+weld ws init my-ws --owner alice --main-branch main --ws-branch dev
+cd my-ws
+weld ws add my-app && weld ws add shared-ui # Auto-links shared_ui across my-app
+weld ws gh add new-service --weld           # Create on GitHub (+ optional template) & clone
+weld ws status                              # Branches, tracking, and dirty files
+weld ws worktree new feat-auth --repos my-app
+```
+
+<sub>Optional `--but` GitButler mode, full `workspace(...)` / `Gh` config, `gh rename` / `gh remove --yes`, and override precedence: [design/workspaces-and-deps.md](design/workspaces-and-deps.md).</sub>
+
+### 5. Install tools — and persistent services\*
+
+#### CLI binaries (`weld install`)
+
+Any target returning `RunInfo` (a single executable or a multi-file tool with runtime assets) installs into `~/.local/bin` from a local repo or directly from Git:
+
+```sh
+weld install //:hello --name hello
+weld install --git https://github.com/alice/my-tool.git --rev v1.2.0 //:my-tool
+# Installed my-tool at ~/.local/bin/my-tool (sandbox: unsandboxed)
+
+weld install --list
+weld uninstall hello
+```
+
+`--git` installs build inside a temporary directory and delete the entire clone and build cache immediately after installing (no stray daemon, no leftover scratch files). Reinstalls and uninstalls swap binaries atomically, refuse to overwrite hand-edited files without `--force`, and sweep old/orphaned bundles and empty state folders automatically. Planned\* opt-in `permissions` on `RunInfo` will sandbox installed binaries directly via `weld` (no separate wrapper binary).
+
+#### Software catalogs (`weld source`, on `main` / next release)
+
+Register any Git repository (with an optional `--path` scoping discovery to a subdirectory's `BUILD` files, such as `packages`) as a Homebrew-tap-style package catalog — cloned sparse and blobless, with zero new rule schema. Discovery is powered directly by `weld cquery 'provider(RunInfo, //...) - provider(TestInfo, //...)'`, so any non-test, non-`_` target returning `RunInfo` (prebuilt SHA-256 download or build-from-source, with `select()` per OS/arch) is automatically searchable and installable from any directory:
+
+```rust
+// packages/BUILD — plain targets; any non-test target returning RunInfo is installable.
+load("//rules:pkg.weld", pkg)
+pkg.prebuilt(name: "jq", url: select({...}), sha256: select({...}))  // fast download + SHA-256
+rust.binary(name: "my-cli", root: "my_cli/main.rs", deps: [...])     // or build from source
+```
+
+```sh
+weld source add core https://github.com/alice/weld-packages.git --path packages
+weld search jq                  # lists core/jq  //packages:jq (runs cquery locally)
+weld install jq                 # builds/downloads, installs, and drops temporary build outputs
+weld source update              # syncs catalog Git repos (keeps `weld update` for BUILD.lock)
+weld upgrade                    # upgrades only packages whose analyzed spec actually changed
+```
+
+#### Persistent services & daemon mode\*
+
+Because a target already models its binary, runtime files, and config, planned\* extensions let you attach an optional `service` block directly to any `RunInfo` target (no separate service rule family) to generate hardened `systemd` units, decrypt cross-OS `age`-encrypted secrets into RAM-only `tmpfs`, and roll out configs via atomic generation deploys. See [design/install-and-services.md](design/install-and-services.md).
+
+### 6. Light on disk — even for Rust
+
+Rust projects routinely accumulate tens of gigabytes in `target/` as you tweak `RUSTFLAGS`, add features, and pull hundreds of crates with no built-in garbage collector (Cargo overwrites a single profile in place, so one-flag loops stay small, while every new flag/feature forks a fresh artifact set — even on our 10-crate test below, 4 `RUSTFLAGS` grew Cargo from 11.14 to 29.04 MiB). Bazel and Buck2 also retain transitive archives and `.rlib`s locally unless explicitly cleaned (`buck2 clean --stale` or Bazel `--disk_cache` GC).
+
+**Measured disk usage — real repos (unpruned pre-`v0.5.0` Weld vs `v0.5.1`):**
+
+| Repository | Unpruned Weld | Weld `v0.5.1` | Change |
+| --- | ---: | ---: | --- |
+| [`rules-rolldown`](https://github.com/ravi-upadhyay-pi/rules-rolldown) *(Rolldown/Oxc Rust build)* | 19.68 GiB | **5.60 GiB** | **-71.5%** |
+| 523-target TypeScript/Solid web app *(private, depends on above)* | 6.88 GiB | **2.74 GiB** *(322.9 MiB `//...` frontier)* | **-60.2%** *(total dir)* |
+
+**Measured disk usage — synthetic comparisons (apples-to-apples):**
+
+| Workload | Baseline | Weld | Notes |
+| --- | ---: | ---: | --- |
+| 100 Rust rebuilds (10 crates, `debuginfo=2`, 1 profile) | 11.14 MiB Cargo | **583.73 MiB** unpruned →<br>**7.49 MiB** after `clean --stale 0` | CAS keeps all 100 historical builds until the 14-day prune (Cargo overwrites in place); `clean --stale 0` drops history while **keeping** the active frontier (unlike `cargo clean`). `v0.5.0`; 65.3 s vs 40.9 s Cargo. |
+| 50 identical 1 MiB outputs | 53.54 MiB Buck2 *(50 output inodes)* | **1.42 MiB** *(1 output inode)* | **37.7× smaller** (`v0.5.0`; 60 vs 3 total dir inodes). |
+
+**How Weld keeps `weld-out/` compact automatically:**
+
+- **Always-on frontier retention:** Weld keeps your active repo's intermediates (so your edits stay incremental), requested outputs, and only the **direct boundary outputs** consumed from pinned external repos. Reconstructible upstream archives, extracted trees, and `.rlib`s sitting behind compiled external tool binaries are dropped automatically (crates your own code links directly against remain kept):
+
+  ```text
+  [ext download] -> [ext extract] -> [ext tool/rlib] -> [your compile] -> [final app]
+  (reconstructible) (reconstructible)   (boundary)       (active repo)    (requested)
+       DROP              DROP             KEEP               KEEP            KEEP
+  ```
+
+- **Sparse blobless external Git checkouts:** External `git_dep` repos clone with `--filter=blob:none`, checking out only `**/BUILD`, `**/*.weld`, and `/BUILD.lock` initially and fetching individual source files lazily only when an action reads them.
+- **Read-only hardlinks & single-copy `cas/exec/`:** Outputs in `weld-out/gen/` hardlink directly to read-only CAS blobs (0 bytes copied), and executables go straight into `cas/exec/` (`0o555`) with no duplicate in `cas/sha256/` (`0o444`).
+- **Daily auto-prune & `VACUUM`:** Once every 24 hours, Weld sweeps blobs older than `stale_days` (default 14) and compacts SQLite only when freelist bytes reach 16 MiB, keeping SSD writes low. Run `weld clean --stale 0` anytime to prune immediately without wiping your active frontier.
+
+<sub>SSD wear math, full frontier breakdown, and planned\* lock-free global hardlinked CAS (`~/.cache/weld/cas/`): [design/storage-and-frontier.md](design/storage-and-frontier.md).</sub>
+
+## Under the hood: why Weld is fast
+
+### 1. Persisted build graph & Git-integrated watcher
+
+Buck2's DICE engine and Bazel's Skyframe hold their dependency graph in volatile daemon RAM (Bazel uses OS file watching/statting and persists an on-disk action cache; Buck2 uses Watchman or `notify` and has no built-in cross-restart local action cache without an external RE server). After a restart or on a fresh CI runner, the in-memory graph is gone.
+
+Weld persists its graph, action verdicts, and Git baseline in `weld-out/graph.db` (SQLite):
+
+```text
+Fresh CI runner / restarted daemon
+├── Buck2 (no local persistent cache): empty graph → re-run locally         (7.61 s)
+└── Weld (persisted graph.db):         load DB + Git diff → dirty nodes only (0.25 s)
+```
+
+- **Git-native invalidation:** On restart or in CI, Weld diffs the saved baseline against Git's current commit, status/index, and untracked files (so edits made while stopped are caught) and invalidates only affected subgraphs instead of re-statting the whole tree. Outside Git, Weld falls back to filesystem scanning; in daemon mode, an OS watcher plus `.git` metadata stamps skip `git status` when idle.
+- **Low-latency persistence:** Weld uses SQLite `DELETE` mode (avoiding WAL's +7.7–9.1 ms close tax on one-shot `--no-daemon` runs), buffers writes in memory, flushes `graph.db` and runs due pruning **after** replying to the CLI, and deletes temporary staging directories on a background worker thread. `--no-daemon` flushes synchronously; if a daemon is `SIGKILL`ed mid-flush, SQLite stays on the last committed snapshot and the next Git diff catches up.
+- **Lean execution & linear scaling:** Build actions spawn directly via `vfork` + `execve` (no separate forkserver) and single-ready serial chains run inline. Post-restart DB load scales linearly (~160 µs/target) while invalidation touches only changed subgraphs: at 25,000 targets, Weld takes 6.15 s cold, 3.98 s post-restart, 112.5 MiB `graph.db` (4.61 KiB/target on disk), and ~17 KiB/target in RAM after a cold build (full 10k/25k table and details in [design/persisted-graph.md](design/persisted-graph.md)).
+
+### 2. Batched granular testing (`ctx.actions.map`)
+
+For test suites with heavy startup (runtimes, browsers, databases, or compilers with function-to-test tracking), standard build tools force a bad choice: run one monolithic action (rerunning all `N` tests on any edit) or emit `N` separate actions (paying startup `K` times for `K` dirty tests). `ctx.actions.map` caches pass verdicts **per individual test case** (locally) and sends only the `K` dirty cases to a single batched invocation (or sequential bounded batches):
+
+```rust
+// Inside a test_rule: discover writes per-case IDs + fingerprints to $WELD_MANIFEST;
+// batch receives only cache-missed cases in $WELD_REQUEST and writes $WELD_REPORT.
+ctx.actions.map(
+    inputs: srcs,
+    discover_cmd: [runner, "--list"],
+    batch_cmd: [runner, "--run-batch"],
 )
 ```
 
-Immediate child repositories are discovered by their declared `repo(name: ...)` (not directory name) and automatically override matching `git_dep` pins for monorepo-style cross-repo edits and tests.
+For example, with 100 tests at 15 s shared startup + 5 s/test (analytical model, CPU-seconds): when 10 tests are dirty, Weld spends **65 CPU-s** vs 200 CPU-s unbatched and 515 CPU-s monolithic (at 26 dirty tests, unbatched reaches 520 CPU-s — worse than monolithic). Note the parallelism tradeoff: on 8 workers, 10 unbatched runs finish in 40 s wall time (200 CPU-s) vs 65 s wall time in one batch. See [design/batched-actions.md](design/batched-actions.md).
 
-```sh
-weld ws init my-ws --owner alice --main-branch main --ws-branch dev --template repo-template
-weld ws init my-ws --but              # GitButler-compatible workspace mode
-cd my-ws
-weld ws add my-app && weld ws add shared-ui
-weld ws status                        # Git branches & dirty files
-weld ws worktree new feat-auth --repos my-app
-weld ws gh add new-service --weld     # Create & clone via GitHub CLI
-```
+### 3. REAPI v2 remote cache, remote execution & lazy recovery
 
-Details: [design/workspaces-and-deps.md](design/workspaces-and-deps.md).
+Weld includes a standard REAPI v2 gRPC-over-HTTP/2 client supporting remote caching, remote execution, TLS (with custom CA roots; never downgrades to cleartext), and CLI-only auth headers (redacted in errors, never persisted or fingerprinted).
 
----
+- **Build-without-the-Bytes (BwtB):** Remote hits return digests only and download bytes on demand (including individual projected files, and remote-to-remote BwtB via `FindMissingBlobs` so consecutive remote actions never bounce intermediates through the client).
+- **Per-producer eviction recovery:** If a cache drops a blob mid-build, Weld replays only that single producer inside the same invocation rather than failing the build — letting CI skip unchanged base layers without pinning evicted intermediates forever.
+- **GitHub Actions integration:** Pair with [`setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) (`ravi-upadhyay-pi/setup-ci/weld@weld-v0.5.1`) and [`reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) (packs tiny blobs into 96 MiB chunks inside GitHub's 10 GiB / 100 calls/min limits). On the 523-target TypeScript/Solid web app above (private, 1,014 tracked files), an incremental `v0.5.1` CI run built in **8.8 s** (1,522 cached, 413 executed; vs 98.1 s `v0.5.0` cold, 1,935 actions) and ran 15/15 tests in **16.9 s** (vs 47.4 s cold), adding **4.43 MiB** (0.07 MiB delta pack) to the 749.58 MiB cache.
 
-## 8. Global tool installs & persistent services\*
+> [!IMPORTANT]
+> TLS is powered by Blood's `pkg/tls`, which is **pre-alpha and unaudited**. For sensitive credentials or production environments, terminate TLS at a trusted local proxy/sidecar or stay on a private network. See [design/remote-cache-ci.md](design/remote-cache-ci.md).
 
-Install any target returning `RunInfo` into `~/.local/bin` (from the current repo or directly from `--git URL --rev REV`), atomically with rollback on failure:
+## Benchmarks vs Buck2
 
-```sh
-weld install //examples/catalog:catalog_tool --name word-catalog
-# Installed word-catalog at ~/.local/bin/word-catalog (sandbox: unsandboxed)
-weld install --list
-weld uninstall word-catalog
-```
+Measured on Linux x86_64 (64 CPUs, `/tmp/` `ext4` unless noted) against Buck2 `2026-12-25` (Watchman not installed, so Buck2 used `file_watcher = notify`). Buck2 ran local actions unsandboxed; Weld ran in default `auto` mode (Linux Landlock + seccomp-bpf active), except the 201-crate Rust graph where both ran unsandboxed (`--sandbox off`) for an apples-to-apples compiler-invocation comparison. Buck2's post-restart times reflect having no built-in cross-restart local action cache without an external RE server.
 
-Planned extensions (`*`):
-- **Sandboxed `weld install`\*:** Opt-in `permissions` on `RunInfo` enforced via `weld` directly (no separate wrapper binary) using the same Linux file allowlist and network filters.
-- **Unified `RunInfo` services\*:** Add an optional `service` field to any `RunInfo` target (no separate service rule family) to generate hardened `systemd` units, cross-OS `age`-encrypted secrets\* decrypted into RAM-only `tmpfs`, and atomic generation deploys\*.
+*Fixtures:* **100-target** = 20×5 dependency chains; **1,500-target mixed** = 77 packages (500-deep chain, 500-leaf hub, 498 wide, and a 998-input root; unique outputs); **201-crate Rust** = real `rustc 1.101.0` graph (100-deep chain, hub, 20 mid crates, 79 wide crates, 1 binary). Measured on `v0.5.1` (`†` = post-`v0.5.1` `main` `5484f5b` with async staging cleanup).
 
-Details: [design/install-and-services.md](design/install-and-services.md).
+| Metric | Buck2 | Weld | Ratio |
+| --- | ---: | ---: | --- |
+| Release binary (Linux x86_64) | 142.95 MiB | **10.96 MiB** | 13.0× smaller |
+| 100-target cold (daemon + build) | 278 ms | **160 ms** | 1.7× faster |
+| 100-target daemon 1-file inc (5 tgts) | 71 ms | **63 ms** | 1.1× faster |
+| 1,500-target mixed cold (`ext4` / `tmpfs`) | 7,789 / 7,000 ms | **5,905 / 5,182 ms** † | 1.3× / 1.4× faster |
+| 1,500-target mixed post-restart warm | 7,615 ms | **245 ms** | 31.1× faster |
+| 1,500-target mixed post-restart leaf | 7,521 ms | **891 ms** | 8.4× faster |
+| 1,500-target mixed daemon `VmRSS` | 317.2 MiB | **65.5 MiB** | 4.8× smaller |
+| 1,500-target mixed cold disk (alloc) | 60.2 MiB | **13.7 MiB** | 4.4× smaller |
+| 201-crate Rust post-restart warm | 6,799 ms | **273 ms** | 24.9× faster |
+| 201-crate Rust disk after edits | 150.3 MiB | **60.9 MiB** | 2.5× smaller |
+| *Where Buck2 leads* | | | |
+| 1,500-target warm no-op | **26 ms** | 62 ms † | **Buck2 2.4×** |
+| 1,500-target leaf edit (998 inputs) | **201 ms** | 280 ms † | **Buck2 1.4×** |
+| 201-crate Rust cold (both unsandboxed) | **7,039 ms** | 8,254 ms † | **Buck2 1.2×** |
 
----
+**Where Buck2 still leads:** hot-daemon warm no-ops and wide-fan-in leaf edits (Buck2 runs in-place without input staging), 201-crate Rust compile latency — both cold and incremental edits (e.g., settled leaf 337 vs 398 ms, hub 732 vs 1,069 ms, deep tip 786 vs 1,902 ms; Weld does not do `.rmeta` pipelining yet), Starlark ecosystem maturity, and hyperscale monorepo tooling such as EdenFS.
 
-## 9. Supported languages & package generators
+<sub>Full methodology, unrounded figures, back-to-back vs settled Rust runs, and scaling tables: [design/benchmarks.md](design/benchmarks.md).</sub>
+
+## Supported languages & package generators
 
 | Language | Rules | Example |
 | --- | --- | --- |
-| Blood | [rules/blood/defs.weld](rules/blood/defs.weld) | [Catalog](examples/catalog/) |
 | Rust (Cargo) | [rules/rust/defs.weld](rules/rust/defs.weld) | [Cargo crates](examples/languages/rust/) |
-| Go | [rules/go/defs.weld](rules/go/defs.weld) | [Go modules](examples/languages/go/) |
-| TypeScript / JavaScript (npm / Rolldown) | [rules/npm/defs.weld](rules/npm/defs.weld) · [rules-rolldown](https://github.com/ravi-upadhyay-pi/rules-rolldown) | [npm packages](examples/languages/npm/) |
 | C and C++ | [rules/cc.weld](rules/cc.weld) | [Mixed libraries](examples/languages/cc/) |
-| Zig | [rules/zig.weld](rules/zig.weld) | [Module graph](examples/languages/zig/) |
+| Go | [rules/go/defs.weld](rules/go/defs.weld) | [Go modules](examples/languages/go/) |
+| TypeScript / JS (npm / Rolldown) | [rules/npm/defs.weld](rules/npm/defs.weld) · [rules-rolldown](https://github.com/ravi-upadhyay-pi/rules-rolldown) | [npm packages](examples/languages/npm/) |
 | Java & Kotlin (JVM) | [rules/jvm.weld](rules/jvm.weld) | [Mixed JVM](examples/languages/jvm/) |
+| Zig | [rules/zig.weld](rules/zig.weld) | [Module graph](examples/languages/zig/) |
 | Haskell | [rules/haskell.weld](rules/haskell.weld) | [Libraries](examples/languages/haskell/) |
+| Blood | [rules/blood/defs.weld](rules/blood/defs.weld) | [Catalog](examples/catalog/) |
 
-Explicit sync tools read ecosystem lockfiles and emit plain, pinned `BUILD` targets (no implicit registry solver during builds):
+<sub>Rust, TypeScript/JS (via `rules-rolldown`), and Blood (self-hosted) are exercised on multi-hundred-target builds; C/C++, Go, Java/Kotlin, Zig, and Haskell are newer, CI example-tested rule sets.</sub>
+
+After binding this repository as `git_dep(name: "weld_rules", url: "https://github.com/ravi-upadhyay-pi/weld.git", ...)`, run the explicit sync tools to resolve package manifests into plain, pinned `BUILD` targets (no implicit registry solver during builds):
 
 ```sh
-weld run @weld_rules//rules/rust:sync -- third_party/rust  # Cargo.toml
-weld run @weld_rules//rules/go:sync -- third_party/go      # go.mod
-weld run @weld_rules//rules/npm:sync -- third_party/npm    # package.json
+weld run @weld_rules//rules/rust:sync -- third_party/rust  # resolves Cargo.toml
+weld run @weld_rules//rules/go:sync -- third_party/go      # reads go.mod + go.sum
+weld run @weld_rules//rules/npm:sync -- third_party/npm    # resolves package.json
 ```
 
----
+## Build from source
 
-## 10. Benchmark snapshot (vs Buck2)
-
-Measured on Linux x86_64 (`64` CPUs, `/tmp/` `ext4` unless noted). Buck2 ran local actions **unsandboxed**; Weld ran with its **native strict sandbox** (except `rustc_mixed`, where both ran unsandboxed).
-
-| Metric | Buck2 | Weld | Comparison |
-| --- | ---: | ---: | --- |
-| Release binary (Linux x86_64) | `142.95 MiB` | **`10.96 MiB`** | `13.04×` smaller |
-| `N=100` cold (daemon + build) | `278.39 ms` | **`159.83 ms`** | `1.74×` faster |
-| `N=100` daemon 1-file inc | `71.43 ms` | **`62.62 ms`** | `1.14×` faster |
-| `mixed_1500_unique` cold (`ext4` / `tmpfs`) | `7,788.6` / `6,999.6 ms` | **`5,904.8` / `5,181.8 ms`** | `1.32×` / `1.35×` faster |
-| `mixed_1500_unique` post-restart warm | `7,614.7 ms` | **`245.0 ms`** | `31.08×` faster |
-| `mixed_1500_unique` daemon `VmRSS` | `317.2 MiB` | **`65.5 MiB`** | `4.85×` smaller |
-| `mixed_1500_unique` cold disk (alloc) | `60.2 MiB` | **`13.7 MiB`** | `4.41×` smaller |
-| `50 identical 1 MiB outputs` (alloc) | `53.54 MiB` | **`1.42 MiB`** | `37.66×` smaller |
-| `mixed_1500_unique` daemon warm no-op | **`25.6 ms`** | `62.2 ms` | Buck2 `2.43×` |
-| `mixed_1500_unique` leaf edit (`998` inputs) | **`201.2 ms`** | `280.1 ms` | Buck2 `1.39×` |
-| `rustc_mixed` cold (`201` crates, both `off`) | **`7,039.2 ms`** | `8,253.7 ms` | Buck2 `1.17×` |
-
-Where Buck2 still leads: hot-daemon warm no-op and large-fan-in in-place leaf edits (no input staging), `rustc_mixed` raw compile latency (no `.rmeta` pipelining yet), Starlark ecosystem maturity, and hyperscale monorepo tooling (EdenFS).
-
-Full fixtures, `rustc_mixed`, `10k`/`25k` linear scaling, and analytical models: [design/benchmarks.md](design/benchmarks.md).
-
----
-
-## 11. Quick start
-
-GitHub [releases](https://github.com/ravi-upadhyay-pi/weld/releases) ship `weld-linux-x86_64`, `weld-linux-aarch64`, `weld-macos-aarch64`, `weld-windows-x86_64.exe`, and `SHA256SUMS.txt`.
+Weld is self-hosted in [Blood](https://github.com/anomalyco/blood), so bootstrapping requires an existing `weld` release binary, Git, Python 3, Clang 16+, and a linker:
 
 ```sh
-set -eu
-version=0.5.1
-base="https://github.com/ravi-upadhyay-pi/weld/releases/download/v$version"
-bin=$(mktemp -d)
-(
-  cd "$bin"
-  curl -fsSLO "$base/weld-linux-x86_64"
-  curl -fsSLO "$base/SHA256SUMS.txt"
-  grep '  weld-linux-x86_64$' SHA256SUMS.txt | sha256sum --check --strict -
-  mv weld-linux-x86_64 weld && chmod +x weld
-)
-export PATH="$bin:$PATH"
+git clone https://github.com/ravi-upadhyay-pi/weld.git && cd weld
+weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap  # fetches Blood compiler
+mkdir -p .blood/bin
+weld build //:weld_release --out .blood/bin/weld                    # or //:weld for debug
+export PATH="$PWD/.blood/bin:$PATH"
 weld --locked test //...
 ```
 
-**Build from source** (requires a release `weld` binary, Git, Python 3, Clang 16+, and a linker):
-
-```sh
-weld run //rules/blood:bootstrap -- --fetch --out .blood/bootstrap
-mkdir -p .blood/bin
-weld build //:weld --out .blood/bin/weld
-export PATH="$PWD/.blood/bin:$PATH"
-```
-
----
-
-## 12. Design & specification index
+## Documentation
 
 | Document | Topic |
 | --- | --- |
 | [design/spec.md](design/spec.md) | Normative specification: `BUILD`, `BUILD.lock`, `.weld.local`, Weldlang, CLI, runtime contracts |
 | [design/architecture.md](design/architecture.md) | Incremental build contract, three logical stores, top-level module map |
-| [design/persisted-graph.md](design/persisted-graph.md) | SQLite `DELETE` mode, `Ledger`, `ServeStep`, async `trash_worker`, Git reconciliation |
+| [design/persisted-graph.md](design/persisted-graph.md) | Persisted SQLite graph, `DELETE` mode, post-reply flushing, Git reconciliation |
 | [design/sandbox.md](design/sandbox.md) | Native two-mode Linux sandbox (`Landlock`, `seccomp-bpf`, private loopback, `vfork`) |
 | [design/batched-actions.md](design/batched-actions.md) | `ctx.actions.map` discovery, per-case pass cache, batching cost model |
 | [design/remote-cache-ci.md](design/remote-cache-ci.md) | REAPI v2 cache & execution, TLS, headers, BwtB, eviction recovery, GitHub Actions |
 | [design/storage-and-frontier.md](design/storage-and-frontier.md) | RO hardlinks, `cas/exec`, always-on frontier retention, sparse Git, auto-prune, SSD wear |
 | [design/workspaces-and-deps.md](design/workspaces-and-deps.md) | Unified root `BUILD`, `git_dep`, `BUILD.lock`, `weld ws`, override precedence |
-| [design/weldlang.md](design/weldlang.md) | Embedded typed language, cone separation, per-symbol BLAKE3 hashing |
-| [design/install-and-services.md](design/install-and-services.md) | `weld install`, planned\* sandboxed CLIs, unified `RunInfo` services, `age` secrets |
-| [design/benchmarks.md](design/benchmarks.md) | Full benchmark fixtures, `mixed_1500`, `rustc_mixed`, `10k`/`25k` scale, CUJ framing |
+| [design/weldlang.md](design/weldlang.md) | Embedded typed language, static phase separation, per-symbol BLAKE3 hashing |
+| [design/install-and-services.md](design/install-and-services.md) | `weld install`, software catalogs, planned\* sandboxed CLIs, unified `RunInfo` services, and `age` secrets |
+| [design/benchmarks.md](design/benchmarks.md) | Full benchmark fixtures, scaling tables, real-world workflow framing |

@@ -174,8 +174,11 @@ Daemon forwarding is used only for `build`, `test`, and `uquery`/`cquery`/`aquer
 | `build` | `[targets...]` `--show-outputs` / `--show-output`, `--out <path>`, `--materialize`, `--no-materialize`, `--watch` |
 | `test` | `[targets...]` `--case <name>`, `--filter <pat>`, `--rerun`, `--watch` |
 | `run` | `<target>` `--watch`, `--watch-notify`, `-- <args...>` |
-| `install` | `[target]` `--git <url>`, `--rev <rev>`, `--subdir <dir>`, `--name <name>`, `--bin-dir <dir>`, `--force`, `--list` (prints `(sandbox: unsandboxed)`) |
+| `install` | `[target \| name \| source/name]` `--git <url>`, `--rev <rev>`, `--subdir <dir>`, `--name <name>`, `--bin-dir <dir>`, `--force`, `--list` (prints `(sandbox: unsandboxed)`) |
 | `uninstall` | `<name>` `--bin-dir <dir>` |
+| `upgrade` | `[name]` `--bin-dir <dir>`, `--force` (upgrades catalog-installed tools whose analyzed `spec_hash` changed) |
+| `source` | `add <name> <url> [--path <dir>] [--branch <branch>]` \| `remove <name>` \| `list` \| `update [name]` |
+| `search` | `[query]` `--source <name>` (offline `cquery` discovery of non-test `RunInfo` targets) |
 | `uquery` / `cquery` / `aquery` | `<expr>` |
 | `clean` | `--stale [DAYS]` (omitting `--stale` deletes everything in `weld-out/` except `state.lock`; with `--stale`, always prunes unreferenced/non-frontier blobs immediately, removes blobs older than `DAYS` when `DAYS > 0`, and always runs `VACUUM`; `DAYS` defaults to `storage.stale_days`) |
 | `lock` | Resolve and write `BUILD.lock` (preserving existing pins) |
@@ -198,6 +201,7 @@ Results are sorted and deduplicated. Set operators are left-associative: `^` (in
 
 - `set(a b ...)` — literal target set.
 - `kind(pattern, expr)` — filter by rule/declaration kind pattern.
+- `provider(name, expr)` — filter to compatible targets returning the exact named provider (`cquery` only; lazily analyzes each target once per query).
 - `deps(expr[, depth])` — transitive dependencies, optionally bounded to `depth`.
 - `rdeps(universe, targets[, depth])` — reverse dependencies inside `universe`, optionally bounded to `depth`.
 - `inputs(expr)` / `outputs(expr)` — action inputs or outputs (`aquery` only).

@@ -20,7 +20,20 @@ By default, installations go to `~/.local/bin` (with metadata stored under `~/.l
 
 - **Single-file binaries:** When `RunInfo` contains one executable artifact, Weld copies it directly into the destination as a writable `0o755` executable via atomic write-and-rename (independent of read-only hardlinks inside `weld-out/gen/`).
 - **Multi-file bundles:** When `RunInfo` references sibling runfiles, Weld copies them into `~/.local/bin/.weld/bundles/<name>/<sha256>/` preserving canonical artifact paths, and writes a small launcher script (`#!/bin/sh` on Unix, `.cmd` on Windows).
-- **Safety and rollback:** Unless `--force` is passed, Weld refuses to overwrite unmanaged files, tools installed from a different target, or installed files whose SHA-256 changed after installation. The swap is atomic; if writing the manifest fails, Weld restores the previous binary and deletes staging.
+- **Safety and rollback:** Unless `--force` is passed, Weld refuses to overwrite unmanaged files, tools installed from a different target, or installed files whose SHA-256 changed after installation. The swap is atomic; if writing the manifest fails, Weld restores the previous binary and deletes staging. After every install or uninstall (on both success and failure, while holding `.weld/lock`), `sweep_state` reconciles `.weld/` against the committed `manifest.json`, deleting unreferenced or orphaned bundle directories, empty `bundles/<name>/` and `bundles/` directories, stale `tmp-*` staging directories, and `manifest.json` when no tools remain (keeping only the 0-byte `lock` file to avoid `open(O_CREAT)` inode races).
+
+### Shipped: Git-backed software catalogs (`weld source`, `search`, `upgrade`)
+
+Implemented in [source.blood](../install/source.blood), reusing sparse blobless Git checkouts ([lock.blood](../repo/lock.blood)) and `cquery`'s `provider(Name, expr)` predicate ([query.blood](../engine/query.blood)):
+
+- **Registry & cache layout:** Sources are stored in `${XDG_CONFIG_HOME:-$HOME/.config}/weld/sources.json` (guarded by `sources.lock`; `%APPDATA%/weld/` on Windows) and sparsely cloned into `${XDG_CACHE_HOME:-$HOME/.cache}/weld/sources/<name>` (`%LOCALAPPDATA%/weld/cache/sources/<name>` on Windows), checking out only `**/BUILD`, `**/*.weld`, and `/BUILD.lock`.
+- **Commands (work from any directory, no `BUILD` needed in `cwd`):**
+  - `weld source add <name> <url> [--path <dir>] [--branch <branch>]` — registers and sparsely clones a catalog repo (`--path` defaults to the repo root `//...` and scopes discovery to `//<dir>/...`, normalizing any trailing `/BUILD`).
+  - `weld source list` / `weld source remove <name>` — lists or removes a source and its sparse cache.
+  - `weld source update [name]` — fetches sparse updates and refreshes `.git/weld-files` without touching installed binaries (leaving `weld update` strictly for repo `BUILD.lock`).
+  - `weld search [query] [--source <name>]` — runs `cquery 'provider(RunInfo, <scope>) - provider(TestInfo, <scope>)'` offline, filters compatible non-test, non-`_` targets, and prints `<source>/<name>\t<label>`.
+  - `weld install <name>` (or `<source>/<name>`) — resolves and builds/downloads the target, records `source:<name>`, `rev`, and `spec_hash` in `manifest.json`, then deletes `weld-out/{cas,gen,.last_sweep,graph.db*}` (keeping `state.lock` and tiny sparse `weld-out/repos/`) and re-applies default sparse patterns.
+  - `weld upgrade [name] [--bin-dir <dir>] [--force]` — skips tools whose source `rev` or analyzed `spec_hash` (transitive actions, providers, external repo `HEAD` revs, and referenced root-repo `git ls-tree` blob OIDs) is unchanged, rebuilding and atomically swapping only changed packages.
 
 ### Planned (`*`): sandboxed installed binaries
 

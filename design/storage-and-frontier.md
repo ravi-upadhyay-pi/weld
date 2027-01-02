@@ -66,7 +66,7 @@ Buck2 and Bazel retain transitive intermediate outputs in their caches without b
 - **Read-only materialized files:** Tools cannot mutate a file under `weld-out/gen/` in place without unlinking it first.
 - **Mode-changing copies:** Copying a non-exec (`0o444`) input to an exec (`0o555`) output keeps two separate inodes (`cas/sha256` and `cas/exec`).
 - **Upgrading pinned deps:** Changing a pinned external toolchain or dependency rebuilds dropped upstream intermediates once.
-- **Unstripped CLI binaries:** External Rust CLI tools compiled without `-C strip=symbols` dominate the frontier below.
+- **Unstripped CLI binaries:** External Rust CLI tools compiled without `-C strip=symbols` inflate the frontier (adding `flags: ["-C", "strip=symbols"]` to `rust.binary` cut the 3 Rolldown CLIs by `47.8%` below without stripping tests or recompiling `.rlib`s).
 
 ## Benchmark
 
@@ -89,3 +89,14 @@ Full fixtures live in [benchmarks.md](benchmarks.md).
 | `10.0 MiB` | `143` | App `.mp3` / `.webp` media |
 | `1.9 MiB` | `22` | App WASM TTS assets |
 | `0.3 MiB` | `1` | `@rolldown_plugin_solid` JS/other |
+
+**Post-strip update (`rules-rolldown` #20, `-C strip=symbols` on the 3 `rust.binary` CLI targets only, keeping `rust.test` symbols and reusing `.rlib`s):**
+
+| Binary | Before | After | Reduction |
+| --- | ---: | ---: | ---: |
+| `toolchain_runner` | `110.95 MiB` | **`57.58 MiB`** | `-48.1%` (`-53.37 MiB`) |
+| `rolldown-runner` | `110.62 MiB` | **`57.42 MiB`** | `-48.1%` (`-53.20 MiB`) |
+| `rolldown-typecheck` | `57.18 MiB` | **`30.45 MiB`** | `-46.7%` (`-26.73 MiB`) |
+| **Total (3 CLIs)** | `278.76 MiB` | **`145.46 MiB`** | **`-47.8%` (`-133.30 MiB`)** |
+
+After rolling the stripped CLIs into `kids-learning`, local `weld-out/` dropped to **`2.74 GiB`** (`2,803.90 MiB`, `-60.2%` vs `6.88 GiB`) after auto-prune, and the single-config `build //...` frontier (`41` published targets; `rolldown-runner` is pruned because `happy_dom` is immutable) is **`322.93 MiB`** (`4,760` unique blobs — top blobs: `node` `121.07 MiB`, `toolchain_runner` `57.58 MiB`, `rolldown-typecheck` `30.45 MiB`). CI stored just **2** new compressed blobs (`22.40 MiB` pack, `+27.04 MiB` total GHA cache delta including graph and index).

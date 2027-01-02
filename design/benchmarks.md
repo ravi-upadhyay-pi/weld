@@ -15,7 +15,7 @@ All sizes use binary units (`KiB`, `MiB`, `GiB`). Every fixture is defined up fr
 | --- | --- | --- | --- | --- |
 | `N=10` / `N=100` | `10` or `100` / `1` | Shell actions (`sh` + `cat`); 1-file edit hits `2` or `5` tgts. | `nd` & daemon; Buck2 `off`, Weld def/`off`. | Post-warm (+ `forkserver`). |
 | `50 identical 1 MiB outputs` | `50` / `1` | 50 targets emitting identical `1 MiB` file. | Disk (`du` allocated bytes). | — |
-| `mixed_1500_unique` | `1,500` / `77` | `500`-deep chain, `500`-dep hub, `498` wide, `1` top aggregator staging `998` unique inputs. | Daemon (`nd` post-restart); Weld **strict**, Buck2 `off`. | Post-cold/warm (+ `forkserver`). |
+| `mixed_1500_unique` | `1,500` / `77` | `500`-deep chain, `500`-dep hub, `498` wide, `1` top aggregator staging `998` unique inputs. | Daemon (`nd` post-restart); Weld `auto` (Linux sandbox active), Buck2 `off`. | Post-cold/warm (+ `forkserver`). |
 | `mixed_1500_shared` | `1,500` / `77` | Same topology; `997` inputs are hardlinks to `2` CAS inodes. | Daemon; Weld def/`off`, Buck2 `off`. | Post-warm. |
 | `rustc_mixed` | `201` / multi | Real `rustc 1.101.0` crates: `100`-deep, hub, `20` mid, `79` wide, `1` bin. | Daemon; **both `off`**. | Weld post-cold; Buck2 post-edits. |
 | `rust_100x_rebuilds` | `10` crates | `80` fns/lib, `debuginfo=2`; `100` rotating edits `lib0..lib2`. | `cargo 1.101.0` vs Weld `v0.5.0`. | — |
