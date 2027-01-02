@@ -14,6 +14,21 @@ test "wait_idle_directory_times_out" {
     }
 }
 
+test "drainEvents_idleDirectory_returnsEmptyWithoutOverflow" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("weld-watch-drain")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let roots: Map<str, str> = Map.new()
+        roots.insert("app", temp.path().clone())
+        let watcher = open(roots)?
+        defer watch.Watch.close(move watcher)
+
+        let batch = drain_events(mut watcher)?
+
+        assert batch.events.is_empty() && !batch.overflow
+    }
+}
+
 test "observation_detects_same_size_edits_and_ignores_generated_outputs" {
     provide { std.sys.MemFs, std.sys.Process.Test } {
         let roots: Map<str, str> = Map.new()

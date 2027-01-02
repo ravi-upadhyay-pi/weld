@@ -144,3 +144,29 @@ test "loadNamedSymbols_missingOrDuplicate_failsWithDiagnostic" {
         assert dup is .Err(e) && weld.error.format_error(e).contains("duplicate")
     }
 }
+
+test "currentForDelta_untouchedBuildAndGlob_skipsDiskReadsAndCatchesChanges" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/a.txt", "1")?
+        std.sys.write_text("/app/BUILD", "genrule(name: \"t\", srcs: glob([\"*.txt\"]), cmd: \"true\")")?
+        let inputs = Inputs {}
+        let _ = load_observed(roots(), weld.model.label.RepoId.root(), "", mut inputs, Map.new())?
+
+        let unrelated = weld.changes.Delta { baseline: "b2", structure_changed: false }
+        unrelated.changed.insert("", ["src/other.rs"])
+        std.sys.write_text("/app/BUILD", "corrupt")?
+        assert inputs.current_for_delta(roots(), unrelated)
+        assert !inputs.current()
+
+        let build_edit = weld.changes.Delta { baseline: "b2", structure_changed: false }
+        build_edit.changed.insert("", ["BUILD"])
+        assert !inputs.current_for_delta(roots(), build_edit)
+
+        std.sys.write_text("/app/BUILD", "genrule(name: \"t\", srcs: glob([\"*.txt\"]), cmd: \"true\")")?
+        std.sys.write_text("/app/b.txt", "2")?
+        let created = weld.changes.Delta { baseline: "b3", structure_changed: true }
+        created.changed.insert("", ["b.txt"])
+        assert !inputs.current_for_delta(roots(), created)
+    }
+}

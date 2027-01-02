@@ -39,6 +39,30 @@ pub fn Inputs.current(inputs: Inputs) -> bool needs { std.sys.Fs } {
     true
 }
 
+/// Recheck only inputs affected by a trusted path delta relative to the same baseline.
+pub fn Inputs.current_for_delta(inputs: Inputs, roots: Map<str, str>, delta: weld.changes.Delta) -> bool needs { std.sys.Fs } {
+    if !delta.cold.is_empty() || delta.baseline.is_empty() { return inputs.current() }
+    for file in inputs.definitions.keys_view() {
+        if weld.changes.map_path(roots, file) is .Some((repo, rel)) && !delta.affects(repo, rel) { continue }
+        let bytes = std.sys.Fs.read(file) ?? return false
+        if inputs.definitions.lookup(file) != .Some(weld.lang.cone.blake3_hex(bytes)) { return false }
+    }
+    if !delta.structure_changed { return true }
+    for dir in inputs.globs.keys_view() {
+        if weld.changes.map_path(roots, dir) is .Some((repo, rel)) && !delta.affects(repo, rel) { continue }
+        let files = walk_paths(dir, "", .Files) ?? return false
+        if inputs.globs.lookup(dir) != .Some(weld.lang.cone.blake3_hex(std.json.encode(files))) { return false }
+    }
+    true
+}
+
+pub fn Inputs.definitions_exist(inputs: Inputs) -> bool needs { std.sys.Fs } {
+    for file in inputs.definitions.keys_view() {
+        if !(std.sys.Fs.exists(file) ?? false) { return false }
+    }
+    true
+}
+
 pub fn load_observed(roots: Map<str, str>, repo: weld.model.label.RepoId, pkg: str, mut inputs: Inputs, config: Map<str, str>) -> Package needs { std.sys.Fs } fails { weld.error.WeldError } {
     let dir = weld.model.label.normalize_package(pkg)?
     let graph = Graph {}

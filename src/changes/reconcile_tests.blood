@@ -92,3 +92,30 @@ test "candidates_relocated_git_root_reuses_commit_but_rechecks_both_dirty_sets" 
         assert candidates(.Some(old), next).is_none()
     }
 }
+
+test "mergeWatcherDirty_gitRepo_mergesAndRejectsNonGit" {
+    let head = "0123456789abcdef0123456789abcdef01234567"
+    let saved: Map<str, Checkout> = Map.new()
+    saved.insert("", Checkout { root: "/app", head, git_root: true, dirty: ["a.rs"] })
+    let added: Map<str, Vec<str>> = Map.new()
+    added.insert("", ["b.rs", "a.rs"])
+
+    let .Some(merged) = merge_watcher_dirty(std.json.encode(saved), added) else { assert false; return }
+    let decoded = std.json.decode<Map<str, Checkout>>(merged)?
+    assert decoded.get_view("") is .Some(entry) && entry.dirty == ["a.rs", "b.rs"]
+
+    let plain: Map<str, Checkout> = Map.new()
+    plain.insert("", Checkout { root: "/plain" })
+    assert merge_watcher_dirty(std.json.encode(plain), added).is_none()
+}
+
+test "mapPath_nestedRoots_picksLongestPrefix" {
+    let roots: Map<str, str> = Map.new()
+    roots.insert("", "/repo")
+    roots.insert("sub", "/repo/sub")
+
+    assert map_path(roots, "/repo/a/b") == .Some(("", "a/b"))
+    assert map_path(roots, "/repo/sub/c") == .Some(("sub", "c"))
+    assert map_path(roots, "/repo/sub") == .Some(("sub", ""))
+    assert map_path(roots, "/other/x").is_none()
+}

@@ -4,6 +4,56 @@ pub struct Delta {
     pub baseline: str = ""
     pub changed: Map<str, Vec<str>> = Map.new()
     pub cold: Set<str> = Set.new()
+    pub structure_changed: bool = true
+}
+
+/// Map an absolute path to the longest matching repository root and its relative path.
+pub fn map_path(roots: Map<str, str>, path: str) -> Option<(str, str)> {
+    let best_repo = ""
+    let best_rel = ""
+    let best_len: u64 = 0
+    let matched = false
+    for name in roots.keys_view() {
+        let .Some(root) = roots.lookup(name) else { continue }
+        let base = if root.len() > 1 && root.ends_with("/") { root[0..root.len() - 1].clone() } else { root }
+        if path == base && (!matched || base.len() >= best_len) {
+            best_repo = name.clone()
+            best_rel = ""
+            best_len = base.len()
+            matched = true
+        } else if path.starts_with(base) && (base == "/" || path.byte(base.len()) == '/') && (!matched || base.len() >= best_len) {
+            let start = if base == "/" { 1 } else { base.len() + 1 }
+            best_repo = name.clone()
+            best_rel = path[start..path.len()].clone()
+            best_len = base.len()
+            matched = true
+        }
+    }
+    if matched { .Some((best_repo, best_rel)) } else { .None }
+}
+
+pub fn is_excluded_path(rel_path: str) -> bool {
+    let skip = excluded()
+    rel_path.split("/").any { part => skip.contains(part) }
+}
+
+pub fn is_local_config_path(rel_path: str) -> bool {
+    within(rel_path, ".git") || within(rel_path, ".weld.local") || within(rel_path, ".weld-ci")
+}
+
+/// Merge newly touched paths into each Git repo's recorded dirty list. Returns `.None` for non-Git repos.
+pub fn merge_watcher_dirty(baseline: str, added_by_repo: Map<str, Vec<str>>) -> Option<str> {
+    let .Ok(saved) = try std.json.decode<Map<str, Checkout>>(baseline) else { return .None }
+    for repo in added_by_repo.keys_view() {
+        let .Some(added) = added_by_repo.get_view(repo) else { continue }
+        let .Some(entry) = saved.remove(repo) else { return .None }
+        if entry.head.is_empty() { return .None }
+        let dirty: Set<str> = Set.new()
+        for path in entry.dirty { let _ = dirty.insert(path.clone()) }
+        for path in added.view_of() { let _ = dirty.insert(path.clone()) }
+        saved.insert(repo.clone(), Checkout { dirty: sorted(dirty), ..entry })
+    }
+    .Some(std.json.encode(saved))
 }
 
 /// Directory observations see changed descendants, and changed directories cover every child.

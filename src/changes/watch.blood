@@ -12,6 +12,26 @@ pub fn open(roots: Map<str, str>) -> watch.Watch
     move watcher
 }
 
+pub struct WatchDrain {
+    pub events: Vec<watch.Event> = []
+    pub overflow: bool = false
+}
+
+pub fn drain_events(mut watcher: watch.Watch) -> WatchDrain
+    needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { weld.error.WeldError } {
+    let errors = watcher.watch_errors()
+    let events: Vec<watch.Event> = []
+    let overflowed = false
+    loop {
+        let count = watcher.next_batch(mut events, 0) catch { e => fail weld.error.from_io("watch", e) }
+        let overflow: Vec<watch.Overflow> = []
+        let lost = watcher.take_overflow(mut overflow)
+        if lost != 0 || watcher.watch_errors() != errors { overflowed = true }
+        if count == 0 && lost == 0 { break }
+    }
+    WatchDrain { events, overflow: overflowed }
+}
+
 pub fn wait_batch(mut watcher: watch.Watch, wait_ms: u64) -> bool
     needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { weld.error.WeldError } {
     let errors = watcher.watch_errors()
