@@ -41,7 +41,6 @@ blood.locked_manifest(
     ],
     grants: [
         blood.grant(via: ["http", "schedule"], caps: ["Clock"]),
-        blood.grant(via: ["http", "tls"], caps: ["Fs"]),
         blood.grant(via: ["http", "tls.io"], caps: ["Fs", "Net"]),
         blood.grant(via: ["git", "diff"], allow_ffi: true, allow_callbacks: DIFF_CALLBACKS),
     ],
