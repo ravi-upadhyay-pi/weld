@@ -1,0 +1,7 @@
+{
+  "name": "weld-npm-example",
+  "private": true,
+  "dependencies": {
+    "debug": "4.4.0"
+  }
+}

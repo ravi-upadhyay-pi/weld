@@ -1,0 +1,21 @@
+// Copy to BUILD (and rename third_party/npm/BUILD.example to BUILD if desired).
+load("@weld_rules//rules/npm:defs.weld", npm)
+
+npm.node_modules(
+    name: "node_modules",
+    deps: ["//examples/languages/npm/third_party/npm:debug-4.4.0"],
+)
+
+npm.binary(
+    name: "hello",
+    entry: "app/main.mjs",
+    srcs: ["app/format.mjs"],
+    deps: ["//examples/languages/npm/third_party/npm:debug-4.4.0"],
+)
+
+npm.test(
+    name: "hello_test",
+    entry: "app/main_test.mjs",
+    srcs: ["app/format.mjs"],
+    deps: ["//examples/languages/npm/third_party/npm:debug-4.4.0"],
+)

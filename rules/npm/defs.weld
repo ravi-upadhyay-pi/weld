@@ -1,0 +1,214 @@
+// Native Weldlang rules for checked-in, offline-verified npm packages.
+load("//rules:common.weld", common)
+
+const ASSEMBLE_SCRIPT = """
+import fs from "node:fs";
+import path from "node:path";
+
+const fail = (msg) => { throw new Error(msg); };
+const normRel = (raw, what) => {
+  if (!raw || raw.includes("\0") || raw.includes("\\") || path.isAbsolute(raw)) fail(`invalid ${what}: ${raw}`);
+  const norm = path.posix.normalize(raw);
+  if (norm === "." || norm === ".." || norm.startsWith("../")) fail(`escaping ${what}: ${raw}`);
+  return norm;
+};
+const linkRel = (linkPath, targetPath) => {
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+  fs.symlinkSync(path.relative(path.dirname(linkPath), targetPath), linkPath);
+};
+const [manifestPath, outDir] = process.argv.slice(2);
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const nmDir = manifest.app ? path.join(outDir, "node_modules") : outDir;
+fs.mkdirSync(nmDir, { recursive: true });
+const byKey = new Map();
+for (const pkg of manifest.packages || []) {
+  if (!pkg.key || /[\/\\]/.test(pkg.key) || pkg.key === "." || pkg.key === "..") fail(`invalid key: ${pkg.key}`);
+  const prev = byKey.get(pkg.key);
+  if (prev && JSON.stringify(prev) !== JSON.stringify(pkg)) fail(`conflicting entry for key ${pkg.key}`);
+  byKey.set(pkg.key, pkg);
+}
+const pkgs = [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
+const pkgDir = (p) => path.join(nmDir, ".weld", p.key, "node_modules", normRel(p.pkg_name, "pkg_name"));
+for (const p of pkgs) {
+  const dst = pkgDir(p);
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.cpSync(path.resolve(p.tree), dst, { recursive: true, verbatimSymlinks: true });
+}
+for (const p of pkgs) {
+  const selfName = normRel(p.pkg_name, "pkg_name");
+  const seen = new Map();
+  for (const d of p.direct_deps || []) {
+    const dep = normRel(d.pkg_name, "dep name");
+    if (dep === selfName) fail(`${p.key} shadows itself via ${d.pkg_name}`);
+    if (seen.has(dep) && seen.get(dep) !== d.key) fail(`conflicting direct dep ${dep} in ${p.key}`);
+    seen.set(dep, d.key);
+  }
+  for (const [dep, depKey] of [...seen.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const target = byKey.get(depKey) ?? fail(`missing dep key ${depKey} for ${p.key}`);
+    linkRel(path.join(nmDir, ".weld", p.key, "node_modules", dep), pkgDir(target));
+  }
+}
+const seenRoots = new Map();
+const seenBins = new Map();
+for (const r of [...(manifest.roots || [])].sort((a, b) => a.alias.localeCompare(b.alias))) {
+  const alias = normRel(r.alias, "root alias");
+  const target = byKey.get(r.key) ?? fail(`missing root key ${r.key} for ${alias}`);
+  if (seenRoots.has(alias)) {
+    if (seenRoots.get(alias) !== r.key) fail(`conflicting root deps for ${alias}`);
+    continue;
+  }
+  seenRoots.set(alias, r.key);
+  const tDir = pkgDir(target);
+  linkRel(path.join(nmDir, alias), tDir);
+  for (const [bin, relRaw] of Object.entries(target.bins || {}).sort(([a], [b]) => a.localeCompare(b))) {
+    const binName = normRel(bin, "bin name");
+    if (binName.includes("/")) fail(`invalid bin name: ${bin}`);
+    if (seenBins.has(binName)) fail(`conflicting bin ${binName}`);
+    seenBins.set(binName, r.key);
+    const binTarget = path.join(tDir, normRel(relRaw, "bin path"));
+    if (!fs.existsSync(binTarget)) fail(`missing bin ${relRaw} in ${r.key}`);
+    fs.chmodSync(binTarget, fs.statSync(binTarget).mode | 0o111);
+    linkRel(path.join(nmDir, ".bin", binName), binTarget);
+  }
+}
+if (manifest.app) {
+  const staged = new Map();
+  for (const item of [manifest.app.entry, ...(manifest.app.srcs || [])]) {
+    const rel = normRel(item.path, "app path");
+    if (rel === "node_modules" || rel.startsWith("node_modules/")) fail(`app path conflicts with node_modules: ${rel}`);
+    const src = path.resolve(item.file);
+    if (staged.has(rel) && staged.get(rel) !== src) fail(`conflicting app path ${rel}`);
+    if (staged.has(rel)) continue;
+    staged.set(rel, src);
+    const dst = path.join(outDir, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    if (fs.statSync(src).isDirectory()) {
+      fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
+    } else {
+      fs.copyFileSync(src, dst);
+      fs.chmodSync(dst, (fs.statSync(src).mode & 0o111) !== 0 ? 0o755 : 0o644);
+    }
+  }
+}
+"""
+
+struct NpmDepLink { pkg_name: str, key: str }
+
+struct NpmPackageEntry {
+    key: str
+    pkg_name: str
+    version: str
+    tree: Artifact
+    direct_deps: Vec<NpmDepLink>
+    bins: Map<str, str>
+}
+
+struct NpmPackageInfo {
+    key: str
+    pkg_name: str
+    version: str
+    sha256: str
+    tree: Artifact
+    bins: Map<str, str>
+    all_packages: Vec<NpmPackageEntry>
+}
+
+struct NpmNodeModulesInfo { node_modules: Artifact }
+
+// Exposes the Node builtins sync CLI via `weld run`.
+rule sync_tool(script: File) {
+    let copied = ctx.actions.copy(src: script, out: "sync.mjs", executable: true)
+    return [DefaultInfo { outputs: [copied] }, RunInfo { args: ["node", copied], hidden: [copied] }]
+}
+
+// Downloads and extracts one integrity-verified npm tarball without resolution.
+rule npm_package(
+    pkg_name: str,
+    version: str,
+    url: str,
+    sha256: str,
+    size_bytes: int,
+    key: str = "",
+    deps: Vec<Dep> = [],
+    bins: Map<str, str> = {},
+    strip_prefix: str = "package",
+    visibility: Vec<str> = ["PUBLIC"],
+) {
+    if pkg_name == "" || version == "" || size_bytes < 0 {
+        fail("npm_package requires non-empty pkg_name/version and non-negative size_bytes")
+    }
+    let pkg_key = if key != "" { key } else { ctx.name }
+    let archive = ctx.actions.download(out: "pkg.tgz", url: url, sha256: sha256, size_bytes: size_bytes)
+    let tree = ctx.actions.extract(archive: archive, strip_prefix: strip_prefix, out: "pkg")
+    let entry = NpmPackageEntry {
+        key: pkg_key,
+        pkg_name: pkg_name,
+        version: version,
+        tree: tree,
+        direct_deps: [NpmDepLink { pkg_name: d.NpmPackageInfo.pkg_name, key: d.NpmPackageInfo.key } for d in deps],
+        bins: bins,
+    }
+    let all_packages = tset(items: [entry], children: [d.NpmPackageInfo.all_packages for d in deps])
+    return [
+        DefaultInfo { outputs: [tree] },
+        NpmPackageInfo {
+            key: pkg_key, pkg_name: pkg_name, version: version,
+            sha256: sha256, tree: tree, bins: bins, all_packages: all_packages,
+        },
+    ]
+}
+
+// Assembles a strict pnpm-style node_modules tree for direct npm_package deps.
+rule node_modules(deps: Vec<Dep> = []) {
+    let nm = assemble_tree(ctx, deps, None, [], "node_modules")
+    return [DefaultInfo { outputs: [nm] }, NpmNodeModulesInfo { node_modules: nm }]
+}
+
+// Stages an app entry, sources, and node_modules as a runnable Node target.
+rule binary(entry: File, srcs: Vec<File> = [], deps: Vec<Dep> = [], node_args: Vec<str> = []) {
+    let app = assemble_tree(ctx, deps, entry, srcs, "app")
+    let cmd = ["node"] + node_args + [app.project(entry.short_path)]
+    return [DefaultInfo { outputs: [app] }, RunInfo { args: cmd, hidden: [app] }]
+}
+
+// Runs a Node test entrypoint offline against staged sources and node_modules.
+test_rule test(
+    entry: File,
+    srcs: Vec<File> = [],
+    deps: Vec<Dep> = [],
+    args: Vec<str> = [],
+    node_args: Vec<str> = [],
+    timeout_ms: Option<int> = None,
+) {
+    let app = assemble_tree(ctx, deps, entry, srcs, "app")
+    let cmd = ["node"] + node_args + [app.project(entry.short_path)] + args
+    return [
+        DefaultInfo { outputs: [app] },
+        RunInfo { args: cmd, hidden: [app] },
+        TestInfo {
+            command: cmd,
+            hidden: [app],
+            env: { PATH: "/usr/bin:/bin", HOME: "$(scratch)/home" },
+            runtime: ["node"],
+            timeout_ms: timeout_ms,
+        },
+    ]
+}
+
+fn assemble_tree(ctx, deps: Vec<Dep>, entry: Option<File>, srcs: Vec<File>, out_name: str) -> Artifact {
+    let all_packages = tset(items: [], children: [d.NpmPackageInfo.all_packages for d in deps])
+    let roots = [{ "alias": d.NpmPackageInfo.pkg_name, "key": d.NpmPackageInfo.key } for d in deps]
+    let app = if entry == None { None } else {
+        { "entry": { "path": entry.short_path, "file": entry }, "srcs": [{ "path": s.short_path, "file": s } for s in srcs] }
+    }
+    let manifest = ctx.actions.write_json(out: "$out_name.manifest.json", content: { "packages": all_packages, "roots": roots, "app": app })
+    let script = ctx.actions.write(out: "$out_name.assemble.mjs", content: ASSEMBLE_SCRIPT)
+    return ctx.actions.run(
+        runtime: ["node"],
+        cmd: ["node", script, manifest, "$(out)"],
+        env: { PATH: "/usr/bin:/bin", HOME: "$(scratch)/home" },
+        inputs: [manifest, script] + [pkg.tree for pkg in all_packages] + common.opt_list(entry) + srcs,
+        is_dir: true,
+        out: out_name,
+    )
+}
