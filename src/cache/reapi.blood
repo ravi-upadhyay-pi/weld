@@ -78,7 +78,8 @@ pub fn Client.get_action_result(client: Client, key: weld.model.digest.Digest) -
         if e.code is .NotFound { return .None }
         fail rpc_error(e)
     } }
-    decode_result(reply.payload, key) { d => try fetch_blob(mut ch, client, d) }?
+    let limit: Option<u64> = .None
+    decode_result(reply.payload, key) { d => try fetch_blob(mut ch, client, d, mut limit) }?
 }
 
 pub fn Client.get_blob(client: Client, digest: weld.model.digest.Digest) -> Option<Vec<u8>>
@@ -86,12 +87,13 @@ pub fn Client.get_blob(client: Client, digest: weld.model.digest.Digest) -> Opti
     fails { weld.error.WeldError } {
     let ch = open(client)?
     defer { ch.close() }
-    fetch_blob(mut ch, client, digest)?
+    let limit: Option<u64> = .None
+    fetch_blob(mut ch, client, digest, mut limit)?
 }
 
-priv fn fetch_blob(mut ch: grpc.Channel, client: Client, digest: weld.model.digest.Digest) -> Option<Vec<u8>>
+priv fn fetch_blob(mut ch: grpc.Channel, client: Client, digest: weld.model.digest.Digest, mut limit: Option<u64>) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
-    let blob = if digest.size_bytes >= batch_limit(mut ch, client.instance)? {
+    let blob = if digest.size_bytes >= cached_limit(mut ch, client.instance, mut limit)? {
         stream_read(mut ch, client.instance, digest)?
     } else {
         let req = request(client.instance)
@@ -115,7 +117,7 @@ pub fn Client.upload_action_result(client: Client, key: weld.model.digest.Digest
     let upload = encode_result(result)?
     let ch = open(client)?
     defer { ch.close() }
-    let limit = batch_limit(mut ch, client.instance)?
+    let limit: Option<u64> = .None
     let digests = upload.blobs.items_view()
     let start: u64 = 0
     while start < digests.len() {
@@ -131,13 +133,14 @@ pub fn Client.upload_action_result(client: Client, key: weld.model.digest.Digest
             let d = decode_digest(f.payload(reply.payload))?
             if !upload.blobs.contains(d) { fail weld.error.msg("REAPI requested an unrelated blob") }
             let bytes = upload.trees.remove(d) ?? weld.cache.local.get_bytes(root, d)?
-            if d.size_bytes >= limit {
+            let max = cached_limit(mut ch, client.instance, mut limit)?
+            if d.size_bytes >= max {
                 stream_write(client, d, bytes)?
             } else {
                 let item = proto.Writer.new()
                 item.message(1, encode_digest(d))
                 item.bytes(2, bytes)
-                if !pending.is_empty() && batch.len() + item.len() + 5 > limit {
+                if !pending.is_empty() && batch.len() + item.len() + 5 > max {
                     flush_batch(mut ch, batch, mut pending)?
                     batch = request(client.instance)
                 }
@@ -166,6 +169,14 @@ priv fn flush_batch(mut ch: grpc.Channel, batch: proto.Writer, mut pending: Set<
         if !pending.remove(decode_digest(field_bytes(item, 1)?)?) { fail malformed() }
     }
     if !pending.is_empty() { fail weld.error.msg("incomplete REAPI batch upload") }
+}
+
+priv fn cached_limit(mut ch: grpc.Channel, instance: str, mut limit: Option<u64>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
+    if limit is .Some(value) { return value }
+    let value = batch_limit(mut ch, instance)?
+    limit = .Some(value)
+    value
 }
 
 priv fn batch_limit(mut ch: grpc.Channel, instance: str) -> u64

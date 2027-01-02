@@ -127,3 +127,55 @@ test "visibility_private_cross_package_select_condition_is_rejected" {
         assert result is .Err(e) && weld.error.format_error(e).contains("visibility error")
     }
 }
+
+test "schedule_prunes_unreachable_actions_and_keeps_validation_and_run_info" {
+    provide { std.sys.MemFs } {
+        let plan = fixture("""
+            rule make() {
+                let dead = ctx.actions.write(out: "dead", content: "x")
+                let live = ctx.actions.write(out: "live", content: "y")
+                let check = ctx.actions.write(out: "check", content: "z")
+                let bin = ctx.actions.write(out: "bin", content: "b")
+                return [
+                    DefaultInfo { outputs: [live] },
+                    ValidationInfo { validations: [check] },
+                    RunInfo { args: [bin] },
+                ]
+            }
+            make(name: "app")
+            """, ["app"])?
+
+        let indices: Vec<u32> = plan.actions.map { step => step.index }
+
+        assert indices == [1, 2, 3]
+    }
+}
+
+test "prune_drops_unrequested_dependency_default_outputs_and_validations" {
+    provide { std.sys.MemFs } {
+        let plan = fixture("""
+            rule lib() {
+                let prod = ctx.actions.write(out: "prod", content: "p")
+                let dev = ctx.actions.write(out: "dev", content: "d")
+                let val = ctx.actions.write(out: "val", content: "v")
+                return [
+                    DefaultInfo { outputs: [prod] },
+                    ValidationInfo { validations: [val] },
+                    DevInfo { file: dev },
+                ]
+            }
+            rule app(dep: Dep) {
+                return [DefaultInfo { outputs: [ctx.actions.copy(src: dep.DevInfo.file, out: "out")] }]
+            }
+            lib(name: "lib")
+            app(name: "app", dep: ":lib")
+            """, ["app"])?
+        let app = weld.model.label.parse_label("app", weld.model.label.RepoId.root(), "")?
+
+        let kept = prune(plan, [app], "cfg", "build")?
+
+        assert kept.len() == 2
+        assert kept[0].owner.target.name == "lib" && kept[0].index == 1
+        assert kept[1].owner.target.name == "app" && kept[1].index == 0
+    }
+}

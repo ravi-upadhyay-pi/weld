@@ -9,44 +9,104 @@ pub struct Job {
     pub digest: str
 }
 
-/// Return independent local actions' results in submission order. Zero selects the pool width.
-pub fn run(jobs: Vec<Job>, limit: u64) -> Vec<weld.model.action.ActionResult>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { weld.error.WeldError } {
-    if jobs.len() <= 1 || limit == 1 {
-        let results: Vec<weld.model.action.ActionResult> = []
-        for job in jobs {
-            results.push(weld.exec.local.execute(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest)?)
-        }
-        return results
+pub const DOWNLOAD_LIMIT: u64 = 16
+
+/// Execute a local or archive-extraction job without requiring network or env access.
+pub fn execute_job(job: Job, tmp_root: str) -> weld.model.action.ActionResult
+    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    if job.spec.kind is .Extract { archive, strip_prefix } {
+        return execute_extract(job.cas, job.spec, job.inputs, job.digest, archive, strip_prefix)?
     }
-    // The environment is not shareable; resolve the temp root before dispatch.
-    let root = if (jobs.any { job => job.spec.kind is .Run { .. } }) {
-        std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
-    } else { "" }
-    let width = if limit == 0 { std.tasks.Tasks.width() } else { limit }
-    std.tasks.all_n(jobs.len(), width) { i =>
-        let job = jobs[i]
-        try weld.exec.local.execute_in(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest, root)
-    }?
+    weld.exec.local.execute_in(job.cas, job.owner, job.spec, job.inputs, job.tsets, job.digest, tmp_root)?
 }
 
-/// Group a topologically sorted plan by dependency depth, preserving order within each wave.
-pub fn waves(steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId> = Set.new()) -> Vec<Vec<weld.engine.plan.Step>> fails { weld.error.WeldError } {
-    let ready: Map<weld.model.key.Key, u64> = Map.new()
-    let groups: Vec<Vec<weld.engine.plan.Step>> = []
-    for step in steps {
-        let depth: u64 = 0
-        for id in step.inputs {
+priv fn execute_extract(cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, digest: str, archive: weld.model.action.ArtifactId, strip_prefix: str) -> weld.model.action.ActionResult
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if spec.outputs.len() != 1 { fail weld.error.msg("expected one download or extract output") }
+    let output = spec.outputs[0]
+    if !output.is_dir { fail weld.error.msg("extract requires a directory output") }
+    let .Some(.File { digest: source, .. }) = inputs.get_view(archive) else {
+        fail weld.error.msg("missing archive file input")
+    }
+    let bytes = weld.cache.local.get_bytes(cas, source)?
+    let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    outputs.insert(output.short_path.clone(), .Directory { manifest: weld.exec.archive.extract(cas, bytes, strip_prefix)? })
+    weld.model.action.ActionResult { outputs, stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
+}
+
+/// Dependency-driven ready queue ordered by longest remaining critical-path depth.
+pub struct ReadyQueue {
+    pub steps: Vec<weld.engine.plan.Step>
+    dependents: Vec<Vec<u64>>
+    remaining: Vec<u64>
+    priority: Vec<u64>
+    ready: Vec<u64>
+    pending: u64
+}
+
+pub fn ReadyQueue.new(steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId> = Set.new()) -> ReadyQueue fails { weld.error.WeldError } {
+    let n = steps.len()
+    let index: Map<weld.model.key.Key, u64> = Map.new()
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let remaining: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        dependents.push([])
+        remaining.push(0)
+    }
+    for i in 0..n {
+        let seen: Set<u64> = Set.new()
+        for id in steps[i].inputs {
             if captured.contains(id) { continue }
             let producer = match id {
                 .Source { .. } => continue
                 .Declared { owner, action_idx, .. } | .Projected { owner, action_idx, .. } => weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx }
             }
-            depth = std.num.max(depth, ready.get(producer) ?? fail weld.error.msg("missing producer: ${id.canonical_rel_path()}"))
+            let dep = index.get(producer) ?? fail weld.error.msg("missing producer: ${id.canonical_rel_path()}")
+            if seen.insert(dep) {
+                dependents[dep].push(i)
+                remaining[i] += 1
+            }
         }
-        ready.insert(.ActionExec { owner: step.owner.clone(), action_idx: step.index }, depth + 1)
-        if depth == groups.len() { groups.push([]) }
-        groups[depth].push(step.clone())
+        index.insert(.ActionExec { owner: steps[i].owner.clone(), action_idx: steps[i].index }, i)
     }
-    groups
+    let priority: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { priority.push(0) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let best: u64 = 0
+        for dep in dependents[i] { best = std.num.max(best, priority[dep] + 1) }
+        priority[i] = best
+    }
+    let ready: Vec<u64> = []
+    for j in 0..n {
+        if remaining[j] == 0 { ready.push(j) }
+    }
+    ReadyQueue { steps: steps.clone(), dependents, remaining, priority, ready, pending: n }
 }
+
+pub fn ReadyQueue.pop(mut q: ReadyQueue) -> Option<u64> {
+    if q.ready.is_empty() { return .None }
+    let best: u64 = 0
+    for pos in 1..q.ready.len() {
+        let candidate = q.ready[pos]
+        let current = q.ready[best]
+        if q.priority[candidate] > q.priority[current] || (q.priority[candidate] == q.priority[current] && candidate < current) {
+            best = pos
+        }
+    }
+    let chosen = q.ready[best]
+    let last = q.ready.pop() ?? chosen
+    if best < q.ready.len() { q.ready[best] = last }
+    .Some(chosen)
+}
+
+pub fn ReadyQueue.complete(mut q: ReadyQueue, id: u64) {
+    q.pending -= 1
+    for dep in q.dependents[id] {
+        q.remaining[dep] -= 1
+        if q.remaining[dep] == 0 { q.ready.push(dep) }
+    }
+}
+
+pub fn ReadyQueue.done(q: ReadyQueue) -> bool { q.pending == 0 }

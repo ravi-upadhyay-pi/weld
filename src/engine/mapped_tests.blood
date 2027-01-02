@@ -1,5 +1,11 @@
 namespace weld.engine.mapped
 
+priv fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, discovery: str = "", values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()) -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    let tmp_root = std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
+    run_in(owner, spec, cwd, cache_dir, options, tmp_root, discovery, values)?
+}
+
 priv fn shell(script: str) -> weld.model.action.CmdSpec {
     weld.model.action.CmdSpec { parts: [.Literal("/bin/sh"), .Literal("-c"), .Literal(script.clone())] }
 }
@@ -232,5 +238,40 @@ test "cached_full_verdict_needs_no_worktree_or_runner_and_honors_rerun" {
         assert report is .Some(hit) && hit.cases.len() == 2 && hit.cases[0].cached
         assert cached(test_owner(), spec, path, weld.cli.Options {}, "other", Map.new())?.is_none()
         assert cached(test_owner(), spec, path, weld.cli.Options { rerun: true }, "abc", Map.new())?.is_none()
+    }
+}
+
+test "run_sharesWeldMapScratch_betweenDiscoverAndBatch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-map-shared")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let discover_cmd = shell(r#"echo "warm" > "$WELD_MAP_SCRATCH/state"
+            echo '{"cases":[{"id":"a","fingerprint":"1"}]}' > "$WELD_MANIFEST""#)
+        let batch_cmd = shell(r#"test "$(/bin/cat "$WELD_MAP_SCRATCH/state")" = warm || exit 2
+            echo '{"results":[{"id":"a","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let kind = weld.model.action.ActionKind.Map { discover_cmd, batch_cmd, inputs: [] }
+        let spec = weld.model.action.ActionSpec { category: "test", identifier: "map", kind, outputs: [] }
+
+        let report = run(test_owner(), spec, temp.path(), "${temp.path()}/cache", weld.cli.Options {})?
+
+        assert report.passed && report.cases.len() == 1
+    }
+}
+
+test "run_reusesPassedDigests_withoutReadingInputs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("weld-map-digest")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let input = weld.model.action.ArtifactId.Source { repo: weld.model.label.RepoId.root(), rel_path: "missing_on_disk" }
+        let discover_cmd = shell(r#"echo '{"cases":[{"id":"a","fingerprint":"1","inputs":["missing_on_disk"]}]}' > "$WELD_MANIFEST""#)
+        let batch_cmd = shell(r#"echo '{"results":[{"id":"a","outcome":"pass"}]}' > "$WELD_REPORT""#)
+        let kind = weld.model.action.ActionKind.Map { discover_cmd, batch_cmd, inputs: [input.clone()] }
+        let spec = weld.model.action.ActionSpec { category: "test", identifier: "map", kind, outputs: [] }
+        let values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
+        values.insert(input, .File { digest: weld.model.digest.digest_bytes("cached"), executable: false })
+
+        let report = run(test_owner(), spec, temp.path(), "${temp.path()}/cache", weld.cli.Options {}, "", values)?
+
+        assert report.passed && report.cases.len() == 1
     }
 }

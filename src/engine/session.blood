@@ -66,18 +66,9 @@ pub fn execute(d: weld.repo.Discovery, roots: Map<str, str>, options: weld.cli.O
         session.upload = options.globals.upload || d.manifest.upload
         session.upload_all = options.globals.upload_scope == "all" || (options.globals.upload_scope.is_empty() && d.manifest.storage.upload_scope is .All)
     }
+    plan.actions = weld.engine.plan.prune(plan, labels, config.id, options.command)?
     session.init_frontier(mut db, plan, d, labels, config.id, options.command)?
-    for wave in weld.engine.scheduler.waves(plan.actions)? {
-        let batch = Batch {}
-        for step in wave.view_of() {
-            let target = plan.targets.get_view(step.owner) ?? fail weld.error.msg("unknown owner ${step.owner.format()}")
-            let spec = target.actions[step.index.to_u64()]
-            if plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty() && (options.command != "test" || !labels.contains(step.owner.target)) { continue }
-            session.prepare(mut db, roots, step, spec, target, options, plan, mut batch)?
-        }
-        let results = weld.engine.scheduler.run(batch.jobs, options.globals.jobs)?
-        for i in 0..results.len() { session.finish(batch.pending[i], results[i], false)? }
-    }
+    session.run_steps(mut db, roots, plan.actions, Set.new(), options, plan, .None)?
     for label in labels {
         let owner = weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.id.clone() }
         let target = plan.targets.get_view(owner) ?? fail weld.error.msg("unknown target ${label.format()}")
@@ -148,7 +139,11 @@ priv fn selected(roots: Map<str, str>, pkg: str, options: weld.cli.Options, conf
     let labels: Set<weld.model.label.CanonicalLabel> = Set.new()
     for arg in options.args {
         let pattern = weld.model.label.parse_pattern(arg, weld.model.label.RepoId.root(), pkg)?
-        if pattern is .Single(label) { let _ = explicit.insert(label.clone()) }
+        if pattern is .Single(label) {
+            let _ = explicit.insert(label.clone())
+            let _ = labels.insert(label.clone())
+            continue
+        }
         for label in weld.engine.loading.expand_matching(roots, pattern, options.command == "test", config.values)? {
             let _ = labels.insert(label.clone())
         }
@@ -189,9 +184,30 @@ priv fn current_output(value: weld.model.action.ArtifactValue, path: str) -> boo
     weld.model.digest.digest_bytes(std.sys.Fs.read(path) ?? return false) == digest
 }
 
-priv struct Batch {
-    jobs: Vec<weld.engine.scheduler.Job> = []
-    pending: Vec<Pending> = []
+priv enum Work {
+    Done
+    Local { job: weld.engine.scheduler.Job, pending: Pending }
+    Download { cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, offline: bool, pending: Pending }
+    Mapped { cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options }
+}
+
+priv enum LocalItem {
+    Job { step_id: u64, job: weld.engine.scheduler.Job }
+    Mapped { step_id: u64, cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options }
+}
+
+priv struct DownloadItem {
+    step_id: u64
+    cas: str
+    spec: weld.model.action.ActionSpec
+    inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>
+    digest: str
+    offline: bool
+}
+
+priv enum Outcome {
+    Action { step_id: u64, is_download: bool, result: Result<weld.model.action.ActionResult, weld.error.WeldError> }
+    Mapped { step_id: u64, result: Result<weld.model.report.TestReport, weld.error.WeldError> }
 }
 
 priv struct Pending {
@@ -204,7 +220,176 @@ priv struct Pending {
     started: u64
 }
 
-priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, step: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, target: weld.model.provider.AnalysisResult, options: weld.cli.Options, plan: weld.engine.plan.Plan, mut batch: Batch)
+priv fn step_target(plan: weld.engine.plan.Plan, fallback: Option<weld.model.provider.AnalysisResult>, owner: weld.model.label.ConfiguredLabel) -> weld.model.provider.AnalysisResult fails { weld.error.WeldError } {
+    if fallback is .Some(target) { return target.clone() }
+    plan.targets.get(owner) ?? fail weld.error.msg("unknown owner ${owner.format()}")
+}
+
+priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, steps: Vec<weld.engine.plan.Step>, captured: Set<weld.model.action.ArtifactId>, options: weld.cli.Options, plan: weld.engine.plan.Plan, fallback: Option<weld.model.provider.AnalysisResult>)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    if steps.is_empty() { return }
+    let queue = weld.engine.scheduler.ReadyQueue.new(steps, captured)?
+    let local_limit = if options.globals.jobs == 0 { std.num.max(1, std.tasks.Tasks.width()) } else { options.globals.jobs }
+    let download_limit = if options.globals.jobs == 1 { 1 } else { weld.engine.scheduler.DOWNLOAD_LIMIT }
+    // The environment is not shareable; resolve the temp root before dispatch.
+    let needs_tmp = false
+    let local_count: u64 = 0
+    let download_count: u64 = 0
+    for step in queue.steps.view_of() {
+        let target = step_target(plan, fallback, step.owner)?
+        let kind = target.actions[step.index.to_u64()].kind
+        if kind is .Run { .. } || kind is .Map { .. } { needs_tmp = true }
+        if kind is .Download { .. } { download_count += 1 } else if !(kind is .Dynamic { .. }) { local_count += 1 }
+    }
+    let tmp_root = if needs_tmp {
+        std.r#test.tmp_root() catch { e => fail weld.error.from_io("temporary directory", e) }
+    } else { "" }
+    if local_limit == 1 && download_limit == 1 {
+        while queue.pop() is .Some(id) {
+            let step = queue.steps[id].clone()
+            let target = step_target(plan, fallback, step.owner)?
+            let spec = target.actions[step.index.to_u64()]
+            match s.prepare(mut db, roots, step, spec, target, options, plan)? {
+                .Done => {}
+                .Local { job, pending } => s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
+                .Download { cas, spec, inputs, offline, pending } => s.finish(pending, weld.exec.download.execute(cas, spec, inputs, pending.digest.sha256, offline)?, false)?
+                .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root)?)
+            }
+            queue.complete(id)
+        }
+        return
+    }
+    let local_workers = std.num.min(local_limit, local_count)
+    let download_workers = std.num.min(download_limit, download_count)
+    let local_ch: std.sync.Channel<LocalItem> = std.sync.Channel.new(0)
+    let download_ch: std.sync.Channel<DownloadItem> = std.sync.Channel.new(0)
+    let done: std.sync.Channel<Outcome> = std.sync.Channel.new(0)
+    let pending_map: Map<u64, Pending> = Map.new()
+    let waiting_local: Vec<u64> = []
+    let local_head: u64 = 0
+    let waiting_download: Vec<u64> = []
+    let download_head: u64 = 0
+    let in_flight_local: u64 = 0
+    let in_flight_download: u64 = 0
+    let status = scope {
+        let tasks = Vec.new_linear()
+        for _ in 0..local_workers {
+            let t = fork {
+                while (try local_ch.recv()) is .Ok(item) {
+                    let msg: Outcome = match move item {
+                        .Job { step_id, job } => .Action { step_id, is_download: false, result: try weld.engine.scheduler.execute_job(job, tmp_root) }
+                        .Mapped { step_id, cas, owner, spec, inputs, scope, discovery, options: opts } => .Mapped { step_id, result: try mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root) }
+                    }
+                    let _ = done.try_send(move msg)
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        for _ in 0..download_workers {
+            let t = fork {
+                while (try download_ch.recv()) is .Ok(item) {
+                    let result = try weld.exec.download.execute(item.cas, item.spec, item.inputs, item.digest, item.offline)
+                    let _ = done.try_send(.Action { step_id: item.step_id, is_download: true, result })
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        let outcome = try {
+            while !queue.done() {
+                while in_flight_local < local_limit || in_flight_download < download_limit {
+                    let next_id: Option<u64> = .None
+                    if in_flight_download < download_limit && download_head < waiting_download.len() {
+                        next_id = .Some(waiting_download[download_head])
+                        download_head += 1
+                        if download_head == waiting_download.len() { waiting_download.clear(); download_head = 0 }
+                    } else if in_flight_local < local_limit && local_head < waiting_local.len() {
+                        next_id = .Some(waiting_local[local_head])
+                        local_head += 1
+                        if local_head == waiting_local.len() { waiting_local.clear(); local_head = 0 }
+                    } else if queue.pop() is .Some(id) {
+                        let step = queue.steps[id]
+                        let target = step_target(plan, fallback, step.owner)?
+                        let is_download = target.actions[step.index.to_u64()].kind is .Download { .. }
+                        if is_download && in_flight_download >= download_limit {
+                            waiting_download.push(id)
+                            if in_flight_local >= local_limit { break }
+                            continue
+                        }
+                        if !is_download && in_flight_local >= local_limit {
+                            waiting_local.push(id)
+                            if in_flight_download >= download_limit { break }
+                            continue
+                        }
+                        next_id = .Some(id)
+                    } else {
+                        break
+                    }
+                    let .Some(id) = next_id else { break }
+                    let step = queue.steps[id].clone()
+                    let target = step_target(plan, fallback, step.owner)?
+                    let spec = target.actions[step.index.to_u64()]
+                    let work = s.prepare(mut db, roots, step, spec, target, options, plan)?
+                    match move work {
+                        .Done => queue.complete(id)
+                        .Local { job, pending } => {
+                            pending_map.insert(id, move pending)
+                            in_flight_local += 1
+                            let _ = local_ch.try_send(.Job { step_id: id, job })
+                        }
+                        .Download { cas, spec, inputs, offline, pending } => {
+                            let digest = pending.digest.sha256.clone()
+                            pending_map.insert(id, move pending)
+                            in_flight_download += 1
+                            let _ = download_ch.try_send(DownloadItem { step_id: id, cas, spec, inputs, digest, offline })
+                        }
+                        .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => {
+                            in_flight_local += 1
+                            let _ = local_ch.try_send(.Mapped { step_id: id, cas, owner, spec, inputs, scope, discovery, options: opts })
+                        }
+                    }
+                }
+                if in_flight_local + in_flight_download == 0 { break }
+                let first = done.recv() catch { _ => fail weld.error.msg("scheduler channel closed") }
+                s.apply_outcome(move first, mut pending_map, mut queue, mut in_flight_local, mut in_flight_download)?
+                while in_flight_local + in_flight_download > 0 {
+                    match done.try_recv() {
+                        .Ok(more) => s.apply_outcome(move more, mut pending_map, mut queue, mut in_flight_local, mut in_flight_download)?
+                        .Err(_) => break
+                    }
+                }
+            }
+        }
+        if outcome.is_err() { std.tasks.scope_token().cancel() }
+        std.sync.Channel.close(local_ch)
+        std.sync.Channel.close(download_ch)
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+        outcome
+    }
+    std.sync.Channel.release(move local_ch)
+    std.sync.Channel.release(move download_ch)
+    std.sync.Channel.release(move done)
+    status?
+}
+
+priv fn Session.apply_outcome(mut s: Session, move outcome: Outcome, mut pending_map: Map<u64, Pending>, mut queue: weld.engine.scheduler.ReadyQueue, mut in_flight_local: u64, mut in_flight_download: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    match move outcome {
+        .Action { step_id, is_download, result } => {
+            if is_download { in_flight_download -= 1 } else { in_flight_local -= 1 }
+            let pending = pending_map.remove(step_id) ?? fail weld.error.msg("missing pending action")
+            s.finish(pending, result?, false)?
+            queue.complete(step_id)
+        }
+        .Mapped { step_id, result } => {
+            in_flight_local -= 1
+            s.build.tests.push(result?)
+            queue.complete(step_id)
+        }
+    }
+}
+
+priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str, str>, step: weld.engine.plan.Step, declared: weld.model.action.ActionSpec, target: weld.model.provider.AnalysisResult, options: weld.cli.Options, plan: weld.engine.plan.Plan) -> Work
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
     fails { weld.error.WeldError } {
     let inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()
@@ -238,7 +423,8 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         for id in manifest { ensure_bytes(mut s, id)? }
         let modules = plan.modules.get_view(step.owner) ?? fail weld.error.msg("missing dynamic module")
         let expansion = weld.engine.dynamic.expand(step.owner, declared, s.cas, inputs, step.index, modules)?
-        return s.run_callback(mut db, roots, step, declared, expansion, options)?
+        s.run_callback(mut db, roots, step, declared, expansion, options)?
+        return .Done
     }
     let spec = declared.clone()
     spec.host_tools = host_tools(mut db, mut s.ledger, mut s.tools, spec, step.inputs)?
@@ -249,18 +435,20 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         let discovery = fingerprint(key, spec, inputs, false)
         if weld.engine.mapped.cached(step.owner, spec, "${s.cas}/tests/${scope.sha256}", options, discovery.sha256, inputs)? is .Some(hit) {
             s.build.tests.push(hit)
-            return
+            return .Done
         }
         if s.strict.is_none() {
             let available = weld.exec.sandbox.supported()?
             s.strict = .Some(available)
-            if !available { s.mark_unsandboxed() }
+            if !available {
+                s.mark_unsandboxed()
+                spec.strict = false
+                scope = fingerprint(key, spec, inputs, true)
+                discovery = fingerprint(key, spec, inputs, false)
+            }
         }
-        spec.strict = s.strict ?? true
         for id in step.inputs { ensure_bytes(mut s, id)? }
-        let report = mapped_test(s.cas, step.owner, spec, inputs, options)?
-        s.build.tests.push(move report)
-        return
+        return .Mapped { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, scope: scope.sha256, discovery: discovery.sha256, options: options.clone() }
     }
     let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
     let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read action: $e") }
@@ -292,18 +480,17 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
             s.deferred.insert(key.clone(), Recipe { spec, inputs: step.inputs.clone(), digest, tsets: target.tsets.clone(), remote: cached.remote })
         }
         s.finish(pending, cached.result, true)?
-        return
+        return .Done
     }
     for id in step.inputs { ensure_bytes(mut s, id)? }
-    if spec.kind is .Download { .. } || spec.kind is .Extract { .. } {
-        let result = weld.exec.download.execute(s.cas, spec, inputs, digest.sha256, options.globals.offline)?
-        s.finish(pending, result, false)?
-        return
+    if spec.kind is .Download { .. } {
+        return .Download { cas: s.cas.clone(), spec, inputs, offline: options.globals.offline, pending }
     }
     let tsets: Map<str, weld.model.action.TSetNode> = Map.new()
-    for node in target.tsets { tsets.insert(node.id.clone(), node.clone()) }
-    batch.jobs.push(weld.engine.scheduler.Job { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, digest: digest.sha256 })
-    batch.pending.push(move pending)
+    if spec.kind is .Run { .. } {
+        for node in target.tsets { tsets.insert(node.id.clone(), node.clone()) }
+    }
+    .Local { job: weld.engine.scheduler.Job { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, digest: digest.sha256 }, pending }
 }
 
 priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.action.ActionResult, cached: bool)
@@ -441,26 +628,55 @@ priv fn save_retention(mut db: bsqlite.Database, mut ledger: weld.engine.ledger.
     let _ = ledger.record(.Retention, old, std.json.encode(merged), [])
 }
 
-priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool) -> weld.model.digest.Digest {
-    let fields: Vec<str> = [key.encode(), std.json.encode(spec)]
-    for id in inputs.keys_view() {
-        if mapped && spec.kind is .Map { inputs: cases, covered, .. } && (cases.contains(id) || covered.contains(id)) { continue }
-        fields.push(id.canonical_rel_path())
-        if inputs.get_view(id) is .Some(v) { fields.push(std.json.encode(v)) }
-    }
-    weld.model.digest.digest_bytes(std.json.encode(fields))
+priv fn push_field(mut buf: std.bytes.Bytes, value: str) {
+    buf.push_u64_le(value.len())
+    buf.push_str(value)
 }
 
-priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, options: weld.cli.Options) -> weld.model.report.TestReport
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
-    let tmp = std.r#test.TempDir.with_prefix("weld-batch") catch { e => fail weld.error.from_io("batch staging", e) }
+priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool) -> weld.model.digest.Digest {
+    let excluded: Set<weld.model.action.ArtifactId> = Set.new()
+    if mapped && spec.kind is .Map { inputs: cases, covered, .. } {
+        for id in cases { let _ = excluded.insert(id.clone()) }
+        for id in covered { let _ = excluded.insert(id.clone()) }
+    }
+    let ordered: Vec<(str, weld.model.action.ArtifactId)> = []
+    for id in inputs.keys_view() {
+        if mapped && excluded.contains(id) { continue }
+        ordered.push((id.canonical_rel_path(), id.clone()))
+    }
+    ordered.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let buf = std.bytes.Bytes.new()
+    push_field(mut buf, key.encode())
+    push_field(mut buf, std.json.encode(spec))
+    for entry in ordered {
+        push_field(mut buf, entry.0)
+        if inputs.get_view(entry.1) is .Some(v) {
+            match v {
+                .File { digest, executable } => {
+                    buf.push_byte(1)
+                    buf.push_byte(if executable { 1 } else { 0 })
+                    push_field(mut buf, digest.sha256)
+                    buf.push_u64_le(digest.size_bytes)
+                }
+                .Directory { manifest } => {
+                    let digest = manifest.canonical_digest()
+                    buf.push_byte(2)
+                    push_field(mut buf, digest.sha256)
+                    buf.push_u64_le(digest.size_bytes)
+                }
+            }
+        }
+    }
+    weld.model.digest.digest_bytes(buf.view_of())
+}
+
+priv fn mapped_test(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options, tmp_root: str) -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let tmp = std.r#test.TempDir.new_in(tmp_root, "weld-batch") catch { e => fail weld.error.from_io("batch staging", e) }
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = "${tmp.path()}/root"
     weld.exec.staging.prepare(root, cas, inputs, owner, [])?
-    let key = weld.model.key.Key.MapDiscover { owner: owner.clone(), map_name: spec.identifier.clone() }
-    let scope = fingerprint(key, spec, inputs, true)
-    let discovery = fingerprint(key, spec, inputs, false)
-    weld.engine.mapped.run(owner, spec, root, "$cas/tests/${scope.sha256}", options, discovery.sha256)?
+    weld.engine.mapped.run_in(owner, spec, root, "$cas/tests/$scope", options, tmp_root, discovery, inputs)?
 }
 
 // Each emitted action has its own fingerprint, hit/recovery path and worker slot.
@@ -490,14 +706,7 @@ priv fn Session.run_callback(mut s: Session, mut db: bsqlite.Database, roots: Ma
         let _ = s.requested.insert(last_key)
         s.recompute_frontier()
     }
-    for wave in weld.engine.scheduler.waves(steps, captured)? {
-        let batch = Batch {}
-        for step in wave.view_of() {
-            s.prepare(mut db, roots, step, expansion.actions[step.index.to_u64()], expansion, options, plan, mut batch)?
-        }
-        let results = weld.engine.scheduler.run(batch.jobs, options.globals.jobs)?
-        for i in 0..results.len() { s.finish(batch.pending[i], results[i], false)? }
-    }
+    s.run_steps(mut db, roots, steps, captured, options, plan, .Some(expansion.clone()))?
     for output in declared.outputs {
         let source = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx: (steps.len() - 1).to_u32(), short_path: output.short_path.clone() }
         let id = weld.model.action.ArtifactId.Declared { owner: outer.owner.clone(), action_idx: outer.index, short_path: output.short_path.clone() }

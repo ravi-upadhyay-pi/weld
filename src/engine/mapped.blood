@@ -32,18 +32,22 @@ priv struct Batch { results: Vec<Entry> }
 /// Batch selected cases, reusing passes unless rerun was requested.
 /// The caller scopes cache_dir by runner and shared
 /// inputs; discovery fingerprints identify individual case revisions.
-pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, discovery: str = "") -> weld.model.report.TestReport
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+/// Use a pre-resolved temporary root so workers need no access to the environment.
+pub fn run_in(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, cache_dir: str, options: weld.cli.Options, tmp_root: str, discovery: str = "", values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue> = Map.new()) -> weld.model.report.TestReport
+    needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     let .Map { discover_cmd, env, timeout_ms, .. } = spec.kind else { fail weld.error.msg("expected a mapped test") }
-    let temp = std.r#test.TempDir.with_prefix("weld-map") catch { e => fail weld.error.from_io("create map scratch", e) }
+    let temp = std.r#test.TempDir.new_in(tmp_root, "weld-map") catch { e => fail weld.error.from_io("create map scratch", e) }
     defer std.r#test.TempDir.close_quiet(move temp)
     let scratch = temp.path()
+    let shared = "$scratch/shared"
+    std.sys.Fs.make_dir_all(shared) catch { e => fail weld.error.from_io(shared, e) }
     let path = "$scratch/discover/manifest.json"
     let saved = "$cache_dir/discovery-$discovery.json"
     let cached = !discovery.is_empty() && !options.rerun
     let context = Runner { strict: spec.strict, runtime: spec.runtime.clone(), env: env.clone(), timeout_ms }
     let manifest = if cached && (try read_json<Manifest>(saved)) is .Ok(hit) { hit } else {
-        let _ = invoke(cwd, "$scratch/discover", discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, context)?
+        let dirs = Dirs { cwd: cwd.clone(), root: scratch.clone(), step: "$scratch/discover", shared: shared.clone() }
+        let _ = invoke(dirs, discover_cmd, [weld.model.action.EnvVar { name: "WELD_MANIFEST", value: literal(path) }], false, context)?
         let fresh = read_json<Manifest>(weld.exec.staging.within(scratch, path)?)?
         if !discovery.is_empty() {
             std.sys.Fs.make_dir_all(cache_dir) catch { e => fail weld.error.from_io(cache_dir, e) }
@@ -51,7 +55,7 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
         }
         fresh
     }
-    evaluate(owner, spec, cwd, scratch, cache_dir, options, move manifest, Map.new())? ?? fail weld.error.msg("missing mapped runner")
+    evaluate(owner, spec, cwd, scratch, cache_dir, options, move manifest, known_digests(values)?)? ?? fail weld.error.msg("missing mapped runner")
 }
 
 /// A saved discovery document and matching pass files need neither staged
@@ -59,12 +63,16 @@ pub fn run(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.Acti
 pub fn cached(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cache_dir: str, options: weld.cli.Options, discovery: str, values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     if options.rerun { return .None }
     let manifest = read_json<Manifest>("$cache_dir/discovery-$discovery.json") ?? return .None
+    evaluate(owner, spec, "", "", cache_dir, options, move manifest, known_digests(values)?)?
+}
+
+priv fn known_digests(values: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>) -> Map<str, str> fails { weld.error.WeldError } {
     let digests: Map<str, str> = Map.new()
     for id in values.keys_view() {
         let value = values.get_view(id) ?? continue
         digests.insert(weld.exec.staging.relative(id)?, identity(value))
     }
-    evaluate(owner, spec, "", "", cache_dir, options, move manifest, move digests)?
+    digests
 }
 
 priv fn evaluate(owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, cwd: str, scratch: str, cache_dir: str, options: weld.cli.Options, move manifest: Manifest, move digests: Map<str, str>) -> Option<weld.model.report.TestReport> needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
@@ -119,7 +127,8 @@ priv fn evaluate(owner: weld.model.label.ConfiguredLabel, spec: weld.model.actio
             let remaining = request.cases.len() - start
             let size = if max_batch_size == 0 { remaining } else { std.num.min(remaining, max_batch_size) }
             let part = Request { cases: request.cases.slice(start, start + size) }
-            let entries = execute_batch(cwd, "$scratch/batch-$start", batch_cmd, part, context)?
+            let dirs = Dirs { cwd: cwd.clone(), root: scratch.clone(), step: "$scratch/batch-$start", shared: "$scratch/shared" }
+            let entries = execute_batch(dirs, batch_cmd, part, context)?
             entries.for_each { key, entry => fresh.insert(key.clone(), entry.clone()) }
             start += size
         }
@@ -172,14 +181,21 @@ priv fn case_key(item: Discovered, scope: str, cwd: str, scratch: str, mut diges
     weld.model.digest.sha256_hex(std.json.encode(fields))
 }
 
-priv fn execute_batch(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, request: Request, context: Runner) -> Map<str, Entry>
+priv struct Dirs {
+    cwd: str
+    root: str
+    step: str
+    shared: str
+}
+
+priv fn execute_batch(dirs: Dirs, cmd: weld.model.action.CmdSpec, request: Request, context: Runner) -> Map<str, Entry>
     needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
-    std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
-    let path = "$scratch/request.json"
-    let report = "$scratch/report.json"
+    std.sys.Fs.make_dir_all(dirs.step) catch { e => fail weld.error.from_io(dirs.step, e) }
+    let path = "${dirs.step}/request.json"
+    let report = "${dirs.step}/report.json"
     std.sys.write_text(path, std.json.encode(request)) catch { e => fail weld.error.from_io(path, e) }
-    let failed = invoke(cwd, scratch, cmd, [weld.model.action.EnvVar { name: "WELD_REQUEST", value: literal(path) }, weld.model.action.EnvVar { name: "WELD_REPORT", value: literal(report) }], true, context)?
-    let batch = read_json<Batch>(weld.exec.staging.within(scratch, report)?)?
+    let failed = invoke(dirs, cmd, [weld.model.action.EnvVar { name: "WELD_REQUEST", value: literal(path) }, weld.model.action.EnvVar { name: "WELD_REPORT", value: literal(report) }], true, context)?
+    let batch = read_json<Batch>(weld.exec.staging.within(dirs.step, report)?)?
     let results: Map<str, Entry> = Map.new()
     let any_failed = false
     for entry in batch.results {
@@ -207,14 +223,24 @@ priv struct Runner {
     timeout_ms: Option<u64>
 }
 
-priv fn invoke(cwd: str, scratch: str, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], batch: bool, context: Runner) -> bool
+// Bind the outer map scratch so strict sandboxes see both step scratch and shared scratch.
+priv fn invoke(dirs: Dirs, cmd: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], batch: bool, context: Runner) -> bool
     needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
-    let variables = context.env.clone()
+    std.sys.Fs.make_dir_all(dirs.step) catch { e => fail weld.error.from_io(dirs.step, e) }
+    let variables: Vec<weld.model.action.EnvVar> = []
+    if std.os.target() is .Windows {
+        variables.push(weld.model.action.EnvVar { name: "TEMP", value: literal(dirs.step) })
+        variables.push(weld.model.action.EnvVar { name: "TMP", value: literal(dirs.step) })
+    }
+    variables.push(weld.model.action.EnvVar { name: "TMPDIR", value: literal(dirs.step) })
+    variables.push(weld.model.action.EnvVar { name: "WELD_SCRATCH_PATH", value: literal(dirs.step) })
+    variables.push(weld.model.action.EnvVar { name: "WELD_MAP_SCRATCH", value: literal(dirs.shared) })
+    for variable in context.env { variables.push(variable.clone()) }
     for variable in env { variables.push(variable.clone()) }
-    let command = weld.exec.sandbox.command(cwd, scratch, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict, context.runtime)?
+    let command = weld.exec.sandbox.command(dirs.cwd, dirs.root, cmd, variables, .None, context.timeout_ms, Map.new(), context.strict, context.runtime)?
     let out = std.sys.Process.run_status(command) catch { e => fail weld.error.from_io(command.program, e) }
     if out.status == .Code(0) { return false }
-    if batch && out.status == .Code(1) && (std.sys.Fs.exists("$scratch/report.json") ?? false) { return true }
+    if batch && out.status == .Code(1) && (std.sys.Fs.exists("${dirs.step}/report.json") ?? false) { return true }
     fail weld.error.msg("map tool '${command.program}' failed: ${out.stderr}")
 }
 

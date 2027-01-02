@@ -17,14 +17,84 @@ pub struct Step {
 /// Targets are in dependency order. Within a rule, action handles can only
 /// refer to outputs of earlier calls or to the current action's own outputs.
 pub fn schedule(move plan: Plan) -> Plan fails { weld.error.WeldError } {
+    let steps: Vec<Step> = []
     for owner in plan.targets.keys_view() {
         let .Some(result) = plan.targets.get_view(owner) else { continue }
+        let sets = index_sets(result.tsets)
         for i in 0..result.actions.len() {
-            let inputs = action_inputs(result, i)?
-            plan.actions.push(Step { owner: owner.clone(), index: i.to_u32(), inputs })
+            let inputs = spec_inputs_indexed(result.label, i.to_u32(), result.actions[i], sets)?
+            steps.push(Step { owner: owner.clone(), index: i.to_u32(), inputs })
         }
     }
+    plan.actions = prune_steps(plan, steps, plan.targets.keys(), "")?
     plan
+}
+
+/// Keep only actions reachable backwards from the requested targets' outputs,
+/// validations, runnable inputs, output-less non-test actions, and (when testing) tests.
+pub fn prune(plan: Plan, labels: Vec<weld.model.label.CanonicalLabel>, config: str, command: str) -> Vec<Step> fails { weld.error.WeldError } {
+    if labels.is_empty() { return [] }
+    let seeds: Vec<weld.model.label.ConfiguredLabel> = []
+    for label in labels {
+        seeds.push(weld.model.label.ConfiguredLabel { target: label.clone(), config_id: config.clone() })
+    }
+    prune_steps(plan, plan.actions, seeds, command)?
+}
+
+priv fn prune_steps(plan: Plan, steps: Vec<Step>, seeds: Vec<weld.model.label.ConfiguredLabel>, command: str) -> Vec<Step> fails { weld.error.WeldError } {
+    let needed: Set<weld.model.key.Key> = Set.new()
+    for owner in seeds {
+        let .Some(target) = plan.targets.get_view(owner) else { continue }
+        seed_target(mut needed, target, plan.tests.contains(owner), command)?
+    }
+    let kept: Vec<Step> = []
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        let step = steps[i]
+        let key = weld.model.key.Key.ActionExec { owner: step.owner.clone(), action_idx: step.index }
+        if !needed.contains(key) { continue }
+        for id in step.inputs { mark_artifact(mut needed, id) }
+        kept.push(step.clone())
+    }
+    kept.reverse()
+    kept
+}
+
+priv fn seed_target(mut needed: Set<weld.model.key.Key>, target: weld.model.provider.AnalysisResult, is_test: bool, command: str) fails { weld.error.WeldError } {
+    if !target.compatible { return }
+    let owner = target.label
+    for id in target.default_outputs { mark_artifact(mut needed, id) }
+    for (kind, provider) in target.providers {
+        if kind != "ValidationInfo" { continue }
+        let .Map(fields) = provider else { continue }
+        for (name, value) in fields {
+            if name != "validations" { continue }
+            let .List(items) = value else { continue }
+            for item in items {
+                if item is .Artifact(id) { mark_artifact(mut needed, id) }
+            }
+        }
+    }
+    if command == "run" || command == "install" || (command.is_empty() && (target.providers.any { pair => pair.0 == "RunInfo" })) {
+        for id in weld.install.required(target)? { mark_artifact(mut needed, id) }
+    }
+    let need_test = command == "test" || command.is_empty()
+    for i in 0..target.actions.len() {
+        let spec = target.actions[i]
+        if spec.validation || (spec.outputs.is_empty() && (!is_test || need_test)) {
+            let _ = needed.insert(.ActionExec { owner: owner.clone(), action_idx: i.to_u32() })
+        }
+    }
+}
+
+priv fn mark_artifact(mut needed: Set<weld.model.key.Key>, id: weld.model.action.ArtifactId) {
+    match id {
+        .Source { .. } => {}
+        .Declared { owner, action_idx, .. } | .Projected { owner, action_idx, .. } => {
+            let _ = needed.insert(.ActionExec { owner: owner.clone(), action_idx })
+        }
+    }
 }
 
 pub struct Declaration {
@@ -177,6 +247,16 @@ pub fn action_inputs(result: weld.model.provider.AnalysisResult, index: u64) -> 
 
 /// Collect referenced artifacts without treating the action's own outputs as inputs.
 pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: weld.model.action.ActionSpec, sets: Vec<weld.model.action.TSetNode>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
+    spec_inputs_indexed(label, index, spec, index_sets(sets))?
+}
+
+priv fn index_sets(sets: Vec<weld.model.action.TSetNode>) -> Map<str, weld.model.action.TSetNode> {
+    let index: Map<str, weld.model.action.TSetNode> = Map.new()
+    for node in sets { index.insert(node.id.clone(), node.clone()) }
+    index
+}
+
+priv fn spec_inputs_indexed(label: weld.model.label.ConfiguredLabel, index: u32, spec: weld.model.action.ActionSpec, sets: Map<str, weld.model.action.TSetNode>) -> Vec<weld.model.action.ArtifactId> fails { weld.error.WeldError } {
     let ids: Set<weld.model.action.ArtifactId> = Set.new()
     for id in spec.hidden { let _ = ids.insert(id.clone()) }
     match spec.kind {
@@ -209,7 +289,7 @@ pub fn spec_inputs(label: weld.model.label.ConfiguredLabel, index: u32, spec: we
     inputs
 }
 
-priv fn collect(mut ids: Set<weld.model.action.ArtifactId>, cmd: weld.model.action.CmdSpec, sets: Vec<weld.model.action.TSetNode>) fails { weld.error.WeldError } {
+priv fn collect(mut ids: Set<weld.model.action.ArtifactId>, cmd: weld.model.action.CmdSpec, sets: Map<str, weld.model.action.TSetNode>) fails { weld.error.WeldError } {
     let pending: Vec<str> = []
     for part in cmd.parts {
         if part is .Artifact(id) { let _ = ids.insert(id.clone()) }
@@ -219,7 +299,7 @@ priv fn collect(mut ids: Set<weld.model.action.ArtifactId>, cmd: weld.model.acti
     while !pending.is_empty() {
         let key = pending.pop() ?? break
         if !seen.insert(key.clone()) { continue }
-        let node = sets.find { item => item.id == key } ?? fail weld.error.msg("missing transitive set '$key'")
+        let node = sets.get_view(key) ?? fail weld.error.msg("missing transitive set '$key'")
         for id in node.items { let _ = ids.insert(id.clone()) }
         for child in node.children { pending.push(child.clone()) }
     }

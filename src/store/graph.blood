@@ -15,6 +15,7 @@ pub struct Snapshot {
 pub fn open(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?
     db.transaction() { mut tx =>
         let _ = tx.exec("CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, kind INTEGER, state INTEGER, rev INTEGER, payload TEXT, run INTEGER)")?
         let _ = tx.exec("CREATE INDEX IF NOT EXISTS node_keys ON nodes(kind, id)")?
