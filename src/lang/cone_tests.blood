@@ -85,3 +85,44 @@ test "tag literals depend on enum defaults" {
     assert before.get("chosen")?.local_deps == ["Options"]
     assert before.get("chosen")?.cone_hash != after.get("chosen")?.cone_hash
 }
+
+test "namedImports_symbolChange_invalidatesOnlyConsumers" {
+    let module = weld.lang.parser.parse_module("defs.weld", """
+        load("rules.weld", make, other)
+        load("single.weld", run)
+        load("vals.weld", ver)
+        fn uses_make(make) { return make() }
+        const uses_other = other
+        const uses_single = run()
+        const uses_ver = ver
+        """)?
+    let hashes: Map<str, str> = Map.new()
+    hashes.insert("make", "v1")
+    hashes.insert("other", "v1")
+    hashes.insert("run", "v1")
+    hashes.insert("ver", "v1")
+
+    let before = compute_module_cones(module, hashes)?
+    hashes.insert("make", "v2")
+    hashes.insert("ver", "v2")
+    let after = compute_module_cones(module, hashes)?
+
+    assert before.get("uses_make")?.ext_deps == [("", "make")]
+    assert before.get("uses_other")?.ext_deps == [("", "other")]
+    assert before.get("uses_single")?.ext_deps == [("", "run")]
+    assert before.get("uses_ver")?.ext_deps == [("", "ver")]
+    assert before.get("uses_make")?.cone_hash != after.get("uses_make")?.cone_hash
+    assert before.get("uses_other")? == after.get("uses_other")?
+    assert before.get("uses_single")? == after.get("uses_single")?
+    assert before.get("uses_ver")?.cone_hash != after.get("uses_ver")?.cone_hash
+}
+
+test "namedImports_collisions_failResolution" {
+    let dup = weld.lang.parser.parse_module("defs.weld", "load(\"a.weld\", x, y)\nload(\"b.weld\", y, z)")?
+    let alias_clash = weld.lang.parser.parse_module("defs.weld", "load(\"a.weld\", x)\nload(\"b.weld\", x, y)")?
+    let local_clash = weld.lang.parser.parse_module("defs.weld", "load(\"a.weld\", x, y)\nconst x = 1")?
+
+    for module in [dup, alias_clash, local_clash] {
+        assert (try compute_module_cones(module, Map.new())).is_err()
+    }
+}

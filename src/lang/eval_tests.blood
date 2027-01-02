@@ -113,3 +113,65 @@ test "package glob combines anchored patterns without duplicates" {
     assert field(result[0].args, "headers") == .Some(.List([.Str("a.h")]))
     assert (try calls(m, [])).is_err()
 }
+
+test "namedImports_bareRuleAndConst_preserveScopeAndDiagnostics" {
+    let m = weld.lang.parser.parse_module("BUILD", """
+        load("rules.weld", generate, cfg)
+        generate(name: "demo", msg: cfg.label)
+        """)?
+    let rules = weld.lang.parser.parse_module("rules.weld", """
+        load("inner.weld", secret, extra)
+        const cfg = { label: "ok" }
+        const suffix = ".txt"
+        rule generate(msg: str) {
+            return ctx.actions.write(out: ctx.name + suffix, content: ctx.attrs.msg + secret)
+        }
+        """)?
+    let inner = weld.lang.parser.parse_module("inner.weld", "const secret = \"!\"\nconst extra = 0")?
+    let label = weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "demo" }
+    let owner = weld.model.label.ConfiguredLabel { target: label, config_id: "" }
+
+    let decls = calls(m, [rules.clone(), inner.clone()])?
+    let output = rule(rules, [inner.clone()], "generate", decls[0].args, owner)?
+
+    assert decls[0].name == "generate"
+    assert decls[0].module == "rules.weld"
+    assert field(output.calls[0].args, "content") == .Some(.Str("ok!"))
+    // Named imports must not leak transitively into callers.
+    let leak = weld.lang.parser.parse_module("BUILD", "load(\"rules.weld\", generate, cfg)\ntarget(secret)")?
+    assert (try calls(leak, [rules.clone(), inner])).is_err()
+    // Misspelled arg points to caller span with suggestion.
+    let bad = weld.lang.parser.parse_module("BUILD", "load(\"rules.weld\", generate, cfg)\ngenerate(name: \"d\", msgg: \"x\")")?
+    let err = try calls(bad, [rules])
+    assert err is .Err(d) && d.file == "BUILD" && d.hint == .Some("did you mean 'msg'?")
+}
+
+test "singleAlias_supportsMemberAndBareCall_localFnWins" {
+    let m = weld.lang.parser.parse_module("BUILD", """
+        load("rules.weld", build)
+        build(name: "bare")
+        target(v: build.ver)
+        """)?
+    let rules = weld.lang.parser.parse_module("rules.weld", "const ver = 3\nrule build() {}")?
+    let shadow = weld.lang.parser.parse_module("BUILD", "load(\"rules.weld\", build)\nfn build() { return build.ver }\ntarget(build())")?
+
+    let decls = calls(m, [rules.clone()])?
+    let shadowed = calls(shadow, [rules])?
+
+    assert decls[0].name == "build" && decls[0].module == "rules.weld"
+    assert field(decls[1].args, "v") == .Some(.Int(3))
+    assert field(shadowed[0].args, "0") == .Some(.Int(3))
+}
+
+test "singleLoad_bareConstant_resolvesWhenExported" {
+    let m = weld.lang.parser.parse_module("BUILD", "load(\"vals.weld\", ver)\ntarget(v: ver)")?
+    let vals = weld.lang.parser.parse_module("vals.weld", "const ver = 7")?
+    let missing = weld.lang.parser.parse_module("BUILD", "load(\"vals.weld\", ver)\ntarget(v: ver)")?
+    let empty = weld.lang.parser.parse_module("vals.weld", "const other = 1")?
+
+    let decls = calls(m, [vals])?
+    let err = try calls(missing, [empty])
+
+    assert field(decls[0].args, "v") == .Some(.Int(7))
+    assert err is .Err(d) && d.file == "BUILD" && d.message.contains("unknown name 'ver'")
+}

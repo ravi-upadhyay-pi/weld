@@ -51,3 +51,20 @@ test "diagnostic underlines characters instead of UTF-8 bytes" {
     assert rendered.contains("BUILD:2:3")
     assert rendered.contains(" |   ^\n")
 }
+
+test "load_namedAndAliasForms_parseExplicitly" {
+    let multi = parse_module("BUILD", "load(\"//rules/blood:defs.weld\", blood_binary, blood_test,)")?
+    let single = parse_module("BUILD", "load(\"blood.weld\", blood)")?
+
+    assert multi.items[0] is .Load { path: "//rules/blood:defs.weld", alias: "", symbols, .. }
+        && symbols == ["blood_binary", "blood_test"]
+    assert single.items[0] is .Load { path: "blood.weld", alias: "blood", symbols, .. } && symbols.is_empty()
+}
+
+test "load_invalidForms_failWithDiagnostics" {
+    for source in ["load(\"a.weld\")", "load(\"a.weld\",)", "load(\"a.weld\" a)", "load(\"a.weld\", *)", "load(\"a.weld\", a, a)"] {
+        assert (try parse_module("BUILD", source)).is_err()
+    }
+    let wildcard = try parse_module("BUILD", "load(\"a.weld\", *)")
+    assert wildcard is .Err(d) && d.message.contains("wildcard")
+}

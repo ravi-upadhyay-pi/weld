@@ -69,14 +69,37 @@ priv fn parse_load(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.D
     }
     advance(mut p)
     skip_newlines(mut p)
-    let _ = match_kind(mut p, .Comma)
+    expect_kind(mut p, .Comma, "expected ',' after module path in load(...)")?
     skip_newlines(mut p)
-    let alias = expect_ident(mut p, "expected module alias identifier in load(path, alias)")?
-    skip_newlines(mut p)
-    let _ = match_kind(mut p, .Comma)
-    skip_newlines(mut p)
+    let names: Vec<str> = []
+    while has_item(p, .RParen) {
+        if peek_kind(p) is .Star {
+            fail weld.lang.diag.diag_hint(
+                p.file
+                peek_span(p)
+                "wildcard imports are not supported in load(...)"
+                "list explicit symbol names, e.g. load(path, sym_a, sym_b)"
+            )
+        }
+        let name_span = peek_span(p)
+        let name = expect_ident(mut p, "expected symbol or module alias identifier in load(...)")?
+        if names.contains(name) {
+            fail weld.lang.diag.diag(p.file, name_span, "duplicate loaded symbol '$name'")
+        }
+        names.push(move name)
+        eat_item_sep(mut p, .RParen)?
+    }
+    if names.is_empty() {
+        fail weld.lang.diag.diag_hint(
+            p.file
+            peek_span(p)
+            "expected at least one symbol or module alias in load(...)"
+            "use load(path, alias) or load(path, sym_a, sym_b)"
+        )
+    }
     let end = expect_kind(mut p, .RParen, "expected ')' after load arguments")?
-    weld.lang.ast.Item.Load { path, alias, span: weld.lang.diag.Span.merge(start, end) }
+    let (alias, symbols): (str, Vec<str>) = if names.len() == 1 { (names[0].clone(), []) } else { ("", names) }
+    weld.lang.ast.Item.Load { path, alias, symbols, span: weld.lang.diag.Span.merge(start, end) }
 }
 
 priv fn parse_const(mut p: Parser) -> weld.lang.ast.Item fails { weld.lang.diag.Diagnostic } {

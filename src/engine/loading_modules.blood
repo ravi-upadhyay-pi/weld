@@ -27,15 +27,41 @@ priv fn visit(mut graph: Graph, roots: Map<str, str>, repo: weld.model.label.Rep
     graph.sources.insert(file.clone(), move source)
     let imports: Map<str, str> = Map.new()
     let aliases: Set<str> = Set.new()
+    let loaded_symbols: Set<str> = Set.new()
     for item in mut module.items {
-        if item is .Load { path, alias, span } {
-            if !aliases.insert(alias.clone()) { fail weld.error.msg("$file: duplicate load alias '$alias'") }
+        if item is .Load { path, alias, symbols, span } {
+            let names = symbols.clone()
+            if !alias.is_empty() {
+                if loaded_symbols.contains(alias) || !aliases.insert(alias.clone()) {
+                    fail diagnostic(graph, weld.lang.diag.diag(file, span, "duplicate load alias or symbol '$alias'"))
+                }
+            } else {
+                for sym in names {
+                    if aliases.contains(sym) || !loaded_symbols.insert(sym.clone()) {
+                        fail diagnostic(graph, weld.lang.diag.diag(file, span, "duplicate loaded symbol '$sym'"))
+                    }
+                }
+            }
             let (owner, name) = resolve(repo, rel, path)?
             let child = visit(mut graph, roots, owner, name, false)?
             if graph.hashes.get_view(child) is .Some(exports) {
-                for key in exports.keys_view() { imports.insert("$alias.$key", exports.get(key) ?? continue) }
+                if !alias.is_empty() {
+                    for key in exports.keys_view() { imports.insert("$alias.$key", exports.get(key) ?? continue) }
+                    if exports.lookup(alias) is .Some(hash) { imports.insert(alias.clone(), move hash) }
+                } else {
+                    for sym in names {
+                        let .Some(hash) = exports.lookup(sym) else {
+                            let d = weld.lang.diag.diag(file, span, "module '$path' does not export '$sym'")
+                            if weld.lang.diag.did_you_mean(sym, exports.keys_view()) is .Some(candidate) {
+                                d.hint = .Some("did you mean '$candidate'?")
+                            }
+                            fail diagnostic(graph, d)
+                        }
+                        imports.insert(sym.clone(), move hash)
+                    }
+                }
             }
-            item = .Load { path: child, alias: alias.clone(), span }
+            item = .Load { path: child, alias: alias.clone(), symbols: names, span }
         }
     }
     let cones = if build {

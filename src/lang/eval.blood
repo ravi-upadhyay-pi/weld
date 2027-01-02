@@ -125,7 +125,7 @@ priv fn State.expr(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.a
         .Str { value } => .Str(value.clone())
         .Ident { name } => {
             if vars.lookup(name) is .Some(v) { return v }
-            s.constant(modules, m, name, span, vars.keys_view())?
+            s.constant(modules, m, name, span, vars.keys_view(), true)?
         }
         .Interp { parts } => {
             let result = ""
@@ -157,7 +157,7 @@ priv fn State.expr(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.a
         .StructLit { name, fields } => s.record(modules, m, vars, name, fields, span, false)?
         .Field { target, name } => {
             if target.get().kind is .Ident { name: alias } && !vars.contains(alias) && loaded(modules, m, alias, span)? is .Some(module) {
-                return s.constant(modules, modules[module], name, span, [])?
+                return s.constant(modules, modules[module], name, span, [], false)?
             }
             member(m.file, span, s.expr(modules, m, vars, target.get())?, name)?
         }
@@ -233,14 +233,44 @@ priv fn path(file: str, e: weld.lang.ast.Expr) -> str fails { weld.lang.diag.Dia
     }
 }
 
+priv fn find_module(modules: [weld.lang.ast.Module], caller: str, file: str, span: weld.lang.diag.Span) -> u64 fails { weld.lang.diag.Diagnostic } {
+    for i in 0..modules.len() { if modules[i].file == file { return i } }
+    fail weld.lang.diag.diag(caller, span, "missing module '$file'")
+}
+
 priv fn loaded(modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, alias: str, span: weld.lang.diag.Span) -> Option<u64> fails { weld.lang.diag.Diagnostic } {
+    if alias.is_empty() { return .None }
     for item in m.items {
         if item is .Load { alias: id, path: file, .. } && id == alias {
-            for i in 0..modules.len() { if modules[i].file == file { return .Some(i) } }
-            fail weld.lang.diag.diag(m.file, span, "missing module '$file'")
+            return .Some(find_module(modules, m.file, file, span)?)
         }
     }
     .None
+}
+
+priv fn loaded_symbol(modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, span: weld.lang.diag.Span, include_alias: bool) -> Option<u64> fails { weld.lang.diag.Diagnostic } {
+    for item in m.items {
+        if item is .Load { path: file, alias, symbols, .. }
+            && (symbols.contains(name) || (include_alias && !alias.is_empty() && alias == name)) {
+            return .Some(find_module(modules, m.file, file, span)?)
+        }
+    }
+    .None
+}
+
+priv fn has_local_callable(m: weld.lang.ast.Module, name: str) -> bool {
+    for item in m.items {
+        if item is .FnDef { name: id, .. } && id == name { return true }
+        if item is .RuleDef { name: id, .. } && id == name { return true }
+    }
+    false
+}
+
+priv fn has_local_const(m: weld.lang.ast.Module, name: str) -> bool {
+    for item in m.items {
+        if item is .Const { name: id, .. } && id == name { return true }
+    }
+    false
 }
 
 priv fn State.enter(mut s: State, m: weld.lang.ast.Module, name: str, span: weld.lang.diag.Span) fails { weld.lang.diag.Diagnostic } {
@@ -249,7 +279,7 @@ priv fn State.enter(mut s: State, m: weld.lang.ast.Module, name: str, span: weld
     s.stack.push(move key)
 }
 
-priv fn State.constant(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, span: weld.lang.diag.Span, locals: [str]) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
+priv fn State.constant(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang.ast.Module, name: str, span: weld.lang.diag.Span, locals: [str], allow_loaded: bool) -> weld.model.provider.ProviderValue fails { weld.lang.diag.Diagnostic } {
     let names: Vec<str> = []
     for key in locals { names.push(key.clone()) }
     for item in m.items {
@@ -262,6 +292,17 @@ priv fn State.constant(mut s: State, modules: [weld.lang.ast.Module], m: weld.la
                 return v
             }
             names.push(id.clone())
+        }
+        if allow_loaded && item is .Load { symbols, .. } {
+            for sym in symbols { names.push(sym.clone()) }
+        }
+    }
+    if allow_loaded {
+        if loaded_symbol(modules, m, name, span, false)? is .Some(module) {
+            return s.constant(modules, modules[module], name, span, [], false)?
+        }
+        if loaded(modules, m, name, span)? is .Some(module) && has_local_const(modules[module], name) {
+            return s.constant(modules, modules[module], name, span, [], false)?
         }
     }
     fail unknown(m.file, span, name, names)
@@ -366,6 +407,11 @@ priv fn State.invoke(mut s: State, modules: [weld.lang.ast.Module], m: weld.lang
     let parts = name.split(".")
     if parts.len() == 2 && loaded(modules, m, parts[0], site.span)? is .Some(module) {
         return s.dispatch(modules, modules[module], parts[1], name, args, site, true)?
+    }
+    if parts.len() == 1 && !has_local_callable(m, name) {
+        if loaded_symbol(modules, m, name, site.span, true)? is .Some(module) {
+            return s.dispatch(modules, modules[module], name, name, args, site, true)?
+        }
     }
     s.dispatch(modules, m, name, name, args, site, false)?
 }

@@ -146,7 +146,7 @@ pub struct EnumVariant {
 /// Top-level declaration or `BUILD` statement in a parsed Weldlang file.
 @derive(Eq, Show)
 pub enum Item {
-    Load { path: str, alias: str, span: weld.lang.diag.Span }
+    Load { path: str, alias: str, symbols: Vec<str>, span: weld.lang.diag.Span }
     Const { name: str, ty: TypeRef, value: Expr, span: weld.lang.diag.Span }
     StructDef { name: str, fields: Vec<Param>, span: weld.lang.diag.Span }
     EnumDef { name: str, variants: Vec<EnumVariant>, span: weld.lang.diag.Span }

@@ -102,3 +102,45 @@ test "load_diamond_imports_preserve_macro_rule_origin" {
         assert package.targets.get("a")?.hash != package.targets.get("b")?.hash
     }
 }
+
+test "loadNamedSymbols_tracksPerSymbolConeHashes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.make_dir_all("/lib/rules")?
+        std.sys.write_text("/app/BUILD", """
+            load("@lib//rules:defs.weld", check, helper)
+            check(name: "ok")
+            target(name: "val", v: helper)
+            """)?
+        let path = "/lib/rules/defs.weld"
+        let repo = weld.model.label.RepoId.root()
+        std.sys.write_text(path, "const helper = 1\nconst other = 1\ntest_rule check() {}")?
+
+        let before = load(roots(), repo, "")?.targets.get("ok")?
+        std.sys.write_text(path, "const helper = 1\nconst other = 2\ntest_rule check() {}")?
+        let same = load(roots(), repo, "")?.targets.get("ok")?
+        std.sys.write_text(path, "const helper = 1\nconst other = 2\ntest_rule check() { return 1 }")?
+        let changed = load(roots(), repo, "")?.targets.get("ok")?
+
+        assert before.module == path && before.is_test
+        assert before.hash == same.hash
+        assert before.hash != changed.hash
+        assert load(roots(), repo, "")?.targets.get("val")?.call.args[1].1 == .Int(1)
+    }
+}
+
+test "loadNamedSymbols_missingOrDuplicate_failsWithDiagnostic" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/defs.weld", "rule alpha() {}\nrule beta() {}")?
+        std.sys.write_text("/app/other.weld", "rule alpha() {}")?
+        std.sys.write_text("/app/BUILD", "load(\"defs.weld\", alpa, beta)")?
+
+        let missing = try load(roots(), weld.model.label.RepoId.root(), "")
+        std.sys.write_text("/app/BUILD", "load(\"defs.weld\", alpha, beta)\nload(\"other.weld\", alpha)")?
+        let dup = try load(roots(), weld.model.label.RepoId.root(), "")
+
+        assert missing is .Err(e) && weld.error.format_error(e).contains("did you mean 'alpha'?")
+        assert dup is .Err(e) && weld.error.format_error(e).contains("duplicate")
+    }
+}
