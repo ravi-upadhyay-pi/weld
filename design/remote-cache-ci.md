@@ -52,7 +52,7 @@ In [recovery.blood](../engine/recovery.blood), Weld never assumes that a blob re
 On GitHub Actions, Weld pairs with two companion repositories:
 
 - [`ravi-upadhyay-pi/reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) — a standard REAPI v2 proxy backed by the GitHub Actions Cache API.
-- [`ravi-upadhyay-pi/setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) (`ravi-upadhyay-pi/setup-ci/weld@weld-v0.5.1`) — installs Weld, starts `reapi-cache` as a local sidecar, and restores/saves the `graph.db` snapshot.
+- [`ravi-upadhyay-pi/setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) (`ravi-upadhyay-pi/setup-ci/weld@weld-v0.6.0`) — installs Weld, starts `reapi-cache` as a local sidecar, and restores/saves the `graph.db` snapshot.
 
 Instead of uploading tens of thousands of tiny blobs as individual cache entries, `reapi-cache` packs small blobs into `96 MiB` packs grouped by `package_dir` alongside dedicated `:trees` chunks, and serves reads via coalesced HTTP `Range:` GETs (`512 KiB` max gap) with `--pack-validation=lazy`. On warm `graph.db` + cold CAS runs, `package_dir` packing achieved `97%` chunk utilization while staying well below GitHub Actions' `100` calls/min limit.
 

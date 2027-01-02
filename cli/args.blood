@@ -28,7 +28,7 @@ pub struct Options {
 
 /// Build, test, run and query Weld targets.
 @derive(cli.Command)
-@cli.Command(name: "weld", version: "0.5.1", after_help: "Targets: //:app, //pkg:name, :local, //pkg/..., //..., @repo//...")
+@cli.Command(name: "weld", version: "0.6.0", after_help: "Targets: //:app, //pkg:name, :local, //pkg/..., //..., @repo//...")
 priv struct Invocation {
     command: Command
     globals: Globals

@@ -8,7 +8,7 @@ Weld brings Bazel and Buck2's core superpowers — hermetic, cross-language buil
 | :---: | :---: | :---: | :---: |
 | Post-restart warm build<br>*(vs 7.61 s local Buck2, no RE — [details](#benchmarks-vs-buck2))* | Standalone native binary<br>*(vs 142.95 MiB Buck2)* | In-process Linux sandbox<br>*(+4.8 ms across 100 actions)* | Links only libc/libm<br>*(no JVM or Watchman)* |
 
-<sub>Early release (v0.5, Linux-first). Written in <a href="https://github.com/anomalyco/blood">Blood</a> (a compiled systems language). Local actions run unsandboxed on macOS and Windows. Items marked <code>*</code> are planned and not yet implemented.</sub>
+<sub>Early release (v0.6, Linux-first). Written in <a href="https://github.com/anomalyco/blood">Blood</a> (a compiled systems language). Local actions run unsandboxed on macOS and Windows. Items marked <code>*</code> are planned and not yet implemented.</sub>
 
 ## Install
 
@@ -18,7 +18,7 @@ Run the installer (resolves the latest release and checks `SHA256SUMS.txt` over 
 curl -fsSL https://raw.githubusercontent.com/ravi-upadhyay-pi/weld/main/install.sh | sh
 ```
 
-<sub>Installs to `~/.local/bin/weld` (add it to `PATH`, then verify with `weld --version`). Override with `curl -fsSL ... | WELD_VERSION=v0.5.1 WELD_INSTALL_DIR=/custom/bin sh`. Linux binaries are built on Ubuntu 24.04 (glibc). Once installed, manage tools — including `weld` itself — with `weld install` (REAPI remote execution, sparse external checkouts, and `weld source` / `upgrade` are on `main` ahead of the next release).</sub>
+<sub>Installs to `~/.local/bin/weld` (add it to `PATH`, then verify with `weld --version`). Override with `curl -fsSL ... | WELD_VERSION=v0.6.0 WELD_INSTALL_DIR=/custom/bin sh`. Linux binaries are built on Ubuntu 24.04 (glibc). Once installed, manage tools — including `weld` itself — with `weld install`, `weld source`, and `weld upgrade`.</sub>
 
 ## A quick tour
 
@@ -194,7 +194,7 @@ weld uninstall hello
 
 `--git` installs build inside a temporary directory and delete the entire clone and build cache immediately after installing (no stray daemon, no leftover scratch files). Reinstalls and uninstalls swap binaries atomically, refuse to overwrite hand-edited files without `--force`, and sweep old/orphaned bundles and empty state folders automatically. Planned\* opt-in `permissions` on `RunInfo` will sandbox installed binaries directly via `weld` (no separate wrapper binary).
 
-#### Software catalogs (`weld source`, on `main` / next release)
+#### Software catalogs (`weld source`)
 
 Register any Git repository (with an optional `--path` scoping discovery to a subdirectory's `BUILD` files, such as `packages`) as a Homebrew-tap-style package catalog — cloned sparse and blobless, with zero new rule schema. Discovery is powered directly by `weld cquery 'provider(RunInfo, //...) - provider(TestInfo, //...)'`, so any non-test, non-`_` target returning `RunInfo` (prebuilt SHA-256 download or build-from-source, with `select()` per OS/arch) is automatically searchable and installable from any directory:
 
@@ -291,7 +291,7 @@ Weld includes a standard REAPI v2 gRPC-over-HTTP/2 client supporting remote cach
 
 - **Build-without-the-Bytes (BwtB):** Remote hits return digests only and download bytes on demand (including individual projected files, and remote-to-remote BwtB via `FindMissingBlobs` so consecutive remote actions never bounce intermediates through the client).
 - **Per-producer eviction recovery:** If a cache drops a blob mid-build, Weld replays only that single producer inside the same invocation rather than failing the build — letting CI skip unchanged base layers without pinning evicted intermediates forever.
-- **GitHub Actions integration:** Pair with [`setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) (`ravi-upadhyay-pi/setup-ci/weld@weld-v0.5.1`) and [`reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) (packs tiny blobs into 96 MiB chunks inside GitHub's 10 GiB / 100 calls/min limits). On the 523-target TypeScript/Solid web app above (private, 1,014 tracked files), an incremental `v0.5.1` CI run built in **8.8 s** (1,522 cached, 413 executed; vs 98.1 s `v0.5.0` cold, 1,935 actions) and ran 15/15 tests in **16.9 s** (vs 47.4 s cold), adding **4.43 MiB** (0.07 MiB delta pack) to the 749.58 MiB cache.
+- **GitHub Actions integration:** Pair with [`setup-ci`](https://github.com/ravi-upadhyay-pi/setup-ci) (`ravi-upadhyay-pi/setup-ci/weld@weld-v0.6.0`) and [`reapi-cache`](https://github.com/ravi-upadhyay-pi/reapi-cache) (packs tiny blobs into 96 MiB chunks inside GitHub's 10 GiB / 100 calls/min limits). On the 523-target TypeScript/Solid web app above (private, 1,014 tracked files), an incremental `v0.5.1` CI run built in **8.8 s** (1,522 cached, 413 executed; vs 98.1 s `v0.5.0` cold, 1,935 actions) and ran 15/15 tests in **16.9 s** (vs 47.4 s cold), adding **4.43 MiB** (0.07 MiB delta pack) to the 749.58 MiB cache.
 
 > [!IMPORTANT]
 > TLS is powered by Blood's `pkg/tls`, which is **pre-alpha and unaudited**. For sensitive credentials or production environments, terminate TLS at a trusted local proxy/sidecar or stay on a private network. See [design/remote-cache-ci.md](design/remote-cache-ci.md).

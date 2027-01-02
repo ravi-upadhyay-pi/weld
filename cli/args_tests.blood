@@ -51,7 +51,7 @@ test "parse_native_help_lists_scoped_flags" {
     assert parse([])?.help.contains("build")
     assert parse(["build", "--help"])?.help.contains("--show-outputs")
     assert parse(["help", "install"])?.help.contains("--git")
-    assert parse(["--version"])?.help.trim() == "0.5.1"
+    assert parse(["--version"])?.help.trim() == "0.6.0"
 }
 
 test "parse_global_values_do_not_trigger_tail_forwarding" {
