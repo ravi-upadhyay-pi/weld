@@ -82,8 +82,16 @@ priv fn materialize_with(root: str, value: weld.model.action.ArtifactValue, path
     let stage_dir = std.path.join(parent, ".weld-$pid-$nonce")
     std.sys.Fs.make_dir_all(parent) catch { e => fail weld.error.from_io(parent, e) }
     std.sys.Fs.create_dir_mode(stage_dir, 0o700) catch { e => fail weld.error.from_io(stage_dir, e) }
-    defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
     let output = "$stage_dir/out"
+    let is_file = value is .File { .. }
+    defer {
+        if is_file {
+            let _ = try std.sys.Fs.remove(output)
+            if (try std.sys.Fs.remove(stage_dir)) is .Err(_) { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+        } else {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+        }
+    }
     let dirs: Set<str> = Set.new()
     let _ = dirs.insert(stage_dir.clone())
     populate(root, value, output, mut dirs)?
