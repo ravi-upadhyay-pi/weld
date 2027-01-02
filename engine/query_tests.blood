@@ -78,3 +78,37 @@ test "aquery_kind_prints_only_selected_actions" {
         assert result == "//app:my-test #0 test my-test-0\n"
     }
 }
+
+test "cquery_provider_filtersCompatibleTargetsAndRejectsOtherQueries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let other_os = if std.os.target() is .Linux { "@weld//os:macos" } else { "@weld//os:linux" }
+        std.sys.write_text("/app/defs.weld", """
+            rule tool(target_compatible_with: Vec<Dep> = []) {
+                let out = ctx.actions.write(out: "t", content: "x", executable: true)
+                return [DefaultInfo { outputs: [out] }, RunInfo { args: [out] }]
+            }
+            test_rule check() {
+                let out = ctx.actions.write(out: "c", content: "x", executable: true)
+                return [DefaultInfo { outputs: [out] }, RunInfo { args: [out] }, TestInfo { command: [out] }]
+            }
+            """)?
+        std.sys.write_text("/app/BUILD", """
+            repo("app")
+            load("defs.weld", d)
+            d.tool(name: "ok")
+            d.tool(name: "bad_os", target_compatible_with: ["$other_os"])
+            d.check(name: "t")
+            filegroup(name: "fg", srcs: ["BUILD"])
+            """)?
+        let roots: Map<str, str> = Map.new()
+        roots.insert("", "/app")
+
+        let cfg = weld.engine.plan.Config.new(Map.new(), [])?
+        let runnable = run(roots, "", "cquery", "provider(RunInfo, //...) - provider(TestInfo, //...)", cfg)?
+
+        assert runnable == "//:ok\n"
+        assert (try run(roots, "", "uquery", "provider(RunInfo, //...)", cfg)).is_err()
+        assert (try run(roots, "", "aquery", "provider(RunInfo, //...)", cfg)).is_err()
+    }
+}

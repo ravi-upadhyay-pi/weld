@@ -37,6 +37,7 @@ priv struct Query {
     pub pos: u64 = 0
     pub packages: Map<str, weld.engine.loading.Package> = Map.new()
     pub graph: Map<Key, Node> = Map.new()
+    pub analyzed: Map<weld.model.label.CanonicalLabel, (bool, Vec<str>)> = Map.new()
 }
 
 priv enum Value {
@@ -86,6 +87,11 @@ priv fn primary(mut q: Query) -> Value needs { std.sys.Fs } fails { weld.error.W
     let pattern = ""
     match name {
         "kind" => { pattern = word(mut q)?; expect(mut q, ",")? }
+        "provider" => {
+            if q.command != "cquery" { fail weld.error.msg("'provider()' is only supported in cquery, not ${q.command}") }
+            pattern = word(mut q)?
+            expect(mut q, ",")?
+        }
         "inputs" | "outputs" => {
             if q.command != "aquery" { fail weld.error.msg("'$name()' is only supported in aquery, not ${q.command}") }
         }

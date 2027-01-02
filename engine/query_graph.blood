@@ -15,6 +15,29 @@ priv struct Node {
 }
 
 priv fn select(mut q: Query, name: str, pattern: str, keys: Set<Key>) -> Value needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if name == "provider" {
+        let missing: Vec<weld.model.label.CanonicalLabel> = []
+        for key in keys.items_view() {
+            if !q.analyzed.contains(key.label) { missing.push(key.label.clone()) }
+        }
+        if !missing.is_empty() {
+            let plan = weld.engine.plan.analyze(q.roots, missing, q.config)?
+            for owner in plan.targets.keys_view() {
+                if owner.config_id != q.config.id { continue }
+                let result = plan.targets.get_view(owner) ?? continue
+                let names: Vec<str> = []
+                for (pname, _) in result.providers { names.push(pname.clone()) }
+                q.analyzed.insert(owner.target.clone(), (result.compatible, move names))
+            }
+        }
+        let matched: Set<Key> = Set.new()
+        for key in keys.items_view() {
+            if q.analyzed.get_view(key.label) is .Some(info) && info.0 && info.1.contains(pattern) {
+                let _ = matched.insert(key.clone())
+            }
+        }
+        return .Nodes(move matched)
+    }
     let matched: Set<Key> = Set.new()
     let paths: Set<str> = Set.new()
     let glob = walk.Glob.parse(pattern)
