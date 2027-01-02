@@ -164,46 +164,70 @@ priv fn fetch_blob(mut ch: grpc.Channel, client: Client, digest: weld.model.dige
     blob
 }
 
-priv fn upload_missing(mut ch: grpc.Channel, client: Client, root: str, mut inline_blobs: Map<weld.model.digest.Digest, Vec<u8>>, digests: [weld.model.digest.Digest], mut limit: Option<u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
+priv fn find_missing_on(mut ch: grpc.Channel, client: Client, digests: [weld.model.digest.Digest]) -> Vec<weld.model.digest.Digest>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { weld.error.WeldError } {
     let known: Set<weld.model.digest.Digest> = Set.new()
     let unique: Vec<weld.model.digest.Digest> = []
     for d in digests {
         if known.insert(d.clone()) { unique.push(d.clone()) }
     }
+    let missing: Vec<weld.model.digest.Digest> = []
+    let seen_missing: Set<weld.model.digest.Digest> = Set.new()
     let start: u64 = 0
     while start < unique.len() {
         let query = request(client.instance)
         let end = std.num.min(start + 2000, unique.len())
         for i in start..end { query.message(2, encode_digest(unique[i])) }
         let reply = unary(mut ch, client, "$CAS/FindMissingBlobs", query.view_of()) catch { e => fail rpc_error(e) }
-        let batch = request(client.instance)
-        let pending: Set<weld.model.digest.Digest> = Set.new()
         let r = reader(reply.payload)?
         while next_field(mut r, reply.payload)? is .Some(f) {
             if f.number() != 2 { continue }
             let d = decode_digest(f.payload(reply.payload))?
             if !known.contains(d) { fail weld.error.msg("REAPI requested an unrelated blob") }
-            let bytes = inline_blobs.remove(d) ?? weld.cache.local.get_bytes(root, d)?
-            let max = cached_limit(mut ch, client, mut limit)?
-            if d.size_bytes >= max {
-                stream_write(client, d, bytes)?
-            } else {
-                let item = proto.Writer.new()
-                item.message(1, encode_digest(d))
-                item.bytes(2, bytes)
-                if !pending.is_empty() && batch.len() + item.len() + 5 > max {
-                    flush_batch(mut ch, client, batch, mut pending)?
-                    batch = request(client.instance)
-                }
-                if !pending.insert(d.clone()) { fail malformed() }
-                batch.message(2, item.view_of())
-            }
+            if seen_missing.insert(d.clone()) { missing.push(move d) }
         }
-        if !pending.is_empty() { flush_batch(mut ch, client, batch, mut pending)? }
         start = end
     }
+    missing
+}
+
+/// Return the subset of `digests` absent from the remote CAS.
+pub fn Client.find_missing(client: Client, digests: [weld.model.digest.Digest]) -> Set<weld.model.digest.Digest>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
+    fails { weld.error.WeldError } {
+    let result: Set<weld.model.digest.Digest> = Set.new()
+    if digests.is_empty() { return result }
+    let ch = open(client)?
+    defer { ch.close() }
+    for d in find_missing_on(mut ch, client, digests)? { let _ = result.insert(d.clone()) }
+    result
+}
+
+priv fn upload_missing(mut ch: grpc.Channel, client: Client, root: str, mut inline_blobs: Map<weld.model.digest.Digest, Vec<u8>>, digests: [weld.model.digest.Digest], mut limit: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
+    fails { weld.error.WeldError } {
+    let missing = find_missing_on(mut ch, client, digests)?
+    let batch = request(client.instance)
+    let pending: Set<weld.model.digest.Digest> = Set.new()
+    for d in missing {
+        let bytes = inline_blobs.remove(d) ?? weld.cache.local.get_bytes(root, d)?
+        let max = cached_limit(mut ch, client, mut limit)?
+        if d.size_bytes >= max {
+            stream_write(client, d, bytes)?
+        } else {
+            let item = proto.Writer.new()
+            item.message(1, encode_digest(d))
+            item.bytes(2, bytes)
+            if !pending.is_empty() && batch.len() + item.len() + 5 > max {
+                flush_batch(mut ch, client, batch, mut pending)?
+                batch = request(client.instance)
+            }
+            if !pending.insert(d.clone()) { fail malformed() }
+            batch.message(2, item.view_of())
+        }
+    }
+    if !pending.is_empty() { flush_batch(mut ch, client, batch, mut pending)? }
 }
 
 /// Upload only missing blobs. Publish the action last, after every CAS write succeeds.

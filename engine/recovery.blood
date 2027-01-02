@@ -138,8 +138,10 @@ priv fn refresh_inputs(mut s: Session, ids: [weld.model.action.ArtifactId], mut 
 priv fn bytes_available(s: Session, key: weld.model.key.Key, value: weld.model.action.ArtifactValue) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { weld.error.WeldError } {
-    if s.deferred.get_view(key) is .Some(recipe) && !recipe.spec.local_only && s.client is .Some(client) {
-        return weld.cache.remote.hydrate(client, s.cas, value)?
+    if s.deferred.get_view(key) is .Some(recipe) && !recipe.spec.local_only {
+        if s.client is .Some(client) && weld.cache.remote.hydrate(client, s.cas, value)? { return true }
+        if recipe.remote && !s.exec_same_as_cache && s.exec_client is .Some(ec) && weld.cache.remote.hydrate(ec, s.cas, value)? { return true }
+        if s.client.is_some() || (recipe.remote && s.exec_client.is_some()) { return false }
     }
     weld.cache.local.available(s.cas, value)?
 }

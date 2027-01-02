@@ -78,3 +78,129 @@ test "ensure_bytes_nondeterministicRun_updatesValueAndReturnsTrue" {
         assert session.build.stats.evictions_recovered == 1 && session.build.stats.actions_executed == 1 && session.build.stats.cache_local_hits == 0
     }
 }
+
+priv fn serve_cas_blob(listener: std.os.Fd, expected: weld.model.digest.Digest, data: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(peer) = try std.sys.Net.accept(listener) else { return }
+    let .Ok(sock) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else { return }
+    defer { http.H2Socket.close(move sock) }
+    let deadline = std.sys.Clock.now().saturating_add(10000000000)
+    let paths: Map<u32, str> = Map.new()
+    loop {
+        let polled: Option<Option<http.H2StreamEvent>> = try sock.next_stream(deadline)
+        let .Some(ev) = move polled else { break }
+        let .Some(event) = move ev else { break }
+        let done_sid: Option<u32> = .None
+        match move event {
+            .Headers { stream: sid, headers, end_stream } => {
+                for h in headers {
+                    if std.text.from_utf8_lossy(h.name.view_of()) == ":path" {
+                        paths.insert(sid, std.text.from_utf8_lossy(h.value.view_of()))
+                    }
+                }
+                if end_stream { done_sid = .Some(sid) }
+            }
+            .Data { stream: sid, end_stream, .. } => if end_stream { done_sid = .Some(sid) }
+            _ => ()
+        }
+        let .Some(sid) = done_sid else { continue }
+        let path = paths.lookup(sid) ?? ""
+        let body = proto.Writer.new()
+        if path.ends_with("/GetCapabilities") {
+            let cc = proto.Writer.new()
+            cc.uint64(1, 1)
+            cc.uint64(4, 1048576)
+            body.message(1, cc.view_of())
+        } else if path.ends_with("/BatchReadBlobs") {
+            let item = proto.Writer.new()
+            let dg = proto.Writer.new()
+            dg.string(1, expected.sha256)
+            dg.uint64(2, expected.size_bytes)
+            item.message(1, dg.view_of())
+            if data is .Some(text) {
+                item.bytes(2, text)
+            } else {
+                let st = proto.Writer.new()
+                st.uint64(1, 5)
+                item.message(3, st.view_of())
+            }
+            body.message(1, item.view_of())
+        }
+        let .Ok(framed) = try grpc.frame_message(body.view_of(), .Identity, grpc.EnvelopeLimits.default()) else { return }
+        let _ = try sock.send_headers(sid, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+        let _ = try sock.send_data(sid, framed.view_of(), false)
+        let _ = try sock.send_trailers(sid, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
+        let _ = try sock.flush(deadline)
+    }
+}
+
+test "bytesAvailable_splitEndpoints_fallsBackToExecClient" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("weld-split-cas")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cas = "${temp.path()}/cas"
+        let digest = weld.model.digest.digest_bytes("from-exec")
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0)
+        let cache_l = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move cache_l)
+        let exec_l = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move exec_l)
+        let owner = weld.model.label.ConfiguredLabel {
+            target: weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "gen" },
+            config_id: "cfg",
+        }
+        let key = weld.model.key.Key.ActionExec { owner: owner.clone(), action_idx: 0 }
+        let spec = weld.model.action.ActionSpec { category: "gen", identifier: "gen", kind: .Write { content: "", executable: false }, outputs: [] }
+        let session = Session {
+            cas: cas.clone(), delta: weld.changes.Delta {}, offline: false, strict: .None,
+            client: .Some(weld.cache.reapi.Client.connect("grpc://127.0.0.1:${std.sys.Net.local_port(cache_l)?}", "", false)?),
+            exec_client: .Some(weld.cache.reapi.Client.connect("grpc://127.0.0.1:${std.sys.Net.local_port(exec_l)?}", "", false)?),
+            exec_same_as_cache: false,
+        }
+        session.deferred.insert(key.clone(), Recipe { spec, inputs: [], digest: digest.clone(), tsets: [], remote: true })
+
+        let res = scope {
+            let s1 = fork { serve_cas_blob(cache_l, digest, .None) }
+            let s2 = fork { serve_cas_blob(exec_l, digest, .Some("from-exec")) }
+            let out = try bytes_available(session, key, .File { digest: digest.clone(), executable: false })
+            std.tasks.Task.join_ok(move s1)
+            std.tasks.Task.join_ok(move s2)
+            out
+        }
+        let ok = res?
+
+        assert ok && weld.cache.local.find_blob(cas, digest.sha256, .Some(digest.size_bytes))?.is_some()
+    }
+}
+
+test "remoteFingerprint_ignoresLocalStrictCapability" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, weld.exec.sandbox.LinuxSandbox } {
+        let temp = std.r#test.TempDir.with_prefix("weld-rem-fp")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let owner = weld.model.label.ConfiguredLabel {
+            target: weld.model.label.CanonicalLabel { repo: weld.model.label.RepoId.root(), pkg: "", name: "gen" },
+            config_id: "cfg",
+        }
+        let spec = weld.model.action.ActionSpec {
+            category: "gen", identifier: "gen",
+            kind: .Run { cmd: weld.model.action.CmdSpec { parts: [.Literal("/bin/true")] }, env: [], cwd: .None, timeout_ms: .None },
+            outputs: [],
+        }
+        let target = weld.model.provider.AnalysisResult { label: owner.clone(), providers: [], actions: [spec.clone()], default_outputs: [], tsets: [] }
+        let plan = weld.engine.plan.Plan {}
+        plan.targets.insert(owner.clone(), target.clone())
+        let step = weld.engine.plan.Step { owner, index: 0, inputs: [] }
+        let db1 = weld.store.graph.open("${temp.path()}/a.db")?
+        defer { db1.close() }
+        let db2 = weld.store.graph.open("${temp.path()}/b.db")?
+        defer { db2.close() }
+        let ec = weld.cache.reapi.Client.connect("grpc://127.0.0.1:1", "", false)?
+        let s1 = Session { cas: "${temp.path()}/c1", delta: weld.changes.Delta {}, offline: false, strict: .Some(true), exec_client: .Some(ec.clone()), remote_platform: [("OS", "linux")] }
+        let s2 = Session { cas: "${temp.path()}/c2", delta: weld.changes.Delta {}, offline: false, strict: .Some(false), exec_client: .Some(ec), remote_platform: [("OS", "linux")] }
+        let opts = weld.cli.Options { command: "build" }
+
+        let w1 = prepare_step(mut s1, mut db1, Map.new(), step.clone(), spec.clone(), target.clone(), opts.clone(), plan)?
+        let w2 = prepare_step(mut s2, mut db2, Map.new(), step, spec, target, opts, plan)?
+
+        assert w1 is .Remote { pending: p1, .. } && w2 is .Remote { pending: p2, .. } && p1.digest == p2.digest
+    }
+}

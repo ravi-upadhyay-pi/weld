@@ -436,3 +436,64 @@ test "execute_resumesWithWaitExecution_hydratesStdout_andLeavesOutputLazy" {
         assert stats.0 && stats.1 && !stats.2 && stats.3 == 4
     }
 }
+
+priv fn serve_find_missing(listener: std.os.Fd, present: weld.model.digest.Digest) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(peer) = try std.sys.Net.accept(listener) else { return }
+    let .Ok(sock) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else { return }
+    defer { http.H2Socket.close(move sock) }
+    let deadline = deadline_after(10000)
+    let df = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default())
+    let body: Vec<u8> = []
+    let stream: u32 = 0
+    loop {
+        let polled: Option<Option<http.H2StreamEvent>> = try sock.next_stream(deadline)
+        let .Some(ev) = move polled else { return }
+        let .Some(event) = move ev else { return }
+        let done = false
+        match move event {
+            .Headers { stream: sid, end_stream, .. } => { stream = sid; done = end_stream }
+            .Data { stream: sid, bytes, end_stream } => {
+                stream = sid
+                let msgs: Vec<Vec<u8>> = []
+                let _ = try df.feed(bytes.view_of(), mut msgs)
+                if !msgs.is_empty() { body = msgs[0].clone() }
+                done = end_stream
+            }
+            _ => ()
+        }
+        if done { break }
+    }
+    let reply = proto.Writer.new()
+    let .Ok(r) = try reader(body.view_of()) else { return }
+    while (try next_field(mut r, body.view_of())) is .Ok(.Some(f)) {
+        if f.number() != 2 { continue }
+        let raw = f.payload(body.view_of())
+        let .Ok(d) = try decode_digest(raw) else { continue }
+        if d != present { reply.message(2, raw) }
+    }
+    send_grpc_messages(mut sock, stream, [reply.finish()], deadline)
+    let _: Option<Option<http.H2StreamEvent>> = try sock.next_stream(deadline_after(1000))
+}
+
+test "findMissing_returnsOnlyAbsentDigests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let have = weld.model.digest.digest_bytes("have")
+        let miss = weld.model.digest.digest_bytes("miss")
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = Client.connect("grpc://127.0.0.1:$port", "", false)?
+
+        assert client.find_missing([])?.is_empty()
+        let res = scope {
+            let server = fork { serve_find_missing(listener, have) }
+            let out = try client.find_missing([have.clone(), miss.clone(), miss.clone()])
+            std.tasks.Task.join_ok(move server)
+            out
+        }
+        let missing = res?
+
+        assert missing.len() == 1 && missing.contains(miss) && !missing.contains(have)
+    }
+}

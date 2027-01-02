@@ -207,8 +207,8 @@ priv fn validate(o: Options) fails { weld.error.WeldError } {
     check_choice("watcher", o.globals.watcher, ["auto", "os", "vcs"])?
     check_choice("sandbox", o.globals.sandbox, ["auto", "strict", "off"])?
     check_choice("persistence", o.globals.persistence, ["always", "on-demand", "on-success"])?
-    check_kv("remote-platform", o.globals.remote_platform, false)?
-    check_kv("remote-header", o.globals.remote_header, true)?
+    let _ = parse_kv_pairs("--remote-platform", o.globals.remote_platform, false)?
+    let _ = parse_kv_pairs("--remote-header", o.globals.remote_header, true)?
     if !o.globals.watcher.is_empty() && !o.watch { fail weld.error.msg("--watcher requires --watch") }
     if !o.globals.persistence.is_empty() && !(o.command == "build" || o.command == "test" || o.command == "run" || (o.command == "install" && !o.list)) {
         fail weld.error.msg("--persistence requires a build, test, run or install command")
@@ -227,23 +227,28 @@ priv fn check_choice(key: str, value: str, choices: Vec<str>) fails { weld.error
     if !value.is_empty() && !choices.contains(value) { fail weld.error.msg("invalid --$key value '$value': expected ${std.text.join(choices, " or ")}") }
 }
 
-priv fn check_kv(flag: str, items: Vec<str>, redact: bool) fails { weld.error.WeldError } {
+/// Parse non-empty `KEY=VALUE` CLI flags. When `redact` is true, values are never
+/// included in errors and keys must match lowercase gRPC metadata ASCII rules.
+pub fn parse_kv_pairs(flag: str, items: [str], redact: bool) -> Vec<(str, str)> fails { weld.error.WeldError } {
+    let pairs: Vec<(str, str)> = []
     for item in items {
         let idx = item.find("=") catch { _ => {
             let suffix = if redact { "" } else { " '$item'" }
-            fail weld.error.msg("invalid --$flag value$suffix: expected KEY=VALUE")
+            fail weld.error.msg("invalid $flag value$suffix: expected KEY=VALUE")
         } }
-        let key = item[0..idx]
-        let value = item[idx + 1..item.len()]
+        let key = item[0..idx].clone()
+        let value = item[idx + 1..item.len()].clone()
         if key.is_empty() || value.is_empty() {
-            fail weld.error.msg("invalid --$flag value: expected non-empty KEY=VALUE")
+            fail weld.error.msg("invalid $flag value: expected non-empty KEY=VALUE")
         }
         if redact {
             for i in 0..key.len() {
                 let b = key.byte(i)
                 let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
-                if !ok { fail weld.error.msg("invalid --$flag key '$key': expected lowercase ASCII [a-z0-9_.-]") }
+                if !ok { fail weld.error.msg("invalid $flag key '$key': expected lowercase ASCII [a-z0-9_.-]") }
             }
         }
+        pairs.push((key, value))
     }
+    pairs
 }
