@@ -8,7 +8,7 @@ and `weld test //...` runs do not require network access or prepopulated archive
 
 ## Clean checkout setup
 
-Requires Weld 0.4.0+, Node.js, and `npm` (or a pinned `npm-cli.js` verified via
+Requires Weld 0.5.0+, Node.js, and `npm` (or a pinned `npm-cli.js` verified via
 registry metadata when `npm` is not installed on `PATH`):
 
 ```sh
