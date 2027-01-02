@@ -7,7 +7,7 @@ All sizes use binary units (`KiB`, `MiB`, `GiB`). Every fixture is defined up fr
 ### Host, binaries, and fixtures
 
 - **Host:** Linux x86_64, `64` CPUs. Timing runs execute under `/tmp/` (`ext4`) or `/dev/shm` (`tmpfs`) to avoid IDE file-watcher `inotify` noise. Watchman was not installed, so Buck2 used `file_watcher = notify`.
-- **Binaries:** Buck2 `2026-12-25-4feec865` (`142.95 MiB` / `149,896,448 B`); official Weld `v0.5.1` Linux x86_64 release (`10.96 MiB` / `11,496,120 B`, **`13.04×` smaller**). `v0.5.0` CI release was `10.93 MiB`; rotated `v0.5.0` timing used pre-tag `b94230e` (`11.61 MiB`); `v0.5.1` timing used local `11.65 MiB`; async-trash runs used `5484f5b`/`b882656`.
+- **Binaries:** Buck2 `2026-12-25-4feec865` (`142.95 MiB` / `149,896,448 B`); official Weld `v0.6.0` Linux x86_64 release (`11.26 MiB` / `11,804,280 B`, **`12.70×` smaller**); `v0.5.1` release (`10.96 MiB` / `11,496,120 B`, **`13.04×` smaller**). `v0.5.0` CI release was `10.93 MiB`; rotated `v0.5.0` timing used pre-tag `b94230e` (`11.61 MiB`); `v0.5.1` timing used local `11.65 MiB` (and official `10.96 MiB` for the Vite comparison); async-trash runs used `5484f5b`/`b882656`.
 - **Sandbox asymmetry:** Buck2 runs local actions **unsandboxed** in place. Weld runs with its native strict sandbox enabled by default (except `rustc_mixed`, where both ran unsandboxed).
 - **Post-restart semantics:** Without remote execution, Buck2 re-runs **all** actions after `buck2 kill`. Weld reloads `graph.db` and executes `0` actions on warm restart.
 
@@ -20,6 +20,7 @@ All sizes use binary units (`KiB`, `MiB`, `GiB`). Every fixture is defined up fr
 | `rustc_mixed` | `201` / multi | Real `rustc 1.101.0` crates: `100`-deep, hub, `20` mid, `79` wide, `1` bin. | Daemon; **both `off`**. | Weld post-cold; Buck2 post-edits. |
 | `rust_100x_rebuilds` | `10` crates | `80` fns/lib, `debuginfo=2`; `100` rotating edits `lib0..lib2`. | `cargo 1.101.0` vs Weld `v0.5.0`. | — |
 | `scale_10k` / `scale_25k` | `10k` / `100`, `25k` / `250` | `100` tgts/pkg; full `//...`, `uquery`, and 1-pkg subset. | Weld `v0.5.1` daemon & `nd`. | Post-cold & post-inc (`VmHWM`). |
+| `kids-learning` (vs Vite) | `~523` (`11` libs) | SolidJS v2 + TS app (`54` `.ts`, `49` `.tsx`, `37` `.css`, `851` static/asset files; `15` tests excluded). | Vite `8.4.6` vs Weld `v0.5.1` daemon & `nd` (default sandbox). | — |
 
 ## What Buck2 / Bazel does
 
@@ -99,7 +100,38 @@ For `N = 100` tests, `S = 15 s` shared startup, `T = 5 s`/test (see [batched-act
 | Tier | Targets | Status | Profile |
 | --- | --- | --- | --- |
 | Small CLI / lib | `10–200` | Measured | `24–88 MiB` RSS; `1–61 MiB` disk; `11–68 ms` warm. |
-| Webapp (`kids-learning`) | `~523` | Measured | `525.5 MiB` single-config frontier; `8.8 s` warm CI build. |
+| Webapp (`kids-learning`) | `~523` | Measured | `322.93 MiB` `build //...` frontier (`525.5 MiB` pre-strip); `8.8 s` warm CI build. |
 | Medium OSS | `1,500` | Measured | `65.5 MiB` RSS; `13.7 MiB` cold disk; `245 ms` post-restart. |
 | Large OSS | `10,000–25,000` | Measured | `180–440 MiB` RSS; `45–112.5 MiB` `graph.db`. |
 | Hyperscale public monorepo (millions of files) | `100k–1M+` | Estimated | Full `//...` would need `~1.8–18 GiB+` RAM plus virtual FS (e.g. EdenFS) and RBE; Weld targets `<= 50k` targets first. |
+
+### 9. `rules-rolldown` vs Vite `8.4.6` (`kids-learning`, measured)
+
+Isolated `/tmp/` comparison on the `kids-learning` SolidJS v2 + TypeScript app (`54` `.ts`, `49` `.tsx`, `37` `.css`, `617` `.mp3`, `219` `.webp`, `9` `.json`, `3` `.wasm`, `1` `.woff2`, `1` `.png`, `1` `.html`; `15` test files excluded; `11` `rolldown_lib` targets with `4` using `prebundle: true`, `3` `asset_dir` targets, and `//:site`). Both used matching flags (`base: "./"`, `target: "safari15.6"`, `minify: true`, `sourcemap: false`, DOM mode) and `solid-js 2.0.6` / `@solidjs/web 2.0.6`. Host load average was `6.23 → 3.02`.
+
+- **Toolchains:** Vite `8.4.6` (using Rolldown `1.6.0` natively) + `@solidjs/vite-plugin 3.0.1` (default native `@solidjs/compiler 2.0.5`, Babel-free) + `typescript 5.9.3` (with `allowImportingTsExtensions: true`) vs official Weld `v0.5.1` (`10.96 MiB`, default Linux Landlock sandbox) + `rules-rolldown` + `@rolldown_plugin_solid` (`@solidjs/compiler-wasm32-wasi 2.0.5` inside Node).
+- **Output parity:** Identical **`866` files** (`38.62 MiB` apparent: `40,500,173 B` Vite vs `40,500,980 B` Weld; `40.50 MiB` / `42,463,232 B` allocated for both). JS: `275.70 KiB` (`87.53 KiB` gzip) Vite vs `279.79 KiB` (`88.77 KiB` gzip) Weld. CSS: `103.57 KiB` (`21.55 KiB` gzip) Vite vs `100.33 KiB` (`20.30 KiB` gzip) Weld.
+- **Type-check scope (`ValidationInfo`):** Verified empirically by injecting a `TS2322` error in `app/main.tsx`: `weld build //:site` exited `0` (Weld executes `ValidationInfo` only on requested targets, not transitive dependencies), whereas `weld build //app:web` exited `1`. Rows marked **+ TC** therefore compare `tsc --noEmit && vite build` (non-incremental `tsc`) against `weld build //:site <all 11 rolldown_lib targets>` (or `//:site //app:web` for entry edits).
+- **Clean-build definition:** Rust toolchains stayed warm; one source file in each of the `11` `rolldown_lib` targets plus the asset-copy script in `site.weld` were invalidated (`16` actions for `//:site`, `64` with TC). Medians of `n = 5` runs (`n = 3` for Weld clean daemon, clean code-only, and clean + TC).
+
+| Workload | Vite `8.4.6` (ms) | Weld `v0.5.1` daemon (ms) | Weld `nd` (ms) | Actions (daemon) | Ratio (daemon) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Clean app build (no TC, code + assets) | **`1,223.90`** | `7,103.42` | `7,148.91`\* | `16` | **Vite `5.80×`** |
+| Clean app build + TC | **`3,622.88`** | `9,154.38` | `9,304.21` | `64` | **Vite `2.53×`** |
+| Warm no-op (no TC) | **`1,305.40`** | `1,847.19` | `2,355.89` | `0` (`1,647` hits) | **Vite `1.42×`** |
+| Warm no-op + TC | `3,622.88`† | **`1,938.14`** | `2,192.01` | `0` (`1,791` hits) | **Weld `1.87×`** |
+| 1-file edit — entry (`app/main.tsx`, no TC) | **`1,341.23`** | `4,440.53`‡ | `4,517.92`‡ | `2` | **Vite `3.31×`** |
+| 1-file edit — entry + TC | **`3,622.88`**† | `4,550.97` | — | `6` | **Vite `1.26×`** |
+| 1-file edit — leaf (`BoardRouter.tsx`, no TC) | **`1,283.22`** | `4,932.58`‡ | `4,810.97`‡ | `4` | **Vite `3.84×`** |
+| 1-file edit — leaf + TC | **`3,622.88`**† | `7,061.63` | — | `12` | **Vite `1.95×`** |
+
+*\*Code-only `nd` (excluding the `6` asset-copy actions): `6,267.35 ms` (`10` actions), or `7,263.53 ms` with TC (`58` actions). Standalone `tsc --noEmit` median was `2,398.66 ms`; `rolldown-typecheck` added `+2,050.96 ms` on clean builds, `+110.44 ms` on entry edits, and `+2,129.05 ms` on leaf edits.*
+*†Measured `tsc --noEmit && vite build` baseline (`tsc` ran non-incrementally without `--incremental`; Vite rebuilds the full bundle on no-op).*
+*‡Bimodal across the 5 samples under host load (e.g., entry edit `4.38–5.83 s` daemon, `4.46–5.90 s` `nd`).*
+
+**Disk:** Vite `node_modules` is **`114.50 MiB`** allocated (`3,080` files, including `11.27 MiB` of unused `@babel` + `@solidjs/babel-plugin` peer deps; excludes system Node/`npm` and holds no cross-restart build cache). The copied Weld `weld-out/` held **`3.88 GiB`** (`3.59 GiB` CAS, `408.72 MiB` `gen/`, `92.39 MiB` `graph.db`, `11.43 MiB` `repos/`) after `clean --stale 0` because it retained two historical config prefixes; as detailed in [storage-and-frontier.md](storage-and-frontier.md), the pruned single-config `build //...` frontier (with stripped Rust CLIs) is **`322.93 MiB`** (`4,760` blobs, dominated by hermetic `node` `121.07 MiB`, `toolchain_runner` `57.58 MiB`, and `rolldown-typecheck` `30.45 MiB`).
+
+**Where the extra time goes (not the sandbox):**
+1. **Sandbox overhead is ~2% (`~96 ms`):** A single `--no-daemon --sandbox off` entry-edit diagnostic (`n = 1`) ran in `4,421.57 ms` (`3,665 ms` internal) vs the `4,517.92 ms` (`3,733 ms` internal) Landlock median.
+2. **`1,847 ms` daemon warm no-op on `0` actions:** `1,406 ms` median inside the daemon plus `~441 ms` client/IPC overhead across `1,647` cached actions (vs `62.15 ms` on `mixed_1500_unique`) — the largest remaining engine-side bottleneck to profile.
+3. **`~2.6 s` for 2 actions on an entry edit:** `@rolldown_plugin_solid` spawns Node + `@solidjs/compiler-wasm32-wasi` out-of-process per action (whereas Vite 8 runs native `@solidjs/compiler 2.0.5` in-process inside Rolldown `1.6.0`), plus `site` merges `866` static asset files (`40.50 MiB` allocated).

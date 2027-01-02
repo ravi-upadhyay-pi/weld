@@ -4,9 +4,9 @@
 
 Weld brings Bazel and Buck2's core superpowers — hermetic, cross-language builds, content-addressed caching, early cutoff, and REAPI v2 remote caching and execution — into one standalone ~11 MiB native binary. Unlike daemon-only engines whose graph lives strictly in volatile RAM, Weld saves its dependency graph and Git baseline to SQLite so restarted laptops and ephemeral CI runners skip cold re-analysis and local re-execution without an external remote-execution cluster.
 
-| **245 ms** | **10.96 MiB** | **~48 µs/action** | **0 external daemons** |
+| **245 ms** | **11.26 MiB** | **~48 µs/action** | **0 external daemons** |
 | :---: | :---: | :---: | :---: |
-| Post-restart warm build<br>*(vs 7.61 s local Buck2, no RE — [details](#benchmarks-vs-buck2))* | Standalone native binary<br>*(vs 142.95 MiB Buck2)* | In-process Linux sandbox<br>*(+4.8 ms across 100 actions)* | Links only libc/libm<br>*(no JVM or Watchman)* |
+| Post-restart warm build<br>*(vs 7.61 s local Buck2, no RE — [details](#benchmarks-vs-buck2))* | Standalone native binary<br>*(v0.6.0 vs 142.95 MiB Buck2)* | In-process Linux sandbox<br>*(+4.8 ms across 100 actions)* | Links only libc/libm<br>*(no JVM or Watchman)* |
 
 <sub>Early release (v0.6, Linux-first). Written in <a href="https://github.com/anomalyco/blood">Blood</a> (a compiled systems language). Local actions run unsandboxed on macOS and Windows. Items marked <code>*</code> are planned and not yet implemented.</sub>
 
@@ -304,7 +304,7 @@ Measured on Linux x86_64 (64 CPUs, `/tmp/` `ext4` unless noted) against Buck2 `2
 
 | Metric | Buck2 | Weld | Ratio |
 | --- | ---: | ---: | --- |
-| Release binary (Linux x86_64) | 142.95 MiB | **10.96 MiB** | 13.0× smaller |
+| Release binary (Linux x86_64) | 142.95 MiB | **11.26 MiB** (v0.6.0) | 12.7× smaller |
 | 100-target cold (daemon + build) | 278 ms | **160 ms** | 1.7× faster |
 | 100-target daemon 1-file inc (5 tgts) | 71 ms | **63 ms** | 1.1× faster |
 | 1,500-target mixed cold (`ext4` / `tmpfs`) | 7,789 / 7,000 ms | **5,905 / 5,182 ms** † | 1.3× / 1.4× faster |
@@ -321,7 +321,7 @@ Measured on Linux x86_64 (64 CPUs, `/tmp/` `ext4` unless noted) against Buck2 `2
 
 **Where Buck2 still leads:** hot-daemon warm no-ops and wide-fan-in leaf edits (Buck2 runs in-place without input staging), 201-crate Rust compile latency — both cold and incremental edits (e.g., settled leaf 337 vs 398 ms, hub 732 vs 1,069 ms, deep tip 786 vs 1,902 ms; Weld does not do `.rmeta` pipelining yet), Starlark ecosystem maturity, and hyperscale monorepo tooling such as EdenFS.
 
-<sub>Full methodology, unrounded figures, back-to-back vs settled Rust runs, and scaling tables: [design/benchmarks.md](design/benchmarks.md).</sub>
+<sub>Full methodology, unrounded figures, back-to-back vs settled Rust runs, scaling tables, and the `rules-rolldown` vs Vite 8.4.6 benchmark: [design/benchmarks.md](design/benchmarks.md).</sub>
 
 ## Supported languages & package generators
 
@@ -345,6 +345,10 @@ weld run @weld_rules//rules/rust:sync -- third_party/rust  # resolves Cargo.toml
 weld run @weld_rules//rules/go:sync -- third_party/go      # reads go.mod + go.sum
 weld run @weld_rules//rules/npm:sync -- third_party/npm    # resolves package.json
 ```
+
+See [design/guides.md](design/guides.md) for copy-paste starter layouts covering **React + TypeScript (`rules-rolldown` + npm)**, **Rust + Cargo**, and **Blood** (including the workaround for Tailwind CSS, which is not built in to `rules-rolldown` — plain CSS and CSS Modules use native `lightningcss`).
+
+**Showcase — `rules-rolldown` vs native Vite 8.4.6 (honest baseline):** On a real 523-target SolidJS v2 + TypeScript app (`866` output files, `40.50 MiB` allocated, identical output parity), [`rules-rolldown`](https://github.com/ravi-upadhyay-pi/rules-rolldown) eliminates `node_modules` (`114.50 MiB`), runs hermetic sandboxed builds, checks types with parallel `rolldown-typecheck` (`+2.05 s` clean vs `tsc --noEmit` `+2.40 s`), and cuts warm CI to `8.8 s` (`4.43 MiB` cache delta; `322.93 MiB` pruned single-config frontier incl. hermetic Node and stripped Rust CLIs). On single-app local rebuilds today, **Vite 8.4.6 wins** (`1.22 s` clean vs `7.10 s` Weld daemon; `1.34 s` entry edit vs `4.44 s`; `1.31 s` warm no-op vs `1.85 s`, though Weld beats non-incremental `tsc --noEmit && vite build` on warm no-op: `1.94 s` vs `3.62 s`) — driven by two known bottlenecks rather than sandboxing (`~96 ms`): a `1.85 s` warm no-op baseline across `1,647` cached actions and per-action Node + WASI SolidJS compiler spawns (Vite 8 runs Rolldown 1.6.0 + native `@solidjs/compiler` in-process). Full table and caveats: [design/benchmarks.md](design/benchmarks.md#9-rules-rolldown-vs-vite-846-kids-learning-measured).
 
 ## Build from source
 
@@ -373,4 +377,5 @@ weld --locked test //...
 | [design/workspaces-and-deps.md](design/workspaces-and-deps.md) | Unified root `BUILD`, `git_dep`, `BUILD.lock`, `weld ws`, override precedence |
 | [design/weldlang.md](design/weldlang.md) | Embedded typed language, static phase separation, per-symbol BLAKE3 hashing |
 | [design/install-and-services.md](design/install-and-services.md) | `weld install`, software catalogs, planned\* sandboxed CLIs, unified `RunInfo` services, and `age` secrets |
-| [design/benchmarks.md](design/benchmarks.md) | Full benchmark fixtures, scaling tables, real-world workflow framing |
+| [design/guides.md](design/guides.md) | Copy-paste starter guides for React + TypeScript (`rules-rolldown`), Rust, and Blood |
+| [design/benchmarks.md](design/benchmarks.md) | Full benchmark fixtures, `rules-rolldown` vs Vite 8.4.6, scaling tables, real-world framing |
