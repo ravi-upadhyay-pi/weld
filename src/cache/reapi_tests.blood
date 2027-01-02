@@ -88,3 +88,74 @@ test "REAPI rejects top-level output symlinks including deprecated fields" {
         assert hit.is_err()
     }
 }
+
+priv fn serve_single_write(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(peer) = try std.sys.Net.accept(listener) else { return 0 }
+    let cfg = http.H2Config.streaming()
+    cfg.max_streams = 1
+    let .Ok(sock) = try http.H2Socket.accept(move peer, cfg) else { return 0 }
+    defer { http.H2Socket.close(move sock) }
+    let deframer = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default())
+    let stream: u32 = 0
+    let received: u64 = 0
+    let done = false
+    let deadline = deadline_after(10000)
+    while !done {
+        let polled: Option<Option<http.H2StreamEvent>> = try sock.next_stream(deadline)
+        let .Some(ev) = move polled else { return 0 }
+        let .Some(event) = move ev else { break }
+        match move event {
+            .Headers { stream: sid, end_stream, .. } => {
+                stream = sid
+                done = end_stream
+            }
+            .Data { stream: sid, bytes, end_stream } => {
+                if !end_stream && !bytes.is_empty() {
+                    let _ = try sock.release_stream_capacity(sid, bytes.len())
+                }
+                let msgs: Vec<Vec<u8>> = []
+                let _ = try deframer.feed(bytes.view_of(), mut msgs)
+                for msg in msgs {
+                    let .Ok(data) = try field_bytes(msg.view_of(), 10) else { continue }
+                    received += data.len()
+                }
+                done = end_stream
+            }
+            .Reset { .. } => return 0
+            _ => ()
+        }
+    }
+    let reply = proto.Writer.new()
+    reply.uint64(1, received)
+    let .Ok(framed) = try grpc.frame_message(reply.view_of(), .Identity, grpc.EnvelopeLimits.default()) else { return 0 }
+    let _ = try sock.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+    let _ = try sock.send_data(stream, framed.view_of(), false)
+    let _ = try sock.send_trailers(stream, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
+    let _ = try sock.flush(deadline)
+    let _: Option<Option<http.H2StreamEvent>> = try sock.next_stream(deadline_after(1000))
+    received
+}
+
+test "streamWrite_largerThanWindow_drainsCreditAndCompletes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = Client.connect("grpc://127.0.0.1:$port", "", false)?
+        let size: u64 = 10 * 1024 * 1024
+        let payload = std.bytes.Bytes.with_capacity(size)
+        let block = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        while payload.len() < size { payload.push_bytes(block.view_of()) }
+        let digest = weld.model.digest.digest_bytes(payload.view_of())
+
+        let (written, received) = scope {
+            let server = fork { serve_single_write(listener) }
+            let written = try stream_write(client, digest, payload.view_of())
+            (written, std.tasks.Task.join_ok(move server))
+        }
+
+        written?
+        assert received == size
+    }
+}

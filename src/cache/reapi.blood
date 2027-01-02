@@ -4,6 +4,9 @@ priv const API: str = "/build.bazel.remote.execution.v2"
 priv const CAS: str = "/build.bazel.remote.execution.v2.ContentAddressableStorage"
 priv const STREAM: str = "/google.bytestream.ByteStream"
 priv const BATCH_LIMIT: u64 = 2097152
+priv const STREAM_CHUNK_BYTES: u64 = 262144
+priv const STREAM_CONNECT_MS: u64 = 10000
+priv const STREAM_IDLE_MS: u64 = 30000
 
 pub struct Client {
     url: str
@@ -129,7 +132,7 @@ pub fn Client.upload_action_result(client: Client, key: weld.model.digest.Digest
             if !upload.blobs.contains(d) { fail weld.error.msg("REAPI requested an unrelated blob") }
             let bytes = upload.trees.remove(d) ?? weld.cache.local.get_bytes(root, d)?
             if d.size_bytes >= limit {
-                stream_write(mut ch, client.instance, d, bytes)?
+                stream_write(client, d, bytes)?
             } else {
                 let item = proto.Writer.new()
                 item.message(1, encode_digest(d))
@@ -234,28 +237,123 @@ priv fn stream_read(mut ch: grpc.Channel, instance: str, digest: weld.model.dige
     .Some(data.into_vec())
 }
 
-priv fn stream_write(mut ch: grpc.Channel, instance: str, d: weld.model.digest.Digest, bytes: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { weld.error.WeldError } {
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(ms * 1000000)
+}
+
+priv fn wall_now_ns() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    if t.ns > 0 { t.ns.to_u64() } else { 0 }
+}
+
+priv fn fetch_error(err: http.FetchError) -> weld.error.WeldError {
+    let text = ""
+    err.show(mut text)
+    weld.error.msg("REAPI transport error: $text")
+}
+
+priv fn h2_error(err: http.H2Error) -> weld.error.WeldError {
+    let text = ""
+    err.show(mut text)
+    weld.error.msg("REAPI HTTP/2 error: $text")
+}
+
+priv fn poll_stream_step(mut sock: http.H2Socket, mut state: grpc.CallState, stream: u32, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
+    let polled = sock.poll_stream(deadline) catch {
+        http.H2Error { stream: sid, code } => fail h2_error(http.H2Error { stream: sid, code })
+        err => fail fetch_error(err)
+    }
+    let ev = match move polled {
+        .Event(event) => move event
+        .Progress => return
+        .Timeout => fail weld.error.msg("REAPI upload timed out")
+        .Eof => fail weld.error.msg("REAPI connection closed")
+    }
+    match move ev {
+        .Headers { stream: sid, headers, end_stream } => {
+            if sid != stream { return }
+            if end_stream {
+                state.apply_trailers_only(grpc.parse_trailers_only(headers) catch { e => fail rpc_error(e) })
+            } else {
+                let head = grpc.parse_response_headers(headers) catch { e => fail rpc_error(e) }
+                state.apply_initial_headers(move head) catch { e => fail rpc_error(e) }
+            }
+        }
+        .Data { stream: sid, bytes, end_stream } => {
+            if sid != stream { return }
+            let n = bytes.len()
+            if !state.is_finished() {
+                state.feed_data(bytes.view_of()) catch { e => fail rpc_error(e) }
+            }
+            if n > 0 { sock.release_stream_capacity(sid, n) catch { e => fail h2_error(e) } }
+            if end_stream { state.apply_end_without_trailers() }
+        }
+        .Trailers { stream: sid, trailers } => {
+            if sid != stream { return }
+            state.apply_trailers(grpc.parse_trailers(trailers) catch { e => fail rpc_error(e) })
+        }
+        .Reset { stream: sid, code } => {
+            if sid == stream { state.fail_stream(grpc.Status.h2_reset(code)) }
+        }
+        .GoAway { last, code } => {
+            if code != 0 || stream > last {
+                state.fail_stream(if code == 0 { grpc.Status.unavailable("connection draining") } else { grpc.Status.h2_reset(code) })
+            }
+        }
+        .Informational { .. } => ()
+    }
+}
+
+/// Stream a blob over a dedicated HTTP/2 socket so `WINDOW_UPDATE` frames are
+/// read via `poll_stream` whenever send credit is exhausted (`grpc.Channel.send`
+/// only writes and cannot pump credit on single-stream servers).
+priv fn stream_write(client: Client, d: weld.model.digest.Digest, bytes: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    let parsed = http.parse_url(client.url) catch { _ => fail weld.error.msg("invalid REAPI endpoint '${client.url}'") }
+    let authority = if parsed.port != 0u16 && parsed.port != 80u16 { "${parsed.host}:${parsed.port}" } else { parsed.host.clone() }
+    let sock = provide { http.DnsLookup } {
+        http.H2Socket.connect(parsed, http.H2Policy { allow_http: true, allow_private_ips: true }, tls.TrustStore.new(), http.H2Config.streaming(), deadline_after(STREAM_CONNECT_MS)) catch { e => fail fetch_error(e) }
+    }
+    defer { http.H2Socket.close(move sock) }
+    let headers = grpc.request_headers("$STREAM/Write", "http", authority, grpc.CallOptions {}, wall_now_ns()) catch { e => fail rpc_error(e) }
+    let stream = sock.open_stream(move headers, false) catch { e => fail h2_error(e) }
+    sock.flush(deadline_after(STREAM_IDLE_MS)) catch { e => fail fetch_error(e) }
+    let limits = grpc.EnvelopeLimits.default()
+    let state = grpc.CallState.new(stream, std.u64.MAX, .Identity, limits, 64, 8388608)
     let nonce = std.sys.Random.bytes(16) catch { _ => fail weld.error.msg("REAPI upload id unavailable") }
-    let name = resource(instance, "uploads/${weld.model.digest.sha256_hex(nonce)}/", d)
-    let (tx, rx) = ch.client_stream("$STREAM/Write", grpc.CallOptions {}) catch { e => fail rpc_error(e) }
-    defer { ch.release(rx) }
+    let name = resource(client.instance, "uploads/${weld.model.digest.sha256_hex(nonce)}/", d)
     let offset: u64 = 0
-    while offset < bytes.len() {
-        let end = std.num.min(offset + 262144, bytes.len())
+    let done = false
+    while !done && !state.is_finished() {
+        let end = std.num.min(offset + STREAM_CHUNK_BYTES, bytes.len())
+        done = end == bytes.len()
         let req = request(name)
         req.uint64(2, offset)
-        req.bool(3, end == bytes.len())
+        req.bool(3, done)
         req.bytes(10, bytes[offset..end])
-        if end == bytes.len() {
-            ch.send_last(tx, req.view_of()) catch { e => fail rpc_error(e) }
-        } else {
-            ch.send(tx, req.view_of()) catch { e => fail rpc_error(e) }
+        let framed = grpc.frame_message(req.view_of(), .Identity, limits) catch { e => fail rpc_error(e) }
+        let sent: u64 = 0
+        while sent < framed.len() && !state.is_finished() {
+            if sock.send_credit(stream) <= 0 {
+                let wait_deadline = deadline_after(STREAM_IDLE_MS)
+                while sock.send_credit(stream) <= 0 && !state.is_finished() {
+                    poll_stream_step(mut sock, mut state, stream, wait_deadline)?
+                }
+                if state.is_finished() { break }
+            }
+            let step = std.num.min(sock.send_credit(stream).to_u64(), framed.len() - sent)
+            sock.send_data(stream, framed[sent..sent + step], done && sent + step == framed.len()) catch { e => fail h2_error(e) }
+            sock.flush(deadline_after(STREAM_IDLE_MS)) catch { e => fail fetch_error(e) }
+            sent += step
         }
         offset = end
     }
-    let reply = ch.recv(rx) catch { e => fail rpc_error(e) }
-    let .Some(response) = reply else { fail malformed() }
-    let more = ch.recv(rx) catch { e => fail rpc_error(e) }
-    if more.is_some() || number_field(response, 1)? != d.size_bytes { fail weld.error.msg("incomplete REAPI upload") }
+    let reply_deadline = deadline_after(STREAM_IDLE_MS)
+    while !state.is_finished() {
+        poll_stream_step(mut sock, mut state, stream, reply_deadline)?
+    }
+    if state.terminal_status() is .Some(st) && !(st.code is .Ok) { fail rpc_error(st) }
+    let .Some(response) = state.take_message() else { fail malformed() }
+    if state.take_message().is_some() || number_field(response, 1)? != d.size_bytes { fail weld.error.msg("incomplete REAPI upload") }
 }

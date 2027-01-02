@@ -33,7 +33,7 @@ blood.locked_manifest(
         blood.pkg(name: "xz", hash: "blake3:9328ffaf78ee753e183ec47264e797011f53cbed82fa166dbf80772772292af4"),
         blood.pkg(name: "http", hash: "blake3:8d0f58c94baea36e66b64c931426f3673f28a199db947d452310556f4c67a2ed", deps: ["schedule", "tls", "tls.io"], caps: ["Clock", "Fs", "Net", "Process", "Random", "Scheduler"]),
         blood.pkg(name: "schedule", hash: "blake3:be58b0059f69df33adeb0fc3751e03c27b0e687d43dd29049095d7ae8fe3979d", caps: ["Clock"], direct: false),
-        blood.pkg(name: "tls", hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9", caps: ["Fs"], direct: false),
+        blood.pkg(name: "tls", hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9", caps: ["Fs"]),
         blood.pkg(name: "tls.io", hash: "blake3:5b889cde0120ac9d0461bdd60bffd7ac3787cf22d3fb78521d266d775a959403", path: "pkg/tls/io", deps: ["tls"], caps: ["Fs", "Net"], direct: false),
         blood.pkg(name: "grpc", hash: "blake3:d22707bcd7fcc40d7647118e320a12d2faf938f6681f90aba885fdcf954ad72d", deps: ["http", "proto"], caps: ["Clock", "Fs", "Net", "Process", "Random", "Scheduler"]),
         blood.pkg(name: "proto", hash: "blake3:dfb959e8c8c49993b2bed696ea277723ee2680dcf99e37c8852206644191d219"),
