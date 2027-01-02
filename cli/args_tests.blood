@@ -60,3 +60,24 @@ test "parse_global_values_do_not_trigger_tail_forwarding" {
     assert o.globals.repo == "ws" && o.globals.offline && o.passthrough == ["--help"]
     assert parse(["--repo", "run", "ws", "--help"])?.args == ["--help"]
 }
+
+test "parse_remote_exec_flags_accept_repeated_pairs_and_reject_invalid_headers" {
+    let o = parse([
+        "--remote-exec", "grpcs://rbe.example:443",
+        "--remote-platform", "OSFamily=linux",
+        "--remote-platform", "ISA=x86-64",
+        "--remote-tls",
+        "--remote-ca-cert", "/tmp/ca.pem",
+        "--remote-header", "authorization=Bearer tok",
+        "build", "//:app",
+    ])?
+
+    assert o.globals.remote_exec == "grpcs://rbe.example:443"
+    assert o.globals.remote_platform == ["OSFamily=linux", "ISA=x86-64"]
+    assert o.globals.remote_tls && o.globals.remote_ca_cert == "/tmp/ca.pem"
+    assert o.globals.remote_header == ["authorization=Bearer tok"]
+    assert (try parse(["--remote-header", "Bad-Key=val", "build", "//:app"])).is_err()
+    assert (try parse(["--remote-header", "noequals", "build", "//:app"])).is_err()
+    assert (try parse(["--remote-header", "authorization=", "build", "//:app"])).is_err()
+    assert (try parse(["--remote-platform", "=linux", "build", "//:app"])).is_err()
+}

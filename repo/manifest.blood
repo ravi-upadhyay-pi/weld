@@ -12,6 +12,7 @@ pub struct Manifest {
     pub config: Map<str, Map<str, str>> = Map.new()
     pub upload: bool = false
     pub tls: bool = false
+    pub ca_cert: str = ""
 }
 
 pub struct GitDep {
@@ -197,6 +198,7 @@ priv fn storage(mut m: Manifest, call: weld.lang.eval.Call) fails { weld.error.W
                 if key == "upload" { m.upload = enabled } else { m.tls = enabled }
             }
             "instance" | "remote_instance" => config.remote_instance = string(key, value)?
+            "ca_cert" => m.ca_cert = string(key, value)?
             _ => fail weld.error.msg("unknown ${call.name} field '$key'")
         }
     }

@@ -6,6 +6,7 @@ filegroup(
         "local_tests.blood",
         "reapi.blood",
         "reapi_codec.blood",
+        "reapi_exec.blood",
         "reapi_tests.blood",
         "reapi_tree.blood",
         "remote.blood",

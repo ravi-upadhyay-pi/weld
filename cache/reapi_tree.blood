@@ -6,27 +6,31 @@ priv struct Directory {
     links: proto.Writer = proto.Writer.new()
 }
 
-priv fn encode_tree(manifest: weld.model.digest.TreeManifest) -> Vec<u8> fails { weld.error.WeldError } {
-    weld.cache.tree.validate(manifest)?
+priv fn ensure_dir_node(mut dirs: Vec<Directory>, parts: [str], count: u64) -> u64 {
+    let index: u64 = 0
+    for i in 0..count {
+        if dirs[index].dirs.lookup(parts[i]) is .Some(child) {
+            index = child
+        } else {
+            let child = dirs.len()
+            dirs[index].dirs.insert(parts[i].clone(), child)
+            dirs.push(Directory {})
+            index = child
+        }
+    }
+    index
+}
+
+priv fn build_dirs(raw_entries: [weld.model.digest.TreeEntry]) -> Vec<Directory> fails { weld.error.WeldError } {
     let dirs: Vec<Directory> = [Directory {}]
-    let entries = manifest.entries.clone()
+    let entries = raw_entries.to_vec()
     entries.sort()
     for entry in entries {
         let parts = entry.rel_path.split("/")
         if parts.len() > 129 || weld.model.label.normalize_rel_path(entry.rel_path)? != entry.rel_path {
             fail weld.error.msg("noncanonical REAPI tree path '${entry.rel_path}'")
         }
-        let index: u64 = 0
-        for i in 0..(parts.len() - 1) {
-            if dirs[index].dirs.lookup(parts[i]) is .Some(child) {
-                index = child
-            } else {
-                let child = dirs.len()
-                dirs[index].dirs.insert(parts[i].clone(), child)
-                dirs.push(Directory {})
-                index = child
-            }
-        }
+        let index = ensure_dir_node(mut dirs, parts, parts.len() - 1)
         let name = parts[parts.len() - 1]
         if entry.symlink_target is .Some(target) {
             let link = proto.Writer.new()
@@ -37,11 +41,34 @@ priv fn encode_tree(manifest: weld.model.digest.TreeManifest) -> Vec<u8> fails {
             dirs[index].files.message(1, named_digest(name, entry.digest, entry.executable))
         }
     }
+    dirs
+}
+
+priv fn encode_tree(manifest: weld.model.digest.TreeManifest) -> Vec<u8> fails { weld.error.WeldError } {
+    weld.cache.tree.validate(manifest)?
+    let dirs = build_dirs(manifest.entries)?
     let children = proto.Writer.new()
     let tree = proto.Writer.new()
     tree.message(1, encode_dir(dirs, 0, mut children)?)
     tree.raw(children.view_of())
     tree.finish()
+}
+
+priv fn encode_dir_map(dirs: Vec<Directory>, index: u64, mut blobs: Map<weld.model.digest.Digest, Vec<u8>>) -> Vec<u8> fails { weld.error.WeldError } {
+    let out = proto.Writer.new()
+    out.raw(dirs[index].files.view_of())
+    let names: Vec<str> = []
+    for name in dirs[index].dirs.keys_view() { names.push(name.clone()) }
+    names.sort()
+    for name in names {
+        let .Some(child) = dirs[index].dirs.lookup(name) else { fail malformed() }
+        let bytes = encode_dir_map(dirs, child, mut blobs)?
+        let digest = weld.model.digest.digest_bytes(bytes)
+        blobs.insert(digest.clone(), move bytes)
+        out.message(2, named_digest(name, digest, false))
+    }
+    out.raw(dirs[index].links.view_of())
+    out.finish()
 }
 
 priv fn encode_dir(dirs: Vec<Directory>, index: u64, mut children: proto.Writer) -> Vec<u8> fails { weld.error.WeldError } {

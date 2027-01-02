@@ -11,24 +11,75 @@ priv const STREAM_IDLE_MS: u64 = 30000
 pub struct Client {
     url: str
     instance: str
+    tls: bool = false
+    ca_cert: str = ""
+    headers: Vec<(str, str)> = []
 }
 
-/// A lazy h2c endpoint. Never downgrade a TLS request to cleartext.
-pub fn Client.connect(address: str, instance: str, tls: bool) -> Client fails { weld.error.WeldError } {
-    if tls { fail weld.error.msg("REAPI TLS is not supported") }
-    let url = if address.starts_with("grpc://") {
-        "http://${address[7..address.len()]}"
-    } else if address.contains("://") { address.clone() } else { "http://$address" }
-    if !url.starts_with("http://") || !url[7..url.len()].contains(":") { fail weld.error.msg("expected REAPI host:port") }
-    let _ = config(url)?
+/// A lazy h2/h2c endpoint. Never downgrade a TLS request to cleartext.
+pub fn Client.connect(address: str, instance: str, tls: bool, ca_cert: str = "", headers: Vec<(str, str)> = []) -> Client fails { weld.error.WeldError } {
+    let (url, use_tls) = if address.starts_with("grpcs://") {
+        ("https://${address[8..address.len()]}", true)
+    } else if address.starts_with("https://") {
+        (address.clone(), true)
+    } else if address.starts_with("grpc://") {
+        if tls { fail weld.error.msg("cannot use cleartext grpc:// with TLS enabled") }
+        ("http://${address[7..address.len()]}", false)
+    } else if address.starts_with("http://") {
+        if tls { fail weld.error.msg("cannot use cleartext http:// with TLS enabled") }
+        (address.clone(), false)
+    } else if address.contains("://") {
+        fail weld.error.msg("unsupported REAPI endpoint scheme in '$address'")
+    } else if tls {
+        ("https://$address", true)
+    } else {
+        ("http://$address", false)
+    }
+    if !use_tls && !url[7..url.len()].contains(":") { fail weld.error.msg("expected REAPI host:port") }
+    let _ = config_with_roots(url, use_tls, empty_roots())?
+    let _ = build_metadata(headers)?
     let parts = instance.split("/")
     let instance_name = std.text.join(parts.filter { p => !p.is_empty() }, "/")
-    Client { url, instance: instance_name }
+    Client { url, instance: instance_name, tls: use_tls, ca_cert: ca_cert.clone(), headers: headers.clone() }
 }
 
-priv fn config(url: str) -> grpc.ChannelConfig fails { weld.error.WeldError } {
+priv fn build_metadata(headers: [(str, str)]) -> grpc.Metadata fails { weld.error.WeldError } {
+    let meta = grpc.Metadata.new()
+    for (key, value) in headers {
+        if key.is_empty() || value.is_empty() { fail weld.error.msg("REAPI header key and value must be non-empty") }
+        meta.append(key, value) catch { _ => fail weld.error.msg("invalid REAPI header '$key'") }
+    }
+    meta
+}
+
+priv fn call_options(client: Client) -> grpc.CallOptions fails { weld.error.WeldError } {
+    grpc.CallOptions.default().with_metadata(build_metadata(client.headers)?)
+}
+
+priv fn empty_roots() -> tls.TrustStore {
+    tls.TrustStore.new()
+}
+
+priv fn load_roots(client: Client) -> tls.TrustStore
+    needs { std.sys.Fs, std.sys.TlsRoots }
+    fails { weld.error.WeldError } {
+    if !client.tls { return tls.TrustStore.new() }
+    if !client.ca_cert.is_empty() {
+        let pem = std.sys.Fs.read(client.ca_cert) catch { e => fail weld.error.from_io(client.ca_cert, e) }
+        let roots = tls.TrustStore.from_pem(pem.view_of()) catch { _ => fail weld.error.msg("invalid REAPI CA certificate '${client.ca_cert}'") }
+        if roots.len() == 0 { fail weld.error.msg("REAPI CA certificate '${client.ca_cert}' contains no valid anchors") }
+        return roots
+    }
+    tls.TrustStore.system() catch { _ => fail weld.error.msg("failed to load system TLS root certificates") }
+}
+
+priv fn config_with_roots(url: str, use_tls: bool, move roots: tls.TrustStore) -> grpc.ChannelConfig fails { weld.error.WeldError } {
     let parsed = http.parse_url(url) catch { _ => fail weld.error.msg("invalid REAPI endpoint '$url'") }
-    let cfg = grpc.ChannelConfig.cleartext_url(move parsed) catch { e => fail rpc_error(e) }
+    let cfg = if use_tls {
+        grpc.ChannelConfig.tls_url(move parsed, move roots) catch { e => fail rpc_error(e) }
+    } else {
+        grpc.ChannelConfig.cleartext_url(move parsed) catch { e => fail rpc_error(e) }
+    }
     cfg.with_private_ips()
 }
 
@@ -36,20 +87,23 @@ priv fn rpc_error(e: grpc.Status) -> weld.error.WeldError {
     weld.error.msg("REAPI ${e.code}: ${e.message}")
 }
 
-priv fn open(client: Client) -> grpc.Channel
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+priv fn open(client: Client, allow_long: bool = false) -> grpc.Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
     fails { weld.error.WeldError } {
+    let roots = load_roots(client)?
+    let cfg = config_with_roots(client.url, client.tls, move roots)?
+    if allow_long { cfg = cfg.without_default_timeout() }
     provide { http.DnsLookup } {
-        let cfg = config(client.url)?
         grpc.Channel.open(move cfg) catch { e => fail rpc_error(e) }
     }
 }
 
-priv fn unary(mut ch: grpc.Channel, path: str, payload: [u8]) -> grpc.UnaryReply
+priv fn unary(mut ch: grpc.Channel, client: Client, path: str, payload: [u8]) -> grpc.UnaryReply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let delays: [i64; 4] = [100, 300, 900, 2000]
+    let opts = call_options(client) catch { e => fail grpc.Status.invalid_argument("$e") }
     for delay in delays {
-        match try ch.unary(path, payload, grpc.CallOptions {}) {
+        match try ch.unary(path, payload, opts.clone()) {
             .Ok(reply) => return reply
             .Err(e) => {
                 if !(e.code is .Unavailable) || ch.failure().is_some() { fail e }
@@ -57,7 +111,7 @@ priv fn unary(mut ch: grpc.Channel, path: str, payload: [u8]) -> grpc.UnaryReply
             }
         }
     }
-    ch.unary(path, payload, grpc.CallOptions {})?
+    ch.unary(path, payload, move opts)?
 }
 
 priv fn request(instance: str) -> proto.Writer {
@@ -68,13 +122,13 @@ priv fn request(instance: str) -> proto.Writer {
 
 /// Fetch only action metadata and the trees needed to describe directories.
 pub fn Client.get_action_result(client: Client, key: weld.model.digest.Digest) -> Option<weld.model.action.ActionResult>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
     fails { weld.error.WeldError } {
     let ch = open(client)?
     defer { ch.close() }
     let req = request(client.instance)
     req.message(2, encode_digest(key))
-    let reply = unary(mut ch, "$API.ActionCache/GetActionResult", req.view_of()) catch { e => {
+    let reply = unary(mut ch, client, "$API.ActionCache/GetActionResult", req.view_of()) catch { e => {
         if e.code is .NotFound { return .None }
         fail rpc_error(e)
     } }
@@ -83,7 +137,7 @@ pub fn Client.get_action_result(client: Client, key: weld.model.digest.Digest) -
 }
 
 pub fn Client.get_blob(client: Client, digest: weld.model.digest.Digest) -> Option<Vec<u8>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
     fails { weld.error.WeldError } {
     let ch = open(client)?
     defer { ch.close() }
@@ -93,12 +147,12 @@ pub fn Client.get_blob(client: Client, digest: weld.model.digest.Digest) -> Opti
 
 priv fn fetch_blob(mut ch: grpc.Channel, client: Client, digest: weld.model.digest.Digest, mut limit: Option<u64>) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
-    let blob = if digest.size_bytes >= cached_limit(mut ch, client.instance, mut limit)? {
-        stream_read(mut ch, client.instance, digest)?
+    let blob = if digest.size_bytes >= cached_limit(mut ch, client, mut limit)? {
+        stream_read(mut ch, client, digest)?
     } else {
         let req = request(client.instance)
         req.message(2, encode_digest(digest))
-        let reply = unary(mut ch, "$CAS/BatchReadBlobs", req.view_of()) catch { e => {
+        let reply = unary(mut ch, client, "$CAS/BatchReadBlobs", req.view_of()) catch { e => {
             if e.code is .NotFound { return .None }
             fail rpc_error(e)
         } }
@@ -110,30 +164,29 @@ priv fn fetch_blob(mut ch: grpc.Channel, client: Client, digest: weld.model.dige
     blob
 }
 
-/// Upload only missing blobs. Publish the action last, after every CAS write succeeds.
-pub fn Client.upload_action_result(client: Client, key: weld.model.digest.Digest, result: weld.model.action.ActionResult, root: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs }
+priv fn upload_missing(mut ch: grpc.Channel, client: Client, root: str, mut inline_blobs: Map<weld.model.digest.Digest, Vec<u8>>, digests: [weld.model.digest.Digest], mut limit: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
     fails { weld.error.WeldError } {
-    let upload = encode_result(result)?
-    let ch = open(client)?
-    defer { ch.close() }
-    let limit: Option<u64> = .None
-    let digests = upload.blobs.items_view()
+    let known: Set<weld.model.digest.Digest> = Set.new()
+    let unique: Vec<weld.model.digest.Digest> = []
+    for d in digests {
+        if known.insert(d.clone()) { unique.push(d.clone()) }
+    }
     let start: u64 = 0
-    while start < digests.len() {
+    while start < unique.len() {
         let query = request(client.instance)
-        let end = std.num.min(start + 2000, digests.len())
-        for i in start..end { query.message(2, encode_digest(digests[i])) }
-        let reply = unary(mut ch, "$CAS/FindMissingBlobs", query.view_of()) catch { e => fail rpc_error(e) }
+        let end = std.num.min(start + 2000, unique.len())
+        for i in start..end { query.message(2, encode_digest(unique[i])) }
+        let reply = unary(mut ch, client, "$CAS/FindMissingBlobs", query.view_of()) catch { e => fail rpc_error(e) }
         let batch = request(client.instance)
         let pending: Set<weld.model.digest.Digest> = Set.new()
         let r = reader(reply.payload)?
         while next_field(mut r, reply.payload)? is .Some(f) {
             if f.number() != 2 { continue }
             let d = decode_digest(f.payload(reply.payload))?
-            if !upload.blobs.contains(d) { fail weld.error.msg("REAPI requested an unrelated blob") }
-            let bytes = upload.trees.remove(d) ?? weld.cache.local.get_bytes(root, d)?
-            let max = cached_limit(mut ch, client.instance, mut limit)?
+            if !known.contains(d) { fail weld.error.msg("REAPI requested an unrelated blob") }
+            let bytes = inline_blobs.remove(d) ?? weld.cache.local.get_bytes(root, d)?
+            let max = cached_limit(mut ch, client, mut limit)?
             if d.size_bytes >= max {
                 stream_write(client, d, bytes)?
             } else {
@@ -141,25 +194,36 @@ pub fn Client.upload_action_result(client: Client, key: weld.model.digest.Digest
                 item.message(1, encode_digest(d))
                 item.bytes(2, bytes)
                 if !pending.is_empty() && batch.len() + item.len() + 5 > max {
-                    flush_batch(mut ch, batch, mut pending)?
+                    flush_batch(mut ch, client, batch, mut pending)?
                     batch = request(client.instance)
                 }
                 if !pending.insert(d.clone()) { fail malformed() }
                 batch.message(2, item.view_of())
             }
         }
-        if !pending.is_empty() { flush_batch(mut ch, batch, mut pending)? }
+        if !pending.is_empty() { flush_batch(mut ch, client, batch, mut pending)? }
         start = end
     }
+}
+
+/// Upload only missing blobs. Publish the action last, after every CAS write succeeds.
+pub fn Client.upload_action_result(client: Client, key: weld.model.digest.Digest, result: weld.model.action.ActionResult, root: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
+    fails { weld.error.WeldError } {
+    let upload = encode_result(result)?
+    let ch = open(client)?
+    defer { ch.close() }
+    let limit: Option<u64> = .None
+    upload_missing(mut ch, client, root, mut upload.trees, upload.blobs.items_view(), mut limit)?
     let req = request(client.instance)
     req.message(2, encode_digest(key))
     req.message(3, upload.body)
-    let _ = unary(mut ch, "$API.ActionCache/UpdateActionResult", req.view_of()) catch { e => fail rpc_error(e) }
+    let _ = unary(mut ch, client, "$API.ActionCache/UpdateActionResult", req.view_of()) catch { e => fail rpc_error(e) }
 }
 
-priv fn flush_batch(mut ch: grpc.Channel, batch: proto.Writer, mut pending: Set<weld.model.digest.Digest>)
+priv fn flush_batch(mut ch: grpc.Channel, client: Client, batch: proto.Writer, mut pending: Set<weld.model.digest.Digest>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
-    let reply = unary(mut ch, "$CAS/BatchUpdateBlobs", batch.view_of()) catch { e => fail rpc_error(e) }
+    let reply = unary(mut ch, client, "$CAS/BatchUpdateBlobs", batch.view_of()) catch { e => fail rpc_error(e) }
     let r = reader(reply.payload)?
     while next_field(mut r, reply.payload)? is .Some(f) {
         if f.number() != 1 { continue }
@@ -171,18 +235,18 @@ priv fn flush_batch(mut ch: grpc.Channel, batch: proto.Writer, mut pending: Set<
     if !pending.is_empty() { fail weld.error.msg("incomplete REAPI batch upload") }
 }
 
-priv fn cached_limit(mut ch: grpc.Channel, instance: str, mut limit: Option<u64>) -> u64
+priv fn cached_limit(mut ch: grpc.Channel, client: Client, mut limit: Option<u64>) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
     if limit is .Some(value) { return value }
-    let value = batch_limit(mut ch, instance)?
+    let value = batch_limit(mut ch, client)?
     limit = .Some(value)
     value
 }
 
-priv fn batch_limit(mut ch: grpc.Channel, instance: str) -> u64
+priv fn batch_limit(mut ch: grpc.Channel, client: Client) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
-    let req = request(instance)
-    let reply = unary(mut ch, "$API.Capabilities/GetCapabilities", req.view_of()) catch { e => fail rpc_error(e) }
+    let req = request(client.instance)
+    let reply = unary(mut ch, client, "$API.Capabilities/GetCapabilities", req.view_of()) catch { e => fail rpc_error(e) }
     decode_limit(reply.payload)?
 }
 
@@ -224,10 +288,11 @@ priv fn resource(instance: str, prefix: str, digest: weld.model.digest.Digest) -
     "${base}${prefix}blobs/${digest.sha256}/${digest.size_bytes}"
 }
 
-priv fn stream_read(mut ch: grpc.Channel, instance: str, digest: weld.model.digest.Digest) -> Option<Vec<u8>>
+priv fn stream_read(mut ch: grpc.Channel, client: Client, digest: weld.model.digest.Digest) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
-    let req = request(resource(instance, "", digest))
-    let rx = ch.server_stream("$STREAM/Read", req.view_of(), grpc.CallOptions {}) catch { e => {
+    let req = request(resource(client.instance, "", digest))
+    let opts = call_options(client)?
+    let rx = ch.server_stream("$STREAM/Read", req.view_of(), move opts) catch { e => {
         if e.code is .NotFound { return .None }
         fail rpc_error(e)
     } }
@@ -320,14 +385,18 @@ priv fn poll_stream_step(mut sock: http.H2Socket, mut state: grpc.CallState, str
 /// read via `poll_stream` whenever send credit is exhausted (`grpc.Channel.send`
 /// only writes and cannot pump credit on single-stream servers).
 priv fn stream_write(client: Client, d: weld.model.digest.Digest, bytes: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots } fails { weld.error.WeldError } {
     let parsed = http.parse_url(client.url) catch { _ => fail weld.error.msg("invalid REAPI endpoint '${client.url}'") }
-    let authority = if parsed.port != 0u16 && parsed.port != 80u16 { "${parsed.host}:${parsed.port}" } else { parsed.host.clone() }
+    let scheme = if client.tls { "https" } else { "http" }
+    let default_port: u16 = if client.tls { 443u16 } else { 80u16 }
+    let authority = if parsed.port != 0u16 && parsed.port != default_port { "${parsed.host}:${parsed.port}" } else { parsed.host.clone() }
+    let roots = load_roots(client)?
     let sock = provide { http.DnsLookup } {
-        http.H2Socket.connect(parsed, http.H2Policy { allow_http: true, allow_private_ips: true }, tls.TrustStore.new(), http.H2Config.streaming(), deadline_after(STREAM_CONNECT_MS)) catch { e => fail fetch_error(e) }
+        http.H2Socket.connect(parsed, http.H2Policy { allow_http: !client.tls, allow_private_ips: true }, roots, http.H2Config.streaming(), deadline_after(STREAM_CONNECT_MS)) catch { e => fail fetch_error(e) }
     }
     defer { http.H2Socket.close(move sock) }
-    let headers = grpc.request_headers("$STREAM/Write", "http", authority, grpc.CallOptions {}, wall_now_ns()) catch { e => fail rpc_error(e) }
+    let opts = call_options(client)?
+    let headers = grpc.request_headers("$STREAM/Write", scheme, authority, move opts, wall_now_ns()) catch { e => fail rpc_error(e) }
     let stream = sock.open_stream(move headers, false) catch { e => fail h2_error(e) }
     sock.flush(deadline_after(STREAM_IDLE_MS)) catch { e => fail fetch_error(e) }
     let limits = grpc.EnvelopeLimits.default()

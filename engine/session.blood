@@ -244,6 +244,8 @@ priv struct Session {
     deferred: Map<weld.model.key.Key, Recipe> = Map.new()
     ready: Set<weld.model.action.ArtifactId> = Set.new()
     client: Option<weld.cache.reapi.Client> = .None
+    exec_client: Option<weld.cache.reapi.Client> = .None
+    remote_platform: Vec<(str, str)> = []
     upload: bool = false
     frontier: Set<str> = Set.new()
     active_repos: Set<str> = Set.new()
@@ -362,10 +364,23 @@ priv fn execute_with_db(mut db: bsqlite.Database, db_reused: bool, start: u64, o
         labels = expand_suites(plan, labels, config.id)?
         validate_tests(plan, labels, config.id, options)?
     }
-    let endpoint = if options.globals.remote_cache.is_empty() { d.manifest.storage.remote_endpoint.clone() ?? "" } else { options.globals.remote_cache.clone() }
+    let headers = parse_kv_pairs("--remote-header", options.globals.remote_header)?
+    let platform = parse_kv_pairs("--remote-platform", options.globals.remote_platform)?
+    platform.sort_by { a, b =>
+        let c = std.text.cmp(a.0, b.0)
+        if c != .Equal { c } else { std.text.cmp(a.1, b.1) }
+    }
+    session.remote_platform = move platform
+    let use_tls = options.globals.remote_tls || d.manifest.tls
+    let ca_cert = if options.globals.remote_ca_cert.is_empty() { d.manifest.ca_cert.clone() } else { options.globals.remote_ca_cert.clone() }
+    let exec_endpoint = options.globals.remote_exec.clone()
+    let endpoint = if !options.globals.remote_cache.is_empty() { options.globals.remote_cache.clone() } else if d.manifest.storage.remote_endpoint is .Some(e) && !e.is_empty() { e.clone() } else { exec_endpoint.clone() }
     if !options.globals.offline && !endpoint.is_empty() {
-        session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, d.manifest.tls)?)
+        session.client = .Some(weld.cache.reapi.Client.connect(endpoint, d.manifest.storage.remote_instance, use_tls, ca_cert, headers)?)
         session.upload = options.globals.upload || d.manifest.upload
+    }
+    if !options.globals.offline && !exec_endpoint.is_empty() {
+        session.exec_client = .Some(weld.cache.reapi.Client.connect(exec_endpoint, d.manifest.storage.remote_instance, use_tls, ca_cert, headers)?)
     }
     plan.actions = weld.engine.plan.prune(plan, labels, config.id, options.command)?
     session.init_frontier(mut db, plan, d, labels, config.id, options.command)?
@@ -595,6 +610,7 @@ priv enum Work {
     Done
     Local { job: weld.engine.scheduler.Job, pending: Pending }
     Download { cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, offline: bool, pending: Pending }
+    Remote { client: weld.cache.reapi.Client, cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, skip_cache_lookup: bool, pending: Pending }
     Mapped { cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options }
 }
 
@@ -603,17 +619,13 @@ priv enum LocalItem {
     Mapped { step_id: u64, cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, scope: str, discovery: str, options: weld.cli.Options }
 }
 
-priv struct DownloadItem {
-    step_id: u64
-    cas: str
-    spec: weld.model.action.ActionSpec
-    inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>
-    digest: str
-    offline: bool
+priv enum DownloadItem {
+    Download { step_id: u64, cas: str, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, digest: str, offline: bool }
+    Remote { step_id: u64, client: weld.cache.reapi.Client, cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: weld.model.digest.Digest, platform: Vec<(str, str)>, skip_cache_lookup: bool }
 }
 
 priv enum Outcome {
-    Action { step_id: u64, is_download: bool, result: Result<weld.model.action.ActionResult, weld.error.WeldError> }
+    Action { step_id: u64, is_download: bool, result: Result<weld.model.action.ActionResult, weld.error.WeldError>, cached: bool = false, remote: bool = false }
     Mapped { step_id: u64, result: Result<weld.model.report.TestReport, weld.error.WeldError> }
 }
 
@@ -625,6 +637,7 @@ priv struct Pending {
     upload: bool
     case_name: Option<str> = .None
     exact_hit: bool = false
+    recipe: Option<Recipe> = .None
     started: u64
 }
 
@@ -656,6 +669,11 @@ priv fn Session.run_inline(mut s: Session, move work: Work, tmp_root: str, trash
             s.finish(pending, weld.engine.scheduler.execute_job(job, tmp_root)?, false)?
         }
         .Download { cas, spec, inputs, offline, pending } => s.finish(pending, weld.exec.download.execute(cas, spec, inputs, pending.digest.sha256, offline)?, false)?
+        .Remote { client, cas, owner, spec, inputs, tsets, skip_cache_lookup, pending } => {
+            let out = execute_remote(client, cas, owner, spec, inputs, tsets, pending.digest, s.remote_platform, skip_cache_lookup)?
+            if out.cached { s.build.stats.cache_remote_hits += 1 }
+            s.finish(pending, out.result, out.cached, true)?
+        }
         .Mapped { cas, owner, spec, inputs, scope, discovery, options: opts } => s.build.tests.push(mapped_test(cas, owner, spec, inputs, scope, discovery, opts, tmp_root, s.cgroup_dir, s.cgroup_resolved)?)
     }
 }
@@ -749,7 +767,8 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
                         } else if queue.pop() is .Some(popped) {
                             let step = queue.steps[popped]
                             let target = step_target(plan, fallback, step.owner)?
-                            let is_download = target.actions[step.index.to_u64()].kind is .Download { .. }
+                            let act = target.actions[step.index.to_u64()]
+                            let is_download = act.kind is .Download { .. } || (s.exec_client.is_some() && act.kind is .Run { .. } && !act.local_only)
                             if is_download && in_flight_download >= download_limit {
                                 waiting_download.push(popped)
                                 if in_flight_local >= local_limit { break }
@@ -787,15 +806,22 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
                             let digest = pending.digest.sha256.clone()
                             pending_map.insert(id, move pending)
                             in_flight_download += 1
-                            let _ = download_ch.try_send(DownloadItem { step_id: id, cas, spec, inputs, digest, offline })
+                            let _ = download_ch.try_send(.Download { step_id: id, cas, spec, inputs, digest, offline })
                             if spawned_download < in_flight_download {
                                 spawned_download += 1
-                                let t = fork {
-                                    while (try download_ch.recv()) is .Ok(item) {
-                                        let result = try weld.exec.download.execute(item.cas, item.spec, item.inputs, item.digest, item.offline)
-                                        let _ = done.try_send(.Action { step_id: item.step_id, is_download: true, result })
-                                    }
-                                }
+                                let t = fork { run_remote_worker(download_ch, done) }
+                                tasks.push_linear(move t)
+                            }
+                        }
+                        .Remote { client, cas, owner, spec, inputs, tsets, skip_cache_lookup, pending } => {
+                            let digest = pending.digest.clone()
+                            let platform = s.remote_platform.clone()
+                            pending_map.insert(id, move pending)
+                            in_flight_download += 1
+                            let _ = download_ch.try_send(.Remote { step_id: id, client, cas, owner, spec, inputs, tsets, digest, platform, skip_cache_lookup })
+                            if spawned_download < in_flight_download {
+                                spawned_download += 1
+                                let t = fork { run_remote_worker(download_ch, done) }
                                 tasks.push_linear(move t)
                             }
                         }
@@ -833,13 +859,32 @@ priv fn Session.run_steps(mut s: Session, mut db: bsqlite.Database, roots: Map<s
     status?
 }
 
+priv fn run_remote_worker(ch: std.sync.Channel<DownloadItem>, done: std.sync.Channel<Outcome>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    while (try ch.recv()) is .Ok(item) {
+        match move item {
+            .Download { step_id, cas, spec, inputs, digest, offline } => {
+                let result = try weld.exec.download.execute(cas, spec, inputs, digest, offline)
+                let _ = done.try_send(.Action { step_id, is_download: true, result })
+            }
+            .Remote { step_id, client, cas, owner, spec, inputs, tsets, digest, platform, skip_cache_lookup } => {
+                match try execute_remote(client, cas, owner, spec, inputs, tsets, digest, platform, skip_cache_lookup) {
+                    .Ok(out) => { let _ = done.try_send(.Action { step_id, is_download: true, result: .Ok(out.result), cached: out.cached, remote: true }) }
+                    .Err(e) => { let _ = done.try_send(.Action { step_id, is_download: true, result: .Err(e), remote: true }) }
+                }
+            }
+        }
+    }
+}
+
 priv fn Session.apply_outcome(mut s: Session, move outcome: Outcome, mut pending_map: Map<u64, Pending>, mut queue: weld.engine.scheduler.ReadyQueue, mut in_flight_local: u64, mut in_flight_download: u64)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { weld.error.WeldError } {
     match move outcome {
-        .Action { step_id, is_download, result } => {
+        .Action { step_id, is_download, result, cached, remote } => {
             if is_download { in_flight_download -= 1 } else { in_flight_local -= 1 }
             let pending = pending_map.remove(step_id) ?? fail weld.error.msg("missing pending action")
-            s.finish(pending, result?, false)?
+            if cached && remote { s.build.stats.cache_remote_hits += 1 }
+            s.finish(pending, result?, cached, remote)?
             queue.complete(step_id)
         }
         .Mapped { step_id, result } => {
@@ -895,16 +940,16 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         spec.loopback = true
         spec.strict = s.tentative_strict(true)
         let key = weld.model.key.Key.MapDiscover { owner: step.owner.clone(), map_name: spec.identifier.clone() }
-        let scope = fingerprint(key, spec, inputs, true)
-        let discovery = fingerprint(key, spec, inputs, false)
+        let scope = fingerprint(key, spec, inputs, true, [])
+        let discovery = fingerprint(key, spec, inputs, false, [])
         if weld.engine.mapped.cached(step.owner, spec, "${s.cas}/tests/${scope.sha256}", options, discovery.sha256, inputs)? is .Some(hit) {
             s.build.tests.push(hit)
             return .Done
         }
         if s.strict.is_none() && s.mode_cached(true).is_none() && !s.resolve_strict(true) {
             spec.strict = false
-            scope = fingerprint(key, spec, inputs, true)
-            discovery = fingerprint(key, spec, inputs, false)
+            scope = fingerprint(key, spec, inputs, true, [])
+            discovery = fingerprint(key, spec, inputs, false, [])
         }
         let map_changed = false
         for id in step.inputs {
@@ -912,8 +957,8 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
         }
         if map_changed {
             refresh_inputs(mut s, step.inputs, mut inputs, mut edges)?
-            scope = fingerprint(key, spec, inputs, true)
-            discovery = fingerprint(key, spec, inputs, false)
+            scope = fingerprint(key, spec, inputs, true, [])
+            discovery = fingerprint(key, spec, inputs, false, [])
         }
         return .Mapped { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, scope: scope.sha256, discovery: discovery.sha256, options: options.clone() }
     }
@@ -922,14 +967,15 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     let is_test = plan.tests.contains(step.owner) && !spec.validation && spec.outputs.is_empty()
     spec.loopback = spec.kind is .Run { .. } && is_test
     spec.strict = spec.kind is .Run { .. } && s.tentative_strict(spec.loopback)
-    let digest = fingerprint(key, spec, inputs, false)
+    let platform: [(str, str)] = if s.exec_client.is_some() && spec.kind is .Run { .. } && !spec.local_only { s.remote_platform } else { [] }
+    let digest = fingerprint(key, spec, inputs, false, platform)
     let rerun = is_test && options.rerun
     let hit: Option<Hit> = .None
     if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
     if hit.is_none() && spec.strict && s.strict.is_none() && s.mode_cached(spec.loopback).is_none() {
         if !s.resolve_strict(spec.loopback) {
             spec.strict = false
-            digest = fingerprint(key, spec, inputs, false)
+            digest = fingerprint(key, spec, inputs, false, platform)
             if !rerun { hit = s.lookup(mut db, old, digest, spec)? }
         }
     }
@@ -955,7 +1001,7 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     }
     if recovered_change {
         refresh_inputs(mut s, step.inputs, mut inputs, mut pending.edges)?
-        digest = fingerprint(key, spec, inputs, false)
+        digest = fingerprint(key, spec, inputs, false, platform)
         pending.digest = digest.clone()
         if !rerun && s.lookup(mut db, pending.old, digest, spec)? is .Some(cached) {
             if !spec.outputs.is_empty() {
@@ -972,12 +1018,19 @@ priv fn Session.prepare(mut s: Session, mut db: bsqlite.Database, roots: Map<str
     let tsets: Map<str, weld.model.action.TSetNode> = Map.new()
     if spec.kind is .Run { .. } {
         for node in target.tsets { tsets.insert(node.id.clone(), node.clone()) }
+        if !spec.local_only && s.exec_client is .Some(ec) {
+            pending.upload = false
+            if !spec.outputs.is_empty() {
+                pending.recipe = .Some(Recipe { spec: spec.clone(), inputs: step.inputs.clone(), digest: digest.clone(), tsets: target.tsets.clone(), old: pending.old.clone(), remote: true })
+            }
+            return .Remote { client: ec.clone(), cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, skip_cache_lookup: rerun, pending }
+        }
     }
     .Local { job: weld.engine.scheduler.Job { cas: s.cas.clone(), owner: step.owner.clone(), spec, inputs, tsets, digest: digest.sha256, cgroup_dir: s.cgroup_dir.clone(), cgroup_resolved: s.cgroup_resolved }, pending }
 }
 
-priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.action.ActionResult, cached: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.action.ActionResult, cached: bool, lazy: bool = false)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { weld.error.WeldError } {
     let .ActionExec { owner, action_idx } = pending.key else { fail weld.error.msg("expected action key") }
     if !cached {
         s.build.stats.actions_executed += 1
@@ -1008,9 +1061,12 @@ priv fn Session.finish(mut s: Session, pending: Pending, result: weld.model.acti
         if result.exit_code == 0 { s.known_edges.insert(pending.key.encode(), pending.edges.clone()) }
         s.ledger.record(pending.key, pending.old, std.json.encode(result), pending.edges)
     }
+    if lazy && result.exit_code == 0 && pending.recipe is .Some(recipe) {
+        s.deferred.insert(pending.key.clone(), recipe.clone())
+    }
     for path in result.outputs.keys_view() {
         let id = weld.model.action.ArtifactId.Declared { owner: owner.clone(), action_idx, short_path: path.clone() }
-        if !cached { let _ = s.ready.insert(id.clone()) }
+        if !cached && !lazy { let _ = s.ready.insert(id.clone()) }
         s.revisions.insert(id.clone(), edge.clone())
         s.values.insert(move id, result.outputs.get(path) ?? fail weld.error.msg("missing output $path"))
     }
@@ -1023,7 +1079,7 @@ priv struct Hit {
 }
 
 priv fn Session.lookup(mut s: Session, mut db: bsqlite.Database, old: Option<weld.model.key.NodeRecord>, digest: weld.model.digest.Digest, spec: weld.model.action.ActionSpec) -> Option<Hit>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns } fails { weld.error.WeldError } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { weld.error.WeldError } {
     if old is .Some(record) && (try std.json.decode<weld.model.action.ActionResult>(record.value_json)) is .Ok(hit) {
         if hit.digest == digest.sha256 {
             if hit.exit_code != 0 { return .None }
@@ -1120,7 +1176,7 @@ priv fn push_field(mut buf: std.bytes.Bytes, value: str) {
     buf.push_str(value)
 }
 
-priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool) -> weld.model.digest.Digest {
+priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, mapped: bool, platform: [(str, str)]) -> weld.model.digest.Digest {
     let excluded: Set<weld.model.action.ArtifactId> = Set.new()
     if mapped && spec.kind is .Map { inputs: cases, covered, .. } {
         for id in cases { let _ = excluded.insert(id.clone()) }
@@ -1154,7 +1210,81 @@ priv fn fingerprint(key: weld.model.key.Key, spec: weld.model.action.ActionSpec,
             }
         }
     }
+    if !platform.is_empty() {
+        buf.push_byte(3)
+        for (k, v) in platform {
+            push_field(mut buf, k)
+            push_field(mut buf, v)
+        }
+    }
     weld.model.digest.digest_bytes(buf.view_of())
+}
+
+priv fn parse_kv_pairs(flag: str, items: [str]) -> Vec<(str, str)> fails { weld.error.WeldError } {
+    let pairs: Vec<(str, str)> = []
+    for item in items {
+        let idx = item.find("=") catch { _ => fail weld.error.msg("invalid $flag value: expected KEY=VALUE") }
+        let key = item[0..idx].clone()
+        let value = item[idx + 1..item.len()].clone()
+        if key.is_empty() || value.is_empty() { fail weld.error.msg("invalid $flag value: expected non-empty KEY=VALUE") }
+        pairs.push((key, value))
+    }
+    pairs
+}
+
+priv fn execute_remote(client: weld.cache.reapi.Client, cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: weld.model.digest.Digest, platform: [(str, str)], skip_cache_lookup: bool) -> weld.cache.reapi.RemoteExecOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { weld.error.WeldError } {
+    let .Run { cmd, env, cwd, timeout_ms } = spec.kind else { fail weld.error.msg("remote execution supports only run actions") }
+    let working_dir = if cwd is .Some(path) && !path.is_empty() && path != "." { weld.model.label.normalize_rel_path(path)? } else { "" }
+    let prefix = ""
+    if !working_dir.is_empty() {
+        for _ in working_dir.split("/") { prefix.push("../") }
+    }
+    let scratch = "${prefix}_weld_scratch"
+    let (argv, vars) = weld.exec.sandbox.expand_command(scratch, prefix, cmd, env, tsets, false)?
+    let env_list: Vec<(str, str)> = []
+    vars.for_each { k, v => env_list.push((k.clone(), v.clone())) }
+    let wire_to_short: Map<str, str> = Map.new()
+    let output_files: Vec<str> = []
+    let output_dirs: Vec<str> = []
+    for out in spec.outputs {
+        let short = weld.model.label.normalize_rel_path(out.short_path)?
+        let rel = weld.exec.staging.relative(.Declared { owner: owner.clone(), action_idx: 0, short_path: short.clone() })?
+        let wire = if working_dir.is_empty() {
+            rel
+        } else if rel.starts_with("$working_dir/") {
+            rel[working_dir.len() + 1..rel.len()].clone()
+        } else {
+            fail weld.error.msg("remote execution requires output '${out.short_path}' under cwd '$working_dir'")
+        }
+        wire_to_short.insert(wire.clone(), short)
+        if out.is_dir { output_dirs.push(wire) } else { output_files.push(wire) }
+    }
+    let input_list: Vec<(str, weld.model.action.ArtifactValue)> = []
+    for id in inputs.keys_view() {
+        let .Some(val) = inputs.lookup(id) else { continue }
+        input_list.push((weld.exec.staging.relative(id)?, val))
+    }
+    let empty_dirs: Vec<str> = ["_weld_scratch"]
+    if !working_dir.is_empty() { empty_dirs.push(working_dir.clone()) }
+    let req = weld.cache.reapi.RemoteExecRequest {
+        argv, env: env_list, working_dir, output_files, output_dirs,
+        platform: platform.to_vec(), inputs: input_list, empty_dirs,
+        timeout_ms, do_not_cache: spec.local_only, skip_cache_lookup, key: digest.clone(),
+    }
+    let outcome = client.execute(cas, req)?
+    if outcome.result.exit_code == 0 {
+        let remapped: Map<str, weld.model.action.ArtifactValue> = Map.new()
+        for wire in outcome.result.outputs.keys_view() {
+            let .Some(short) = wire_to_short.lookup(wire) else { fail weld.error.msg("unexpected REAPI remote output '$wire'") }
+            let .Some(val) = outcome.result.outputs.lookup(wire) else { continue }
+            remapped.insert(short, val)
+        }
+        weld.cache.remote.validate(spec, remapped)?
+        outcome.result.outputs = remapped
+    }
+    outcome
 }
 
 priv fn Session.mode_cached(s: Session, loopback: bool) -> Option<bool> {

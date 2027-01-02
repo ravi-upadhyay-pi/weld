@@ -1,0 +1,263 @@
+namespace weld.cache.reapi
+
+priv const EXEC: str = "/build.bazel.remote.execution.v2.Execution"
+priv const MAX_STDIO_BYTES: u64 = 16777216
+priv const MAX_WAIT_RESUMES: u64 = 2
+
+pub struct RemoteExecRequest {
+    pub argv: Vec<str>
+    pub env: Vec<(str, str)>
+    pub working_dir: str = ""
+    pub output_files: Vec<str> = []
+    pub output_dirs: Vec<str> = []
+    pub platform: Vec<(str, str)> = []
+    pub inputs: Vec<(str, weld.model.action.ArtifactValue)> = []
+    pub empty_dirs: Vec<str> = []
+    pub timeout_ms: Option<u64> = .None
+    pub do_not_cache: bool = false
+    pub skip_cache_lookup: bool = false
+    pub key: weld.model.digest.Digest
+}
+
+pub struct RemoteExecOutcome {
+    pub result: weld.model.action.ActionResult
+    pub cached: bool
+}
+
+priv struct Operation {
+    name: str = ""
+    done: bool = false
+    error: Option<(i32, str)> = .None
+    response: Option<Vec<u8>> = .None
+}
+
+priv struct ExecuteResponse {
+    result: Option<Vec<u8>> = .None
+    cached_result: bool = false
+    status: Option<(i32, str)> = .None
+    message: str = ""
+}
+
+priv fn encode_platform(platform: [(str, str)]) -> Vec<u8> {
+    let sorted = platform.to_vec()
+    sorted.sort_by { a, b =>
+        let c = std.text.cmp(a.0, b.0)
+        if c != .Equal { c } else { std.text.cmp(a.1, b.1) }
+    }
+    let out = proto.Writer.new()
+    for (name, value) in sorted {
+        let prop = proto.Writer.new()
+        prop.string(1, name)
+        prop.string(2, value)
+        out.message(1, prop.view_of())
+    }
+    out.finish()
+}
+
+priv fn encode_command(argv: [str], env: [(str, str)], working_dir: str, output_files: [str], output_dirs: [str], platform: [(str, str)]) -> Vec<u8> {
+    let out = proto.Writer.new()
+    for arg in argv { out.present_string(1, arg) }
+    let vars = env.to_vec()
+    vars.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for (name, value) in vars {
+        let item = proto.Writer.new()
+        item.string(1, name)
+        item.string(2, value)
+        out.message(2, item.view_of())
+    }
+    let files = output_files.to_vec()
+    files.sort()
+    for path in files { out.string(3, path) }
+    let dirs = output_dirs.to_vec()
+    dirs.sort()
+    for path in dirs { out.string(4, path) }
+    if !platform.is_empty() { out.message(5, encode_platform(platform)) }
+    if !working_dir.is_empty() { out.string(6, working_dir) }
+    let paths: Vec<str> = []
+    for path in files { paths.push(path.clone()) }
+    for path in dirs { paths.push(path.clone()) }
+    paths.sort()
+    for path in paths { out.string(7, path) }
+    out.finish()
+}
+
+priv fn encode_action(command_digest: weld.model.digest.Digest, input_root_digest: weld.model.digest.Digest, timeout_ms: Option<u64>, do_not_cache: bool, platform: [(str, str)]) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.message(1, encode_digest(command_digest))
+    out.message(2, encode_digest(input_root_digest))
+    if timeout_ms is .Some(ms) {
+        let dur = proto.Writer.new()
+        dur.int64(1, (ms / 1000).to_i64())
+        dur.int32(2, ((ms % 1000) * 1000000).to_i32())
+        out.message(6, dur.view_of())
+    }
+    out.bool(7, do_not_cache)
+    if !platform.is_empty() { out.message(10, encode_platform(platform)) }
+    out.finish()
+}
+
+priv fn has_enclosing_dir(rel: str, directories: Set<str>) -> bool {
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' && directories.contains(rel[0..i]) { return true }
+    }
+    false
+}
+
+priv fn encode_input_root(entries: [(str, weld.model.action.ArtifactValue)], empty_dirs: [str] = []) -> (weld.model.digest.Digest, Map<weld.model.digest.Digest, Vec<u8>>, Vec<weld.model.digest.Digest>) fails { weld.error.WeldError } {
+    let directories: Set<str> = Set.new()
+    for (raw, value) in entries {
+        if value is .Directory { .. } { let _ = directories.insert(weld.model.label.normalize_rel_path(raw)?) }
+    }
+    let tree_entries: Vec<weld.model.digest.TreeEntry> = []
+    let seen_files: Set<weld.model.digest.Digest> = Set.new()
+    let file_digests: Vec<weld.model.digest.Digest> = []
+    for (raw, value) in entries {
+        let rel = weld.model.label.normalize_rel_path(raw)?
+        if has_enclosing_dir(rel, directories) { continue }
+        match value {
+            .File { digest, executable } => {
+                tree_entries.push(weld.model.digest.TreeEntry { rel_path: rel, digest: digest.clone(), executable })
+                if seen_files.insert(digest.clone()) { file_digests.push(digest.clone()) }
+            }
+            .Directory { manifest } => {
+                weld.cache.tree.validate(manifest)?
+                for e in manifest.entries {
+                    let full = "$rel/${e.rel_path}"
+                    tree_entries.push(weld.model.digest.TreeEntry { rel_path: full, digest: e.digest.clone(), executable: e.executable, symlink_target: e.symlink_target.clone() })
+                    if e.symlink_target.is_none() && seen_files.insert(e.digest.clone()) { file_digests.push(e.digest.clone()) }
+                }
+            }
+        }
+    }
+    let dirs = build_dirs(tree_entries)?
+    for dir in empty_dirs {
+        let rel = weld.model.label.normalize_rel_path(dir)?
+        if !rel.is_empty() && rel != "." {
+            let parts = rel.split("/")
+            let _ = ensure_dir_node(mut dirs, parts, parts.len())
+        }
+    }
+    let dir_blobs: Map<weld.model.digest.Digest, Vec<u8>> = Map.new()
+    let root_bytes = encode_dir_map(dirs, 0, mut dir_blobs)?
+    let root_digest = weld.model.digest.digest_bytes(root_bytes)
+    dir_blobs.insert(root_digest.clone(), move root_bytes)
+    (root_digest, dir_blobs, file_digests)
+}
+
+priv fn encode_execute_request(instance: str, action_digest: weld.model.digest.Digest, skip_cache_lookup: bool) -> Vec<u8> {
+    let out = request(instance)
+    out.bool(3, skip_cache_lookup)
+    out.message(6, encode_digest(action_digest))
+    out.finish()
+}
+
+priv fn encode_wait_execution_request(name: str) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.string(1, name)
+    out.finish()
+}
+
+priv fn decode_operation(data: [u8]) -> Operation fails { weld.error.WeldError } {
+    let op = Operation {}
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        match f.number() {
+            1 => op.name = std.text.from_utf8_slice(r.bytes_view(data, f) catch { _ => fail malformed() }) catch { _ => fail malformed() }
+            3 => op.done = (r.uint64(data, f) catch { _ => fail malformed() }) != 0
+            4 => op.error = .Some(decode_status(r.bytes_view(data, f) catch { _ => fail malformed() })?)
+            5 => {
+                let any = r.bytes_view(data, f) catch { _ => fail malformed() }
+                let ar = reader(any)?
+                let payload: Vec<u8> = []
+                while next_field(mut ar, any)? is .Some(af) {
+                    if af.number() == 2 { payload = ar.bytes(any, af) catch { _ => fail malformed() } }
+                }
+                op.response = .Some(move payload)
+            }
+            _ => ()
+        }
+    }
+    op
+}
+
+priv fn decode_execute_response(data: [u8]) -> ExecuteResponse fails { weld.error.WeldError } {
+    let resp = ExecuteResponse {}
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        match f.number() {
+            1 => resp.result = .Some(r.bytes(data, f) catch { _ => fail malformed() })
+            2 => resp.cached_result = (r.uint64(data, f) catch { _ => fail malformed() }) != 0
+            3 => resp.status = .Some(decode_status(r.bytes_view(data, f) catch { _ => fail malformed() })?)
+            5 => resp.message = std.text.from_utf8_slice(r.bytes_view(data, f) catch { _ => fail malformed() }) catch { _ => fail malformed() }
+            _ => ()
+        }
+    }
+    resp
+}
+
+priv fn read_operation(mut ch: grpc.Channel, path: str, payload: [u8], move opts: grpc.CallOptions, mut op_name: str) -> Option<Operation>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
+    let rx = ch.server_stream(path, payload, move opts) catch { e => fail rpc_error(e) }
+    defer { ch.release(rx) }
+    loop {
+        let chunk = ch.recv(rx) catch { e => fail rpc_error(e) }
+        let .Some(bytes) = chunk else { return .None }
+        let op = decode_operation(bytes)?
+        if !op.name.is_empty() { op_name = op.name.clone() }
+        if op.done { return .Some(op) }
+    }
+}
+
+priv fn hydrate_stdio(mut ch: grpc.Channel, client: Client, label: str, raw: str, digest: Option<weld.model.digest.Digest>, mut limit: Option<u64>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { weld.error.WeldError } {
+    if !raw.is_empty() { return raw.clone() }
+    let .Some(d) = digest else { return "" }
+    if d.size_bytes == 0 { return "" }
+    if d.size_bytes > MAX_STDIO_BYTES { return "[$label omitted: ${d.size_bytes} bytes exceeds 16 MiB limit]\n" }
+    let .Some(bytes) = fetch_blob(mut ch, client, d, mut limit)? else { fail weld.error.msg("missing REAPI $label blob ${d.sha256}") }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Execute an action via REAPI v2 Execution, keeping output bytes lazy (BwtB).
+pub fn Client.execute(client: Client, cas: str, req: RemoteExecRequest) -> RemoteExecOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.TlsRoots }
+    fails { weld.error.WeldError } {
+    let (input_root, inline_blobs, file_digests) = encode_input_root(req.inputs, req.empty_dirs)?
+    let command_bytes = encode_command(req.argv, req.env, req.working_dir, req.output_files, req.output_dirs, req.platform)
+    let command_digest = weld.model.digest.digest_bytes(command_bytes)
+    let action_bytes = encode_action(command_digest, input_root, req.timeout_ms, req.do_not_cache, req.platform)
+    let action_digest = weld.model.digest.digest_bytes(action_bytes)
+    inline_blobs.insert(command_digest.clone(), move command_bytes)
+    inline_blobs.insert(action_digest.clone(), move action_bytes)
+    let all_digests: Vec<weld.model.digest.Digest> = []
+    for d in inline_blobs.keys_view() { all_digests.push(d.clone()) }
+    for d in file_digests { all_digests.push(d.clone()) }
+    let ch = open(client, true)?
+    defer { ch.close() }
+    let limit: Option<u64> = .None
+    upload_missing(mut ch, client, cas, mut inline_blobs, all_digests, mut limit)?
+    let exec_opts = call_options(client)?
+    if req.timeout_ms is .Some(ms) { exec_opts = exec_opts.with_timeout_ms(ms.saturating_add(30000)) }
+    let op_name = ""
+    let exec_req = encode_execute_request(client.instance, action_digest, req.skip_cache_lookup)
+    let final_op = read_operation(mut ch, "$EXEC/Execute", exec_req, exec_opts.clone(), mut op_name)?
+    let resumes: u64 = 0
+    while final_op.is_none() && !op_name.is_empty() && resumes < MAX_WAIT_RESUMES {
+        resumes += 1
+        let wait_req = encode_wait_execution_request(op_name)
+        final_op = read_operation(mut ch, "$EXEC/WaitExecution", wait_req, exec_opts.clone(), mut op_name)?
+    }
+    let .Some(op) = final_op else { fail weld.error.msg("REAPI execution stream ended before operation completed") }
+    if op.error is .Some((code, msg)) && code != 0 { fail weld.error.msg("REAPI execution error ($code): $msg") }
+    let .Some(resp_bytes) = op.response else { fail weld.error.msg("REAPI execution operation missing response") }
+    let resp = decode_execute_response(resp_bytes)?
+    if resp.status is .Some((code, msg)) && code != 0 {
+        let detail = if resp.message.is_empty() { msg } else if msg.is_empty() { resp.message } else { "$msg (${resp.message})" }
+        fail weld.error.msg("REAPI execution failed ($code): $detail")
+    }
+    let .Some(result_bytes) = resp.result else { fail weld.error.msg("REAPI execution response missing ActionResult") }
+    let decoded = decode_action_result(result_bytes, req.key, true) { d => try fetch_blob(mut ch, client, d, mut limit) }? ?? fail weld.error.msg("REAPI execution returned incomplete directory tree")
+    decoded.result.stdout = hydrate_stdio(mut ch, client, "stdout", decoded.result.stdout, decoded.stdout_digest, mut limit)?
+    decoded.result.stderr = hydrate_stdio(mut ch, client, "stderr", decoded.result.stderr, decoded.stderr_digest, mut limit)?
+    RemoteExecOutcome { result: decoded.result, cached: resp.cached_result }
+}

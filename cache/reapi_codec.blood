@@ -41,6 +41,17 @@ priv fn text(data: [u8], number: u32) -> str fails { weld.error.WeldError } {
     std.text.from_utf8_slice(field_bytes(data, number)?) catch { _ => fail malformed() }
 }
 
+priv fn decode_status(data: [u8]) -> (i32, str) fails { weld.error.WeldError } {
+    let code: i32 = 0
+    let message = ""
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() == 1 { code = (r.uint64(data, f) catch { _ => fail malformed() }).to_i32() }
+        else if f.number() == 2 { message = std.text.from_utf8_slice(r.bytes_view(data, f) catch { _ => fail malformed() }) catch { _ => fail malformed() } }
+    }
+    (code, message)
+}
+
 priv fn number_field(data: [u8], number: u32) -> u64 fails { weld.error.WeldError } {
     let r = reader(data)?
     while next_field(mut r, data)? is .Some(f) {
@@ -96,14 +107,46 @@ priv fn encode_result(result: weld.model.action.ActionResult) -> Upload fails { 
     Upload { body: out.finish(), trees, blobs }
 }
 
+priv struct DecodedResult {
+    result: weld.model.action.ActionResult
+    stdout_digest: Option<weld.model.digest.Digest> = .None
+    stderr_digest: Option<weld.model.digest.Digest> = .None
+}
+
 priv fn decode_result(data: [u8], key: weld.model.digest.Digest, fetch: weld.model.digest.Digest -> Result<Option<Vec<u8>>, weld.error.WeldError>) -> Option<weld.model.action.ActionResult> fails { weld.error.WeldError } {
-    if number_field(data, 4)? != 0 { return .None }
+    let .Some(decoded) = decode_action_result(data, key, false, fetch)? else { return .None }
+    .Some(decoded.result)
+}
+
+priv fn decode_action_result(data: [u8], key: weld.model.digest.Digest, allow_nonzero: bool, fetch: weld.model.digest.Digest -> Result<Option<Vec<u8>>, weld.error.WeldError>) -> Option<DecodedResult> fails { weld.error.WeldError } {
+    let exit_code = number_field(data, 4)?.to_i32()
+    if !allow_nonzero && exit_code != 0 { return .None }
     let outputs: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    let stdout = ""
+    let stderr = ""
+    let stdout_digest: Option<weld.model.digest.Digest> = .None
+    let stderr_digest: Option<weld.model.digest.Digest> = .None
     let r = reader(data)?
     while next_field(mut r, data)? is .Some(f) {
         // Weld supports symlinks within trees, not as top-level outputs.
         if f.number() == 10 || f.number() == 11 || f.number() == 12 {
             fail weld.error.msg("unsupported REAPI output symlink")
+        }
+        if f.number() == 5 {
+            stdout = std.text.from_utf8_lossy(r.bytes_view(data, f) catch { _ => fail malformed() })
+            continue
+        }
+        if f.number() == 6 {
+            stdout_digest = .Some(decode_digest(r.bytes_view(data, f) catch { _ => fail malformed() })?)
+            continue
+        }
+        if f.number() == 7 {
+            stderr = std.text.from_utf8_lossy(r.bytes_view(data, f) catch { _ => fail malformed() })
+            continue
+        }
+        if f.number() == 8 {
+            stderr_digest = .Some(decode_digest(r.bytes_view(data, f) catch { _ => fail malformed() })?)
+            continue
         }
         if f.number() != 2 && f.number() != 3 { continue }
         let node = r.bytes_view(data, f) catch { _ => fail malformed() }
@@ -118,5 +161,5 @@ priv fn decode_result(data: [u8], key: weld.model.digest.Digest, fetch: weld.mod
             outputs.insert(move path, .Directory { manifest: decode_tree(tree)? })
         }
     }
-    .Some(weld.model.action.ActionResult { outputs, digest: key.sha256.clone(), stdout: "", stderr: "", exit_code: 0 })
+    .Some(DecodedResult { result: weld.model.action.ActionResult { outputs, digest: key.sha256.clone(), stdout, stderr, exit_code }, stdout_digest, stderr_digest })
 }

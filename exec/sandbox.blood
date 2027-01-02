@@ -170,18 +170,11 @@ priv fn allowed_paths(root: str, scratch: str, tool: str, runtime: Vec<str>, cgr
     AllowedPaths { ro_exec: ro_exec_set.items(), ro, dev_rw, rw_exec }
 }
 
-priv fn prepare_exec(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, tsets: Map<str, weld.model.action.TSetNode>) -> Prepared
-    needs { std.sys.Fs } fails { weld.error.WeldError } {
-    std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
-    let dir = root.clone()
-    if cwd is .Some(path) && path != "." && !path.is_empty() {
-        dir = weld.exec.staging.within(root, "$root/${weld.model.label.normalize_rel_path(path)?}")?
-    }
-    let prefix = if dir == root { "" } else { "$root/" }
+pub fn expand_command(scratch: str, prefix: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], tsets: Map<str, weld.model.action.TSetNode>, win_temp: bool) -> (Vec<str>, Map<str, str>) fails { weld.error.WeldError } {
     let argv = render(spec, prefix, tsets)?
     if argv.is_empty() { fail weld.error.msg("command expanded to empty argv") }
     let vars: Map<str, str> = Map.new()
-    if std.os.target() is .Windows {
+    if win_temp {
         vars.insert("TEMP", scratch.clone())
         vars.insert("TMP", scratch.clone())
     }
@@ -192,6 +185,18 @@ priv fn prepare_exec(root: str, scratch: str, spec: weld.model.action.CmdSpec, e
         if name.is_empty() || name.contains("=") { fail weld.error.msg("invalid environment key '$name'") }
         vars.insert(name.clone(), std.text.join(render(entry.value, prefix, tsets)?, "\n").replace(r"$(scratch)", scratch))
     }
+    (argv, vars)
+}
+
+priv fn prepare_exec(root: str, scratch: str, spec: weld.model.action.CmdSpec, env: [weld.model.action.EnvVar], cwd: Option<str>, tsets: Map<str, weld.model.action.TSetNode>) -> Prepared
+    needs { std.sys.Fs } fails { weld.error.WeldError } {
+    std.sys.Fs.make_dir_all(scratch) catch { e => fail weld.error.from_io(scratch, e) }
+    let dir = root.clone()
+    if cwd is .Some(path) && path != "." && !path.is_empty() {
+        dir = weld.exec.staging.within(root, "$root/${weld.model.label.normalize_rel_path(path)?}")?
+    }
+    let prefix = if dir == root { "" } else { "$root/" }
+    let (argv, vars) = expand_command(scratch, prefix, spec, env, tsets, std.os.target() is .Windows)?
     let tool = program(root, argv[0], vars.lookup("PATH") ?? "")?
     Prepared { tool, dir, argv, vars }
 }

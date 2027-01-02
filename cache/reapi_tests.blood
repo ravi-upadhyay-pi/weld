@@ -1,13 +1,23 @@
 namespace weld.cache.reapi
 
-test "REAPI endpoints are explicit cleartext host and port pairs" {
+test "REAPI endpoints enforce TLS without downgrade and validate headers" {
     let client = Client.connect("grpc://localhost:8980", "/ci/", false)?
+    let tls_grpcs = Client.connect("grpcs://rbe.example:443", "prod", false, "", [("authorization", "Bearer tok")])?
+    let tls_bare = Client.connect("rbe.example", "", true)?
+    let tls_https = Client.connect("https://cache:8443", "", false)?
 
-    assert client.url == "http://localhost:8980"
-    assert client.instance == "ci"
-    assert (try Client.connect("https://cache:443", "", false)).is_err()
-    assert (try Client.connect("cache:443", "", true)).is_err()
+    assert client.url == "http://localhost:8980" && !client.tls && client.instance == "ci"
+    assert tls_grpcs.url == "https://rbe.example:443" && tls_grpcs.tls && tls_grpcs.headers.len() == 1
+    assert tls_bare.url == "https://rbe.example" && tls_bare.tls
+    assert tls_https.url == "https://cache:8443" && tls_https.tls
+    assert (try Client.connect("grpc://cache:8980", "", true)).is_err()
+    assert (try Client.connect("http://cache:80", "", true)).is_err()
     assert (try Client.connect("cache", "", false)).is_err()
+    assert (try Client.connect("ftp://cache:21", "", false)).is_err()
+    assert (try Client.connect("grpcs://cache:443", "", true, "", [("Bad", "v")])).is_err()
+    assert (try Client.connect("grpcs://cache:443", "", true, "", [("", "v")])).is_err()
+    assert (try Client.connect("grpcs://cache:443", "", true, "", [("x-tok", "")])).is_err()
+    assert (try Client.connect("grpcs://cache:443", "", true, "", [("x-tok-bin", "v")])).is_err()
 }
 
 test "REAPI action hit fetches trees but leaves file contents remote" {
@@ -157,5 +167,272 @@ test "streamWrite_largerThanWindow_drainsCreditAndCompletes" {
 
         written?
         assert received == size
+    }
+}
+
+priv fn collect_strings(data: [u8], field: u32) -> Vec<str> fails { weld.error.WeldError } {
+    let out: Vec<str> = []
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() == field {
+            out.push(std.text.from_utf8_slice(r.bytes_view(data, f) catch { _ => fail malformed() }) catch { _ => fail malformed() })
+        }
+    }
+    out
+}
+
+priv fn collect_pairs(data: [u8], field: u32) -> Vec<(str, str)> fails { weld.error.WeldError } {
+    let out: Vec<(str, str)> = []
+    let r = reader(data)?
+    while next_field(mut r, data)? is .Some(f) {
+        if f.number() == field {
+            let item = r.bytes_view(data, f) catch { _ => fail malformed() }
+            out.push((text(item, 1)?, text(item, 2)?))
+        }
+    }
+    out
+}
+
+test "encodeCommand_sortsEnvPlatformAndOutputs_andPreservesEmptyArg" {
+    let bytes = encode_command(
+        ["tool", "", "arg"],
+        [("Z", "1"), ("A", "2")],
+        "sub/dir",
+        ["b.o", "a.o"],
+        ["d2", "d1"],
+        [("OSFamily", "linux"), ("ISA", "x86-64"), ("ISA", "arm64")],
+    )
+
+    assert collect_strings(bytes, 1)? == ["tool", "", "arg"]
+    assert collect_pairs(bytes, 2)? == [("A", "2"), ("Z", "1")]
+    assert collect_strings(bytes, 3)? == ["a.o", "b.o"]
+    assert collect_strings(bytes, 4)? == ["d1", "d2"]
+    assert collect_pairs(field_bytes(bytes, 5)?, 1)? == [("ISA", "arm64"), ("ISA", "x86-64"), ("OSFamily", "linux")]
+    assert text(bytes, 6)? == "sub/dir"
+    assert collect_strings(bytes, 7)? == ["a.o", "b.o", "d1", "d2"]
+}
+
+test "encodeAction_andInputRoot_roundTripMerkleTreeAndTimeout" {
+    let file_d = weld.model.digest.digest_bytes("hello")
+    let sub_d = weld.model.digest.digest_bytes("sub")
+    let manifest = weld.model.digest.TreeManifest { entries: [
+        weld.model.digest.TreeEntry { rel_path: "x.sh", digest: sub_d.clone(), executable: true },
+        weld.model.digest.TreeEntry { rel_path: "ln", digest: weld.model.digest.digest_bytes("x.sh"), executable: false, symlink_target: .Some("x.sh") },
+    ] }
+    let (root_d, dir_blobs, file_digests) = encode_input_root(
+        [("top/a.txt", .File { digest: file_d.clone(), executable: false }), ("dir", .Directory { manifest })],
+        ["_weld_scratch"],
+    )?
+    let cmd_d = weld.model.digest.digest_bytes("cmd")
+    let action_bytes = encode_action(cmd_d, root_d, .Some(1250), true, [("OS", "linux")])
+    let dur = field_bytes(action_bytes, 6)?
+    let exec_req = encode_execute_request("inst", cmd_d, true)
+    let wait_req = encode_wait_execution_request("op/42")
+
+    assert dir_blobs.contains(root_d) && dir_blobs.len() == 4
+    assert file_digests.len() == 2
+    assert decode_digest(field_bytes(action_bytes, 1)?)? == cmd_d
+    assert decode_digest(field_bytes(action_bytes, 2)?)? == root_d
+    assert number_field(dur, 1)? == 1 && number_field(dur, 2)? == 250000000
+    assert number_field(action_bytes, 7)? == 1
+    assert collect_pairs(field_bytes(action_bytes, 10)?, 1)? == [("OS", "linux")]
+    assert text(exec_req, 1)? == "inst" && number_field(exec_req, 3)? == 1 && decode_digest(field_bytes(exec_req, 6)?)? == cmd_d
+    assert text(wait_req, 1)? == "op/42"
+    let secret = "super-secret-header"
+    assert !std.text.from_utf8_lossy(action_bytes).contains(secret)
+}
+
+test "decodeOperation_andExecuteResponse_andActionResultStdio" {
+    let err_status = proto.Writer.new()
+    err_status.uint64(1, 7)
+    err_status.string(2, "denied")
+    let err_op = proto.Writer.new()
+    err_op.string(1, "op/err")
+    err_op.bool(3, true)
+    err_op.message(4, err_status.view_of())
+    let decoded_err = decode_operation(err_op.view_of())?
+    assert decoded_err.name == "op/err" && decoded_err.done && decoded_err.error == .Some((7, "denied"))
+
+    let out_d = weld.model.digest.digest_bytes("stdout-bytes")
+    let ar = proto.Writer.new()
+    ar.uint64(4, 2)
+    ar.bytes(5, "raw-out")
+    ar.message(6, encode_digest(out_d))
+    ar.bytes(7, "raw-err")
+    let er = proto.Writer.new()
+    er.message(1, ar.view_of())
+    er.bool(2, true)
+    er.string(5, "ok-msg")
+    let any = proto.Writer.new()
+    any.string(1, "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse")
+    any.bytes(2, er.view_of())
+    let ok_op = proto.Writer.new()
+    ok_op.string(1, "op/ok")
+    ok_op.bool(3, true)
+    ok_op.message(5, any.view_of())
+
+    let op = decode_operation(ok_op.view_of())?
+    let resp = decode_execute_response(op.response ?? [])?
+    let key = weld.model.digest.digest_bytes("k")
+    let decoded = decode_action_result(resp.result ?? [], key, true) { _ => .Ok(.None) }? ?? fail weld.error.msg("missing")
+    assert resp.cached_result && resp.message == "ok-msg"
+    assert decoded.result.exit_code == 2 && decoded.result.stdout == "raw-out" && decoded.result.stderr == "raw-err"
+    assert decoded.stdout_digest == .Some(out_d)
+}
+
+priv fn send_grpc_messages(mut sock: http.H2Socket, stream: u32, messages: Vec<Vec<u8>>, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try sock.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)
+    for msg in messages {
+        let .Ok(framed) = try grpc.frame_message(msg.view_of(), .Identity, grpc.EnvelopeLimits.default()) else { return }
+        let _ = try sock.send_data(stream, framed.view_of(), false)
+    }
+    let _ = try sock.send_trailers(stream, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()))
+    let _ = try sock.flush(deadline)
+}
+
+priv fn serve_fake_exec(listener: std.os.Fd, stdout_bytes: str, out_digest: weld.model.digest.Digest) -> (bool, bool, bool, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(peer) = try std.sys.Net.accept(listener) else { return (false, false, false, 0) }
+    let .Ok(sock) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else { return (false, false, false, 0) }
+    defer { http.H2Socket.close(move sock) }
+    let deadline = deadline_after(10000)
+    let paths: Map<u32, str> = Map.new()
+    let deframers: Map<u32, grpc.Deframer> = Map.new()
+    let payloads: Map<u32, Vec<u8>> = Map.new()
+    let saw_auth = false
+    let saw_wait = false
+    let fetched_output = false
+    let uploaded: u64 = 0
+    let stdout_d = weld.model.digest.digest_bytes(stdout_bytes)
+    loop {
+        let polled: Option<Option<http.H2StreamEvent>> = try sock.next_stream(deadline)
+        let .Some(ev) = move polled else { break }
+        let .Some(event) = move ev else { break }
+        let done_stream: Option<u32> = .None
+        match move event {
+            .Headers { stream: sid, headers, end_stream } => {
+                for h in headers {
+                    let k = std.text.from_utf8_lossy(h.name.view_of())
+                    let v = std.text.from_utf8_lossy(h.value.view_of())
+                    if k == ":path" { paths.insert(sid, v) }
+                    else if k == "authorization" && v == "Bearer secret" { saw_auth = true }
+                }
+                deframers.insert(sid, grpc.Deframer.new(.Identity, grpc.EnvelopeLimits.default()))
+                if end_stream { done_stream = .Some(sid) }
+            }
+            .Data { stream: sid, bytes, end_stream } => {
+                if !end_stream && !bytes.is_empty() { let _ = try sock.release_stream_capacity(sid, bytes.len()) }
+                if deframers.remove(sid) is .Some(df) {
+                    let msgs: Vec<Vec<u8>> = []
+                    let _ = try df.feed(bytes.view_of(), mut msgs)
+                    if !msgs.is_empty() { payloads.insert(sid, msgs[0].clone()) }
+                    deframers.insert(sid, move df)
+                }
+                if end_stream { done_stream = .Some(sid) }
+            }
+            _ => ()
+        }
+        let .Some(sid) = done_stream else { continue }
+        let path = paths.lookup(sid) ?? ""
+        let body = payloads.remove(sid) ?? []
+        if path.ends_with("/FindMissingBlobs") {
+            let reply = proto.Writer.new()
+            let .Ok(r) = try reader(body.view_of()) else { continue }
+            while (try next_field(mut r, body.view_of())) is .Ok(.Some(f)) {
+                if f.number() == 2 { reply.message(2, f.payload(body.view_of())) }
+            }
+            send_grpc_messages(mut sock, sid, [reply.finish()], deadline)
+        } else if path.ends_with("/GetCapabilities") {
+            let caps = proto.Writer.new()
+            let cc = proto.Writer.new()
+            cc.uint64(1, 1)
+            cc.uint64(4, 1048576)
+            caps.message(1, cc.view_of())
+            send_grpc_messages(mut sock, sid, [caps.finish()], deadline)
+        } else if path.ends_with("/BatchUpdateBlobs") {
+            let reply = proto.Writer.new()
+            let .Ok(r) = try reader(body.view_of()) else { continue }
+            while (try next_field(mut r, body.view_of())) is .Ok(.Some(f)) {
+                if f.number() != 2 { continue }
+                let item = f.payload(body.view_of())
+                let .Ok(db) = try field_bytes(item, 1) else { continue }
+                let resp = proto.Writer.new()
+                resp.message(1, db)
+                reply.message(1, resp.view_of())
+                uploaded += 1
+            }
+            send_grpc_messages(mut sock, sid, [reply.finish()], deadline)
+        } else if path.ends_with("/Execute") {
+            let op = proto.Writer.new()
+            op.string(1, "op/1")
+            op.bool(3, false)
+            send_grpc_messages(mut sock, sid, [op.finish()], deadline)
+        } else if path.ends_with("/WaitExecution") {
+            if (try text(body.view_of(), 1)) == .Ok("op/1") { saw_wait = true }
+            let ar = proto.Writer.new()
+            ar.message(2, named_digest("out.txt", out_digest, false))
+            ar.uint64(4, 0)
+            ar.message(6, encode_digest(stdout_d))
+            let er = proto.Writer.new()
+            er.message(1, ar.view_of())
+            er.bool(2, false)
+            let any = proto.Writer.new()
+            any.string(1, "type.googleapis.com/build.bazel.remote.execution.v2.ExecuteResponse")
+            any.bytes(2, er.view_of())
+            let op = proto.Writer.new()
+            op.string(1, "op/1")
+            op.bool(3, true)
+            op.message(5, any.view_of())
+            send_grpc_messages(mut sock, sid, [op.finish()], deadline)
+        } else if path.ends_with("/BatchReadBlobs") {
+            let reply = proto.Writer.new()
+            let .Ok(r) = try reader(body.view_of()) else { continue }
+            while (try next_field(mut r, body.view_of())) is .Ok(.Some(f)) {
+                if f.number() != 2 { continue }
+                let .Ok(d) = try decode_digest(f.payload(body.view_of())) else { continue }
+                if d == out_digest { fetched_output = true }
+                let item = proto.Writer.new()
+                item.message(1, encode_digest(d))
+                if d == stdout_d { item.bytes(2, stdout_bytes) }
+                reply.message(1, item.view_of())
+            }
+            send_grpc_messages(mut sock, sid, [reply.finish()], deadline)
+        }
+    }
+    (saw_auth, saw_wait, fetched_output, uploaded)
+}
+
+test "execute_resumesWithWaitExecution_hydratesStdout_andLeavesOutputLazy" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cas = temp.join("cas")?
+        let in_d = weld.cache.local.put_bytes(cas, "input-data")?
+        let out_d = weld.model.digest.digest_bytes("lazy-remote-output")
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = Client.connect("grpc://127.0.0.1:$port", "ci", false, "", [("authorization", "Bearer secret")])?
+        let key = weld.model.digest.digest_bytes("exec-key")
+        let req = RemoteExecRequest {
+            argv: ["/bin/echo", "hi"],
+            env: [("FOO", "bar")],
+            output_files: ["out.txt"],
+            inputs: [("in.txt", .File { digest: in_d, executable: false })],
+            key: key.clone(),
+        }
+
+        let (res, stats) = scope {
+            let server = fork { serve_fake_exec(listener, "hello-from-cas", out_d) }
+            let res = try client.execute(cas, req)
+            (res, std.tasks.Task.join_ok(move server))
+        }
+
+        let outcome = res?
+        assert !outcome.cached && outcome.result.exit_code == 0
+        assert outcome.result.stdout == "hello-from-cas"
+        assert outcome.result.outputs.lookup("out.txt") == .Some(weld.model.action.ArtifactValue.File { digest: out_d, executable: false })
+        assert stats.0 && stats.1 && !stats.2 && stats.3 == 4
     }
 }
