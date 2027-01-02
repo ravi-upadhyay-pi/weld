@@ -13,6 +13,36 @@ pub fn install(root: str, target: weld.model.provider.AnalysisResult, opt: weld.
     update(directory(opt.bin_dir)?, tool, .Some(request), opt.force)?
 }
 
+/// Install a built target tracked against a registered catalog source.
+pub fn install_source(root: str, target: weld.model.provider.AnalysisResult, opt: weld.cli.Options, source_name: str, rev: str, spec_hash: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let tool = if opt.name.is_empty() { target.label.target.name.clone() } else { opt.name.clone() }
+    let record = Record { root: "source:$source_name", label: target.label.target.format(), rev: rev.clone(), spec_hash: spec_hash.clone() }
+    let request = Request { record, plan: launch(target)?, root: root.clone() }
+    update(directory(opt.bin_dir)?, tool, .Some(request), opt.force)?
+}
+
+pub fn list_records(bin_dir: str) -> Map<str, Record> needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let bin = directory(bin_dir)?
+    load("$bin/.weld/manifest.json")?
+}
+
+/// Update only the recorded source revision when the target's spec hash is unchanged.
+pub fn bump_record_rev(bin_dir: str, name: str, rev: str) needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let bin = directory(bin_dir)?
+    let state = "$bin/.weld"
+    let lock_path = "$state/lock"
+    let lock = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch { e => fail weld.error.from_io(lock_path, e) }
+    defer { std.sys.Fs.close(move lock) ?? () }
+    std.sys.Fs.lock(lock, .Exclusive) catch { e => fail weld.error.from_io(lock_path, e) }
+    let manifest = "$state/manifest.json"
+    let records = load(manifest)?
+    if records.remove(name) is .Some(rec) {
+        let updated = Record { rev: rev.clone(), ..rec }
+        records.insert(name.clone(), move updated)
+        std.sys.Fs.write_atomic(manifest, std.json.encode(records)) catch { e => fail weld.error.from_io(manifest, e) }
+    }
+}
+
 pub fn uninstall(name: str, bin_dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
     update(directory(bin_dir)?, name, .None, false)?
 }
@@ -37,11 +67,13 @@ priv fn directory(raw: str) -> str needs { std.sys.Fs, std.sys.Env } fails { wel
 }
 
 @derive(std.Json)
-priv struct Record {
-    root: str
-    label: str
-    bundle: str = ""
-    sha256: str = ""
+pub struct Record {
+    pub root: str
+    pub label: str
+    pub bundle: str = ""
+    pub sha256: str = ""
+    pub rev: str = ""
+    pub spec_hash: str = ""
 }
 
 priv struct Request {

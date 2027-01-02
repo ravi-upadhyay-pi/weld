@@ -37,8 +37,17 @@ priv fn dispatch(args: Vec<str>) -> str
         if d.workspace_root.is_empty() { fail weld.error.msg("no workspace found; run 'weld ws init <name>' first") }
         return weld.ws.run(d.workspace_root, d.config, opt.args)?
     }
+    if opt.command == "source" { return weld.install.run_source(opt.args, opt.globals.offline)? }
+    if opt.command == "search" { return weld.install.search(opt.filter, opt.source, opt.globals)? }
+    if opt.command == "upgrade" { return upgrade_tools(opt, mut memo, mut res)? }
     if opt.command == "install" && opt.list { return weld.install.list(opt.bin_dir)? }
     if opt.command == "uninstall" { return weld.install.uninstall(opt.args[0], opt.bin_dir)? }
+    if opt.command == "install" && opt.git.is_empty() && !opt.args.is_empty() {
+        let spec = opt.args[0]
+        if !spec.starts_with("//") && !spec.starts_with(":") && !spec.starts_with("@") {
+            return install_from_source(spec, opt, mut memo, mut res)?
+        }
+    }
     if opt.command == "install" && !opt.git.is_empty() {
         let temp = std.r#test.TempDir.with_prefix("weld-install") catch { e => fail weld.error.from_io("install", e) }
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -312,4 +321,81 @@ priv fn state(root: str, command: str, path: str) -> str needs { std.sys.Fs } fa
 
 priv fn prune(d: weld.repo.Discovery, days: Option<u64>) -> str needs { std.sys.Fs, std.sys.Clock } fails { weld.error.WeldError } {
     weld.cache.retention.prune(d.repo_root, weld.engine.frontier.active_repos(d.manifest.locals), days)?
+}
+
+priv fn build_source_target(src_dir: str, label: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> (weld.model.provider.AnalysisResult, str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    let d = weld.repo.discover(src_dir)?
+    let effective = apply_overrides(d, opt.globals)?
+    let config = weld.engine.plan.Config.new(effective.manifest.config, opt.globals.config, effective.manifest.toolchains)?
+    let roots = repositories(effective, opt.globals)?
+    let spec_hash = weld.install.compute_spec_hash(src_dir, roots, label, config)?
+    let build_opt = weld.cli.Options { command: "install", args: [label.clone()], materialize: true, ..opt.clone() }
+    let (built, _) = build_effective(effective, build_opt, mut memo, mut res, false)?
+    let target = built.runnable ?? fail weld.error.msg("target $label is not runnable")
+    (target, spec_hash)
+}
+
+priv fn install_from_source(spec: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    let (src, label, default_name) = weld.install.resolve_package(spec, opt.globals)?
+    let src_dir = weld.install.source_dir(src.name)?
+    defer { weld.install.clean_source_outputs(src_dir) ?? () }
+    let (target, spec_hash) = build_source_target(src_dir, label, opt, mut memo, mut res)?
+    let install_opt = if opt.name.is_empty() { weld.cli.Options { name: default_name, ..opt.clone() } } else { opt.clone() }
+    weld.install.install_source(src_dir, target, install_opt, src.name, src.rev, spec_hash)?
+}
+
+priv fn upgrade_tools(opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    let records = weld.install.list_records(opt.bin_dir)?
+    let names: Vec<str> = if !opt.name.is_empty() {
+        let .Some(rec) = records.get_view(opt.name) else { fail weld.error.msg("'${opt.name}' is not installed") }
+        if !rec.root.starts_with("source:") { fail weld.error.msg("'${opt.name}' was not installed from a catalog source") }
+        [opt.name.clone()]
+    } else {
+        let all: Vec<str> = []
+        for name in records.keys_view() {
+            if records.get_view(name) is .Some(rec) && rec.root.starts_with("source:") { all.push(name.clone()) }
+        }
+        all.sort()
+        all
+    }
+    let out = ""
+    for name in names {
+        let .Some(rec) = records.lookup(name) else { continue }
+        let src_name = rec.root[7..rec.root.len()].clone()
+        let src = weld.install.get_source(src_name)?
+        let short = weld.install.short_rev(src.rev)
+        if !opt.force && !rec.rev.is_empty() && rec.rev == src.rev {
+            out.push("$name: up to date ($short)\n")
+            continue
+        }
+        let src_dir = weld.install.source_dir(src_name)?
+        let d = weld.repo.discover(src_dir)?
+        let effective = apply_overrides(d, opt.globals)?
+        let config = weld.engine.plan.Config.new(effective.manifest.config, opt.globals.config, effective.manifest.toolchains)?
+        let roots = repositories(effective, opt.globals)?
+        let new_hash = weld.install.compute_spec_hash(src_dir, roots, rec.label, config)?
+        if !opt.force && !rec.spec_hash.is_empty() && new_hash == rec.spec_hash {
+            weld.install.bump_record_rev(opt.bin_dir, name, src.rev)?
+            out.push("$name: up to date ($short)\n")
+            continue
+        }
+        upgrade_one(src_dir, src_name, src.rev, name, rec.label, new_hash, opt, mut memo, mut res)?
+        out.push("Upgraded $name (${weld.install.short_rev(rec.rev)} -> $short)\n")
+    }
+    out
+}
+
+priv fn upgrade_one(src_dir: str, src_name: str, rev: str, name: str, label: str, new_hash: str, opt: weld.cli.Options, mut memo: weld.engine.plan.Memo, mut res: weld.engine.session.Resources)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    defer { weld.install.clean_source_outputs(src_dir) ?? () }
+    let (target, _) = build_source_target(src_dir, label, opt, mut memo, mut res)?
+    let install_opt = weld.cli.Options { name: name.clone(), bin_dir: opt.bin_dir.clone(), force: true, ..opt.clone() }
+    let _ = weld.install.install_source(src_dir, target, install_opt, src_name, rev, new_hash)?
 }

@@ -57,20 +57,74 @@ priv fn checkout(root: str, url: str, rev: str, offline: bool) -> str needs { st
     errdefer { std.sys.Fs.remove_tree(stage) ?? () }
     let short = rev[0..std.num.min(rev.len(), 12)]
     std.sys.Stdio.eprintln("Fetching $url ($short)...")
-    if (try git(root, ["clone", "--filter=blob:none", "--no-checkout", "--", url.clone(), stage.clone()])).is_err() {
-        if std.sys.Fs.exists(stage)? { std.sys.Fs.remove_tree(stage)? }
-        std.sys.Fs.create_dir(stage)?
-        let _ = git(root, ["clone", "--no-checkout", "--", url.clone(), stage.clone()])?
-    }
-    let _ = git(stage, ["sparse-checkout", "init", "--no-cone"])?
-    let _ = git(stage, ["sparse-checkout", "set", "--", "**/BUILD", "**/*.weld", "/BUILD.lock"])?
-    let _ = git(stage, ["checkout", "--detach", rev.clone()])?
-    let index = git(stage, ["ls-tree", "-r", "-z", "--name-only", "HEAD"])?
-    let marker = "$stage/.git/weld-files"
-    std.sys.Fs.write_atomic(marker, index) catch { e => fail weld.error.from_io(marker, e) }
+    let _ = clone_sparse(root, url, rev, "", stage)?
     verify_checkout(stage, rev)?
     std.sys.Fs.rename(stage, dir)?
     dir
+}
+
+/// Apply Weld's default sparse-checkout patterns (manifests, rules, lockfile only).
+pub fn reset_sparse_patterns(dir: str) needs { std.sys.Process } fails { weld.error.WeldError } {
+    let _ = git(dir, ["sparse-checkout", "set", "--", "**/BUILD", "**/*.weld", "/BUILD.lock"])?
+}
+
+priv fn write_sparse_index(dir: str) needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let index = git(dir, ["ls-tree", "-r", "-z", "--name-only", "HEAD"])?
+    let marker = "$dir/.git/weld-files"
+    std.sys.Fs.write_atomic(marker, index) catch { e => fail weld.error.from_io(marker, e) }
+}
+
+/// Clone `url` into existing empty `stage` using a sparse blobless checkout (with fallback).
+pub fn clone_sparse(parent: str, url: str, rev: str, branch: str, stage: str) -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let filtered: Vec<str> = ["clone", "--filter=blob:none", "--no-checkout"]
+    if !branch.is_empty() { filtered.push("--branch"); filtered.push(branch.clone()) }
+    filtered.push("--"); filtered.push(url.clone()); filtered.push(stage.clone())
+    if (try git(parent, filtered)).is_err() {
+        if std.sys.Fs.exists(stage) catch { e => fail weld.error.from_io(stage, e) } {
+            std.sys.Fs.remove_tree(stage) catch { e => fail weld.error.from_io(stage, e) }
+        }
+        std.sys.Fs.create_dir(stage) catch { e => fail weld.error.from_io(stage, e) }
+        let plain: Vec<str> = ["clone", "--no-checkout"]
+        if !branch.is_empty() { plain.push("--branch"); plain.push(branch.clone()) }
+        plain.push("--"); plain.push(url.clone()); plain.push(stage.clone())
+        let _ = git(parent, plain)?
+    }
+    let _ = git(stage, ["sparse-checkout", "init", "--no-cone"])?
+    reset_sparse_patterns(stage)?
+    let target = if rev.is_empty() { "HEAD" } else { rev.clone() }
+    let _ = git(stage, ["checkout", "--detach", target])?
+    write_sparse_index(stage)?
+    head_rev(stage)?
+}
+
+/// Fetch updates for an existing sparse checkout and reset to default sparse patterns.
+pub fn fetch_sparse(dir: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let target = if branch.is_empty() { "HEAD" } else { branch.clone() }
+    if (try git(dir, ["fetch", "--filter=blob:none", "origin", target.clone()])).is_err() {
+        let _ = git(dir, ["fetch", "origin", target])?
+    }
+    let _ = git(dir, ["checkout", "--detach", "FETCH_HEAD"])?
+    reset_sparse_patterns(dir)?
+    write_sparse_index(dir)?
+    head_rev(dir)?
+}
+
+/// Return the resolved `HEAD` commit hash of a Git checkout.
+pub fn head_rev(dir: str) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
+    git(dir, ["rev-parse", "--verify", "HEAD"])?.trim()
+}
+
+/// Map tracked `HEAD` blob paths to their Git object IDs without downloading blobs.
+pub fn tree_blob_oids(dir: str) -> Map<str, str> needs { std.sys.Process } fails { weld.error.WeldError } {
+    let raw = git(dir, ["ls-tree", "-r", "-z", "HEAD"])?
+    let oids: Map<str, str> = Map.new()
+    for entry in raw.split("\0") {
+        if entry.is_empty() { continue }
+        let pair = std.text.split_once(entry, "\t") catch { NotFound {} => continue }
+        let parts = pair.before.split(" ")
+        if parts.len() == 3 && parts[1] == "blob" { oids.insert(pair.after.clone(), parts[2].clone()) }
+    }
+    oids
 }
 
 /// Returns true when `root` is a sparse external checkout created by Weld.

@@ -21,6 +21,7 @@ pub struct Options {
     pub out: str = ""
     pub case_filter: str = ""
     pub filter: str = ""
+    pub source: str = ""
     pub stale: str = ""
     pub dir: str = ""
 }
@@ -104,6 +105,12 @@ priv enum Command {
     }
     /// Remove an installed tool.
     Uninstall { @cli.Command(positional: true) name: str, bin_dir: Option<str> }
+    /// Upgrade installed catalog tools.
+    Upgrade { @cli.Command(positional: true) name: Option<str>, bin_dir: Option<str>, force: bool }
+    /// Manage Git-backed software catalogs.
+    Source
+    /// Search registered software catalogs for runnable tools.
+    Search { @cli.Command(positional: true) query: Option<str>, source: Option<str> }
     /// Query declared targets.
     Uquery { @cli.Command(positional: true) expr: str }
     /// Query configured targets.
@@ -141,7 +148,7 @@ pub fn parse(args: Vec<str>) -> Options fails { weld.error.WeldError } {
     }
     let cmd = args.get(start) ?? ""
     let end = args.len()
-    if cmd == "ws" { end = start + 1 }
+    if cmd == "ws" || cmd == "source" { end = start + 1 }
     if cmd == "run" {
         for i in start..args.len() {
             if args[i] == "--" { end = i; break }
@@ -159,7 +166,7 @@ pub fn parse(args: Vec<str>) -> Options fails { weld.error.WeldError } {
         }
     }
     let o = options(parsed.command)?
-    if o.command == "ws" { o.args = args.slice(end, args.len()) }
+    if o.command == "ws" || o.command == "source" { o.args = args.slice(end, args.len()) }
     if o.command == "run" && end < args.len() { o.passthrough = args.slice(end + 1, args.len()) }
     o.globals = parsed.globals.clone()
     validate(o)?
@@ -178,6 +185,9 @@ priv fn options(command: Command) -> Options fails { weld.error.WeldError } {
             Options { command: "install", args: targets, git: (git ?? "").clone(), rev: (rev ?? "").clone(), subdir: (subdir ?? "").clone(), name: (name ?? "").clone(), bin_dir: (bin_dir ?? "").clone(), force, list }
         }
         .Uninstall { name, bin_dir } => Options { command: "uninstall", args: [name.clone()], bin_dir: (bin_dir ?? "").clone() }
+        .Upgrade { name, bin_dir, force } => Options { command: "upgrade", name: (name ?? "").clone(), bin_dir: (bin_dir ?? "").clone(), force }
+        .Source => Options { command: "source" }
+        .Search { query, source } => Options { command: "search", filter: (query ?? "").clone(), source: (source ?? "").clone() }
         .Uquery { expr } => Options { command: "uquery", args: [expr.clone()] }
         .Cquery { expr } => Options { command: "cquery", args: [expr.clone()] }
         .Aquery { expr } => Options { command: "aquery", args: [expr.clone()] }

@@ -37,12 +37,12 @@ priv fn ensure_bytes(mut s: Session, id: weld.model.action.ArtifactId) -> bool
         }
         return changed
     }
-    if id is .Source { repo, rel_path } {
+    if id is .Source { rel_path, .. } {
         // A source cache hit needs no bytes until a consuming action actually runs.
         let .Some((root, path)) = s.sources.remove(id) else { return false }
         let value = s.values.get_view(id) ?? fail weld.error.msg("missing source $path")
         if !weld.cache.local.available(s.cas, value)? {
-            let target = if !repo.is_root() {
+            let target = if is_sparse_root(mut s, root)? {
                 let _ = weld.repo.hydrate_file(root, rel_path, s.offline)?
                 within_root(mut s, root, path)?
             } else { path.clone() }

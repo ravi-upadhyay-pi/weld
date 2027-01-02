@@ -1,0 +1,394 @@
+namespace weld.install
+
+/// A registered Git-backed software catalog.
+@derive(std.Json)
+pub struct Source {
+    pub name: str
+    pub url: str
+    pub path: str = ""
+    pub branch: str = ""
+    pub rev: str = ""
+}
+
+/// Manage registered Git-backed software catalogs.
+@derive(cli.Command)
+@cli.Command(name: "weld source")
+pub enum SourceCommand {
+    /// Register and sparsely clone a catalog repository.
+    Add {
+        @cli.Command(positional: true) name: str
+        @cli.Command(positional: true) url: str
+        path: Option<str>
+        branch: Option<str>
+    }
+    /// Remove a registered catalog and its cached sparse checkout.
+    Remove {
+        @cli.Command(positional: true) name: str
+    }
+    /// List registered catalogs.
+    List
+    /// Fetch updates for one or all registered catalogs.
+    Update {
+        @cli.Command(positional: true) name: Option<str>
+    }
+}
+
+pub fn short_rev(rev: str) -> str {
+    rev[0..std.num.min(rev.len(), 12)].clone()
+}
+
+priv fn env_home(var: str, suffix: str, win_var: str, win_suffix: str) -> str needs { std.sys.Env } fails { weld.error.WeldError } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var(win_var) is .Some(base) && !base.is_empty() { return "$base/$win_suffix" }
+        let .Some(home) = std.sys.Env.var("USERPROFILE") else { fail weld.error.msg("set USERPROFILE to locate Weld data") }
+        return "$home/$suffix"
+    }
+    if std.sys.Env.var(var) is .Some(base) && !base.is_empty() { return "$base/weld" }
+    let .Some(home) = std.sys.Env.var("HOME") else { fail weld.error.msg("set HOME or $var to locate Weld data") }
+    "$home/$suffix"
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } fails { weld.error.WeldError } {
+    env_home("XDG_CONFIG_HOME", ".config/weld", "APPDATA", "weld")?
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } fails { weld.error.WeldError } {
+    env_home("XDG_CACHE_HOME", ".cache/weld", "LOCALAPPDATA", "weld/cache")?
+}
+
+pub fn source_dir(name: str) -> str needs { std.sys.Env } fails { weld.error.WeldError } {
+    "${cache_dir()?}/sources/$name"
+}
+
+priv fn sources_file() -> str needs { std.sys.Env } fails { weld.error.WeldError } {
+    "${config_dir()?}/sources.json"
+}
+
+priv fn normalize_source_path(raw: str) -> str fails { weld.error.WeldError } {
+    let trimmed = raw.clone()
+    while trimmed.starts_with("/") { trimmed = trimmed[1..trimmed.len()].clone() }
+    while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    if trimmed.is_empty() || trimmed == "." || trimmed == "BUILD" { return "" }
+    if trimmed.ends_with("/BUILD") { trimmed = trimmed[0..trimmed.len() - 6].clone() }
+    let norm = weld.model.label.normalize_rel_path(trimmed)?
+    if norm == "." || norm == "BUILD" { "" } else { norm }
+}
+
+pub fn load_sources() -> Map<str, Source> needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let path = sources_file()?
+    if !(std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }) { return Map.new() }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail weld.error.msg("cannot read $path") }
+    std.json.decode<Map<str, Source>>(text) catch { e => fail weld.error.msg("invalid sources registry $path: $e") }
+}
+
+priv fn save_sources(sources: Map<str, Source>) needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let path = sources_file()?
+    if sources.is_empty() {
+        if std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) } {
+            std.sys.Fs.remove(path) catch { e => fail weld.error.from_io(path, e) }
+        }
+        return
+    }
+    std.sys.Fs.write_atomic(path, "${std.json.encode(sources)}\n") catch { e => fail weld.error.from_io(path, e) }
+}
+
+pub fn get_source(name: str) -> Source needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let sources = load_sources()?
+    sources.lookup(name) ?? fail weld.error.msg("unknown source '$name' (run 'weld source list')")
+}
+
+priv fn lock_sources() -> std.os.Fd needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let dir = config_dir()?
+    std.sys.Fs.make_dir_all(dir) catch { e => fail weld.error.from_io(dir, e) }
+    let path = "$dir/sources.lock"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { e => fail weld.error.from_io(path, e) }
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => {
+        std.sys.Fs.close(move fd) ?? ()
+        fail weld.error.from_io(path, e)
+    } }
+    fd
+}
+
+/// Dispatch `weld source <subcommand>` from any directory.
+pub fn run_source(args: Vec<str>, offline: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    let cmd = if args.is_empty() {
+        return cli.help(cli.describe<SourceCommand>("weld source"), cli.ROOT_CMD, .Long)
+    } else {
+        cli.parse_spec<SourceCommand>(cli.describe<SourceCommand>("weld source"), args) catch {
+            usage => {
+                if usage.code == 0 { return usage.message.clone() }
+                fail weld.error.msg(usage.message.trim())
+            }
+        }
+    }
+    match cmd {
+        .Add { name, url, path, branch } => {
+            if offline { fail weld.error.msg("this command requires network access; remove --offline") }
+            add_source(name, url, path ?? "", branch ?? "")?
+        }
+        .Remove { name } => remove_source(name)?
+        .List => list_sources()?
+        .Update { name } => {
+            if offline { fail weld.error.msg("this command requires network access; remove --offline") }
+            update_sources(name ?? "")?
+        }
+    }
+}
+
+priv fn add_source(name: str, url: str, raw_path: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    validate(name)?
+    if url.is_empty() || url.starts_with("-") { fail weld.error.msg("invalid source URL '$url'") }
+    let path = normalize_source_path(raw_path)?
+    let lock = lock_sources()?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    let sources = load_sources()?
+    if sources.contains(name) { fail weld.error.msg("source '$name' already exists") }
+    let root = "${cache_dir()?}/sources"
+    std.sys.Fs.make_dir_all(root) catch { e => fail weld.error.from_io(root, e) }
+    let dest = "$root/$name"
+    let (pid, nonce) = std.sys.Fs.temp_seed(dest)
+    let stage = "$root/.tmp-$pid-$nonce"
+    std.sys.Fs.create_dir(stage) catch { e => fail weld.error.from_io(stage, e) }
+    errdefer { std.sys.Fs.remove_tree(stage) ?? () }
+    let rev = weld.repo.clone_sparse(root, url, "", branch, stage)?
+    if std.sys.Fs.exists(dest) catch { e => fail weld.error.from_io(dest, e) } {
+        std.sys.Fs.remove_tree(dest) catch { e => fail weld.error.from_io(dest, e) }
+    }
+    std.sys.Fs.rename(stage, dest) catch { e => fail weld.error.from_io(dest, e) }
+    sources.insert(name.clone(), Source { name: name.clone(), url: url.clone(), path, branch: branch.clone(), rev: rev.clone() })
+    save_sources(sources)?
+    "Added source $name (${short_rev(rev)})\n"
+}
+
+priv fn remove_source(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    validate(name)?
+    let lock = lock_sources()?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    let sources = load_sources()?
+    if sources.remove(name).is_none() { fail weld.error.msg("unknown source '$name'") }
+    save_sources(sources)?
+    let root = "${cache_dir()?}/sources"
+    let dest = "$root/$name"
+    if std.sys.Fs.exists(dest) catch { e => fail weld.error.from_io(dest, e) } {
+        std.sys.Fs.remove_tree(dest) catch { e => fail weld.error.from_io(dest, e) }
+    }
+    if std.sys.Fs.exists(root) catch { e => fail weld.error.from_io(root, e) } {
+        let entries = std.sys.Fs.list(root) catch { e => fail weld.error.from_io(root, e) }
+        if entries.is_empty() { std.sys.Fs.remove_tree(root) catch { e => fail weld.error.from_io(root, e) } }
+    }
+    "Removed source $name\n"
+}
+
+priv fn list_sources() -> str needs { std.sys.Fs, std.sys.Env } fails { weld.error.WeldError } {
+    let sources = load_sources()?
+    let names = sources.keys()
+    names.sort()
+    let out = ""
+    for name in names {
+        let .Some(src) = sources.get_view(name) else { continue }
+        let display_path = if src.path.is_empty() { "." } else { src.path.clone() }
+        out.push("$name\t${src.url}\t$display_path\t${short_rev(src.rev)}\n")
+    }
+    out
+}
+
+priv fn update_sources(filter: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { weld.error.WeldError } {
+    let lock = lock_sources()?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    let sources = load_sources()?
+    let names: Vec<str> = if filter.is_empty() {
+        let all = sources.keys()
+        all.sort()
+        all
+    } else {
+        if !sources.contains(filter) { fail weld.error.msg("unknown source '$filter'") }
+        [filter.clone()]
+    }
+    let out = ""
+    let changed = false
+    for name in names {
+        let .Some(src) = sources.lookup(name) else { continue }
+        let dir = source_dir(name)?
+        let next = weld.repo.fetch_sparse(dir, src.branch)?
+        if next == src.rev {
+            out.push("$name: up to date (${short_rev(next)})\n")
+        } else {
+            out.push("$name: updated ${short_rev(src.rev)} -> ${short_rev(next)}\n")
+            sources.insert(name.clone(), Source { rev: next, ..src })
+            changed = true
+        }
+    }
+    if changed { save_sources(sources)? }
+    out
+}
+
+/// Remove transient build artifacts from a source checkout while keeping `state.lock`
+/// and sparse `weld-out/repos/` so offline search/upgrade stays fast.
+pub fn clean_source_outputs(src_dir: str) needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let out_dir = "$src_dir/weld-out"
+    if std.sys.Fs.exists(out_dir) catch { e => fail weld.error.from_io(out_dir, e) } {
+        for sub in ["cas", "gen", ".last_sweep"] {
+            let p = "$out_dir/$sub"
+            if std.sys.Fs.exists(p) catch { e => fail weld.error.from_io(p, e) } {
+                std.sys.Fs.remove_tree(p) catch { e => fail weld.error.from_io(p, e) }
+            }
+        }
+        let entries = std.sys.Fs.list(out_dir) catch { e => fail weld.error.from_io(out_dir, e) }
+        for entry in entries {
+            if entry.name.starts_with("graph.db") {
+                remove_entry("$out_dir/${entry.name}", entry.kind) catch { e => fail weld.error.from_io(out_dir, e) }
+            }
+        }
+    }
+    if weld.repo.is_sparse(src_dir)? { weld.repo.reset_sparse_patterns(src_dir)? }
+}
+
+/// Discover sorted non-private runnable labels in a source using `cquery`.
+pub fn discover_source(src: Source, globals: weld.cli.Globals) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { weld.error.WeldError } {
+    let dir = source_dir(src.name)?
+    let d = weld.repo.discover(dir)?
+    if d.repo_root.is_empty() { fail weld.error.msg("source '${src.name}' has no BUILD with repo()") }
+    let config = weld.engine.plan.Config.new(d.manifest.config, globals.config, d.manifest.toolchains)?
+    let roots = weld.repo.resolve(d, globals)?
+    roots.insert("", d.repo_root.clone())
+    let scope = if src.path.is_empty() { "//..." } else { "//${src.path}/..." }
+    let expr = "provider(RunInfo, $scope) - provider(TestInfo, $scope)"
+    let raw = weld.engine.query.run(roots, "", "cquery", expr, config)?
+    let labels: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let parsed = weld.model.label.parse_label(trimmed, weld.model.label.RepoId.root(), "")?
+        if parsed.name.starts_with("_") { continue }
+        labels.push(trimmed.clone())
+    }
+    labels.sort()
+    labels
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Search registered catalog sources for runnable packages matching `query`.
+pub fn search(query: str, source_filter: str, globals: weld.cli.Globals) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { weld.error.WeldError } {
+    let sources = load_sources()?
+    let names: Vec<str> = if source_filter.is_empty() {
+        let all = sources.keys()
+        all.sort()
+        all
+    } else {
+        if !sources.contains(source_filter) { fail weld.error.msg("unknown source '$source_filter'") }
+        [source_filter.clone()]
+    }
+    let needle = ascii_lower(query)
+    let lines: Vec<str> = []
+    for name in names {
+        let .Some(src) = sources.lookup(name) else { continue }
+        for label in discover_source(src, globals)? {
+            let parsed = weld.model.label.parse_label(label, weld.model.label.RepoId.root(), "")?
+            let qualified = "$name/${parsed.name}"
+            if needle.is_empty() || ascii_lower(qualified).contains(needle) || ascii_lower(parsed.name).contains(needle) || ascii_lower(label).contains(needle) {
+                lines.push("$qualified\t$label\n")
+            }
+        }
+    }
+    lines.sort()
+    std.text.join(lines, "")
+}
+
+/// Resolve `<name>` or `<source>/<name>` to `(source, canonical_label, default_bin_name)`.
+pub fn resolve_package(spec: str, globals: weld.cli.Globals) -> (Source, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { weld.error.WeldError } {
+    let matches: Vec<(Source, str, str)> = []
+    if (try std.text.split_once(spec, "/")) is .Ok(pair) {
+        let src = get_source(pair.before)?
+        let want = pair.after
+        for label in discover_source(src, globals)? {
+            let parsed = weld.model.label.parse_label(label, weld.model.label.RepoId.root(), "")?
+            if parsed.name == want || (want.starts_with("//") && label == want) {
+                matches.push((src.clone(), label.clone(), parsed.name))
+            }
+        }
+    } else {
+        let sources = load_sources()?
+        let names = sources.keys()
+        names.sort()
+        for name in names {
+            let .Some(src) = sources.lookup(name) else { continue }
+            for label in discover_source(src, globals)? {
+                let parsed = weld.model.label.parse_label(label, weld.model.label.RepoId.root(), "")?
+                if parsed.name == spec { matches.push((src.clone(), label.clone(), parsed.name)) }
+            }
+        }
+    }
+    if matches.is_empty() {
+        fail weld.error.msg("package '$spec' not found in any source (run 'weld source list' or 'weld search')")
+    }
+    if matches.len() > 1 {
+        let detail = "ambiguous package '$spec'; specify one of:"
+        for (src, label, bin) in matches { detail.push("\n  ${src.name}/$bin ($label)") }
+        fail weld.error.msg(detail)
+    }
+    matches[0].clone()
+}
+
+priv fn push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64_le(s.len())
+    buf.push_bytes(s)
+}
+
+/// Hash the analyzed closure of `label` (actions, providers, external repo revs,
+/// and referenced root-repo Git blob OIDs) without executing or downloading blobs.
+pub fn compute_spec_hash(src_dir: str, roots: Map<str, str>, label: str, config: weld.engine.plan.Config) -> str needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
+    let canonical = weld.model.label.parse_label(label, weld.model.label.RepoId.root(), "")?
+    let plan = weld.engine.plan.analyze(roots, [canonical.clone()], config)?
+    let owners = plan.targets.keys()
+    owners.sort_by { a, b => std.text.cmp(a.format(), b.format()) }
+    let buf = std.bytes.Bytes.new()
+    let root_sources: Set<str> = Set.new()
+    for owner in owners {
+        let .Some(target) = plan.targets.get_view(owner) else { continue }
+        push_len_str(mut buf, owner.format())
+        push_len_str(mut buf, std.json.encode(target.actions))
+        buf.push_u64_le(target.providers.len())
+        for (pname, pval) in target.providers {
+            let rendered = ""
+            pval.show(mut rendered)
+            push_len_str(mut buf, pname)
+            push_len_str(mut buf, rendered)
+        }
+        for i in 0..target.actions.len() {
+            for input in weld.engine.plan.action_inputs(target, i)? {
+                if input is .Source { repo, rel_path } && repo.is_root() {
+                    let _ = root_sources.insert(rel_path.clone())
+                }
+            }
+        }
+    }
+    let repo_names = roots.keys()
+    repo_names.sort()
+    for rname in repo_names {
+        if rname.is_empty() { continue }
+        let .Some(rpath) = roots.lookup(rname) else { continue }
+        let rev = if std.sys.Fs.exists("$rpath/.git") catch { e => fail weld.error.from_io(rpath, e) } {
+            weld.repo.head_rev(rpath)?
+        } else { rpath }
+        push_len_str(mut buf, rname)
+        push_len_str(mut buf, rev)
+    }
+    if !root_sources.is_empty() {
+        let oids = weld.repo.tree_blob_oids(src_dir)?
+        let paths = root_sources.items()
+        paths.sort()
+        for p in paths {
+            push_len_str(mut buf, p)
+            push_len_str(mut buf, oids.lookup(p) ?? "")
+        }
+    }
+    weld.model.digest.sha256_hex(buf.view_of())
+}

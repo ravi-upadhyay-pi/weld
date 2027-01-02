@@ -263,12 +263,20 @@ priv struct Session {
     known_edges: Map<str, Vec<weld.model.key.Edge>> = Map.new()
     resolved_roots: Map<str, str> = Map.new()
     resolved_dirs: Map<str, str> = Map.new()
+    sparse_roots: Map<str, bool> = Map.new()
     cgroup_dir: Option<str> = .None
     cgroup_resolved: bool = false
     defer_trash: bool = false
     trash_dir: str = ""
     seen_outputs: Set<str> = Set.new()
     build: Build = Build {}
+}
+
+priv fn is_sparse_root(mut s: Session, root: str) -> bool needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if s.sparse_roots.lookup(root) is .Some(cached) { return cached }
+    let sparse = weld.repo.is_sparse(root)?
+    s.sparse_roots.insert(root.clone(), sparse)
+    sparse
 }
 
 priv fn within_root(mut s: Session, root: str, path: str) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
@@ -572,7 +580,7 @@ priv fn Session.publish(mut s: Session, mut db: bsqlite.Database, root: str, roo
     if id is .Source { repo, rel_path } {
         let dir = roots.get(repo.name) ?? fail weld.error.msg("unknown repository ${repo.name}")
         let raw = "$dir/$rel_path"
-        if !repo.is_root() { let _ = weld.repo.hydrate_file(dir, rel_path, s.offline)? }
+        if is_sparse_root(mut s, dir)? { let _ = weld.repo.hydrate_file(dir, rel_path, s.offline)? }
         let src = within_root(mut s, dir, raw)?
         if !(std.sys.Fs.exists(src) catch { e => fail weld.error.from_io(src, e) }) { fail weld.error.msg("missing source $src") }
         if !repo.is_root() {
@@ -910,7 +918,8 @@ priv fn prepare_step(mut s: Session, mut db: bsqlite.Database, roots: Map<str, s
             let key = weld.model.key.Key.SourceFile { repo: repo.clone(), rel_path: rel_path.clone() }
             let old = s.ledger.read(mut db, key) catch { e => fail weld.error.msg("read source: $e") }
             let path = "$root/$rel_path"
-            let sparse_unhydrated = !repo.is_root() && weld.repo.is_sparse(root)? && !(std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) })
+            let sparse = is_sparse_root(mut s, root)?
+            let sparse_unhydrated = sparse && !(std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) })
             let resolved = if sparse_unhydrated {
                 let _ = weld.model.label.normalize_rel_path(rel_path)?
                 std.path.normalize(path)
@@ -922,7 +931,7 @@ priv fn prepare_step(mut s: Session, mut db: bsqlite.Database, roots: Map<str, s
                 s.revisions.insert(id.clone(), weld.model.key.Edge { dep_key: record.key.clone(), ordinal: 0, observed_rev: record.value_rev })
                 s.values.insert(id.clone(), hit)
             } else {
-                if !repo.is_root() && weld.repo.hydrate_file(root, rel_path, s.offline)? {
+                if sparse && weld.repo.hydrate_file(root, rel_path, s.offline)? {
                     resolved = within_root(mut s, root, path)?
                 } else if sparse_unhydrated {
                     resolved = within_root(mut s, root, path)?

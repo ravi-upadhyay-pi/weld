@@ -1,0 +1,143 @@
+namespace weld
+
+priv layer IsolatedCatalogGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let next = cmd.clone()
+        if next.program == "git" && next.env.is_none() {
+            next.env = .Some(["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TEMPLATE_DIR="])
+        }
+        std.sys.Process.run_status(next)?
+    }
+    ..
+}
+
+priv layer XdgEnv(config: str, cache: str, home: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "XDG_CONFIG_HOME" => .Some(config.clone())
+            "XDG_CACHE_HOME" => .Some(cache.clone())
+            "HOME" => .Some(home.clone())
+            _ => std.sys.Env.var(name)
+        }
+    }
+    ..
+}
+
+priv fn git_cmd(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { weld.error.WeldError } {
+    let cmd = std.sys.Command {
+        cwd: cwd.clone(), args: args.clone(),
+        env: .Some(["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TEMPLATE_DIR="]),
+        ..std.sys.command("git")
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail weld.error.from_io("git", e) }
+    if out.status != std.sys.Exit.Code(0) { fail weld.error.msg("git ${args[0]}: ${out.stderr.trim()}") }
+    out.stdout
+}
+
+priv fn init_catalog_repo(dir: str, alpha_msg: str, beta_msg: str) needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/packages")?
+    let _ = git_cmd(dir, ["init", "-q", "-b", "main"])?
+    let _ = git_cmd(dir, ["config", "user.name", "Test"])?
+    let _ = git_cmd(dir, ["config", "user.email", "test@example.com"])?
+    let _ = git_cmd(dir, ["config", "uploadpack.allowFilter", "true"])?
+    let _ = git_cmd(dir, ["config", "uploadpack.allowAnySHA1InWant", "true"])?
+    std.sys.write_text("$dir/BUILD", "repo(\"catalog\")\n")?
+    std.sys.write_text("$dir/packages/build.sh", "#!/bin/sh\nprintf '#!/bin/sh\\necho ' > \"$2\"\ncat \"$1\" >> \"$2\"\nprintf '\\n' >> \"$2\"\nchmod +x \"$2\"\n")?
+    std.sys.write_text("$dir/packages/defs.weld", """
+        rule script(msg: File, builder: File) {
+            let out = ctx.actions.run(
+                cmd: ["/bin/sh", builder, msg, "$$(out)"],
+                inputs: [builder, msg],
+                out: "tool.sh",
+                executable: true,
+                runtime: ["shell"],
+            )
+            return [DefaultInfo { outputs: [out] }, RunInfo { args: [out] }]
+        }
+        test_rule check(msg: File) {
+            let out = ctx.actions.copy(src: msg, out: "chk")
+            return [DefaultInfo { outputs: [out] }, RunInfo { args: [out] }, TestInfo { command: ["/bin/true"] }]
+        }
+        """)?
+    std.sys.write_text("$dir/packages/BUILD", """
+        load("defs.weld", d)
+        d.script(name: "alpha", msg: "alpha.txt", builder: "build.sh")
+        d.script(name: "beta", msg: "beta.txt", builder: "build.sh")
+        d.script(name: "_hidden", msg: "alpha.txt", builder: "build.sh")
+        d.check(name: "t", msg: "alpha.txt")
+        filegroup(name: "fg", srcs: ["alpha.txt"])
+        """)?
+    std.sys.write_text("$dir/packages/alpha.txt", alpha_msg)?
+    std.sys.write_text("$dir/packages/beta.txt", beta_msg)?
+    let _ = git_cmd(dir, ["add", "-A"])?
+    let _ = git_cmd(dir, ["commit", "-q", "-m", "init"])?
+}
+
+priv fn run_cli(args: Vec<str>) -> str
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Unix, std.sys.Stdio, std.os.Libc, weld.exec.sandbox.LinuxSandbox }
+    fails { weld.error.WeldError } {
+    dispatch(args) catch { e => { std.sys.Stdio.eprintln("CLI ERR (${args[0]}): ${weld.error.format_error(e)}"); fail e } }
+}
+
+test "catalog_sourceSearchInstallUpgradeAndRemove" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, weld.exec.sandbox.LinuxSandbox } {
+        let temp = std.r#test.TempDir.with_prefix("weld-catalog")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let up1 = temp.join("up1")?
+        let up2 = temp.join("up2")?
+        let cfg = temp.join("cfg")?
+        let cache = temp.join("cache")?
+        let home = temp.join("home")?
+        let bin = temp.join("bin")?
+        let outside = temp.join("outside")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(home)?
+        init_catalog_repo(up1, "alpha-v1", "beta-v1")?
+        init_catalog_repo(up2, "alpha-other", "beta-other")?
+        provide { IsolatedCatalogGit } {
+            provide { XdgEnv(cfg, cache, home) } {
+                let added = run_cli(["--repo", outside.clone(), "source", "add", "core", "file://$up1", "--path", "packages"])?
+                assert added.starts_with("Added source core (")
+                assert run_cli(["source", "list"])?.contains("core\tfile://$up1\tpackages\t")
+                assert run_cli(["search"])? == "core/alpha\t//packages:alpha\ncore/beta\t//packages:beta\n"
+                assert run_cli(["search", "alp"])? == "core/alpha\t//packages:alpha\n"
+
+                let installed = run_cli(["--no-daemon", "--repo", outside.clone(), "install", "alpha", "--bin-dir", bin.clone()])?
+                assert installed.starts_with("Installed alpha at ")
+                let run1 = std.sys.Process.run_status(std.sys.command("$bin/alpha"))?
+                assert run1.status == .Code(0) && run1.stdout.trim() == "alpha-v1"
+                let core_dir = "$cache/weld/sources/core"
+                assert !std.sys.Fs.exists("$core_dir/weld-out/cas")?
+                assert !std.sys.Fs.exists("$core_dir/packages/alpha.txt")?
+                assert weld.repo.is_sparse(core_dir)?
+
+                let _ = run_cli(["source", "add", "extra", "file://$up2", "--path", "packages"])?
+                let amb = try dispatch(["--no-daemon", "--repo", outside.clone(), "install", "alpha", "--bin-dir", bin.clone(), "--name", "alpha2"])
+                assert amb is .Err(e) && weld.error.format_error(e).contains("core/alpha") && weld.error.format_error(e).contains("extra/alpha")
+                let _ = run_cli(["--no-daemon", "--repo", outside.clone(), "install", "core/alpha", "--bin-dir", bin.clone(), "--name", "alpha2"])?
+                let _ = run_cli(["source", "remove", "extra"])?
+
+                std.sys.write_text("$up1/packages/beta.txt", "beta-v2")?
+                let _ = git_cmd(up1, ["add", "-A"])?
+                let _ = git_cmd(up1, ["commit", "-q", "-m", "beta v2"])?
+                assert run_cli(["source", "update"])?.contains("core: updated ")
+                let upg_skip = run_cli(["--no-daemon", "--repo", outside.clone(), "upgrade", "alpha", "--bin-dir", bin.clone()])?
+                assert upg_skip.contains("alpha: up to date (")
+
+                std.sys.write_text("$up1/packages/alpha.txt", "alpha-v2")?
+                let _ = git_cmd(up1, ["add", "-A"])?
+                let _ = git_cmd(up1, ["commit", "-q", "-m", "alpha v2"])?
+                let _ = run_cli(["source", "update", "core"])?
+                let upg_all = run_cli(["--no-daemon", "--repo", outside.clone(), "upgrade", "--bin-dir", bin.clone()])?
+                assert upg_all.contains("Upgraded alpha (")
+                let run2 = std.sys.Process.run_status(std.sys.command("$bin/alpha"))?
+                assert run2.status == .Code(0) && run2.stdout.trim() == "alpha-v2"
+
+                assert run_cli(["source", "remove", "core"])? == "Removed source core\n"
+                assert !std.sys.Fs.exists(core_dir)?
+                assert !std.sys.Fs.exists("$cfg/weld/sources.json")?
+            }
+        }
+    }
+}
