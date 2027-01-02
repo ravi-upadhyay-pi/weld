@@ -1,10 +1,22 @@
 namespace weld.cache.local
 
-/// Captures one output, storing file bytes independently of their executable mode.
+priv const STREAM_THRESHOLD: u64 = 65536
+
+@derive(Copy, Eq)
+priv enum BlobState {
+    Ready
+    Missing
+    Replace
+}
+
+/// Captures one output, storing executable blobs in `exec/` (`0o555`) on POSIX and regular blobs in `sha256/` (`0o444`).
 pub fn capture(root: str, path: str) -> weld.model.action.ArtifactValue needs { std.sys.Fs } fails { weld.error.WeldError } {
     let info = stat(path)?
     match info.kind {
-        .File => .File { digest: ingest(root, path)?, executable: weld.model.policy.executable(path, info) }
+        .File => {
+            let executable = weld.model.policy.executable(path, info)
+            .File { digest: ingest(root, path, info.len, executable)?, executable }
+        }
         .Dir => {
             let entries: Vec<weld.model.digest.TreeEntry> = []
             walk(root, path, "", mut entries)?
@@ -31,22 +43,40 @@ pub fn available(root: str, value: weld.model.action.ArtifactValue) -> bool need
     }
 }
 
-/// Stage beside the destination so a missing blob never replaces an existing output.
-/// Always writes verified, writable copies (`0o644`/`0o755`) for published outputs.
+/// Publishes an output using read-only hardlinks (`0o444`/`0o555`), falling back to copying.
+/// New single files link directly without a staging directory; replacements and directories stage atomically beside the destination.
 pub fn materialize(root: str, value: weld.model.action.ArtifactValue, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    materialize_with(root, value, path, false)?
+    if value is .File { .. } { return stage(root, value, path)? }
+    materialize_with(root, value, path)?
 }
 
 /// Stages an input using read-only hardlinks when possible, falling back to copying.
 pub fn stage(root: str, value: weld.model.action.ArtifactValue, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let replacing = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
-    if replacing { return materialize_with(root, value, path, true)? }
-    let parent = std.path.parent(path) ?? "."
-    std.sys.Fs.make_dir_all(parent) catch { e => fail weld.error.from_io(parent, e) }
-    populate(root, value, path, true)?
+    let dirs: Set<str> = Set.new()
+    stage_cached(root, value, path, mut dirs)?
 }
 
-priv fn materialize_with(root: str, value: weld.model.action.ArtifactValue, path: str, link: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+/// Like `stage`, reusing `dirs` to skip redundant `make_dir_all` calls across a staging root.
+pub fn stage_cached(root: str, value: weld.model.action.ArtifactValue, path: str, mut dirs: Set<str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let replacing = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
+    if replacing { return materialize_with(root, value, path)? }
+    if value is .File { digest, executable } {
+        restore_link(root, digest, executable, path, mut dirs)?
+        return
+    }
+    let parent = std.path.parent(path) ?? "."
+    ensure_dir(parent, mut dirs)?
+    populate(root, value, path, mut dirs)?
+}
+
+/// Creates `dir` and records it in `dirs` if not already tracked.
+pub fn ensure_dir(dir: str, mut dirs: Set<str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if dirs.contains(dir) { return }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail weld.error.from_io(dir, e) }
+    let _ = dirs.insert(dir.clone())
+}
+
+priv fn materialize_with(root: str, value: weld.model.action.ArtifactValue, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
     let parent = std.path.parent(path) ?? "."
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
     let stage_dir = std.path.join(parent, ".weld-$pid-$nonce")
@@ -54,7 +84,9 @@ priv fn materialize_with(root: str, value: weld.model.action.ArtifactValue, path
     std.sys.Fs.create_dir_mode(stage_dir, 0o700) catch { e => fail weld.error.from_io(stage_dir, e) }
     defer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
     let output = "$stage_dir/out"
-    populate(root, value, output, link)?
+    let dirs: Set<str> = Set.new()
+    let _ = dirs.insert(stage_dir.clone())
+    populate(root, value, output, mut dirs)?
     let replacing = std.sys.Fs.exists(path) catch { e => fail weld.error.from_io(path, e) }
     if replacing && std.os.target() is .Windows {
         // Windows has no exchange primitive. Keep the old tree until publication succeeds.
@@ -72,22 +104,21 @@ priv fn materialize_with(root: str, value: weld.model.action.ArtifactValue, path
     }
 }
 
-priv fn populate(root: str, value: weld.model.action.ArtifactValue, output: str, link: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+priv fn populate(root: str, value: weld.model.action.ArtifactValue, output: str, mut dirs: Set<str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
     match value {
-        .File { digest, executable } => if link { restore_link(root, digest, executable, output)? } else { restore_copy(root, digest, executable, output)? }
+        .File { digest, executable } => restore_link(root, digest, executable, output, mut dirs)?
         .Directory { manifest } => {
             weld.cache.tree.validate(manifest)?
             std.sys.Fs.create_dir(output) catch { e => fail weld.error.from_io(output, e) }
+            let _ = dirs.insert(output.clone())
             for entry in manifest.entries {
                 let dest = "$output/${entry.rel_path}"
                 let dir = std.path.parent(dest) catch { _ => fail weld.error.msg("invalid tree path: $dest") }
-                std.sys.Fs.make_dir_all(dir) catch { e => fail weld.error.from_io(dir, e) }
+                ensure_dir(dir, mut dirs)?
                 if entry.symlink_target is .Some(target) {
                     std.sys.Fs.symlink(target, dest) catch { e => fail weld.error.from_io(dest, e) }
-                } else if link {
-                    restore_link(root, entry.digest, entry.executable, dest)?
                 } else {
-                    restore_copy(root, entry.digest, entry.executable, dest)?
+                    restore_link(root, entry.digest, entry.executable, dest, mut dirs)?
                 }
             }
         }
@@ -103,7 +134,10 @@ priv fn walk(root: str, dir: str, prefix: str, mut entries: Vec<weld.model.diges
         let info = stat(path)?
         match info.kind {
             .Dir => walk(root, path, "$rel_path/", mut entries)?
-            .File => entries.push(weld.model.digest.TreeEntry { rel_path, digest: ingest(root, path)?, executable: weld.model.policy.executable(path, info) })
+            .File => {
+                let executable = weld.model.policy.executable(path, info)
+                entries.push(weld.model.digest.TreeEntry { rel_path, digest: ingest(root, path, info.len, executable)?, executable })
+            }
             .Symlink => {
                 let target = std.sys.Fs.read_link(path) catch { e => fail weld.error.from_io(path, e) }
                 entries.push(weld.model.digest.TreeEntry { rel_path, digest: weld.model.digest.digest_bytes(target), executable: false, symlink_target: .Some(target) })
@@ -117,44 +151,80 @@ priv fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { weld.error.
     std.sys.Fs.stat(path) catch { e => fail weld.error.from_io(path, e) }
 }
 
+priv fn bucket_for(executable: bool) -> str {
+    if executable && !(std.os.target() is .Windows) { "exec" } else { "sha256" }
+}
+
+priv fn mode_for_bucket(executable: bool) -> u32 {
+    if std.os.target() is .Windows { 0o644 } else if executable { 0o555 } else { 0o444 }
+}
+
 priv fn cas_path(root: str, bucket: str, hash: str) -> str fails { weld.error.WeldError } {
     if !weld.model.digest.is_valid_sha256(hash) { fail weld.error.msg("invalid CAS digest: $hash") }
     "$root/$bucket/${hash[0..2]}/$hash"
 }
 
-priv fn blob_path(root: str, hash: str) -> str fails { weld.error.WeldError } {
-    cas_path(root, "sha256", hash)?
-}
-
-priv fn ingest(root: str, path: str) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let bytes = std.sys.Fs.read(path) catch { e => fail weld.error.from_io(path, e) }
-    put_bytes(root, bytes)?
+priv fn ingest(root: str, path: str, size: u64, executable: bool) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if size <= STREAM_THRESHOLD {
+        let bytes = std.sys.Fs.read(path) catch { e => fail weld.error.from_io(path, e) }
+        return put_bytes_with_mode(root, bytes, executable)?
+    }
+    let digest = hash_file(path)?
+    let target = cas_path(root, bucket_for(executable), digest.sha256)?
+    match blob_state(target, digest.size_bytes, executable) {
+        .Ready => digest
+        .Missing => { copy_blob_atomic(path, target, mode_for_bucket(executable), false, digest.size_bytes)?; digest }
+        .Replace => { copy_blob_atomic(path, target, mode_for_bucket(executable), true, digest.size_bytes)?; digest }
+    }
 }
 
 pub fn put_bytes(root: str, bytes: [u8]) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
+    put_bytes_with_mode(root, bytes, false)?
+}
+
+/// Stores `bytes` in `exec/` (`0o555`) when executable on POSIX, otherwise `sha256/` (`0o444`).
+pub fn put_bytes_with_mode(root: str, bytes: [u8], executable: bool) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
     let digest = weld.model.digest.digest_bytes(bytes)
-    let blob = blob_path(root, digest.sha256)?
-    let replace = if (try std.sys.Fs.stat(blob)) is .Ok(info) {
-        if info.kind == .File && info.len == bytes.len() && is_readonly(info.mode) { return digest }
-        true
-    } else { false }
-    let mode: u32 = if std.os.target() is .Windows { 0o644 } else { 0o444 }
-    write_blob_atomic(blob, bytes, mode, replace)?
-    digest
+    let target = cas_path(root, bucket_for(executable), digest.sha256)?
+    match blob_state(target, bytes.len(), executable) {
+        .Ready => digest
+        .Missing => { write_blob_atomic(target, bytes, mode_for_bucket(executable), false)?; digest }
+        .Replace => { write_blob_atomic(target, bytes, mode_for_bucket(executable), true)?; digest }
+    }
+}
+
+priv fn blob_state(path: str, len: u64, executable: bool) -> BlobState needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.stat(path) else { return .Missing }
+    if info.kind == .File && info.len == len && bucket_mode_ok(info.mode, executable) { .Ready } else { .Replace }
+}
+
+priv fn bucket_mode_ok(mode: u16, executable: bool) -> bool {
+    if !is_readonly(mode) { return false }
+    if mode == 0 || std.os.target() is .Windows { return true }
+    if executable { (mode & 0o111) != 0 } else { (mode & 0o111) == 0 }
+}
+
+priv fn is_readonly(mode: u16) -> bool {
+    std.os.target() is .Windows || mode == 0 || (mode & 0o222) == 0
+}
+
+priv fn temp_blob_path(path: str) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    "$path.tmp-$pid-$nonce"
+}
+
+priv fn open_create_new(path: str, mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { weld.error.WeldError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode) catch { e => {
+        if !(e.kind is .NotFound) { fail weld.error.from_io(path, e) }
+        let parent = std.path.parent(path) ?? "."
+        std.sys.Fs.make_dir_all(parent) catch { err => fail weld.error.from_io(parent, err) }
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode) catch { err => fail weld.error.from_io(path, err) }
+    } }
 }
 
 /// Publishes an immutable blob without replacing an already-present target when `replace` is false.
 /// Using `link_os` avoids unlinking a peer's inode while another worker is hardlinking it (`ENOENT` on Linux `vfs_link`).
-priv fn write_blob_atomic(path: str, bytes: [u8], mode: u32, replace: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let parent = std.path.parent(path) ?? "."
-    std.sys.Fs.make_dir_all(parent) catch { e => fail weld.error.from_io(parent, e) }
-    let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let tmp = "$path.tmp-$pid-$nonce"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode) catch { e => fail weld.error.from_io(tmp, e) }
-    defer { let _ = try std.sys.Fs.remove(tmp) }
-    let result = try std.sys.Fs.write_all(fd, bytes)
-    std.sys.Fs.close(move fd) catch { e => fail weld.error.from_io(tmp, e) }
-    if result is .Err(e) { fail weld.error.from_io(tmp, e) }
+priv fn publish_temp(tmp: str, path: str, replace: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
     if !replace && !(std.os.target() is .Windows) {
         match try std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path)) {
             .Ok(_) => return
@@ -166,60 +236,144 @@ priv fn write_blob_atomic(path: str, bytes: [u8], mode: u32, replace: bool) need
     std.sys.Fs.rename(tmp, path) catch { e => fail weld.error.from_io("rename '$tmp' -> '$path'", e) }
 }
 
-priv fn is_readonly(mode: u16) -> bool {
-    std.os.target() is .Windows || mode == 0 || (mode & 0o222) == 0
+priv fn write_blob_atomic(path: str, bytes: [u8], mode: u32, replace: bool) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let tmp = temp_blob_path(path)
+    defer { let _ = try std.sys.Fs.remove(tmp) }
+    write_new_file(tmp, bytes, mode)?
+    publish_temp(tmp, path, replace)?
 }
 
-/// Returns the cached blob size via `stat` without hashing its contents.
+priv fn copy_blob_atomic(src: str, path: str, mode: u32, replace: bool, expected_len: u64) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let tmp = temp_blob_path(path)
+    defer { let _ = try std.sys.Fs.remove(tmp) }
+    copy_new_file(src, tmp, mode, expected_len)?
+    publish_temp(tmp, path, replace)?
+}
+
+priv fn hash_file(path: str) -> weld.model.digest.Digest needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail weld.error.from_io(path, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let total: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(STREAM_THRESHOLD)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch { e => fail weld.error.from_io(path, e) }
+        if n == 0 { break }
+        hasher.update(buf.view_of())
+        total += n
+    }
+    weld.model.digest.Digest { sha256: std.enc.hex_32(hasher.finish()), size_bytes: total }
+}
+
+priv fn write_new_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let fd = open_create_new(path, mode)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd) catch { e => fail weld.error.from_io(path, e) }
+    if result is .Err(e) { fail weld.error.from_io(path, e) }
+}
+
+priv fn copy_new_file(src: str, dst: str, mode: u32, expected_len: u64) needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let in_fd = std.sys.Fs.open(src, .Read) catch { e => fail weld.error.from_io(src, e) }
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let out_fd = open_create_new(dst, mode)?
+    errdefer { let _ = try std.sys.Fs.remove(dst) }
+    let copied: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(STREAM_THRESHOLD)
+    let result = try {
+        loop {
+            buf.clear()
+            let n = std.sys.Fs.read_some(in_fd, mut buf) catch { e => fail weld.error.from_io(src, e) }
+            if n == 0 { break }
+            std.sys.Fs.write_all(out_fd, buf.view_of()) catch { e => fail weld.error.from_io(dst, e) }
+            copied += n
+        }
+    }
+    std.sys.Fs.close(move out_fd) catch { e => fail weld.error.from_io(dst, e) }
+    if result is .Err(e) { fail e }
+    if copied != expected_len { fail weld.error.msg("file changed while copying: $src") }
+}
+
+priv fn locate_blob_in(root: str, hash: str, size: Option<u64>, first: str, second: str) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let p1 = cas_path(root, first, hash)?
+    if (try std.sys.Fs.stat(p1)) is .Ok(info) && info.kind == .File && info.len == (size ?? info.len) {
+        return .Some((p1, info))
+    }
+    if second == first { return .None }
+    let p2 = cas_path(root, second, hash)?
+    if (try std.sys.Fs.stat(p2)) is .Ok(info) && info.kind == .File && info.len == (size ?? info.len) {
+        return .Some((p2, info))
+    }
+    .None
+}
+
+/// Returns the cached blob size via `stat` across `sha256/` and `exec/` without hashing its contents.
 pub fn exists_blob(root: str, hash: str, size: Option<u64>) -> Option<u64> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let blob = blob_path(root, hash)?
-    let .Ok(info) = try std.sys.Fs.stat(blob) else { return .None }
-    if info.kind == .File && info.len == (size ?? info.len) { .Some(info.len) } else { .None }
+    let .Some((_, info)) = locate_blob_in(root, hash, size, "sha256", "exec")? else { return .None }
+    .Some(info.len)
 }
 
-priv fn verified(root: str, digest: weld.model.digest.Digest) -> Option<Vec<u8>> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    find_blob(root, digest.sha256, .Some(digest.size_bytes))?
-}
-
-pub fn find_blob(root: str, hash: str, size: Option<u64>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let blob = blob_path(root, hash)?
+priv fn read_verified(blob: str, hash: str, size: Option<u64>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { weld.error.WeldError } {
     let .Ok(info) = try std.sys.Fs.stat(blob) else { return .None }
     if info.kind != .File || info.len != (size ?? info.len) { return .None }
     let bytes = std.sys.Fs.read(blob) catch { e => fail weld.error.from_io(blob, e) }
     if weld.model.digest.sha256_hex(bytes) == hash && bytes.len() == info.len { .Some(bytes) } else { .None }
 }
 
-priv fn restore_link(root: str, digest: weld.model.digest.Digest, executable: bool, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
+pub fn find_blob(root: str, hash: str, size: Option<u64>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    if read_verified(cas_path(root, "sha256", hash)?, hash, size)? is .Some(bytes) { return .Some(bytes) }
+    read_verified(cas_path(root, "exec", hash)?, hash, size)?
+}
+
+priv fn restore_link(root: str, digest: weld.model.digest.Digest, executable: bool, path: str, mut dirs: Set<str>) needs { std.sys.Fs } fails { weld.error.WeldError } {
     // Keep copies on Windows and for macOS executables so dyld `@loader_path` resolves reliably.
     if std.os.target() is .Windows || (executable && std.os.target() is .MacOs) {
         return restore_copy(root, digest, executable, path)?
     }
-    let source = if executable {
-        ensure_exec_blob(root, digest)?
-    } else {
-        let blob = blob_path(root, digest.sha256)?
-        let .Ok(info) = try std.sys.Fs.stat(blob) else { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
-        if info.kind != .File || info.len != digest.size_bytes { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
-        if !is_readonly(info.mode) { return restore_copy(root, digest, false, path)? }
-        blob
+    let .Some(source) = ensure_bucket_blob(root, digest, executable)? else {
+        return restore_copy(root, digest, executable, path)?
     }
-    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))) is .Err(e) {
-        if is_link_fallback(e.kind) { return restore_copy(root, digest, executable, path)? }
-        fail weld.error.from_io("link '$source' -> '$path'", e)
+    match try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path)) {
+        .Ok(_) => ()
+        .Err(e) if e.kind is .NotFound => {
+            let parent = std.path.parent(path) ?? "."
+            ensure_dir(parent, mut dirs)?
+            if (try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))) is .Err(err) {
+                if is_link_fallback(err.kind) { return restore_copy(root, digest, executable, path)? }
+                fail weld.error.from_io("link '$source' -> '$path'", err)
+            }
+        }
+        .Err(e) if is_link_fallback(e.kind) => return restore_copy(root, digest, executable, path)?
+        .Err(e) => fail weld.error.from_io("link '$source' -> '$path'", e)
     }
 }
 
-priv fn ensure_exec_blob(root: str, digest: weld.model.digest.Digest) -> str needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let exec_blob = cas_path(root, "exec", digest.sha256)?
-    let replace = if (try std.sys.Fs.stat(exec_blob)) is .Ok(info) {
-        if info.kind == .File && info.len == digest.size_bytes && is_readonly(info.mode) && (info.mode == 0 || (info.mode & 0o111) != 0) {
-            return exec_blob
+/// Returns the immutable CAS path in the requested mode bucket, copying from the alternate bucket if needed.
+/// Returns `.None` when the target bucket holds a legacy writable blob that callers should copy rather than link.
+priv fn ensure_bucket_blob(root: str, digest: weld.model.digest.Digest, executable: bool) -> Option<str> needs { std.sys.Fs } fails { weld.error.WeldError } {
+    let want = bucket_for(executable)
+    let other = if want == "exec" { "sha256" } else { "exec" }
+    let target = cas_path(root, want, digest.sha256)?
+    let replace = match try std.sys.Fs.stat(target) {
+        .Ok(info) => {
+            if info.kind == .File && info.len == digest.size_bytes && bucket_mode_ok(info.mode, executable) { return .Some(target) }
+            if info.kind == .File && info.len == digest.size_bytes && !is_readonly(info.mode) { return .None }
+            true
         }
-        true
-    } else { false }
-    let bytes = get_bytes(root, digest)?
-    write_blob_atomic(exec_blob, bytes, 0o555, replace)?
-    exec_blob
+        .Err(_) => false
+    }
+    let src = cas_path(root, other, digest.sha256)?
+    let .Ok(info) = try std.sys.Fs.stat(src) else { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
+    if info.kind != .File || info.len != digest.size_bytes { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
+    let mode = mode_for_bucket(executable)
+    if is_readonly(info.mode) {
+        copy_blob_atomic(src, target, mode, replace, digest.size_bytes)?
+    } else {
+        let bytes = get_bytes(root, digest)?
+        write_blob_atomic(target, bytes, mode, replace)?
+    }
+    .Some(target)
 }
 
 priv fn is_link_fallback(kind: std.sys.IoKind) -> bool {
@@ -231,15 +385,20 @@ priv fn is_link_fallback(kind: std.sys.IoKind) -> bool {
 }
 
 priv fn restore_copy(root: str, digest: weld.model.digest.Digest, executable: bool, path: str) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let bytes = get_bytes(root, digest)?
     let mode: u32 = if executable { 0o755 } else { 0o644 }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode) catch { e => fail weld.error.from_io(path, e) }
-    let result = try std.sys.Fs.write_all(fd, bytes)
-    std.sys.Fs.close(move fd) catch { e => fail weld.error.from_io(path, e) }
-    if result is .Err(e) { fail weld.error.from_io(path, e) }
+    let first = bucket_for(executable)
+    let second = if first == "exec" { "sha256" } else { "exec" }
+    let .Some((src, info)) = locate_blob_in(root, digest.sha256, .Some(digest.size_bytes), first, second)? else {
+        fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}")
+    }
+    if is_readonly(info.mode) {
+        copy_new_file(src, path, mode, digest.size_bytes)?
+        return
+    }
+    write_new_file(path, get_bytes(root, digest)?, mode)?
 }
 
 pub fn get_bytes(root: str, digest: weld.model.digest.Digest) -> Vec<u8> needs { std.sys.Fs } fails { weld.error.WeldError } {
-    let .Some(bytes) = verified(root, digest)? else { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
+    let .Some(bytes) = find_blob(root, digest.sha256, .Some(digest.size_bytes))? else { fail weld.error.msg("missing or corrupt CAS blob ${digest.sha256}") }
     bytes
 }

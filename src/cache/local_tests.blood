@@ -31,18 +31,23 @@ test "prune retains live tree blobs and drops unreachable files" {
     }
 }
 
-test "materialize rejects same-size corruption without replacing previous output" {
+test "materialize rejects missing or wrong-size blob without replacing previous output" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/data", "ok")?
         let value = capture("/cas", "/data")?
         let hash = weld.model.digest.sha256_hex("ok")
-        std.sys.write_text("/cas/sha256/${hash[0..2]}/$hash", "no")?
-
-        let result = try materialize("/cas", value, "/data")
-
-        assert result.is_err()
+        let blob = "/cas/sha256/${hash[0..2]}/$hash"
+        std.sys.write_text(blob, "no")?
         assert find_blob("/cas", hash, .Some(2))?.is_none()
         assert available("/cas", value)?
+
+        std.sys.write_text(blob, "wrong-size")?
+        let wrong_size = try materialize("/cas", value, "/data")
+        std.sys.Fs.remove(blob)?
+        let missing = try materialize("/cas", value, "/data")
+
+        assert wrong_size.is_err()
+        assert missing.is_err()
         assert std.sys.Fs.read_text("/data")? == "ok"
     }
 }
@@ -199,5 +204,84 @@ test "stage_concurrentColdExecMirror_allSucceedWithoutUnlinkRace" {
                 }
             }
         }
+    }
+}
+
+test "materialize_sameFilesystem_hardlinksReadOnlyAndReplacesAtomically" {
+    provide { std.sys.Host } {
+        // Arrange: store two blobs in CAS.
+        let temp = std.r#test.TempDir.with_prefix("weld-mat-link")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let out = "${temp.path()}/gen/nested/file"
+        let first = put_bytes(root, "first")?
+        let second = put_bytes(root, "second")?
+        let first_blob = "$root/sha256/${first.sha256[0..2]}/${first.sha256}"
+
+        // Act: materialize first directly, then replace with second.
+        materialize(root, .File { digest: first.clone(), executable: false }, out)?
+        let linked = std.sys.Fs.stat(out)?
+        let blob_stat = std.sys.Fs.stat(first_blob)?
+        materialize(root, .File { digest: second, executable: false }, out)?
+
+        // Assert: first was hardlinked read-only, replacement updated output without mutating first blob.
+        if !(std.os.target() is .Windows) {
+            assert linked.file_id() == blob_stat.file_id()
+            assert (linked.mode & 0o222) == 0
+        }
+        assert std.sys.Fs.read_text(out)? == "second"
+        assert std.sys.Fs.read_text(first_blob)? == "first"
+    }
+}
+
+test "put_bytes_with_mode_executable_storesSingleCopyAndCrossModeLookup" {
+    provide { std.sys.Host } {
+        // Arrange: store executable bytes only.
+        let temp = std.r#test.TempDir.with_prefix("weld-exec-single")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let payload = "#!/bin/sh\necho hi\n"
+        let digest = put_bytes_with_mode(root, payload, true)?
+        let sha_path = "$root/sha256/${digest.sha256[0..2]}/${digest.sha256}"
+        let exec_path = "$root/exec/${digest.sha256[0..2]}/${digest.sha256}"
+
+        // Act: look up and stage as non-executable to trigger cross-bucket population.
+        let found_size = exists_blob(root, digest.sha256, .None)?
+        let found_bytes = find_blob(root, digest.sha256, .Some(digest.size_bytes))?
+        let exec_only = std.sys.Fs.exists(exec_path)? && !std.sys.Fs.exists(sha_path)?
+        materialize(root, .File { digest: digest.clone(), executable: false }, "${temp.path()}/plain")?
+
+        // Assert: initially stored only in exec/ on POSIX; lookups succeed and non-exec materialize populates sha256/.
+        assert found_size == .Some(digest.size_bytes)
+        assert found_bytes == .Some(std.bytes.of_str(payload))
+        if !(std.os.target() is .Windows) {
+            assert exec_only
+            assert std.sys.Fs.exists(sha_path)?
+            assert (std.sys.Fs.stat("${temp.path()}/plain")?.mode & 0o111) == 0
+        }
+    }
+}
+
+test "capture_largeFile_streamsHashAndRoundtrips" {
+    provide { std.sys.Host } {
+        // Arrange: create a file larger than STREAM_THRESHOLD (64 KiB).
+        let temp = std.r#test.TempDir.with_prefix("weld-stream")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("cas")?
+        let src = temp.join("big.bin")?
+        let buf = std.bytes.Bytes.with_capacity(140000)
+        for i in 0..140000 { buf.push_byte((i % 251).to_u8()) }
+        let expected = std.bytes.Bytes.into_vec(move buf)
+        std.sys.Fs.write(src, expected)?
+
+        // Act: capture twice (miss + hit) and read back via get_bytes.
+        let first = capture(root, src)?
+        let second = capture(root, src)?
+
+        // Assert: digest and bytes match and size is preserved.
+        assert first == second
+        let .File { digest, .. } = first else { assert false; return }
+        assert digest.size_bytes == 140000
+        assert get_bytes(root, digest)? == expected
     }
 }
