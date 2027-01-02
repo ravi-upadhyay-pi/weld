@@ -13,7 +13,8 @@ pub fn execute(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.mod
 pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.model.action.ActionSpec, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, tsets: Map<str, weld.model.action.TSetNode>, digest: str, tmp_root: str) -> weld.model.action.ActionResult needs { std.sys.Fs, std.sys.Process } fails { weld.error.WeldError } {
     let result = weld.model.action.ActionResult { outputs: Map.new(), stdout: "", stderr: "", exit_code: 0, digest: digest.clone() }
     if spec.kind is .Run { cmd, env, cwd, timeout_ms } {
-        let temp = std.r#test.TempDir.new_in(tmp_root, "weld") catch { e => fail weld.error.from_io("create execution directory", e) }
+        let work_root = action_tmp_root(cas, tmp_root)
+        let temp = std.r#test.TempDir.new_in(work_root, "weld") catch { e => fail weld.error.from_io("create execution directory", e) }
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = "${temp.path()}/root"
         weld.exec.staging.prepare(root, cas, inputs, owner, spec.outputs)?
@@ -40,9 +41,20 @@ pub fn execute_in(cas: str, owner: weld.model.label.ConfiguredLabel, spec: weld.
                 weld.model.action.ArtifactValue.File { digest: hash.clone(), executable: true }
             } else { input }
         }
-        .Write { content, executable } => weld.model.action.ArtifactValue.File { digest: weld.cache.local.put_bytes(cas, content)?, executable }
+        .Write { content, executable } => {
+            let is_exec = executable || output.executable
+            weld.model.action.ArtifactValue.File { digest: weld.cache.local.put_bytes_with_mode(cas, content, is_exec)?, executable }
+        }
         _ => fail weld.error.msg("unsupported local action '${spec.identifier}'")
     }
     result.outputs.insert(short, weld.exec.staging.checked(output, value)?)
     result
+}
+
+priv fn action_tmp_root(cas: str, fallback: str) -> str needs { std.sys.Fs } {
+    if !cas.ends_with("/cas") || cas.len() <= 4 { return fallback.clone() }
+    let sibling = "${cas[0..cas.len() - 4]}/tmp"
+    if (try std.sys.Fs.stat(sibling)) is .Ok(info) && info.kind is .Dir { return sibling }
+    if (try std.sys.Fs.make_dir_all(sibling)) is .Ok(_) { return sibling }
+    fallback.clone()
 }

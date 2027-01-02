@@ -2,7 +2,8 @@ namespace weld.exec.staging
 
 /// Stages read-only hardlinks (or copies as fallback) so a tool cannot mutate the cached input tree.
 pub fn prepare(root: str, cas: str, inputs: Map<weld.model.action.ArtifactId, weld.model.action.ArtifactValue>, owner: weld.model.label.ConfiguredLabel, outputs: [weld.model.action.DeclaredOutput]) needs { std.sys.Fs } fails { weld.error.WeldError } {
-    std.sys.Fs.make_dir_all(root) catch { e => fail weld.error.from_io(root, e) }
+    let created_dirs: Set<str> = Set.new()
+    weld.cache.local.ensure_dir(root, mut created_dirs)?
     let directories: Set<str> = Set.new()
     for id in inputs.keys_view() {
         if inputs.get_view(id) is .Some(.Directory { .. }) {
@@ -14,13 +15,19 @@ pub fn prepare(root: str, cas: str, inputs: Map<weld.model.action.ArtifactId, we
         // A projected child is already included in its enclosing tree.
         if covered(rel, directories) { continue }
         let .Some(value) = inputs.get_view(id) else { fail weld.error.msg("missing input '$rel'") }
-        weld.cache.local.stage(cas, value, "$root/$rel")?
+        weld.cache.local.stage_cached(cas, value, "$root/$rel", mut created_dirs)?
     }
+    if outputs.is_empty() { return }
+    let base = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
+    let resolved_dirs: Map<str, str> = Map.new()
+    resolved_dirs.insert(root.clone(), base.clone())
     for output in outputs {
         let path = output_path(root, owner, output.short_path)?
         let dir = if output.is_dir { path.clone() } else { std.path.parent(path) catch { NotFound {} => fail weld.error.msg("invalid output path '$path'") } }
-        let _ = within(root, dir)?
-        std.sys.Fs.make_dir_all(dir) catch { e => fail weld.error.from_io(dir, e) }
+        if !created_dirs.contains(dir) {
+            let _ = within_cached(base, dir, mut resolved_dirs)?
+            weld.cache.local.ensure_dir(dir, mut created_dirs)?
+        }
     }
 }
 
@@ -98,8 +105,12 @@ priv fn resolve_dir(dir: str, mut dirs: Map<str, str>) -> Option<str> needs { st
 
 pub fn capture(root: str, cas: str, owner: weld.model.label.ConfiguredLabel, outputs: [weld.model.action.DeclaredOutput]) -> Map<str, weld.model.action.ArtifactValue> needs { std.sys.Fs } fails { weld.error.WeldError } {
     let values: Map<str, weld.model.action.ArtifactValue> = Map.new()
+    if outputs.is_empty() { return values }
+    let base = std.sys.Fs.resolve(root) catch { e => fail weld.error.from_io(root, e) }
+    let resolved_dirs: Map<str, str> = Map.new()
+    resolved_dirs.insert(root.clone(), base.clone())
     for output in outputs {
-        let path = within(root, output_path(root, owner, output.short_path)?)?
+        let path = within_cached(base, output_path(root, owner, output.short_path)?, mut resolved_dirs)?
         let value = weld.cache.local.capture(cas, path)?
         values.insert(output.short_path.clone(), checked(output, value)?)
     }
